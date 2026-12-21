@@ -104,7 +104,7 @@ async function assertLibraryWebsiteFilters(page) {
     request=requestFor("");
     await chip("Substack").click();
     await request;
-    assert.equal(await advanced.inputValue(),"");
+    assert.equal(await page.locator("#library-website").inputValue(),"");
     await advanced.waitFor({state:"hidden"});
     await page.goBack();
     await chip("Substack").waitFor();
@@ -150,7 +150,8 @@ async function assertIndependentStagingActions(page) {
       await route.fulfill({json:{classified:1,skipped:0}});
     });
     await page.route(paths[5],route=>route.fulfill({json:{config:{enabled:true,batch_size:1}}}));
-    await page.getByRole("button",{name:"Staging",exact:true}).click();
+    await page.locator('#dashboard-nav [data-panel="staging-page"]').click();
+    await page.locator("#staging-page .reader-heading select").selectOption("feed");
     const row=id=>page.locator('.stage-card[data-candidate="'+id+'"]');
     await row(second).getByRole("button",{name:"Acquire content",exact:true}).waitFor();
     await (await openQueueFilters(page,"stage")).click();
@@ -253,23 +254,23 @@ async function setByteSlider(input,bytes,display){
   },bytes),true,"Expected exact byte notch "+bytes);
   assert.equal(await input.locator("..").locator("output").textContent(),display);
 }
-// Provider panels share a full-width sibling hierarchy with nested source cards.
+// Provider tabs retain the same live card and every monitoring panel.
 async function assertConnectorPanels(group){
   await group.waitFor();
-  assert.ok(await group.evaluate(el=>{
-    const panels=[...el.children];
-    const required=["connector-header-card","connector-poll-status","connector-live-polls","connector-collection-metrics","connector-members-card"];
-    const groupStyle=getComputedStyle(el);
-    if(groupStyle.borderTopWidth!=="0px"||groupStyle.backgroundColor!=="rgba(0, 0, 0, 0)")return false;
-    if(panels.length!==required.length||!panels.every((panel,i)=>{
-      const rect=panel.getBoundingClientRect(),style=getComputedStyle(panel),groupRect=el.getBoundingClientRect();
-      return panel.classList.contains(required[i])&&panel.classList.contains("card")&&
-        parseFloat(style.borderTopWidth)>0&&Math.abs(rect.left-groupRect.left)<1&&
-        Math.abs(rect.width-groupRect.width)<1&&(!i||rect.top>panels[i-1].getBoundingClientRect().bottom);
-    }))return false;
-    const members=[...el.querySelectorAll(".watched-author")];
-    return members.length>0&&members.every(member=>panels[4].contains(member));
-  }),"Provider panels must be full-width sibling cards, with source cards nested inside the monitored panel");
+  const current=await group.getAttribute("data-view");
+  const members=group.locator(":scope > .connector-members-card");
+  await providerView(group,"sources");
+  await members.waitFor();
+  const live=group.locator(":scope > .connector-live-polls");
+  assert.equal(await live.isHidden(),true);
+  await providerView(group,"telemetry");
+  assert.equal(await members.isHidden(),true);
+  for(const name of ["header-card","poll-status","live-polls","collection-metrics"]){
+    const panel=group.locator(":scope > .connector-"+name);
+    await panel.waitFor();
+    assert.ok(await panel.evaluate(node=>Math.abs(node.getBoundingClientRect().width-node.parentElement.getBoundingClientRect().width)<1));
+  }
+  await providerView(group,current==="telemetry"?current:await group.locator('[data-provider-view="details"]').count()?"details":"sources");
 }
 
 async function assertConnectorFilters(group,plural){
@@ -412,20 +413,38 @@ async function assertDocumentCopy(page,card,expected){
   assert.doesNotMatch(text,/^---\n|docsrc_source_id:/);
 }
 
-async function assertSettingsCardStack(page){
-  const notifications=page.locator(".card").filter({has:page.locator("#scheduled-poll-notifications")});
-  const sources=page.locator(".card").filter({has:page.locator("#settings-source-grouping")});
-  const terminal=page.locator("#terminal-reading-preferences");
-  const [n,s,t]=await Promise.all([notifications.boundingBox(),sources.boundingBox(),terminal.boundingBox()]);
-  assert.ok(Math.abs(s.x-n.x)<1 && Math.abs(s.width-n.width)<1);
-  assert.ok(Math.abs(s.y-(n.y+n.height)-16)<1,"Sources sits one card gap below Notifications");
-  assert.ok(t.x>n.x+n.width && Math.abs(t.y-n.y)<1,"Terminal appearance sits beside the stack");
-  const desktop=page.viewportSize();
-  try{
-    await page.setViewportSize({width:390,height:844});
-    const [n,s,t]=await Promise.all([notifications.boundingBox(),sources.boundingBox(),terminal.boundingBox()]);
-    assert.ok(Math.abs(s.x-n.x)<1 && Math.abs(t.x-s.x)<1 && t.y>=s.y+s.height);
-  }finally{await page.setViewportSize(desktop);}
+const settingsTab=(page,name)=>page.locator("#settings-tabs").getByRole("button",{name,exact:true}).click();
+const providerView=(group,name)=>group.locator('[data-provider-view="'+name+'"]').click();
+async function checkAppearance(page){
+  const root=page.locator("html");
+  assert.equal(await root.getAttribute("data-terminal-palette"),"hackerman");
+  await page.getByRole("button",{name:"Settings",exact:true}).click();
+  await settingsTab(page,"Appearance");
+  const theme=page.getByLabel("Appearance",{exact:true});
+  const styles=()=>page.evaluate(()=>["html","#settings-page h2","#show-keys","#appearance p"].map(selector=>{
+    const {fontSize,fontFamily}=getComputedStyle(document.querySelector(selector));
+    return [fontSize,fontFamily];
+  }));
+  const baseline=await styles();
+  assert.match(baseline[1][1],/IBM Plex Sans/);
+  assert.match(baseline[2][1],/IBM Plex Mono/);
+  assert.match(baseline[3][1],/IBM Plex Sans/);
+  for(const option of await theme.locator("option").evaluateAll(list=>list.map(o=>o.value))){
+    await theme.selectOption(option);
+    assert.deepEqual(await styles(),baseline);
+  }
+  await theme.selectOption("dark");
+  await page.reload();
+  await theme.waitFor();
+  assert.equal(await theme.inputValue(),"dark");
+  await settingsTab(page,"General");
+  const notifications=page.locator("#scheduled-poll-notifications");
+  const sources=page.locator("#settings-source-grouping");
+  await notifications.waitFor();await sources.waitFor();
+  await page.setViewportSize({width:390,height:844});
+  assert.ok((await sources.boundingBox()).y>(await notifications.boundingBox()).y);
+  await page.setViewportSize({width:1280,height:900});
+  await page.getByRole("link",{name:"docsrc overview",exact:true}).click();
 }
 
 async function assertConsumerDeliveryControls(page,cli,root,origin){
@@ -569,13 +588,16 @@ async function assertArchiveHttpInspector(page,publication){
   await page.route(errorPath,route=>route.fulfill({json:record}));
   try{
     await page.evaluate(()=>refreshConnectors());
-    const network=page.locator('[data-connector-kind="substack"]').getByRole("region",{name:"Network and polling status"});
+    const substack=page.locator('[data-connector-kind="substack"]');
+    await providerView(substack,"telemetry");
+    const network=substack.getByRole("region",{name:"Network and polling status"});
     const unresolved=network.getByRole("region",{name:"Unresolved archive errors"});
     const errors=network.locator(".connector-activity-detail");
     const slots=network.locator(".connector-activity-column");
     await slots.first().click();
     await unresolved.getByRole("button",{name:/HTTP 400/}).waitFor();
     assert.equal(await errors.getByRole("button",{name:/HTTP 400/}).count(),0);
+    await providerView(substack,"details");
     await publication.getByRole("button",{name:/HTTP 400/}).click();
     const legacy=page.getByRole("dialog",{name:"Historical archival error details",exact:true});
     await legacy.getByText("Unavailable for this failure",{exact:true}).waitFor();
@@ -587,6 +609,7 @@ async function assertArchiveHttpInspector(page,publication){
     await page.getByRole("button",{name:"Connectors",exact:true}).click();
     await page.getByRole("tab",{name:"Substack",exact:true}).click();
     await page.evaluate(()=>refreshConnectors());
+    await providerView(substack,"telemetry");
     await slots.last().click();
     await errors.getByText(/1 archive error/).first().waitFor();
     await errors.getByRole("button",{name:/HTTP 400/}).click();
@@ -680,7 +703,7 @@ async function assertArchiveHttpInspector(page,publication){
       await page.getByRole("button",{name:"Connect",exact:true}).click();
     }
     if(lan){await page.locator("#lan-warning").waitFor({state:"visible"});assert.equal(await page.evaluate(()=>isSecureContext),false);}
-    await page.locator("#overview .overview-health").waitFor();
+    await page.locator("#overview .overview-jumps").waitFor();
     const wordmark=page.locator("#brand-home .brand-wordmark");
     assert.equal(await wordmark.textContent(),"docsrc");
     assert.match(await wordmark.evaluate(el=>getComputedStyle(el).fontFamily),/^"IBM Plex Mono"/);
@@ -765,118 +788,22 @@ async function assertArchiveHttpInspector(page,publication){
     await page.locator("#overview-capture").press("Enter");
     assert.equal(await page.evaluate(()=>document.activeElement.id),"content");
     await page.getByRole("link",{name:"docsrc overview",exact:true}).click();
-    const appearance=page.getByLabel("Appearance",{exact:true});
-    await appearance.selectOption("dark");
-    assert.equal(await page.locator("html").getAttribute("data-theme"),"dark");
-    const overviewHeading=page.locator("#overview-page h2");
-    const discoveryHeading=page.locator(".overview-reliability .overview-chart-heading h4");
-    await discoveryHeading.waitFor();
-    assert.equal(await discoveryHeading.evaluate(el=>getComputedStyle(el).textTransform),"none");
-    const defaultTypeface=await overviewHeading.evaluate(heading=>getComputedStyle(heading).fontFamily);
-    const overviewFontSizes=()=>page.evaluate(()=>[
-      "html","#overview-page h2",".overview-reliability .panel-heading h3",
-      ".overview-reliability .overview-chart-heading h4","#overview-updated","#overview-capture","#brand-home .brand-wordmark",
-    ].map(selector=>getComputedStyle(document.querySelector(selector)).fontSize));
-    const defaultFontSizes=await overviewFontSizes();
-    await appearance.selectOption("terminal");
-    assert.equal(await page.locator("html").getAttribute("data-theme"),"terminal");
-    assert.deepEqual(await overviewFontSizes(),defaultFontSizes);
-    assert.equal(await discoveryHeading.evaluate(el=>getComputedStyle(el).textTransform),"uppercase");
-    assert.ok(await page.evaluate(async()=>{
-      const regular=await document.fonts.load('400 14px "JetBrainsMono Nerd Font Mono"',"\uE0B1");
-      const bold=await document.fonts.load('700 14px "JetBrainsMono Nerd Font Mono"');
-      return [...regular,...bold].filter(face=>face.status==="loaded").length===2;
-    }));
-    for(const selector of ["#overview-page h2","#overview-capture"]){
-      assert.match(await page.locator(selector).evaluate(element=>getComputedStyle(element).fontFamily),/^"JetBrainsMono Nerd Font Mono"/);
-    }
-    assert.match(await wordmark.evaluate(el=>getComputedStyle(el).fontFamily),/^"IBM Plex Mono"/);
-    await page.reload();
-    await appearance.waitFor();
-    assert.equal(await appearance.inputValue(),"terminal");
-    assert.equal(await page.locator("html").getAttribute("data-theme"),"terminal");
-    await appearance.selectOption("bloomberg");
-    assert.equal(await page.locator("html").getAttribute("data-terminal-palette"),"bloomberg");
-    await page.locator(".overview-reliability .overview-chart-heading h4").waitFor();
-    assert.deepEqual(await overviewFontSizes(),defaultFontSizes);
-    assert.match(await overviewHeading.evaluate(heading=>getComputedStyle(heading).fontFamily),/^"Bloomberg Prop Unicode N", "IBM Plex Sans"/);
-    for(const [value,background] of [["solitude","#101315"],["hackerman","#0b0c16"],["ethereal","#060b1e"]]){
-      await appearance.selectOption(value);
-      assert.equal(await page.locator("html").getAttribute("data-theme"),"terminal");
-      assert.equal(await page.locator("html").getAttribute("data-terminal-palette"),value);
-      assert.equal(await page.evaluate(()=>getComputedStyle(document.documentElement).getPropertyValue("--bg").trim()),background);
-    }
-    const reliabilityHeading=page.locator(".overview-reliability .panel-heading h3");
-    assert.equal(await reliabilityHeading.evaluate(heading=>getComputedStyle(heading).textTransform),"none");
-    await page.reload();
-    await appearance.waitFor();
-    assert.equal(await appearance.inputValue(),"ethereal");
-    assert.equal(await page.locator("html").getAttribute("data-theme"),"terminal");
-    assert.equal(await page.locator("html").getAttribute("data-terminal-palette"),"ethereal");
-    await page.getByRole("button",{name:"Settings",exact:true}).click();
-    const interfaceFont=page.getByLabel("Interface font",{exact:true});
-    const interfaceSize=page.getByLabel("Interface font size",{exact:true});
-    await interfaceFont.selectOption("plex-mono");
-    await interfaceSize.selectOption("18");
-    await page.getByLabel("Reading font size",{exact:true}).selectOption("16");
-    assert.match(await page.locator("#settings-page h2").evaluate(el=>getComputedStyle(el).fontFamily),/IBM Plex Mono/);
-    assert.equal(await page.locator("html").evaluate(el=>getComputedStyle(el).fontSize),"18px");
-    const readingFont=page.getByRole("combobox",{name:"Reading font",exact:true});
-    assert.equal(await readingFont.inputValue(),"theme");
-    await readingFont.selectOption("plex-sans");
-    await page.reload();
-    await readingFont.waitFor();
-    assert.equal(await interfaceSize.inputValue(),"18");
-    assert.equal(await page.getByLabel("Reading font size",{exact:true}).inputValue(),"16");
-    assert.equal(await readingFont.inputValue(),"plex-sans");
-    assert.match(await page.locator("#terminal-reading-font-help").evaluate(el=>getComputedStyle(el).fontFamily),/IBM Plex Sans/);
-    assert.equal(await page.locator("#terminal-reading-font-help").evaluate(el=>getComputedStyle(el).fontSize),"16px");
-    await interfaceFont.selectOption("theme");
-    await interfaceSize.selectOption("");
-    await page.getByLabel("Reading font size",{exact:true}).selectOption("");
-    assert.equal(await page.locator("html").evaluate(el=>getComputedStyle(el).fontSize),defaultFontSizes[0]);
-    assert.equal(await page.locator("html").getAttribute("data-terminal-reading-font"),"plex-sans");
-    assert.ok(await page.evaluate(async()=>{
-      const faces=await document.fonts.load('14px "IBM Plex Sans"');
-      return faces.some(face=>face.status==="loaded");
-    }));
-    await readingFont.selectOption("plex-mono");
-    await page.reload();
-    await readingFont.waitFor();
-    assert.equal(await readingFont.inputValue(),"plex-mono");
-    assert.ok(await page.evaluate(async()=>{
-      const styles=["400","700","italic 400","italic 700"];
-      const faces=await Promise.all(styles.map(style=>document.fonts.load(`${style} 14px "IBM Plex Mono"`)));
-      return faces.every(([face])=>face?.status==="loaded");
-    }));
-    const bloombergFontHelp=page.locator("#terminal-bloomberg-font-help");
-    assert.equal(await bloombergFontHelp.isVisible(),false);
-    await readingFont.selectOption("bloomberg");
-    await appearance.selectOption("tokyo-night");
-    assert.equal(await page.locator("html").getAttribute("data-terminal-reading-font"),"bloomberg");
-    assert.equal(await bloombergFontHelp.isVisible(),true);
-    await assertSettingsCardStack(page);
-    await appearance.selectOption("dark");
-    assert.equal(await readingFont.isVisible(),false);
-    assert.equal(await page.locator("html").getAttribute("data-terminal-palette"),null);
-    await page.getByRole("link",{name:"docsrc overview",exact:true}).click();
-    assert.equal(await reliabilityHeading.evaluate(heading=>getComputedStyle(heading).textTransform),"none");
-    assert.equal(await overviewHeading.evaluate(heading=>getComputedStyle(heading).fontFamily),defaultTypeface);
+    await checkAppearance(page);
     await page.setViewportSize({width:390,height:844});
     const mobileControls=page.locator("#mobile-workspace-controls #workspace-controls");
     await mobileControls.waitFor({state:"attached"});
     assert.equal(await page.locator("#page-label").isHidden(),true);
     assert.equal(await mobileControls.isHidden(),true);
     assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth+1));
-    await page.getByRole("button",{name:"All sections",exact:true}).click();
-    assert.equal(await mobileControls.getByText("Manage collections",{exact:true}).isVisible(),true);
+    await page.getByRole("button",{name:"Menu",exact:true}).click();
+    assert.equal(await page.locator("#commands").isVisible(),true);
     assert.equal(await mobileControls.locator("#current-collection").isVisible(),true);
-    assert.equal(await appearance.isVisible(),true);
+    assert.equal(await page.locator("#theme-select").isVisible(),false);
     await page.locator('#dashboard-nav [data-panel="connectors-page"]').click();
     assert.equal(await page.locator("#page-label").textContent(),"Connectors");
     assert.equal(await page.locator("#dashboard-nav").isHidden(),true);
     assert.equal(await page.evaluate(()=>document.activeElement.textContent),"Source connectors");
-    await page.getByRole("button",{name:"All sections",exact:true}).click();
+    await page.getByRole("button",{name:"Menu",exact:true}).click();
     assert.equal(await page.locator('#dashboard-nav [aria-current="page"]').textContent(),"Connectors");
     await page.keyboard.press("Escape");
     assert.equal(await page.locator("#dashboard-nav").isHidden(),true);
@@ -887,6 +814,7 @@ async function assertArchiveHttpInspector(page,publication){
     const csrfBefore=await page.evaluate(()=>csrf);
     await page.evaluate(()=>{browserSession.expiresAt=Date.now()-1;});
     await page.getByRole("button",{name:"Settings",exact:true}).click();
+    await settingsTab(page,"Storage");
     await page.locator("#installation-access dt").filter({hasText:"Authentication"}).waitFor();
     const stateDirectory=page.locator("#installation-paths dt").filter({hasText:"State directory"});
     assert.equal(await stateDirectory.isHidden(),true);
@@ -895,6 +823,7 @@ async function assertArchiveHttpInspector(page,publication){
     assert.equal(await page.evaluate(()=>csrf),csrfBefore);
     assert.equal(await page.locator("#connect").isVisible(),false);
     assert.equal(await page.locator("#reconnect-card").isVisible(),false);
+    await settingsTab(page,"Collections");
     const renameButton=page.getByRole("button",{name:"Rename collection",exact:true});
     const renameDialog=page.getByRole("dialog",{name:"Rename collection",exact:true});
     const renameInput=renameDialog.getByLabel("Collection display name");
@@ -1035,7 +964,9 @@ async function assertArchiveHttpInspector(page,publication){
       assert.equal(await page.locator("#reconnect-card").isVisible(),false);
     }
     await page.getByRole("button",{name:"Settings",exact:true}).click();
+    await settingsTab(page,"Storage");
     await page.locator("#installation-access dt").filter({hasText:"Authentication"}).waitFor();
+    await settingsTab(page,"Staging");
     await page.locator("#max-items").fill("23");
     await page.locator("#max-bytes").fill("1048576");
     await page.locator("#staging-overflow").selectOption("oldest-first");
@@ -1078,7 +1009,9 @@ async function assertArchiveHttpInspector(page,publication){
     await consumer.getByRole("button",{name:"Activate",exact:true}).waitFor();
     assert.equal(cli("consumers","list").items.find(x=>x.name==="fixture-feed").state,"paused");
     await page.getByRole("button",{name:"Settings",exact:true}).click();
+    await settingsTab(page,"Storage");
     await page.locator("#installation-access dt").filter({hasText:"Authentication"}).waitFor();
+    await settingsTab(page,"Acquisition");
     const tagForm=await page.locator("#tag-form").boundingBox();
     const tagInputBox=await page.locator("#tag-input").boundingBox();
     assert.ok(Math.abs(tagInputBox.width-tagForm.width)<=1,"Tag textarea fills the form width");
@@ -1178,6 +1111,7 @@ async function assertArchiveHttpInspector(page,publication){
     await page.getByRole("button",{name:"Save connector",exact:true}).click();
     const ytConnector=page.locator('#connector-list > [data-connector-kind="youtube"]');
     await ytConnector.waitFor();
+    await providerView(ytConnector,"details");
     const ytConfig=()=>cli("connectors","list").items.find(x=>x.id==="reference-youtube");
     assert.equal(ytConfig().enabled,false,"New connectors remain paused");
     assert.deepEqual(ytConfig().definition.settings.channels.map(c=>c.channel_id),channelIds.slice(0,2));
@@ -1192,9 +1126,11 @@ async function assertArchiveHttpInspector(page,publication){
     const youtubeTab=connectorTabs.getByRole("tab",{name:"YouTube",exact:true});
     const sourceFinder=page.getByRole("combobox",{name:"Find monitored source",exact:true});
     const finderMatches=page.getByRole("listbox",{name:"Matching monitored sources"});
-    const finderBelowTabs=()=>sourceFinder.evaluate(el=>
-      el.getBoundingClientRect().top>=document.querySelector("#connector-tabs").getBoundingClientRect().bottom);
-    assert.ok(await finderBelowTabs(),"Source finder occupies its own row below the provider tabs");
+    const finderClearOfTabs=()=>sourceFinder.evaluate(el=>{
+      const box=el.getBoundingClientRect(),tabs=document.querySelector("#connector-tabs").getBoundingClientRect();
+      return box.top>=tabs.bottom||box.left>=tabs.right;
+    });
+    assert.ok(await finderClearOfTabs(),"Source finder stays clear of the provider tabs");
     assert.equal(await youtubeTab.getAttribute("aria-selected"),"true","Creating a connector opens its provider tab");
     assert.equal(await youtubeTab.locator("svg.source-platform-icon").count(),1);
     assert.equal(await ytConnector.locator(":scope > .connector-header-card > .panel-heading .source-platform-icon").count(),1);
@@ -1312,6 +1248,7 @@ async function assertArchiveHttpInspector(page,publication){
       data.items=data.items.map(item=>item.id===videoFixture.id?videoFixture:item);
       await route.fulfill({response,json:data});
     });
+    await providerView(ytConnector,"telemetry");
     await ytConnector.getByText("1 request OK",{exact:true}).waitFor();
     assert.equal(await ytConnector.getByText("0 failed requests",{exact:true}).count(),1);
     assert.equal(await ytConnector.getByText("1 poll error",{exact:true}).count(),1);
@@ -1327,10 +1264,12 @@ async function assertArchiveHttpInspector(page,publication){
       }:item);
       await route.fulfill({response,json:data});
     });
+    let youtubeLevel=0;
     for(const [tab,panel] of [[overviewTab,page.locator("#connector-collection-status")],
                               [youtubeTab,ytConnector.locator(":scope > .connector-collection-metrics")],
                               [youtubeTab,firstChannel.locator(":scope > .connector-collection-metrics")]]){
       await tab.click();
+      if(tab===youtubeTab)await providerView(ytConnector,youtubeLevel++?"details":"telemetry");
       await panel.waitFor();
       if(tab===overviewTab){
         await panel.getByRole("button",{name:"Lifetime",exact:true}).click();
@@ -1342,11 +1281,11 @@ async function assertArchiveHttpInspector(page,publication){
       assert.ok((await panel.locator(".connector-accepted-metric").textContent()).includes("0 / 3"));
     }
     await page.unroute(videoActivityPath);
-    const pendingUploads=firstChannel.locator("details").filter({has:page.getByText("Uploads awaiting intake (2)",{exact:true})});
-    await pendingUploads.locator("summary").click();
+    const pendingUploads=firstChannel.locator(".connector-window-summary").filter({has:page.getByText("Uploads awaiting intake (2)",{exact:true})});
+    await pendingUploads.waitFor();
     await pendingUploads.getByRole("link",{name:"First pending upload",exact:true}).waitFor();
     await page.evaluate(()=>renderConnectors(connectorItems,true));
-    assert.equal(await pendingUploads.getAttribute("open"),"");
+    assert.equal(await pendingUploads.isVisible(),true);
     // A later successful poll may leave delayed uploads in the caption
     // queue. Historical errors must not be presented as active failures.
     const successAt=new Date(Date.parse(videoNow)+1000).toISOString();
@@ -1363,18 +1302,18 @@ async function assertArchiveHttpInspector(page,publication){
       error_code:null,failure_count:0,last_success:successAt,last_attempt:successAt,counts:{replayed:0}});
     const captionPanel=firstChannel.locator(".connector-caption-queue");
     await captionPanel.getByText(/awaiting first retrieval/).waitFor();
-    const captionSummary=await captionPanel.locator("summary").textContent();
+    const captionSummary=await captionPanel.locator("h5").textContent();
     assert.ok(captionSummary.includes("30 h initial delay"));
     assert.ok((await ytConnector.locator(":scope > .connector-collection-metrics").textContent()).includes("30 h initial delay"));
     assert.ok(captionSummary.includes("1 without matching captions at last check"));
     assert.ok(captionSummary.includes("1 awaiting a completed replay"));
     assert.ok(captionSummary.includes("Eligible from "+await page.evaluate(value=>shortDate(value),queuedCaptions[1].eligible_at)));
     assert.ok((await ytConnector.locator(".connector-activity-detail").textContent()).includes("Later poll succeeded"));
-    await captionPanel.locator("summary").click();
+    await captionPanel.waitFor();
     await captionPanel.getByRole("link",{name:"Recently discovered upload",exact:true}).waitFor();
     assert.ok((await captionPanel.textContent()).includes("No matching captions at last check"));
     await page.evaluate(()=>renderConnectors(connectorItems,true));
-    assert.equal(await captionPanel.getAttribute("open"),"");
+    assert.equal(await captionPanel.isVisible(),true);
     const captionPollPath="**/collections/reference/connectors/reference-youtube/actions";
     await page.route(captionPollPath,route=>route.fulfill({json:videoFixture}));
     await firstChannel.getByRole("button",{name:"Poll now",exact:true}).click();
@@ -1382,7 +1321,8 @@ async function assertArchiveHttpInspector(page,publication){
     await page.unroute(captionPollPath);
     await page.unroute(videoStatusPath);
     await page.evaluate(state=>renderConnectors([state],true),ytConfig());
-    await page.getByRole("button",{name:"Sources",exact:true}).click();
+    await page.locator('#dashboard-nav [data-panel="sources-page"]').click();
+    await page.locator('[data-directory="details"]').click();
     const source=page.locator("#sources-page .source-directory-card").filter({has:page.getByRole("heading",{name:"@Fixture1",exact:true})});
     await source.getByRole("link",{name:"https://www.youtube.com/@Fixture1",exact:true}).waitFor();
     assert.equal(await source.locator(".source-routing-badge").count(),1,"A monitored endpoint shows its routing policy");
@@ -1393,11 +1333,10 @@ async function assertArchiveHttpInspector(page,publication){
     await firstChannel.getByRole("button",{name:"Pause channel",exact:true}).click();
     await firstChannel.getByRole("button",{name:"Resume channel",exact:true}).waitFor();
     assert.equal(await youtubeTab.getAttribute("aria-selected"),"true","Source settings selects its connector tab");
-    const pausedChannels=ytConnector.locator("details.paused-authors");
-    await pausedChannels.locator("summary").click();
+    const pausedChannels=ytConnector.locator(".paused-authors");
     await sourceFinder.fill(channelIds[0]);
     await finderMatches.getByRole("option",{name:/@Fixture1/}).click();
-    assert.equal(await pausedChannels.getAttribute("open"),"","Finder opens the paused-channel group");
+    assert.equal(await pausedChannels.isVisible(),true,"Finder opens the paused channel");
     await firstChannel.waitFor();
     const beforeShared=ytConfig().definition.settings.channels;
     await ytConnector.getByRole("button",{name:"Connector settings",exact:true}).click();
@@ -1410,6 +1349,7 @@ async function assertArchiveHttpInspector(page,publication){
     await sharedEditor.waitFor({state:"detached"});
     assert.deepEqual(ytConfig().definition.settings.channels,beforeShared);
 
+    await providerView(ytConnector,"details");
     const secondChannel=ytConnector.locator(".watched-author").filter({has:page.getByRole("heading",{name:"@Fixture2",exact:true})});
     await firstChannel.getByRole("button",{name:"Edit",exact:true}).click();
     const editChannel=firstChannel.locator(":scope > .connector-inline-editor");
@@ -1490,7 +1430,8 @@ async function assertArchiveHttpInspector(page,publication){
     await page.getByRole("button",{name:"Clear find monitored source",exact:true}).click();
     assert.equal(await sourceFinder.inputValue(),"");
     assert.equal(await finderMatches.isHidden(),true);
-    await page.getByRole("button",{name:"Sources",exact:true}).click();
+    await page.locator('#dashboard-nav [data-panel="sources-page"]').click();
+    await page.locator('[data-directory="details"]').click();
     await source.waitFor();
     assert.equal(await source.locator(".source-directory-endpoint").count(),1,
       "Removed channel should not remain on a configured identity");
@@ -1512,7 +1453,8 @@ async function assertArchiveHttpInspector(page,publication){
     assert.equal(await overviewTab.getAttribute("aria-selected"),"true","Deleted connector tab falls back to Overview");
     assert.equal(await page.locator("#connector-list").isHidden(),true);
     assert.equal(await page.locator("#connector-overview").isVisible(),true);
-    await page.getByRole("button",{name:"Sources",exact:true}).click();
+    await page.locator('#dashboard-nav [data-panel="sources-page"]').click();
+    await page.locator('[data-directory="details"]').click();
     const remainingSource=page.locator("#sources-page .source-directory-card").filter({
       has:page.getByRole("link",{name:"https://temporary.example/feed",exact:true})});
     await remainingSource.waitFor();
@@ -1647,6 +1589,7 @@ async function assertArchiveHttpInspector(page,publication){
     await publicationActions.getByRole("button",{name:"Archive again",exact:true}).waitFor();
     assert.equal(subConfig().authors[0].archive.status,"cancelled");
     await assertArchiveHttpInspector(page,subPublication);
+    await providerView(subCard,"details");
     await subPublication.getByRole("button",{name:"Pause publication",exact:true}).click();
     await subPublication.getByRole("button",{name:"Resume publication",exact:true}).waitFor();
     assert.equal(subConfig().definition.settings.feeds[0].enabled,false);
@@ -1760,7 +1703,8 @@ async function assertArchiveHttpInspector(page,publication){
         {platform:"rss",locator:"https://example.org/feed",icon:"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aA3sAAAAASUVORK5CYII="}
       ]}});
     });
-    await page.getByRole("button",{name:"Sources",exact:true}).click();
+    await page.locator('#dashboard-nav [data-panel="sources-page"]').click();
+    await page.locator('[data-directory="details"]').click();
     const sourcePage=page.locator("#sources-page");
     const sourceCard=name=>sourcePage.locator(".source-directory-card").filter({
       has:page.getByRole("heading",{name,exact:true})});
@@ -1860,7 +1804,8 @@ async function assertArchiveHttpInspector(page,publication){
     assert.ok(page.url().includes("monitored-source="+sourceId));
     await page.getByRole("button",{name:"Clear source",exact:true}).click();
     await page.locator("#library-source-scope").waitFor({state:"hidden"});
-    await page.getByRole("button",{name:"Sources",exact:true}).click();
+    await page.locator('#dashboard-nav [data-panel="sources-page"]').click();
+    await page.locator('[data-directory="details"]').click();
     const stagedSearch=page.waitForResponse(r=>r.url().includes("/staging?")&&new URL(r.url()).searchParams.get("monitored_source")===sourceId);
     await selectedSource.getByRole("button",{name:"Staging",exact:true}).click();
     assert.equal((await stagedSearch).status(),200);
@@ -1871,7 +1816,8 @@ async function assertArchiveHttpInspector(page,publication){
     await page.getByRole("button",{name:"Clear source",exact:true}).click();
     await page.locator("#stage-source-scope").waitFor({state:"hidden"});
     await page.getByRole("button",{name:"Inbox",exact:true}).click();
-    await page.getByRole("button",{name:"Sources",exact:true}).click();
+    await page.locator('#dashboard-nav [data-panel="sources-page"]').click();
+    await page.locator('[data-directory="details"]').click();
     await selectedSource.waitFor();
     await page.setViewportSize({width:390,height:844});
     assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth+1));
@@ -1905,7 +1851,7 @@ async function assertArchiveHttpInspector(page,publication){
     assert.equal(await sourceFinder.inputValue(),"");
     await page.setViewportSize({width:390,height:844});
     assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth+1));
-    assert.ok(await finderBelowTabs(),"Wrapped provider tabs remain above the finder");
+    assert.ok(await finderClearOfTabs(),"Wrapped provider tabs stay clear of the finder");
     await page.setViewportSize({width:1280,height:900});
     await overviewTab.click();
     assert.equal(await rssCard.isHidden(),true);
@@ -2279,9 +2225,8 @@ async function assertArchiveHttpInspector(page,publication){
     await secondAuthor.locator('.status-title > .source-routing-badge[data-routing="archive-forward"]').waitFor();
     await firstAuthor.locator(".connector-author-policy").filter({hasText:/Automatic · Archive all relevant documents$/}).waitFor();
     await secondAuthor.getByRole("button",{name:"Pause author",exact:true}).click();
-    const pausedAuthors=twitterRow.locator("details.paused-authors");
-    await pausedAuthors.locator("summary").filter({hasText:"Paused authors (1)"}).waitFor();
-    if(!await pausedAuthors.evaluate(el=>el.open))await pausedAuthors.locator("summary").click();
+    const pausedAuthors=twitterRow.locator(".paused-authors");
+    await pausedAuthors.locator("h4").filter({hasText:"Paused authors (1)"}).waitFor();
     await secondAuthor.getByRole("button",{name:"Resume author",exact:true}).waitFor();
     await secondAuthor.getByRole("button",{name:"Edit",exact:true}).click();
     const pausedEditor=secondAuthor.locator(".connector-inline-editor");
@@ -2368,11 +2313,10 @@ async function assertArchiveHttpInspector(page,publication){
       finishFirstPoll();
       await busyAuthor.getByRole("button",{name:"Poll now",exact:true}).and(page.locator(":enabled")).waitFor();
       assert.equal(pollCalls,2);
-      const summary=busyAuthor.locator("details.connector-window-summary");
+      const summary=busyAuthor.locator(".connector-window-summary");
       await summary.filter({hasText:"Last backfill"}).waitFor();
       assert.equal(await summary.count(),1);
-      assert.ok((await summary.locator("summary").textContent()).includes("2 pages · 3 processed"));
-      if(!await summary.evaluate(el=>el.open))await summary.locator("summary").click();
+      assert.ok((await summary.locator("h5").textContent()).includes("2 pages · 3 processed"));
       assert.ok((await summary.locator(".window-details").textContent()).includes("3 saved · 0 already processed"));
       assert.ok(!(await summary.textContent()).includes("Last completed page:"));
       assert.equal(await busyAuthor.locator(".count-strip").count(),1);
@@ -2456,6 +2400,7 @@ async function assertArchiveHttpInspector(page,publication){
         data.items=data.items.map(item=>item.id==="reference-twitter"?health:item);
         await route.fulfill({response,json:data});
       });
+      await providerView(twitterRow,"telemetry");
       await networkStatus.getByText("Recovering",{exact:true}).waitFor();
       const summaryLabels=networkStatus.locator(":scope > .connector-facts dt");
       const recoveryFields=await summaryLabels.allTextContents();
@@ -2468,12 +2413,13 @@ async function assertArchiveHttpInspector(page,publication){
       assert.match(efficiency,/First page 16.7% failed .*Continuation 50.0% failed/);
       assert.match(await networkStatus.innerText(),/20 HTTP 404 · 9 HTTP 500 · 1 other failure/);
       const hasErrorBorder=()=>networkStatus.evaluate(el=>
-        getComputedStyle(el).borderTopColor!==getComputedStyle(el.previousElementSibling).borderTopColor);
+        getComputedStyle(el).borderTopColor!==getComputedStyle(el.parentElement.querySelector(".connector-header-card")).borderTopColor);
       assert.equal(await networkStatus.getAttribute("data-persistent-error"),"false");
       assert.equal(await hasErrorBorder(),false,"An isolated failure changes the badge, not the card border");
       health=healthFixture;
       await networkStatus.and(page.locator('[data-persistent-error="true"]')).waitFor();
       assert.equal(await hasErrorBorder(),true,"A stalled connector accents the card");
+      await providerView(twitterRow,"details");
       const watchSort=twitterRow.getByRole("combobox",{name:"Sort monitored authors",exact:true});
       health={...healthFixture,authors:healthFixture.authors.map((author,index)=>({...author,overdue_seconds:index?72000:36420}))};
       await page.evaluate(()=>refreshConnectors());
@@ -2483,6 +2429,7 @@ async function assertArchiveHttpInspector(page,publication){
       await watchSort.selectOption("configured");
       health=healthFixture;
       await page.evaluate(()=>refreshConnectors());
+      await providerView(twitterRow,"telemetry");
       const metrics=twitterRow.locator(":scope > .connector-collection-metrics");
       await metrics.getByText("Collection reliability",{exact:true}).waitFor();
       await assertConnectorPanels(twitterRow);
@@ -2564,7 +2511,9 @@ async function assertArchiveHttpInspector(page,publication){
       await activityChart.locator(".connector-activity-column").last().click();
       await hourDetail.getByText(/Current slot/).waitFor();
       await hourDetail.getByText("No errors recorded in this slot.",{exact:true}).waitFor();
+      await providerView(twitterRow,"details");
       await busyAuthor.getByRole("button",{name:"timeline provider returned invalid JSON · 3 consecutive failures",exact:true}).waitFor();
+      await providerView(twitterRow,"telemetry");
       assert.equal(await networkStatus.locator(".connector-last-error").count(),0);
       for(const label of ["Last successful page","Last attempt"]){
         assert.equal(await networkFact(label).locator("time").getAttribute("datetime"),stamp);
@@ -2617,6 +2566,7 @@ async function assertArchiveHttpInspector(page,publication){
       const scheduledNotice=page.locator("#operation-notices .operation-notice > div > strong").filter({hasText:/^X \/ Twitter polling$/});
       assert.equal(await scheduledNotice.isVisible(),false);
       await page.getByRole("button",{name:"Settings",exact:true}).click();
+      await settingsTab(page,"General");
       const debugPolls=page.getByRole("checkbox",{name:"Show scheduled connector poll notifications"});
       assert.equal(await debugPolls.isChecked(),false);
       await debugPolls.check();
@@ -2624,7 +2574,9 @@ async function assertArchiveHttpInspector(page,publication){
       await debugPolls.uncheck();
       await scheduledNotice.waitFor({state:"hidden"});
       await page.getByRole("button",{name:"Connectors",exact:true}).click();
+      await providerView(twitterRow,"telemetry");
       await inlinePoll.waitFor();
+      await providerView(twitterRow,"details");
       assert.equal(await twitterRow.getByRole("button",{name:"Connector settings",exact:true}).isEnabled(),true);
       assert.equal(await twitterRow.locator('button[data-author-add="top"]').isEnabled(),true);
       assert.equal(await twitterRow.locator('button[data-author-add="bottom"]').isEnabled(),true);
@@ -2644,8 +2596,10 @@ async function assertArchiveHttpInspector(page,publication){
         const [active]=health.live_polls;
         health={...health,live_polls:[{...active,steps:[{...active.steps[0],ended_at:stamp,status:200,duration_ms:218},
           {phase:"page",at:stamp,total:3,replayed:0},{phase:"intake",at:stamp,action:"save",index:2,counts:{saved:1}}]}]};
+        await providerView(twitterRow,"telemetry");
         await livePoll.getByText("Saving item 2",{exact:true}).waitFor();
         assert.equal(await livePoll.getByRole("progressbar").getAttribute("value"),"1");
+        await providerView(twitterRow,"details");
         assert.equal(await authorAddInline.getByLabel("Author profile URL",{exact:true}).inputValue(),"https://x.com/duringpoll");
         await authorAddInline.getByRole("button",{name:"Add author",exact:true}).click();
         const added=twitterRow.locator(".watched-author").filter({hasText:"@duringpoll"});
@@ -2680,6 +2634,7 @@ async function assertArchiveHttpInspector(page,publication){
       // The previous paused snapshot still contains the author added during the poll.
       await waitUntil(()=>page.evaluate(()=>connectorItems.find(item=>item.id==="reference-twitter")?.authors.length===2),
         "watch-list status after resetting the sweep fixture");
+      await providerView(twitterRow,"telemetry");
       await networkStatus.getByText("Paused",{exact:true}).waitFor();
       let blockSweep=false;
       await page.route(pollPath,async route=>{
@@ -2846,11 +2801,12 @@ async function assertArchiveHttpInspector(page,publication){
     await page.route(settingsPattern,async route=>{await holdSettings;await route.continue();});
     try {
       await page.getByRole("button",{name:"Settings",exact:true}).click();
+      await settingsTab(page,"Storage");
       await page.getByLabel("Obsidian vault ID",{exact:true}).fill("ef6ca3e3b524d22f");
       await page.getByLabel("Library folder within vault",{exact:true}).fill("Research/Docsrc");
       assert.equal(await page.locator("#max-items").isDisabled(),true);
     }finally{releaseSettings();}
-    await page.locator("#max-items:enabled").waitFor();
+    await page.locator("#max-items:enabled").waitFor({state:"attached"});
     await page.unroute(settingsPattern);
     assert.equal(await page.locator("#obsidian-vault").inputValue(),"ef6ca3e3b524d22f");
     assert.equal(await page.locator("#obsidian-prefix").inputValue(),"Research/Docsrc");
@@ -2866,7 +2822,7 @@ async function assertArchiveHttpInspector(page,publication){
     await page.getByRole("button",{name:"Settings",exact:true}).click();
     await page.getByRole("button",{name:"Clear Obsidian routing",exact:true}).click();
     // Owner dashboard research uses the same verified source corpus.
-    await page.getByRole("button",{name:"Indexing & research",exact:true}).click();
+    await page.locator('#dashboard-nav [data-panel="index-page"]').click();
     await page.locator("#index-progress").filter({hasText:"0 / 1"}).waitFor();
     assert.equal(await page.locator("#index-progress .index-coverage-strip > div").count(),6);
     const indexingActivity=page.locator("#index-activity");
@@ -3034,13 +2990,14 @@ async function assertArchiveHttpInspector(page,publication){
     // Explicit review of a synthetic result through the same CLI/HTTP writer:
     // no real provider calls or credentials.
     await page.getByRole("button",{name:"Settings",exact:true}).click();
+    await settingsTab(page,"Indexing");
     await page.locator("#semantic-review-mode").waitFor({state:"visible"});
     assert.equal(await page.locator("#semantic-review-mode").inputValue(),"review-new");
     await page.locator("#semantic-review-mode").selectOption("review-new");
     await page.getByRole("button",{name:"Save review mode",exact:true}).click();
     await page.locator("#status").filter({hasText:"Review mode saved."}).waitFor();
     assert.equal(cli("index","status").review_mode,"review-new");
-    await page.getByRole("button",{name:"Indexing & research",exact:true}).click();
+    await page.locator('#dashboard-nav [data-panel="index-page"]').click();
     const failedBatch=cli("index","prepare","--model","codex","--max-documents","1");
     cli("index","fail",failedBatch.batch.id,"--expect-installation",failedBatch.installation_id,
       "--code","provider_error","--diagnostic",JSON.stringify({provider_detail:"codex_rate_limit",provider_exit_status:1}));
@@ -3271,7 +3228,7 @@ async function assertArchiveHttpInspector(page,publication){
       });
       for(const {ordinary,editing,cardColor,aligned,hierarchy,spacing} of focusStyles){
         assert.deepEqual(editing,ordinary,"Summary editing uses the shared control focus style");
-        assert.deepEqual(editing,["1px","solid",cardColor,"2px","7px"],"Focus is thin, rounded and matches the selected card");
+        assert.deepEqual(editing,["1px","solid",cardColor,"2px","5px"],"Focus is thin, rounded and matches the selected card");
         assert.ok(aligned,"Summary text, label and model attribution share a left edge");
         assert.ok(hierarchy,"Title, quiet model attribution and readable summary have distinct typography");
         assert.ok(spacing,"A subtle gap separates model attribution from the summary");
@@ -3420,7 +3377,8 @@ async function assertArchiveHttpInspector(page,publication){
     assert.equal(cli("library","list").length,0);
     // Adding a second collection exposes the selector and binds all views
     // to an explicit URL scope. No existing reference data is retargeted.
-    await page.locator("#collection-menu summary").click();
+    await page.locator('#dashboard-nav [data-panel="settings-page"]').click();
+    await settingsTab(page,"Collections");
     await page.locator("#collection-id").fill("biology");
     await page.locator("#collection-create button").click();
     await page.locator("#collection-picker").waitFor({state:"visible"});
@@ -3455,7 +3413,7 @@ async function assertArchiveHttpInspector(page,publication){
     assert.equal(cli("--collection","biology","index","complete",markdownBatch.batch.id,"--expect-installation",markdownBatch.installation_id,
       "--response",responseFile).state,"succeeded");
     cli("--collection","biology","index","publish");
-    await page.getByRole("button",{name:"Indexing & research",exact:true}).click();
+    await page.locator('#dashboard-nav [data-panel="index-page"]').click();
     await page.locator('[data-index-tab="index-review-view"]').click();
     const rendered=page.locator("#semantic-review-documents .rendered-markdown");
     await rendered.locator("strong").filter({hasText:"Bold evidence"}).waitFor();
@@ -3476,6 +3434,7 @@ async function assertArchiveHttpInspector(page,publication){
     });
     assert.equal(cli("--collection","biology","library","list").length,4);
     await page.getByRole("button",{name:"Library",exact:true}).click();
+    await page.locator("#library-page .reader-heading select").selectOption("feed");
     // The tag browser uses the same real scoped catalog and source cards.
     await page.locator('[data-library-tab="tags"]').click();
     const tagTree=page.locator("#library-tag-tree");
@@ -3544,6 +3503,7 @@ async function assertArchiveHttpInspector(page,publication){
     await page.locator("#library-filters").getByRole("button",{name:"Search",exact:true}).click();
     await page.locator("#library-results>section").filter({hasText:"Batch First fixture"}).waitFor();
     await page.locator("#library-results>section").filter({hasText:"Batch Second fixture"}).waitFor();
+    await page.locator("#library-page .reader-heading").getByRole("button",{name:"Select",exact:true}).click();
     await page.getByLabel("Select loaded documents",{exact:true}).check();
     assert.equal(await page.locator("#library-selected-count").textContent(),"2 selected");
     await page.getByRole("button",{name:"Reindex selected",exact:true}).click();
@@ -3573,6 +3533,7 @@ async function assertArchiveHttpInspector(page,publication){
     await page.locator("#library-tag-status").filter({hasText:"No assigned tags yet."}).waitFor();
     assert.equal(await page.locator("#library-tag-tree").getByRole("button").count(),0);
     await page.locator('[data-library-tab="sources"]').click();
+    await page.locator("#library-page .reader-heading select").selectOption("feed");
     // Synthetic retained-timeline summary tests the inbox without opening
     // each review or making a provider request. Core HTTP tests cover the
     // real verified evidence read and authorization.
@@ -3703,7 +3664,8 @@ async function assertArchiveHttpInspector(page,publication){
         input:{locator:preview.url,profile:"tweet"},tweet_preview:preview,classifications:[disabledAssessment]},...(forwarded?[]:[currentMissing()])],
       capacity:{items:tweetSaved?0:1,max_items:1000,bytes:1024,max_bytes:1048576,overflow_policy:"oldest-first"},next_offset:null})}));
     try{
-      await page.getByRole("button",{name:"Staging",exact:true}).click();
+      await page.locator('#dashboard-nav [data-panel="staging-page"]').click();
+      await page.locator("#staging-page .reader-heading select").selectOption("feed");
       const tweet=page.locator('#results .stage-card[data-candidate="'+"a".repeat(32)+'"]');
       // An inconsistent detail response followed by an unchanged summary
       // must offer a retry, not leave an inert or endlessly refreshing card.
@@ -3734,7 +3696,7 @@ async function assertArchiveHttpInspector(page,publication){
       for(const viewport of [{width:1280,height:900},{width:390,height:844}]){
         await page.setViewportSize(viewport);
         await tweet.evaluate(el=>window.scrollTo(0,el.getBoundingClientRect().top+window.scrollY+800));
-        const discard=tweet.getByRole("button",{name:"Discard",exact:true});
+        const discard=tweet.getByRole("button",{name:"Set aside",exact:true});
         const layout=await discard.evaluate(el=>{
           const rect=el.getBoundingClientRect(),card=el.closest(".stage-card").getBoundingClientRect();
           const collapse=el.closest(".stage-card").querySelector(".source-reading-toggle button");
@@ -3746,6 +3708,7 @@ async function assertArchiveHttpInspector(page,publication){
         assert.ok(layout.remaining>100&&layout.canClick&&layout.canCollapse,JSON.stringify(layout));
       }
       await page.setViewportSize({width:1280,height:900});
+      await tweet.locator(".stage-details summary").click();
       await tweet.getByRole("button",{name:"Discard",exact:true}).click();
       const discardUndo=page.locator('#undo-actions .undo-action[aria-label="Discarding 1 item"]').getByRole("button",{name:"Undo",exact:true});
       await discardUndo.waitFor();
@@ -3778,7 +3741,7 @@ async function assertArchiveHttpInspector(page,publication){
       assert.equal(forwarded,true);
       await tweet.locator("footer").getByRole("button",{name:"Save & forward",exact:true}).waitFor({state:"visible"});
       assert.deepEqual((await tweet.locator("footer button").allTextContents()).map(label=>label.trim()),
-        ["Save","Save + media","Forward","Save & forward","Set aside","Discard"]);
+        ["Save","Save + media","Forward","Save & forward","Set aside"]);
       assert.ok(!(await tweet.getByRole("button",{name:"Set aside",exact:true}).getAttribute("class")||"").includes("quiet"));
       assert.equal(await tweet.getByRole("button",{name:"Review "+"a".repeat(32),exact:true}).count(),0);
       await tweet.getByRole("checkbox").check();
@@ -3838,6 +3801,7 @@ async function assertArchiveHttpInspector(page,publication){
       assert.ok((await long.boundingBox()).height>beforeHeight.height*2);
       await page.setViewportSize({width:390,height:740});
       try{
+        await page.locator("#library-page .reader-heading").getByRole("button",{name:"Select",exact:true}).click();
         const bulk=page.getByRole("group",{name:"Library batch selection"});
         for(const offset of [240,640]){
           await long.evaluate((el,offset)=>window.scrollTo(0,el.getBoundingClientRect().top+window.scrollY+offset),offset);

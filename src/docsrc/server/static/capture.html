@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<html lang="en" class="workbench"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>docsrc</title><link rel="stylesheet" href="/ui.css"><link rel="stylesheet" href="/dashboard.css"><link rel="stylesheet" href="/capture.css">
 <main id="app">
 <div class="login-brand" id="login-brand"><span class="brand-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 3h9l4 4v14H6z M14 3v5h5 M9 12h7 M9 16h7"/></svg></span><h1 class="brand-wordmark">docsrc</h1></div>
@@ -14,7 +14,8 @@
 <a id="skip-dashboard" class="skip-dashboard" href="#dashboard-content">Skip to content</a>
 <aside class="sidebar">
 <div class="brand"><a id="brand-home" href="#page=overview-page" aria-label="docsrc overview"><span class="brand-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 3h9l4 4v14H6z M14 3v5h5 M9 12h7 M9 16h7"/></svg></span><strong class="brand-wordmark">docsrc</strong></a>
-<button id="section-picker" type="button" class="section-picker quiet" aria-expanded="false" aria-controls="dashboard-nav mobile-workspace-controls">All sections</button>
+<button type="button" id="rail" class="desk-rail-toggle quiet" title="Collapse navigation" aria-label="Collapse navigation" aria-pressed="false">«</button>
+<button id="section-picker" type="button" class="section-picker quiet" aria-expanded="false" aria-controls="dashboard-nav mobile-workspace-controls">Menu</button>
 </div>
 <nav id="dashboard-shortcuts" class="dashboard-shortcuts" aria-label="Quick navigation">
 <button type="button" data-shortcut="capture-page">Capture</button>
@@ -28,7 +29,7 @@
 <button type="button" data-panel="staging-page" aria-pressed="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12l3-8h12l3 8v7a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1z M3 12h6l2 3h2l2-3h6"/></svg><span>Staging</span><span id="staging-nav-count" class="nav-count" aria-hidden="true" hidden></span></button>
 <button type="button" data-panel="library-page" aria-pressed="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 4h4v16H4z M10 4h4v16h-4z M16 5l4-1 4 15-4 1z"/></svg><span>Library</span><span id="library-nav-count" class="nav-count library-count" aria-hidden="true" hidden></span></button>
 <button type="button" data-panel="sources-page" aria-pressed="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="7" r="3"/><path d="M2 19v-2a6 6 0 0 1 12 0v2 M16 4a3 3 0 0 1 0 6 M17 13a5 5 0 0 1 5 5v1"/></svg><span>Sources</span></button>
-<button type="button" data-panel="index-page" aria-pressed="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 5a7 7 0 1 0 0 14 7 7 0 0 0 0-14z M15 15l6 6 M7 10h6 M10 7v6"/></svg><span>Indexing &amp; research</span></button>
+<button type="button" data-panel="index-page" aria-pressed="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 5a7 7 0 1 0 0 14 7 7 0 0 0 0-14z M15 15l6 6 M7 10h6 M10 7v6"/></svg><span>Indexing</span></button>
 <span class="nav-group">Automation</span>
 <button type="button" data-panel="connectors-page" aria-pressed="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 3v5 M17 3v5 M5 8h14v2a7 7 0 0 1-14 0z M12 17v4"/></svg><span>Connectors</span></button>
 <button type="button" data-panel="consumers-page" aria-pressed="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12h15 M14 7l5 5-5 5 M4 4v16"/></svg><span>Consumers</span></button>
@@ -36,19 +37,18 @@
 <button type="button" data-panel="settings-page" aria-pressed="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h16 M4 17h16 M8 4v6 M16 14v6"/></svg><span>Settings</span></button>
 <button type="button" data-panel="operations-page" aria-pressed="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12h4l3-7 4 14 3-7h4"/></svg><span>Operations</span></button>
 </nav>
+<div class="desk-wide side-tools desk-tools">
+<button type="button" class="quiet" id="commands" title="Commands and search (Ctrl or ⌘ K)">Commands <kbd>⌘K</kbd></button>
+<button type="button" class="quiet" id="activity" aria-haspopup="dialog">Activity</button>
+</div>
+<div class="workspace-controls desk-wide" id="workspace-controls"><span id="current-collection" class="collection-chip"></span>
+<label id="collection-picker" hidden>Collection <select id="collection-select" aria-label="Collection"></select></label>
+</div>
 <div class="mobile-workspace-controls" id="mobile-workspace-controls"></div>
-<div class="sidebar-footer"><span class="connection-dot"></span><span id="session-label">Local workspace</span><button id="logout" type="button" class="quiet sidebar-action">Sign out</button></div>
+<div class="sidebar-footer"><span class="connection-dot"></span><span id="server-host"></span><span id="session-label">Local workspace</span><button id="logout" type="button" class="quiet sidebar-action">Sign out</button></div>
 </aside>
 <div class="workspace">
-<header class="topbar compact-topbar">
-<div class="breadcrumb"><span>Workspace</span><span class="muted">/</span><strong id="page-label">Overview</strong></div>
-<div class="workspace-controls" id="workspace-controls"><span id="current-collection" class="collection-chip"></span>
-<label id="collection-picker" hidden>Collection <select id="collection-select" aria-label="Collection"></select></label>
-<details id="collection-menu" class="collection-menu"><summary>Manage collections</summary>
-<form id="collection-create"><label>New collection <input id="collection-id" pattern="[a-z0-9][a-z0-9_-]{0,63}" maxlength="64" required></label><button class="primary">Create</button></form>
-</details>
-<label class="theme-label">Theme <select id="theme-select" aria-label="Appearance"></select></label>
-</div></header>
+<header class="topbar" hidden><span id="page-label"></span></header>
 <div class="workspace-content" id="dashboard-content" tabindex="-1">
 <section id="overview-page" class="dashboard-page"><div class="page-heading"><div><h2>Overview</h2><p id="overview-updated" class="muted" role="status">Loading status…</p></div><button class="primary" type="button" id="overview-capture">New capture</button></div><div id="overview"></div></section>
 <section id="capture-page" class="dashboard-page" hidden>
@@ -73,7 +73,7 @@
 <div id="capture-results" class="rows"></div><button id="capture-next" hidden>Next captures</button>
 </section>
 <section id="staging-page" class="dashboard-page" hidden>
-<div class="page-heading"><h2>Private staging</h2></div>
+<div class="page-heading"><h2>Staging</h2></div>
 <form id="filters" class="staging-toolbar">
 <div class="stage-view-toolbar">
 <div class="dashboard-tabs" role="group" aria-label="Staging views">
@@ -163,6 +163,8 @@
 <input id="library-website" type="search" maxlength="253" aria-label="Website" placeholder="All websites" autocomplete="off">
 <ul id="library-website-suggestions" class="search-suggestions" aria-label="Website suggestions" hidden></ul></div>
 <label>Tag origin <select id="library-source-tag-origin"><option value="all">All documents</option><option value="manual">Manually tagged</option><option value="automated">Automatically tagged</option><option value="semantic">Semantically tagged</option></select></label>
+<label>Indexing <select id="library-indexed"><option value="">All documents</option><option value="true">Indexed</option><option value="false">Not indexed</option></select></label>
+<label>Sort by <select id="library-sort"><option value="">Default order</option><option value="newest">Newest saved</option><option value="oldest">Oldest saved</option><option value="title">Title A–Z</option></select></label>
 <label>Since <input id="library-since" placeholder="YYYY-MM-DD" maxlength="10"></label>
 <label>Until <input id="library-until" placeholder="YYYY-MM-DD" maxlength="10"></label>
 <button class="quiet" type="submit">Apply filters</button>
@@ -344,11 +346,11 @@
 <p id="source-directory-count" role="status" class="muted"></p>
 <div id="source-directory-list"></div>
 </section>
-<section id="connectors-page" class="dashboard-page" hidden><div class="page-heading"><div><h2>Source connectors</h2><p class="muted">Configure recurring monitoring and document ingestion.</p></div><button id="connector-new" class="primary" type="button" disabled>New connector</button></div>
+<section id="connectors-page" class="dashboard-page" hidden><div class="page-heading"><div><h2>Source connectors</h2></div><button id="connector-new" class="primary" type="button" disabled>New connector</button></div>
 <div id="connector-navigation" hidden>
 <div id="connector-tabs" class="dashboard-tabs" role="tablist" aria-label="Connector providers"></div>
 <div class="connector-finder">
-<input id="connector-source-finder" type="search" maxlength="1024" aria-label="Find monitored source" placeholder="Find monitored source…" autocomplete="off" spellcheck="false" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="connector-source-options">
+<input id="connector-source-finder" type="search" maxlength="1024" aria-label="Find monitored source" placeholder="Find monitored source…" title="Search by name, URL, connector:youtube or status:failed, status:paused, status:pending" autocomplete="off" spellcheck="false" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="connector-source-options">
 <div id="connector-source-options" class="model-options" role="listbox" aria-label="Matching monitored sources" hidden></div>
 </div>
 </div>
@@ -394,13 +396,21 @@
 <label>Keep automatically filtered or uncertain posts (days) <input id="recovery-ttl" type="number" min="1" max="365" placeholder="No expiry"></label>
 <div class="toolbar"><button type="submit">Save retention settings</button></div>
 </form></section>
-<section id="settings-page" class="dashboard-page" hidden><h2>Settings</h2>
+<section id="settings-page" class="dashboard-page" hidden>
+<div class="page-heading"><h2>Settings</h2><div class="search-suggestions-field"><input type="search" aria-label="Find a setting" id="find-setting" placeholder="Find a setting…" autocomplete="off"><ul id="setting-choices" class="search-suggestions" hidden></ul></div></div>
+<nav id="settings-tabs" class="desk-tabs" aria-label="Settings groups"></nav>
+<section id="appearance" class="card"><h3>Appearance</h3>
+<label class="theme-label">Theme <select id="theme-select" aria-label="Appearance"></select></label>
+<p class="muted">IBM Plex Mono for controls · IBM Plex Sans for reading</p>
+<button type="button" id="show-keys">Keyboard shortcuts</button></section>
 <section class="card" aria-labelledby="settings-collections-title">
 <div class="panel-heading"><h3 id="settings-collections-title">Collections</h3>
 <div class="toolbar">
 <button type="button" id="collection-rename-open" aria-haspopup="dialog">Rename collection</button>
 <button type="button" id="collection-split-open" aria-haspopup="dialog">Split collection</button>
 </div></div>
+</section>
+<section class="card" id="collection-menu"><h3>Create collection</h3><form id="collection-create"><label>New collection <input id="collection-id" pattern="[a-z0-9][a-z0-9_-]{0,63}" maxlength="64" required></label><button class="primary">Create</button></form>
 </section>
 <dialog id="collection-rename-dialog" class="dashboard-dialog dashboard-dialog-wide" aria-labelledby="collection-rename-title">
 <h3 id="collection-rename-title">Rename collection</h3>
@@ -496,14 +506,7 @@
 <label>Default grouping <select id="settings-source-grouping" aria-label="Default grouping"><option value="priority">Research priority</option><option value="category">Category</option></select></label>
 </section>
 </div>
-<section id="terminal-reading-preferences" class="card" hidden>
-<h4>Terminal appearance</h4>
-<label>Interface font <select id="terminal-ui-font" aria-label="Interface font"></select></label>
-<label>Interface font size <select id="terminal-ui-size" aria-label="Interface font size"></select></label>
-<label>Reading font <select id="terminal-reading-font" aria-label="Reading font" aria-describedby="terminal-reading-font-help"></select></label>
-<label>Reading font size <select id="terminal-reading-size" aria-label="Reading font size"></select></label>
-<p id="terminal-reading-font-help" class="muted">Reading settings apply to document previews, explanations, and hints. <span id="terminal-bloomberg-font-help" data-bloomberg-font-help>Uses IBM Plex Sans if the Bloomberg font is unavailable on this device.</span></p>
-</section>
+
 <section class="card settings-wide"><h4>Open notes in Obsidian</h4>
 <p class="muted">Copy the vault ID from Obsidian’s vault switcher. Enter the library folder relative to that vault, or leave it blank if the library is the vault root.</p>
 <form id="obsidian-routing" class="form-grid">
@@ -550,4 +553,8 @@
 </section>
 </section>
 <section id="operations-page" class="dashboard-page" hidden><h2>Operations</h2><p class="muted">Inspect durable work and recover interrupted operations without acquiring new documents.</p><div id="ops"></div></section>
-</div></div></section></main><script src="/dashboard.js" defer></script><script src="/capture.js" defer></script></html>
+</div></div></section><dialog id="command-dialog" class="dashboard-dialog desk-command" aria-labelledby="command-heading">
+<div class="panel-heading"><h3 id="command-heading">Commands</h3></div>
+<input type="search" role="combobox" aria-autocomplete="list" aria-label="Search commands" aria-controls="command-list" aria-expanded="true" autocomplete="off" placeholder="Go to a page, search or run an action…" id="command-input">
+<div role="listbox" id="command-list" aria-label="Commands"></div></dialog>
+<dialog id="desk-dialog" class="dashboard-dialog" aria-labelledby="desk-heading"><div class="panel-heading"><h3 id="desk-heading"></h3></div><div id="desk-content"></div></dialog></main><script src="/dashboard.js" defer></script><script src="/workbench.js" defer></script><script src="/capture.js" defer></script></html>

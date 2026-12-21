@@ -46,6 +46,7 @@ DASHBOARD_UI=STATIC/"vendor"/"dardatech-ui"
 STATIC_ASSETS={
     "/": (STATIC/"capture.html","text/html; charset=utf-8"),
     "/capture.css": (STATIC/"capture.css","text/css; charset=utf-8"),
+    "/workbench.js": (STATIC/"workbench.js","text/javascript; charset=utf-8"),
     "/capture.js": (STATIC/"capture.js","text/javascript; charset=utf-8"),
     "/ui.css": (DASHBOARD_UI/"ui.css","text/css; charset=utf-8"),
     "/dashboard.css": (DASHBOARD_UI/"dashboard.css","text/css; charset=utf-8"),
@@ -284,6 +285,8 @@ class ArchiveQuotaInput(Strict):
 
 
 class SearchInput(Strict):
+    indexed: bool | None = None
+    sort: Literal["default","newest","oldest","title"] = "default"
     bookmarked: bool = False
     monitored_source: str = Field(default="",pattern=r"^(?:[0-9a-f]{32})?$")
     query: str | None=Field(default=None,max_length=4096)
@@ -1314,7 +1317,8 @@ class Handler(BaseHTTPRequestHandler):
                 preview=library_preview
             result=Catalog(lib).search(actor,Selection(tuple(m.author),tuple(m.tags),tuple(m.kind),m.since,m.until,tuple(m.topics)),collection,
                                                query=m.query,limit=m.limit,offset=m.offset,dashboard_preview=preview,tag_origin=m.tag_origin,
-                                               monitored_source=m.monitored_source,bookmarked=m.bookmarked,website=m.website)
+                                               monitored_source=m.monitored_source,bookmarked=m.bookmarked,website=m.website,
+                                               indexed=m.indexed,sort=m.sort)
             self._json(200,result)
             return
         match=re.fullmatch(r"/api/v2/library/("+HEX+r")/bookmark",path)

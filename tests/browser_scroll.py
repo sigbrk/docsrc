@@ -69,14 +69,14 @@ with sync_playwright() as pw:
     page.route("**/*",lambda route:route.abort())
     page.route("**/api/v2/collections/reference/connectors/activity?days=*",
                lambda route:route.fulfill(json=activities[route.request.url.rsplit("=",1)[-1]]))
-    html=re.sub(r'<script[^>]*src="/(?:dashboard|capture).js"[^>]*></script>',"", (STATIC/"capture.html").read_text())
+    html=re.sub(r'<script[^>]*src="/(?:dashboard|workbench|capture).js"[^>]*></script>',"", (STATIC/"capture.html").read_text())
     page.route("http://fixture.test/dashboard",lambda route:route.fulfill(status=200,content_type="text/html",body=html))
     page.goto("http://fixture.test/dashboard")
     page.add_style_tag(content=DASHBOARD_CSS)
     # Suppress periodic service requests; use exact scheduler-generated
     # snapshots and real render/close/undo paths.
     page.evaluate("window.setInterval=()=>0")
-    app_js=(STATIC/"capture.js").read_text().replace("\nvoid startDashboard();\n","\n",1)
+    app_js=(STATIC/"workbench.js").read_text()+"\n"+(STATIC/"capture.js").read_text().replace("\nvoid startDashboard();\n","\n",1)
     js=(UI/"dashboard.js").read_text()+"\n"+app_js
     page.add_script_tag(content=js)
     page.evaluate("""()=>{
@@ -218,6 +218,8 @@ with sync_playwright() as pw:
       Object.assign(connectorItems[0],{acceptance:n,intake_totals:a.intake_totals,intake_progress:a.intake_progress});
       renderConnectors(connectorItems,true);
     }""")
+    assert connector.locator(".monitor-table tbody tr").count()==12
+    connector.locator('[data-provider-view="details"]').click()
     # Filter by resolved signal, not by pending review size.
     filter_bar=page.locator(".author-filter-bar").first
     filter_bar.get_by_role("button",name="Awaiting review",exact=True).click()
@@ -232,13 +234,13 @@ with sync_playwright() as pw:
     assert not empty_card.locator(":scope > .connector-facts dd").first.evaluate("el=>el.classList.contains('good-text')")
     assert page.locator('[data-author="https://x.com/Fixture2"]').is_visible() # never polled
     assert not page.locator('[data-author="https://x.com/Fixture0"]').count() # real post coverage
-    assert page.locator(".paused-authors summary").inner_text()=="Paused authors (2)"
+    assert page.locator(".paused-authors > h4").inner_text()=="Paused authors (2)"
     filter_bar.get_by_role("button",name="High tier",exact=True).click()
-    assert page.locator(".watched-authors > .watched-author:visible").count()==1
+    assert page.locator(".watched-authors > .watched-author:visible").count()==2
     assert empty_card.is_visible()
-    assert page.locator(".paused-authors summary").inner_text()=="Paused authors (1)"
+    assert page.locator(".paused-authors > h4").inner_text()=="Paused authors (1)"
     assert page.locator('[data-author="https://x.com/Fixture10"]').count()==1
-    assert not page.locator('[data-author="https://x.com/Fixture10"]').is_visible()
+    assert page.locator('[data-author="https://x.com/Fixture10"]').is_visible()
     # Policy filters are prospective, include inherited policy, and keep
     # paused matching accounts in their separate group.
     filter_bar.get_by_role("button",name="Archive only",exact=True).click()
@@ -295,6 +297,7 @@ with sync_playwright() as pw:
     assert page.locator(".connector-group > .connector-collection-metrics.card").count()==1
     # A status response can include multiple fast phases. Keep active nodes,
     # focus, open history and progress intact through an unrelated full render.
+    connector.locator('[data-provider-view="telemetry"]').click()
     live=connector.locator(".connector-poll-status + .connector-live-polls.card")
     assert live.count()==1
     # The headline reports discoveries on this page, independently of pagination.
@@ -308,10 +311,8 @@ with sync_playwright() as pw:
     }""")
     assert live.locator(".poll-run-heading .state-pill").inner_text()=="No new posts"
     assert "More pages to fetch" in live.locator("[data-run=empty] [data-step=end]").inner_text()
-    live.locator(".poll-history > summary").click()
     for run,label in (("seen","No new posts"),("one","1 new post"),("two","2 new posts")):
-        assert live.locator(f"[data-run={run}] > summary").inner_text().endswith(label)
-    live.locator(".poll-history > summary").click()
+        assert live.locator(f"[data-run={run}] > div").inner_text().endswith(label)
     failure_id="d"*32
     page.route("**/connectors/errors/"+failure_id,lambda route:route.fulfill(json={
         "kind":"twitter","host":"api.fxtwitter.com","endpoint":"/2/profile/{handle}/statuses",
@@ -396,8 +397,6 @@ with sync_playwright() as pw:
     }""")
     assert "GET api.fxtwitter.com" in live.inner_text()
     assert "Timeout in 1 min 30 s" in live.inner_text()
-    live.locator(".poll-history > summary").click()
-    live.locator(".poll-history details > summary").click()
     # The request already explains this failure, so history needs just one link.
     problem=live.locator(".poll-history [data-step=timeline-result] button")
     assert live.locator(".poll-history [data-step=error]").count()==0
@@ -432,7 +431,7 @@ with sync_playwright() as pw:
     }""")
     assert live.evaluate("""card=>card===liveNodes.card && card.querySelector('[data-step=timeline]')===liveNodes.request &&
       card.querySelector("progress")===liveNodes.progress && document.activeElement===liveNodes.focus""")
-    assert live.locator("details[open]").count()==2
+    assert live.locator(".poll-history [data-run]").first.is_visible()
     for text in ("Inbox full.","Item 6 blocked","3 pending","Batch retained","in 30 s"):
         assert text in live.inner_text(),live.inner_text()
     live.get_by_role("button",name="Inbox full.",exact=True).click()
@@ -459,12 +458,9 @@ with sync_playwright() as pw:
       renderConnectorScheduler({last_check:at,error_code:"scheduler_check_failed"});
       renderConnectors(connectorItems);
     }""")
-    history_summary=live.locator(".poll-history > summary")
-    history_summary.click()
+    history_summary=live.locator(".poll-history > h5")
     assert "Interrupted before restart" in history_summary.inner_text()
-    history_summary.click()
     interrupted=live.locator("[data-run=interrupted]")
-    interrupted.locator("summary").click()
     assert "No response recorded" in interrupted.inner_text() and "0 ms total" not in interrupted.inner_text()
     live.locator(".poll-health button").click()
     assert "Scheduler check" in dialog.inner_text()
@@ -475,7 +471,6 @@ with sync_playwright() as pw:
       renderConnectorScheduler({last_completed_check:connectorItems[0].status_at});
       renderConnectors(connectorItems);
     }""")
-    live.locator(".poll-history > summary").click()
     for width in (1280,360):
         page.set_viewport_size({"width":width,"height":820})
         assert live.evaluate("el=>el.scrollWidth<=el.clientWidth+1")
@@ -510,6 +505,7 @@ with sync_playwright() as pw:
     for state in (True,False):
         page.evaluate("""checking=>renderConnectorScheduler({checking,last_check:"2026-12-15T10:00:05Z",last_completed_check:"2026-12-15T10:00:00Z"})""",state)
         assert page.locator("#connector-scheduler-status .connector-facts dt").all_text_contents()==["Last check","Last completed"]
+    connector.locator('[data-provider-view="details"]').click()
     author_card=page.locator(".watched-author").first
     assert author_card.locator(".connector-accepted-metric strong").inner_text()=="4 / 15 (27%)"
     assert author_card.locator(".acceptance-by-type b").all_text_contents()==["3 / 5 (60%)","1 / 10 (10%)"]
@@ -521,15 +517,13 @@ with sync_playwright() as pw:
     assert author_card.locator(":scope > .connector-facts dd").first.inner_text().endswith("4 min behind")
     assert author_card.locator(".panel-stat-section>h4").all_text_contents()==["Collection reliability","Classification decisions"]
     window=author_card.locator(".connector-window-summary")
-    assert window.locator("summary").inner_text().startswith("Last window")
-    assert not window.locator(".window-details").is_visible()
-    window.locator("summary").click()
+    assert window.locator("h5").inner_text().startswith("Last window")
+    assert window.locator(".window-details").is_visible()
     assert window.locator(".window-details").get_by_text("Window outcomes:",exact=False).is_visible()
     page.evaluate("renderConnectors(connectorItems,true)")
     assert window.locator(".window-details").is_visible()
-    window.locator("summary").click()
     page.evaluate("renderConnectors(connectorItems,true)")
-    assert not window.locator(".window-details").is_visible()
+    assert window.locator(".window-details").is_visible()
     # At the smaller desktop viewport both the combined usage metric and the collection
     # strip remain visible, and the monitoring and action layout stays within its card.
     page.set_viewport_size({"width":980,"height":780})
@@ -556,15 +550,13 @@ with sync_playwright() as pw:
         author_card.screenshot(path=os.path.join(os.environ["CAPTURE_TEST_SCREENSHOTS"],"author-card.png"))
     assert page.locator("#connector-list>section>.connector-header-card>.panel-heading>.status-title .state-pill").first.is_visible()
     assert page.locator(".watched-author>.panel-heading>.status-title .state-pill").first.is_visible()
-    assert page.locator(".connector-poll-status>.status-title .state-pill").first.is_visible()
+    assert page.locator(".connector-poll-status>.status-title .state-pill").first.is_hidden()
     assert page.get_by_role("heading",name="Monitored authors").is_visible()
     paused=page.locator(".paused-authors")
-    assert paused.locator("summary").inner_text()=="Paused authors (2)"
-    assert not paused.locator(".watched-author").first.is_visible()
-    paused.locator("summary").click()
+    assert paused.locator(":scope > h4").inner_text()=="Paused authors (2)"
+    assert paused.locator(".watched-author").first.is_visible()
     page.evaluate("renderConnectors(connectorItems,true)")
     assert paused.locator(".watched-author").first.is_visible()
-    paused.locator("summary").click()
     target=page.locator('[data-author="https://x.com/Fixture7"]')
     target.wait_for()
     # A changed status response can arrive in the middle of a mobile swipe.
@@ -693,6 +685,7 @@ with sync_playwright() as pw:
         return {items,total:5,retention_days:14,days:q.get("days")||14,next_offset:offset?null:25};
       };
     }""")
+    page.locator("#staging-page .reader-heading select").select_option("feed")
     page.get_by_role("button",name="Classifier audit",exact=True).click()
     page.locator("#results .stage-card").nth(3).wait_for()
     assert page.locator("#results .stage-card").count()==4
@@ -876,6 +869,7 @@ with sync_playwright() as pw:
           selectedCollection='reference';browserSession={installation:'fixture'};
           field('login-brand').hidden=true;field('dashboard').hidden=false;activePage='staging-page';
           for(const p of document.querySelectorAll('.dashboard-page'))p.hidden=p.id!==activePage;
+          document.querySelector("#staging-page .reader-heading select").value="feed";
           window.discardCalls=[];window.contextCalls=[];window.correctionCalls=[];window.otherCalls=[];window.classificationCalls=[];
           window.auditFixture={actor:"fixture",request_id:"audit-test",action:"saved",title:"Audit correction",
             excerpt:"Fixture",delivery_allowed:true,delivery:{delivered:1,pending:0,expired:0,cancelled:0},
@@ -992,6 +986,7 @@ with sync_playwright() as pw:
     staging.get_by_role("button",name="Remove author filter: @fixturea",exact=True).click()
     staging.wait_for_function("stageApplied.author===''")
     assert search.input_value()==""
+    staging.locator("#staging-page .reader-heading").get_by_role("button",name="Select",exact=True).click()
     staging.get_by_role("button",name="Select all matching").click()
     staging.wait_for_function("selectedStage.size===3")
     assert staging.locator("#bulk").get_by_text("3 selected",exact=True).is_visible()
@@ -1091,6 +1086,7 @@ with sync_playwright() as pw:
     assert badge.inner_text()=="3"
     staging.locator("#undo-actions button").last.click()
     assert badge.inner_text()=="3"
+    first.locator(".stage-details summary").click()
     first.get_by_role("button",name="Discard",exact=True).click()
     assert first.is_hidden()
     assert badge.inner_text()=="2"
@@ -1105,6 +1101,7 @@ with sync_playwright() as pw:
     staging.wait_for_function("field('staging-nav-count').textContent==='2'")
     # Another operation must not silently swallow the Discard click.
     staging.evaluate("stageActions.add('c'.repeat(32))")
+    second.locator(".stage-details summary").click()
     second.get_by_role("button",name="Discard",exact=True).click()
     assert second.is_hidden()
     assert badge.inner_text()=="1"
@@ -1112,6 +1109,7 @@ with sync_playwright() as pw:
     # Verify the notifications sit above the main action row, not across it.
     rect=staging.locator("#notification-dock").bounding_box()
     assert rect and rect["y"]<160 and rect["x"]>850,rect
+    third.locator(".stage-details summary").click()
     third.get_by_role("button",name="Discard",exact=True).click()
     assert third.is_hidden()
     assert badge.is_hidden()
@@ -1285,12 +1283,13 @@ with sync_playwright() as pw:
     assert page.locator(".connector-poll-status + .connector-live-polls.card").count()==3
     for tab in ("Reddit","PubMed","RSS"):
         page.get_by_role("tab",name=tab,exact=True).click()
+        page.locator('.connector-group:visible [data-provider-view="telemetry"]').click()
         assert page.locator(".connector-live-polls:visible").count()==1
+        if tab!="PubMed":page.locator('.connector-group:visible [data-provider-view="details"]').click()
     first=page.locator('[data-author="https://first.example.org/feed"]')
     second=page.locator('[data-author="https://second.example.org/feed"]')
     assert first.get_by_role("link",name="https://first.example.org/feed").is_visible()
-    assert not second.is_visible()
-    page.get_by_text("Paused feeds (1)",exact=True).click()
+    assert second.is_visible()
     assert second.get_by_role("button",name="Resume feed").is_visible()
     first.get_by_role("button",name="Edit",exact=True).click()
     assert first.get_by_label("Feed URL",exact=True).input_value()=="https://first.example.org/feed"

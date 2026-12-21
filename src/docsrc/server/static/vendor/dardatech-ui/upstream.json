@@ -1,8 +1,8 @@
 {
   "files": {
     "berg-MIT.txt": "98d9162d5fd418e0feadedb54247d40b3bb766e65c0cfcd1f952bcc34b295c65",
-    "dashboard.css": "40c6a3fd970ee2f144331f74e40594f4426613f5db14d82c8a6205877f9231c4",
-    "dashboard.js": "a63e18b5385b8bef15dee9713b74373e1295978240f71a8b3736b0f98bcf97aa",
+    "dashboard.css": "e293266d2fb013eacb41812fdaeefbf9af82c98f11ca5f6b7344f464a4682d8b",
+    "dashboard.js": "00c71d9a97db6fa8b80b24f70af7908594d6599c480cf73a0917161fd1a1dd9b",
     "ibm-plex-mono-OFL.txt": "d741e57d5f865e294df801f96b7b5161a88b211df65887e4358d271c9fc5fb4f",
     "ibm-plex-mono-bold-italic.woff2": "03e97fe28d44cc2bdf18d77284046bc9019ee626bdab1f06e7ea64837680824b",
     "ibm-plex-mono-bold.woff2": "ea576f38d05cc44cca48c45314984beb8cc1d2b886f58e1dce99f15dc344eb1d",
@@ -17,6 +17,6 @@
     "jetbrainsmono-nerd-font-mono-regular.woff2": "07cadb2453f1ee17ffdb7adbf5f0dd70927ea6feede58f6214bad25e2e015b56",
     "ui.css": "cbb6005a83c49f27d89e2a808d1ae733754abb9f78b7f2fc6f517028f123e45f"
   },
-  "revision": "f4616b57cb2ad0a96383442456443afa76ec3480",
+  "revision": "8435d0df7488382ad474fcb6f19de679c4325d66",
   "source": "https://github.com/dardatech/ui"
 }

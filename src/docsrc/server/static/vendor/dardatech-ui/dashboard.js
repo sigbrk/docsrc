@@ -25,7 +25,7 @@
     }
   }
 
-  function mountAppearance({themeSelect, readingSelect, readingPanel, storagePrefix}) {
+  function mountAppearance({themeSelect, readingSelect, readingPanel, storagePrefix, defaultTheme = "system"}) {
     const document = themeSelect.ownerDocument;
     const root = document.documentElement;
     const themeKey = `${storagePrefix}-appearance`;
@@ -51,7 +51,8 @@
 
     themeSelect.replaceChildren();
     addOptions(themeSelect, [...themes, ...terminalPalettes]);
-    themeSelect.value = stored(themeKey) || "system";
+    themeSelect.value = stored(themeKey) || defaultTheme;
+    if (themeSelect.selectedIndex === -1) themeSelect.value = defaultTheme;
     if (themeSelect.selectedIndex === -1) themeSelect.value = "system";
     themeSelect.addEventListener("change", applyTheme);
 
@@ -242,5 +243,44 @@
     return row;
   }
 
-  window.DardaUI = Object.freeze({mountAppearance, bindSectionPicker, bindDisclosure, bindSearchSuggestions, openDialog, closeDialogs, createMeter, updateMeter});
+  // Pointer and keyboard resizing share the same bounds and storage format.
+  function bindSplitPane(container, handle, storageKey) {
+    const win = container.ownerDocument.defaultView;
+    let width = 41;
+    function resize(value) {
+      width = Math.min(60, Math.max(27, Math.round(value)));
+      container.style.setProperty("--list-width", width + "%");
+      handle.setAttribute("aria-valuenow", String(width));
+      handle.setAttribute("aria-valuetext", width + "%");
+    }
+    function save() {
+      try { win.localStorage.setItem(storageKey, String(width)); } catch {}
+    }
+    handle.tabIndex = 0;
+    handle.setAttribute("role", "separator");
+    handle.setAttribute("aria-orientation", "vertical");
+    handle.setAttribute("aria-valuemin", "27");
+    handle.setAttribute("aria-valuemax", "60");
+    try { width = Number(win.localStorage.getItem(storageKey)) || width; } catch {}
+    resize(width);
+    handle.addEventListener("keydown", event => {
+      const value = {ArrowLeft:width-2, ArrowRight:width+2, Home:27, End:60}[event.key];
+      if (typeof value !== "number") return;
+      event.preventDefault();
+      resize(value);
+      save();
+    });
+    handle.addEventListener("pointerdown", event => {
+      if (event.button === 0) handle.setPointerCapture(event.pointerId);
+    });
+    handle.addEventListener("pointermove", event => {
+      if (!handle.hasPointerCapture(event.pointerId)) return;
+      const box = container.getBoundingClientRect();
+      if (box.width) resize(100 * (event.clientX - box.left) / box.width);
+    });
+    handle.addEventListener("lostpointercapture", save);
+    handle.addEventListener("dblclick", () => { resize(41); save(); });
+  }
+
+  window.DardaUI = Object.freeze({bindSplitPane, mountAppearance, bindSectionPicker, bindDisclosure, bindSearchSuggestions, openDialog, closeDialogs, createMeter, updateMeter});
 })();

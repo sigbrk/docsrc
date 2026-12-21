@@ -205,7 +205,31 @@ doc serve
 
 The CLI works without a persistent process. Starting the service makes the same library available through the authenticated local API and dashboard; recurring connectors are integrated in U5. No external database or container runtime is required.
 
-With a Terminal palette selected, use **Settings → Terminal appearance** to set the interface and reading fonts and sizes separately. Reading settings cover document previews, explanations, and hints. IBM Plex Mono is bundled. Bloomberg Prop Unicode N uses the copy installed on the device running your browser and falls back to IBM Plex Sans when that font is unavailable.
+### Working in the dashboard
+
+Hackerman is the default on a new browser. **Settings → Appearance** keeps your existing theme choice, including Light and Dark. Controls and numbers use IBM Plex Mono. Headings and reading text use IBM Plex Sans.
+
+**Staging** and **Library** open in Split. Drag the divider or focus it and use the arrow keys. Double-click to reset its width. List gives the whole screen to the queue, and Feed shows consecutive documents. On a phone, tap a row to read it and use **Back** to return to the list.
+
+**Set aside** moves a candidate out of Inbox and keeps it in staging. Open **Staging → Set aside → Restore to inbox** to bring it back. An item you set aside manually is protected from automatic overflow eviction. Automatically filtered items share that view and are subject to recovery and capacity settings. **Discard** is a separate destructive action available in the source evidence, in Set aside and in bulk actions. You have 30 seconds to cancel it.
+
+Use the search field or Filters. For example, enter `author:"Ada Lovelace" tag:research` in either queue. Library also understands `website:youtube.com indexed:false after:2026-01-01`. Use **☆** to pin the applied view in this browser for the current installation and collection. Pinned views store the name and search filters locally. Recent text searches stay in memory until reload.
+
+| Shortcut | Action |
+| --- | --- |
+| Ctrl+K or ⌘K | Find a page, collection, setting, saved view or action |
+| / | Focus the page search |
+| j / k | Next / previous item |
+| Enter / Esc | Focus the reader / go back |
+| x | Toggle selection |
+| s / f | Save / forward the open staging item |
+| b | Toggle the Library bookmark |
+| u | Use the most recent available Undo |
+| ? | Show keyboard shortcuts |
+
+Single-key shortcuts pause while editing a field or using a dialog. Undo applies to actions with a current Undo notification. It cannot recall a delivery.
+
+In **Connectors**, choose a provider and open **Telemetry** for the polling timeline, request charts and intake metrics. Watch lists open with a sortable **Sources** table. Select a row's name for **Source details**. See [monitoring and poll history](docs/CONNECTORS.md#following-a-poll).
 
 Overview shows the total number of bookmarked documents and the most recent bookmarks. **Library → Bookmarks** uses the same search and filters as Documents.
 

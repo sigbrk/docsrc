@@ -255,7 +255,8 @@ function removeNotice(node){
 const notificationDock=field("notification-dock");
 const dashboardTopbar=document.querySelector(".topbar");
 function alignNotificationDock(){
-  const bottom=getComputedStyle(dashboardTopbar).position==="sticky"?
+  const toolbar=document.querySelector(".dashboard-page[data-reading]:not([hidden],[data-reading=feed]) .reader-heading");
+  const bottom=toolbar?Math.ceil(toolbar.getBoundingClientRect().bottom):getComputedStyle(dashboardTopbar).position==="sticky"?
     Math.ceil(dashboardTopbar.getBoundingClientRect().bottom):0;
   notificationDock.style.setProperty("--notification-header-bottom",bottom+"px");
 }
@@ -303,6 +304,7 @@ const UNDO_MS=30000,undoActions=new Map();
 function undoScope(){return browserSession?.installation+"|"+selectedCollection;}
 function undoPending(key){return [...undoActions.values()].some(a=>a.scope===undoScope()&&a.keys.includes(key));}
 function syncUndoRows(){
+  desk.queueChanged();
   preserveViewport(()=>{
     for(const row of document.querySelectorAll("[data-candidate],[data-source-id],[data-undo-key]")){
       const key=row.dataset.undoKey||(row.dataset.candidate?"stage:"+row.dataset.candidate:"library:"+row.dataset.sourceId);
@@ -569,6 +571,9 @@ function clearNavigationCounts(){
   }
 }
 function setNavigationCount(section,label,count,title){
+  if(section==="staging"&&field("queue-inbox")){
+    field("queue-inbox").hidden=!count;field("queue-inbox").textContent=label;
+  }
   for(const location of ["nav","shortcut"]){
     const el=field(section+"-"+location+"-count");
     el.textContent=label;el.hidden=!count;el.title=title;
@@ -633,6 +638,7 @@ async function refreshNavigationCounts(force=false){
       setNavigationCount("library",compactCount(counts.library),counts.library,formatNumber(counts.library)+" active documents");
     }
     const displayed=renderNavigationStaging();
+    if(displayed!==null)desk.inboxCount(displayed);
     return displayed===null?counts:{...counts,staging:displayed};
   }catch{/* Do not replace the last confirmed count with a guessed zero. */}
   finally{if(request===navigationCountRequest)navigationCountBusy=false;}
@@ -780,11 +786,11 @@ function progressNotice(id,title,{value=0,total=null,detail="",state="running",s
   if(notice.message.textContent!==detail)notice.message.textContent=detail;
   notice.message.hidden=!detail;
   notice.row.hidden=total==null&&state!=="running";
-  updateMeter(notice.row,value,total);
+  updateMeter(notice.row,value,total);desk.activity();
 }
 function removeProgressNotice(id){
   const notice=progressNotices.get(id);
-  if(notice){removeNotice(notice.card);progressNotices.delete(id);}
+  if(notice){removeNotice(notice.card);progressNotices.delete(id);desk.activity();}
 }
 function clearProgressNotices(){
   for(const id of progressNotices.keys())removeProgressNotice(id);
@@ -898,7 +904,7 @@ function overviewIssues(data,now){
   if(data.uncertain_vision_attempts)add("Uncertain vision requests",formatNumber(data.uncertain_vision_attempts)+" requests require explicit resolution.","Inspect operations",ops,"danger");
   if(index.catalog_missing)add("Library reconciliation needed",index.catalog_missing===1?"One document lacks a verified catalog projection.":
     formatNumber(index.catalog_missing)+" documents lack a verified catalog projection.","Inspect operations",ops,"danger");
-  if(data.staging.backpressure)add("Staging capacity limit reached","New staging work may be blocked.","Staging limits",()=>showPage("settings-page"));
+  if(data.staging.backpressure)add("Staging capacity limit reached","New staging work may be blocked.","Staging limits",()=>{desk.settingsView("Staging",false);return showPage("settings-page");});
   const heartbeat=data.scheduler_status;
   if(data.enabled_connectors&&(heartbeat.error_code||heartbeat.delayed))add("Connector scheduler · "+(heartbeat.error_code?"check failed":"check delayed"),
     heartbeat.delayed?"Last check is delayed; the shared writer may be busy.":"Inspect the current operations and connector status.","Connectors",()=>showPage("connectors-page"),heartbeat.error_code?"danger":"warn");
@@ -941,8 +947,10 @@ function overviewIssues(data,now){
 }
 function renderOverviewHealth(parent,data,now){
   const issues=overviewIssues(data,now);
+  desk.overviewStatus(data,issues,parent);
   const {panel,identity}=overviewPanel(parent,"health",issues.length?"Needs attention":"No operational alerts",["Inspect operations",()=>showPage("operations-page")]);
   panel.classList.add("overview-health");panel.dataset.tone=issues.length?"warn":"good";
+  panel.hidden=!issues.length;
   if(issues.length)badge(identity,`${issues.length} ${issues.length===1?"issue":"issues"}`,"warn");
   for(const issue of issues){
     const row=append(panel,"div","");row.className="overview-alert";row.dataset.tone=issue.tone;
@@ -1190,7 +1198,7 @@ function renderOverview(data){
   preserveViewport(()=>{
     root.replaceChildren();renderOverviewHealth(root,data,now);
     renderOverviewIntake(root,pulse,breakdownOpen);
-    if(data.bookmarks){
+    if(data.bookmarks?.length){
       const {panel:bookmarks,identity}=overviewPanel(root,"bookmarks","Bookmarks",["View bookmarks",()=>{
         resetLibraryFilters();activeLibraryTab="bookmarks";return showPage("library-page");
       }]);
@@ -1211,7 +1219,7 @@ function renderOverview(data){
     const breakdown=retainedCapacityBreakdown(data.staging);if(breakdown)quietText(capacity,breakdown);
     meter(capacity,"Collection storage",data.staging.bytes,data.staging.max_bytes,formatBytes(data.staging.bytes)+" / "+formatBytes(data.staging.max_bytes));
     quietText(capacity,formatBytes(data.staging.free_bytes)+" free disk space · "+formatBytes(data.staging.installation_bytes)+" installation staging usage");
-    overviewAction(capacity,"Staging limits","settings-page");
+    button(capacity,"Staging limits",()=>{desk.settingsView("Staging",false);return showPage("settings-page");},"quiet");
     const {panel:library}=overviewPanel(workspace,"library","Library",["Browse library",()=>showPage("library-page")]);
     countsRow(library,{saved_documents:data.documents,accepted_versions:data.versions});
     if(data.withdrawn_documents)quietText(library,formatNumber(data.withdrawn_documents)+" withdrawn documents");
@@ -1246,7 +1254,7 @@ async function overview(){
     if(!stillHere())return;
     root.dataset.stale="true";
     const health=root.querySelector(".overview-health");
-    if(health){health.querySelector(".status-title h3").textContent="Status unavailable";health.querySelector(".status-title .state-pill").textContent="Stale data";}
+    if(health){health.hidden=false;health.querySelector(".status-title h3").textContent="Status unavailable";}
     field("overview-updated").textContent="Status unavailable · showing last confirmed information";
     if(!root.querySelector(".overview-health")){root.replaceChildren();emptyState(root,"Could not load overview: "+error.message);button(root,"Retry",()=>overview());}
   }finally{if(request===overviewRequest)overviewLoading=false;}
@@ -1292,7 +1300,10 @@ function connectorFailureDialog(error,record){
     "https://www.youtube.com/watch?v="+videoId):null;
   dialog.setAttribute("aria-label",title);
   append(dialog,"h3",title);
-  detailList(dialog,[["Connector",connectorProviderName(record?.kind||error.kind)],
+  if(error?.code||error?.detail)append(dialog,"p",error.code?connectorDiagnostic(error.code,error.detail):error.detail).className="failure-cause";
+  if(error?.next_action)append(dialog,"p",error.next_action).className="failure-remedy";
+  detailList(dialog,[...(error?.retry_at?[["Retry eligible",dateStamp(error.retry_at)]]:[]),
+    ["Connector",connectorProviderName(record?.kind||error?.kind)],
     ...(source?[["Source",source]]:[]),
     ["Operation",archival?"Historical archival":"Live polling"],
     ...(time?[["Time",dateStamp(time)]]:[]),
@@ -1302,11 +1313,8 @@ function connectorFailureDialog(error,record){
     ...(error?.item_index?[["Item",error.item_index+(error.item_total?" of "+error.item_total:"")],
       ["Action",intakeAction(error.intake_action)]]:[]),
     ...(video?[["Video",video]]:[]),
-    ...(error?.code||error?.detail?[["Error",error.code?connectorDiagnostic(error.code,error.detail):error.detail]]:[]),
     ...(error?.code==="youtube_output_limit"&&error.phase==="admission"?[["Batch","Retained for retry"]]:[]),
-    ...(error?.next_action?[["Next action",error.next_action]]:[]),
     ...(error?.failure_site?[["Failure location",error.failure_site]]:[]),
-    ...(error?.retry_at?[["Retry eligible",dateStamp(error.retry_at)]]:[]),
     ...(!record?[["HTTP response",stoppedLocally?"No request was sent":error?.response_id?
       "Details expired or unavailable.":error?.phase==="admission"?"No HTTP error recorded for this item":"Unavailable for this failure"]]:[])]);
   if(record)detailList(dialog,[["Request","GET "+(record.host||"")+(record.endpoint||"")],
@@ -1747,14 +1755,14 @@ async function connected(session) {
   field("dashboard-shortcuts").hidden=!selectedCollection;
   field("skip-dashboard").hidden=!selectedCollection;
   field("dest").replaceChildren(...(selectedCollection?[new Option(selectedCollection,selectedCollection)]:[]));
-  refreshCollectionLabels();
+  refreshCollectionLabels();desk.collection();
   field("capture").hidden=!selectedCollection;
   if(selectedCollection) {
     restorePendingActions();await restoreDashboardRoute(route);
   }
   else {
     navigationHash=location.hash;
-    for(const p of document.querySelectorAll(".dashboard-page"))p.hidden=true;
+    for(const p of document.querySelectorAll(".dashboard-page"))p.hidden=p.id!=="settings-page";
     field("section-picker").setAttribute("aria-expanded","true");
     field("status").textContent="Choose a collection to continue.";
   }
@@ -1773,6 +1781,7 @@ function restoreRouteOption(id,value){
   return select.value;
 }
 async function restoreDashboardRoute(route){
+  desk.restore(route);
   const requested=route.get("page"),page=requested&&field(requested)?.classList.contains("dashboard-page")?requested:"overview-page";
   let tab;
   if(page==="index-page"){
@@ -1793,6 +1802,8 @@ async function restoreDashboardRoute(route){
     if(activeLibraryTab==="sources"||activeLibraryTab==="bookmarks"){
       const origin=route.get("library-origin");
       librarySearch={...readSearchRoute(route,"library"),origin:dashboardTagOrigins.includes(origin)?origin:"all",
+        sort:restoreRouteOption("library-sort",route.get("library-sort")??desk.preference("library-sort")),
+        indexed:restoreRouteOption("library-indexed",route.get("library-indexed")),
         website:(route.get("library-website")||"").slice(0,253),
         since:(route.get("library-since")||"").slice(0,10),until:(route.get("library-until")||"").slice(0,10)};
       restoreLibrarySearch();
@@ -1803,7 +1814,7 @@ async function restoreDashboardRoute(route){
   if(page==="staging-page"){
     const view=route.get("stage");
     stageApplied=readSearchRoute(route,"stage");
-    stageSort=restoreRouteOption("stage-sort",route.get("stage-sort"));
+    stageSort=restoreRouteOption("stage-sort",route.get("stage-sort")??desk.preference("stage-sort"));
     restoreRouteOption("classifier-audit-days",route.get("audit-days"));
     restoreRouteOption("classifier-audit-outcome",route.get("audit-outcome"));
     setMonitoredScope("stage",readMonitoredScope(route));
@@ -1814,6 +1825,7 @@ async function restoreDashboardRoute(route){
   }
   await showPage(page,{focus:false,navigate:"replace",tab});
   const generation=route.get("connector-generation");
+  if(page==="connectors-page"&&activePage===page&&!generation)desk.restoreProvider(route);
   if(page==="connectors-page"&&activePage===page&&generation&&selectedCollection===route.get("collection")){
     const connector=connectorItems.find(item=>item.generation===generation&&item.definition.kind===tab);
     const member=connector?.authors?.find(author=>author.source_ref===route.get("connector-source"));
@@ -1871,6 +1883,7 @@ function rememberNavigation(mode="push") {
       route.set("audit-outcome",field("classifier-audit-outcome").value);
     }
   }
+  desk.route(route);
   const hash="#"+route.toString();
   if(location.hash!==hash)history[mode==="replace"?"replaceState":"pushState"](null,"",hash);
   navigationHash=hash;
@@ -1886,7 +1899,7 @@ async function showPage(page,{focus=true,captureInput=false,navigate="push",tab}
       activeConnectorTab=tab;
     }
   }
-  closeSourceMenu();
+  closeSourceMenu();desk.leave();
   if(activePage==="staging-page"&&page!=="staging-page"){
     ++stageGeneration;stageListBusy=false;resetStagePagination();
   }
@@ -1905,6 +1918,7 @@ async function showPage(page,{focus=true,captureInput=false,navigate="push",tab}
     else b.removeAttribute("aria-current");
   }
   field("section-picker").setAttribute("aria-expanded","false");
+  desk.navigate(page);
   if(navigate!=="replace")window.scrollTo({top:0,behavior:"auto"});
   if(focus){
     const heading=field(page).querySelector("h2");
@@ -1946,32 +1960,7 @@ field("dismiss-status").onclick=()=>preserveViewport(()=>{
   if(field("notice").contains(document.activeElement))document.activeElement.blur();
   field("status").textContent="";field("notice").classList.remove("error");
 });
-DardaUI.mountAppearance({
-  themeSelect:field("theme-select"),readingSelect:field("terminal-reading-font"),
-  readingPanel:field("terminal-reading-preferences"),storagePrefix:"docsrc",
-});
-function terminalPreference(id,dataset,choices,property=null){
-  const input=field(id),root=document.documentElement,key="docsrc-"+id;
-  input.replaceChildren(...choices);
-  try{input.value=localStorage.getItem(key)||input.options[0].value;}catch{}
-  if(input.selectedIndex<0)input.selectedIndex=0;
-  const apply=()=>{
-    root.dataset[dataset]=input.value;
-    if(property){
-      if(input.value)root.style.setProperty(property,input.value+"px");
-      else root.style.removeProperty(property);
-    }
-  };
-  input.onchange=()=>{apply();try{localStorage.setItem(key,input.value);}catch{}};
-  apply();
-}
-terminalPreference("terminal-ui-font","terminalUiFont",[...field("terminal-reading-font").options].map(o=>o.cloneNode(true)));
-for(const [id,dataset,property] of [
-  ["terminal-ui-size","terminalUiSize","--docsrc-terminal-ui-size"],
-  ["terminal-reading-size","terminalReadingSize","--docsrc-terminal-reading-size"]
-]){
-  terminalPreference(id,dataset,[new Option("Theme default",""),...Array.from({length:11},(_,i)=>new Option((i+12)+" px",i+12))],property);
-}
+DardaUI.mountAppearance({themeSelect:field("theme-select"),storagePrefix:"docsrc",defaultTheme:"hackerman"});
 let retentionRevision=0;
 const consumerFilters=[["all_admitted","All forwarded documents"],["relevant","Relevant documents"],
   ["time_sensitive","Relevant and time-sensitive"],["archived","Archived documents only"]];
@@ -3306,13 +3295,9 @@ function connectorProgress(parent,progress,running,pending=false){
       progress.completed+" / "+progress.total);
     countsRow(status,progress.counts,connectorCountLabels);
     if(!running&&progress.pending_items?.length){
-      const details=append(status,"details","");details.className="connector-window-summary";
+      const details=append(status,"section","");details.className="connector-window-summary";
       details.dataset.scrollKey="connector-pending:"+parent.closest("[data-undo-key]")?.dataset.undoKey;
-      details.open=openConnectorWindows.has(details.dataset.scrollKey);
-      details.ontoggle=()=>{if(details.isConnected){
-        if(details.open)openConnectorWindows.add(details.dataset.scrollKey);else openConnectorWindows.delete(details.dataset.scrollKey);
-      }};
-      append(details,"summary","Uploads awaiting intake ("+progress.pending_items.length+")");
+      append(details,"h5","Uploads awaiting intake ("+progress.pending_items.length+")");
       const list=append(details,"ul","");
       for(const item of progress.pending_items)link(append(list,"li",""),item.title,item.url);
     }
@@ -3326,7 +3311,7 @@ function connectorDateRange(begin,end){
   return absoluteDate(begin)+" – "+(a.toDateString()===b.toDateString()?
     b.toLocaleTimeString(undefined,{hour:"numeric",minute:"2-digit"}):absoluteDate(end));
 }
-const openConnectorWindows=new Set();
+
 function captionQueueSummary(queue,delaySeconds,now){
   if(!queue?.length)return "";
   const counts=queue.reduce((totals,upload)=>{
@@ -3348,13 +3333,9 @@ function connectorCaptionQueue(parent,source,item){
   const queue=source.caption_queue;
   if(!source.pending_captions)return;
   const now=connectorNow(item),delay=item.definition.settings.caption_delay_seconds;
-  const details=append(parent,"details","");details.className="connector-window-summary connector-caption-queue";
+  const details=append(parent,"section","");details.className="connector-window-summary connector-caption-queue";
   details.dataset.scrollKey="connector-captions:"+parent.dataset.undoKey;
-  details.open=openConnectorWindows.has(details.dataset.scrollKey);
-  details.ontoggle=()=>{if(details.isConnected){
-    if(details.open)openConnectorWindows.add(details.dataset.scrollKey);else openConnectorWindows.delete(details.dataset.scrollKey);
-  }};
-  const heading=append(details,"summary","");
+  const heading=append(details,"h5","");
   append(heading,"span","Caption retrieval").className="window-title";
   const missing=source.pending_captions-(queue?.length||0);
   const overview=[captionQueueSummary(queue,delay,now),missing>0?formatNumber(missing)+" without queue details":""].filter(Boolean).join(" · ");
@@ -3376,12 +3357,8 @@ function connectorWindowStats(parent,source,key){
     .filter(([label])=>label==="Last attempt");
   if(source.last_completed_end)pollDetails.push(["Completed coverage",dateStamp(source.last_completed_end)]);
   if(!summary&&!pollDetails.length)return;
-  const group=append(parent,"details","");group.className="connector-window-summary";group.dataset.scrollKey="connector-window:"+key;
-  group.open=openConnectorWindows.has(group.dataset.scrollKey);
-  group.ontoggle=()=>{if(group.isConnected){
-    if(group.open)openConnectorWindows.add(group.dataset.scrollKey);else openConnectorWindows.delete(group.dataset.scrollKey);
-  }};
-  const heading=append(group,"summary","");
+  const group=append(parent,"section","");group.className="connector-window-summary";group.dataset.scrollKey="connector-window:"+key;
+  const heading=append(group,"h5","");
   const label=summary?(summary.initial_backfill?(source.window_begin?"Backfill window":"Last backfill"):
     source.window_begin?"Current window":"Last window"):"Polling details";
   append(heading,"span",label).className="window-title";
@@ -3952,8 +3929,8 @@ function createLivePollCard(parent,item){
   append(card,"div","").className="poll-runs";
   const health=append(card,"div","");health.className="poll-health";
   append(health,"span","Scheduler");append(health,"span","");
-  const recent=append(card,"details","");recent.className="poll-history";
-  const summary=append(recent,"summary","");
+  const recent=append(card,"section","");recent.className="poll-history";
+  const summary=append(recent,"h5","");
   append(summary,"strong","Recent polls");append(summary,"span","");
   append(recent,"div","");
   return card;
@@ -4037,8 +4014,8 @@ function syncLivePollCard(card,item){
     }
     let record=previous.get(run.id);
     if(!record){
-      record=append(list,"details","");record.dataset.run=run.id;
-      const summary=append(append(record,"summary",""),"span",pollTime(run.started_at)+" · ");
+      record=append(list,"section","");record.dataset.run=run.id;
+      const summary=append(append(record,"div",""),"span",pollTime(run.started_at)+" · ");
       syncPollSource(append(summary,"span",""),item,view);
       summary.append(" · "+view.state);
       renderPollSteps(append(record,"ol",""),view.rows);
@@ -4235,7 +4212,7 @@ function beginConnectorEditor(panel,launch,openLabel,closeLabel){
     throw Error("Save or cancel the open connector editor first.");
   connectorEditPanel=panel;panel.replaceChildren();
   classifierSignature="";
-  for(const control of document.querySelectorAll("#connector-list button,#connector-new"))control.disabled=true;
+  for(const control of document.querySelectorAll("#connector-list button:not([data-provider-view]),#connector-new"))control.disabled=true;
   panelToggleState(launch,true,openLabel,closeLabel);launch.disabled=false;
   renderConnectorClassifier(connectorClassifier);
 }
@@ -4263,15 +4240,12 @@ function renderConnectors(items,force=false){
     syncLivePolls(items);
   });
 }
-const openPausedAuthors=new Set();
+
 function watchListGroups(parent,item,noun){
   const group=append(parent,"div","");group.className="watched-authors";
-  const pausedSection=append(parent,"details","");pausedSection.className="paused-authors";pausedSection.open=openPausedAuthors.has(item.generation);
-  const pausedTitle=append(pausedSection,"summary","Paused "+noun);
+  const pausedSection=append(parent,"section","");pausedSection.className="paused-authors";
+  const pausedTitle=append(pausedSection,"h4","Paused "+noun);
   const pausedGroup=append(pausedSection,"div","");pausedGroup.className="watched-authors";
-  pausedSection.ontoggle=()=>{if(pausedSection.isConnected){
-    if(pausedSection.open)openPausedAuthors.add(item.generation);else openPausedAuthors.delete(item.generation);
-  }};
   return {group,pausedSection,pausedTitle,pausedGroup};
 }
 function refreshWatchDraft(draft){
@@ -4355,6 +4329,8 @@ function filterConnectorSources(panel,item,sources,noun){
     ["behind","Behind coverage","Coverage lag exceeds twice the current poll interval or 15 minutes, whichever is greater",
       a=>item.enabled&&a.enabled&&authorHasCoverage(a)&&a.coverage_lag_seconds>Math.max(900,2*(a.interval_seconds||0)),"warn"],
     ["failed","Poll failed","Unresolved poll error",a=>!!a.error_code,"danger"],
+    ["paused","Paused","Paused at source or connector",a=>!a.enabled||!item.enabled],
+    ["pending","Pending batch","Retained work to process",a=>!!a.pending_batch],
     ["review","Awaiting review","At least one item from this "+noun+" is pending in Staging’s review workflow",a=>a.acceptance?.pending_review>0,"warn"],
     ["first","No coverage yet","No completed poll window or no live discoveries",a=>!authorHasCoverage(a),"neutral"]
   );
@@ -4371,15 +4347,20 @@ function filterConnectorSources(panel,item,sources,noun){
     }));
   }
   const filterBar=append(panel,"div","");filterBar.className="author-filter-bar";
+  const compact=append(filterBar,"select","");
+  compact.setAttribute("aria-label","Filter monitored "+plural);
+  compact.onchange=()=>filterBar.querySelectorAll("button")[compact.selectedIndex].click();
   filterBar.setAttribute("role","group");filterBar.setAttribute("aria-label","Filter monitored "+plural);
   for(const [key,label,help] of filters){
     const id="connector-filter-"+item.generation+"-"+key;
     const control=button(filterBar,label,()=>{
       connectorSourceFilters.set(item.generation,key);renderConnectors(connectorItems,true);
-      field(id)?.focus({preventScroll:true});
+      const next=field(id);
+      if(next)(next.getClientRects().length?next:next.parentElement.querySelector("select")).focus({preventScroll:true});
     },"quiet");
     control.id=id;
     const count=counts.get(key),counter=append(control,"span",formatNumber(count));
+    compact.add(new Option(label+" ("+formatNumber(count)+")",key,false,selected[0]===key));
     counter.className="nav-count library-count author-filter-count";
     counter.setAttribute("aria-hidden","true");
     control.title=help+" · "+formatNumber(count)+" matching "+(count===1?noun:plural);
@@ -4562,6 +4543,7 @@ function watchListHeading(panel,item){
   order.value=connectorWatchOrder.get(item.generation)||"configured";
   order.title="Sort by time beyond the coverage target, when the "+noun+" was added, or acceptance rate. Entries without discoveries appear last when sorting by acceptance rate.";
   order.onchange=()=>{
+    desk.providerState(item).sort=[];
     connectorWatchOrder.set(item.generation,order.value);renderConnectors(connectorItems,true);
     field(order.id)?.focus({preventScroll:true});
   };
@@ -4668,14 +4650,6 @@ function renderConnectorsContent(items,force=false){
   const panel=field("connector-list");
   const focusedTier=panel.querySelector(".connector-poll-tier:focus")?.dataset.author;
   const focusedChart=document.activeElement?.matches(".connector-activity-column")?document.activeElement.dataset:null;
-  for(const details of panel.querySelectorAll(".paused-authors")){
-    const generation=details.closest("[data-generation]")?.dataset.generation;
-    if(generation){if(details.open)openPausedAuthors.add(generation);else openPausedAuthors.delete(generation);}
-  }
-  for(const details of panel.querySelectorAll(".connector-window-summary[data-scroll-key]")){
-    if(details.open)openConnectorWindows.add(details.dataset.scrollKey);
-    else openConnectorWindows.delete(details.dataset.scrollKey);
-  }
   // Keep the live card attached across changes to the rest of a connector.
   // Its timeline, open history, text selection and keyboard focus survive.
   const groups=new Map();
@@ -4713,7 +4687,7 @@ function renderConnectorsContent(items,force=false){
     const blockingAuthor=progress.account?" ("+connectorHandle({author_url:progress.account})+")":"";
     if(item.pending_configuration)quietText(header,"Configuration queued · "+(item.pending_batch?
       "Waiting for retained items to settle.":running?
-      "Waiting for the current poll"+blockingAuthor+" to finish.":"Waiting for the scheduler to apply changes."));
+      "Waiting for the current poll"+blockingAuthor+" to finish.":"Waiting for the scheduler to apply changes.")).classList.add("queued-change");
     const act=async(action,digest=null,authorUrl=null)=>{
       const busy=action==="poll"?connectorBusy:connectorControlsBusy;
       if(busy.has(item.generation)||action==="poll"&&connectorControlsBusy.has(item.generation))return;
@@ -4860,12 +4834,6 @@ function renderConnectorsContent(items,force=false){
       const saved=await call("/api/v2/connectors/configure",{definition:{...desired,settings:{...desired.settings,[key]:sources}},
         revision:editableConnectorRevision(item)});
       ++connectorStatusLoad;
-      if(!twitter&&!changes&&account.enabled){
-        // Open the paused section on a user-initiated pause, including the
-        // transition from an initially empty disclosure.
-        const paused=row.querySelector(".paused-authors");if(paused)paused.open=true;
-        openPausedAuthors.add(item.generation);
-      }
       connectorItems=connectorItems.map(x=>x.id===saved.id?saved:x);
       renderConnectors(connectorItems,true);
       try{await refreshConnectors();}catch{/* retain committed result */}
@@ -4898,6 +4866,7 @@ function renderConnectorsContent(items,force=false){
       countsRow(removed,item.removed_author_intake,connectorCountLabels);
     }
     if(!watchList)connectorWindowStats(reliability,item,item.generation);
+    desk.providerState(item);
     const members=watchList?connectorPanel(row,item,"members-card"):null;
     const memberOrder=watchList?watchListHeading(members,item):null;
     const memberNoun=watchMemberNoun(definition.kind),memberField=watchMemberField(definition.kind);
@@ -5009,7 +4978,6 @@ function renderConnectorsContent(items,force=false){
       }
       pausedTitle.textContent="Paused authors ("+pausedGroup.children.length+")";
       pausedSection.hidden=!pausedGroup.children.length;
-      if([...pausedGroup.children].some(a=>a.querySelector(".connector-inline-editor")))pausedSection.open=true;
       watchAddControl(item,members,"bottom");
     }else if(watchList){
       const {group,pausedSection,pausedTitle,pausedGroup}=watchListGroups(members,item,memberNoun+"s");
@@ -5064,7 +5032,6 @@ function renderConnectorsContent(items,force=false){
       }
       pausedTitle.textContent="Paused "+memberNoun+"s ("+pausedGroup.children.length+")";
       pausedSection.hidden=!pausedGroup.children.length;
-      if([...pausedGroup.children].some(a=>a.querySelector(".connector-inline-editor")))pausedSection.open=true;
       watchAddControl(item,members,"bottom");
     }else if(definition.kind==="pubmed"){
       const searches=connectorPanel(row,item,"members-card");
@@ -5105,6 +5072,7 @@ function renderConnectorsContent(items,force=false){
     },"danger");
     remove.disabled=item.enabled||item.pending_batch||!!item.lease_until||localBusy;
     if(remove.disabled)remove.title="Pause the connector and settle or discard pending work before deleting.";
+    desk.provider(row,item,members,filtered?.visible);
   }
   if(!items.length)emptyState(panel,"No connectors configured.");
   updateConnectorCreate();syncAuthorDraftControls();syncUndoRows();
@@ -5274,7 +5242,7 @@ function syncAuthorDraftControls(){
       const noun=control.dataset.memberNoun||"author";
       panelToggleState(control,expanded,adding?"Add "+noun:"Edit",adding?"Close add "+noun:"Close editor");
       control.disabled=expanded?authorSaveBusy===key:control.dataset.unavailable==="true";
-    }else if(authorDrafts.size&&!control.closest(".connector-inline-editor"))control.disabled=true;
+    }else if(authorDrafts.size&&!control.closest(".connector-inline-editor,.provider-tabs"))control.disabled=true;
   }
   syncPollingTierControls(field("connector-list"),connectorItems);
   updateConnectorCreate();
@@ -6246,7 +6214,7 @@ async function openCapturedDocument(source,version){
     card=renderLibraryCard(record,"all",!chosen.is_current);
     results.append(card);syncLibrarySelection();
   }
-  card.scrollIntoView({block:"start",behavior:"auto"});
+  desk.openItem("library",card);
 }
 async function openCapturedCandidate(id,state){
   setStageView(state==="filtered"?"filtered":"inbox");
@@ -6262,7 +6230,7 @@ async function openCapturedCandidate(id,state){
     stagePending=stagePending||awaitingAcquisition(item);
   }
   void pumpStageCards();
-  card.row.scrollIntoView({block:"start"});
+  desk.openItem("stage",card.row);
 }
 
 let stageOffset=0,stagePending=false,stageGeneration=0,stageListBusy=false,stageSelecting=false,stageBatchCount=0;
@@ -6280,6 +6248,7 @@ function resetStagePagination(){
   field("stage-match-count").textContent="";
 }
 function matchCount(id,total){
+  field(id).dataset.total=Number.isSafeInteger(total)?String(total):"";
   const label=Number.isSafeInteger(total)?formatNumber(total)+" matching "+(total===1?"result":"results"):"";
   if(field(id).textContent!==label)field(id).textContent=label;
 }
@@ -6314,7 +6283,7 @@ async function loadMoreStage(){
 }
 function maybeLoadMoreStage(){
   const sentinel=field("stage-sentinel");
-  if(!sentinel.hidden&&sentinel.getBoundingClientRect().top<=window.innerHeight+200)void loadMoreStage();
+  if(!sentinel.hidden&&sentinel.getClientRects().length&&sentinel.getBoundingClientRect().top<=window.innerHeight+200)void loadMoreStage();
 }
 const stageObserver=new IntersectionObserver(entries=>{
   if(entries.some(e=>e.isIntersecting))maybeLoadMoreStage();
@@ -6331,6 +6300,7 @@ function selectableStage(item){
     &&!card?.row.querySelector(".stage-action-feedback[role=alert]");
 }
 function syncStageSelection(){
+  desk.queueChanged();
   if(stageClassification?.phase==="paused"&&stageClassification.scope!==undoScope())stageClassification=null;
   for(const [id,card] of stageCards){
     const check=card.row.querySelector(".stage-select input");
@@ -6374,7 +6344,7 @@ function setStageView(view,{navigate=true}={}){
     tab.setAttribute("aria-pressed",String(tab.dataset.stageView===view));
   field("stage-view-description").textContent={
     inbox:"",
-    filtered:"These items are retained privately, not saved. Automatically filtered items expire according to recovery settings (14 days by default). Restore to inbox to review them, or select their text as rubric examples from the author editor.",
+    filtered:"Restore an item to review it again. Items you set aside stay here until you act on them. Automatic filters follow recovery and capacity settings.",
     all:"All staging candidates, including approved and discarded history.",
     audit:"Classifier decisions, review feedback and consumer delivery status."
   }[view];
@@ -6691,8 +6661,7 @@ function focusConnectorSource(target,{openEditor=false}={}){
     row=findRow();
   }
   if(!row||row.hasAttribute("data-undo-pending"))throw Error("The monitored source is no longer available; check its configuration or undo the pending removal.");
-  const paused=row.closest("details.paused-authors");
-  if(paused){paused.open=true;openPausedAuthors.add(target.generation);}
+  if(watchMember)desk.showSource(connector(),row.dataset.author);
   const edit=row.querySelector(watchMember?".author-edit-trigger":".connector-header-card .panel-toggle");
   const feedAuthor=isFeedKind(target.kind)&&target.source_key&&target.author_key;
   if((openEditor||feedAuthor)&&edit&&edit.getAttribute("aria-expanded")!=="true"){
@@ -6831,6 +6800,7 @@ function addSourcePreferences(head,item,controls=head){
 
 function stageCard(item){
   const row=document.createElement("section");row.className="stage-card";row.dataset.candidate=item.candidate_id;
+  row.documentItem=item;
   const head=append(row,"div","");head.className="stage-card-header";
   if(["inbox","filtered"].includes(item.state)&&!awaitingAcquisition(item)){
     const selection=append(head,"label","");selection.className="stage-select";
@@ -6884,7 +6854,9 @@ async function pumpStageCards(){
   stageReadBusy=true;
   async function reader(){
     while(activePage==="staging-page"&&!document.hidden&&!sessionSuspended){
-      const card=[...stageCards.values()].find(c=>c.state==="queued"&&c.row.isConnected);
+      const current=field("results").querySelector(".current-item");
+      const selected=stageCards.get(current?.dataset.candidate);
+      const card=selected?.state==="queued"?selected:[...stageCards.values()].find(c=>c.state==="queued"&&c.row.isConnected);
       if(!card)break;
       await loadStageCard(card);
     }
@@ -7002,7 +6974,7 @@ async function list(offset=0,refresh=false){
   if(appendPage&&(stageListBusy||offset!==stageNext))return;
   const generation=++stageGeneration,collection=selectedCollection,view=stageView;
   const target=refresh?Math.max(25,stageLoaded):25;
-  if(!appendPage&&!refresh){resetStagePagination();stagePending=false;void refreshSearchSuggestions("stage",collection);}
+  if(!appendPage&&!refresh){desk.loading("stage");resetStagePagination();stagePending=false;void refreshSearchSuggestions("stage",collection);}
   stageListBusy=true;syncStagePagination();syncStageSelection();
   const current=()=>generation===stageGeneration&&collection===selectedCollection&&activePage==="staging-page"&&stageView===view;
   const params=stageQuery(audit?{}:{state:view});
@@ -7061,6 +7033,8 @@ async function list(offset=0,refresh=false){
         if(!panel.children.length)emptyState(panel,"No classifier actions match these filters.");
         field("staging-capacity").textContent="Retained for "+data.retention_days+" days";
       }else{
+        field("queue-aside").hidden=!data.capacity.set_aside_items;
+        field("queue-aside").textContent=formatNumber(data.capacity.set_aside_items||0);
         const breakdown=retainedCapacityBreakdown(data.capacity);
         field("staging-capacity").textContent=formatNumber(data.capacity.items)+" / "+formatNumber(data.capacity.max_items)+" retained items"+
           (breakdown?" ("+breakdown+")":"")+" · "+formatBytes(data.capacity.bytes)+" / "+formatBytes(data.capacity.max_bytes)+
@@ -7085,6 +7059,7 @@ async function list(offset=0,refresh=false){
         stagePending=[...stageCards.values()].some(c=>awaitingAcquisition(c.item));
       }
       syncUndoRows();
+      desk.loaded("stage");
       stageLoaded=(appendPage?offset:0)+items.length;
       stageOffset=Math.max(0,stageLoaded-25);
       stageNext=Number.isSafeInteger(cursor)&&cursor>(refresh?0:offset)?cursor:null;
@@ -7598,6 +7573,7 @@ async function loadStageCard(card){
     if(ready){
       const primary=append(actions,"div","");primary.className="stage-action-group";
       const save=button(primary,"Save",()=>runStageAction(card,item,"archive_only","Save",requestId(),canSaveTweet(item)?"none":null,null),"primary");
+      append(save,"kbd","").setAttribute("aria-hidden","true");
       save.title="Save to the library without initiating delivery. Existing deliveries are unaffected.";
       if(canSaveTweet(item)&&tweetHasMedia(item)){
         const media=button(primary,"Save + media",()=>runStageAction(card,item,"archive_only","Save + media",requestId(),"all",null));
@@ -7605,6 +7581,7 @@ async function loadStageCard(card){
       }
       const forwardLabel=item.forwarding_approved?"Don't save":"Forward";
       const forward=button(primary,forwardLabel,()=>runStageAction(card,item,"deliver",forwardLabel,requestId(),null,null));
+      if(!item.forwarding_approved){forward.className="stage-forward";append(forward,"kbd","").setAttribute("aria-hidden","true");}
       forward.title=item.forwarding_approved?"Close this review without sending again or saving to the library.":
         "Queue for matching consumers without archiving and complete the review. Subscription filters and expiry apply.";
       if(!item.forwarding_approved){
@@ -7627,9 +7604,9 @@ async function loadStageCard(card){
         const aside=button(secondary,"Set aside",()=>runStageAction(card,item,"filter","Set aside",requestId()));
         aside.title="Keep privately in Staging → Set aside; restore to Inbox later.";
       }
-      button(secondary,"Discard",()=>runStageAction(card,item,"discard","Discard",requestId()),"danger");
+      button(item.state==="filtered"?secondary:metadata,"Discard",()=>runStageAction(card,item,"discard","Discard",requestId()),"danger");
     }
-    card.state="loaded";
+    card.state="loaded";desk.ready(card.row);
     });
     queueReplyContext(card,item);
   }catch(error){
@@ -7716,6 +7693,7 @@ function updateBulkContent(){
   }
 }
 field("filters").onsubmit=report(async()=>{
+  desk.parse("stage");
   stageApplied=readQueueSearch("stage");
   clearStageSelection();rememberNavigation();await list();
   if(activePage==="staging-page")closeQueueFilters("stage");
@@ -7729,7 +7707,7 @@ function resetStageFilters(){
 }
 field("stage-clear-filters").onclick=report(async()=>{
   field("stage-keyword").focus({preventScroll:true});
-  resetStageFilters();closeQueueFilters("stage");rememberNavigation();await list();
+  resetStageFilters();desk.rememberOrder("stage");closeQueueFilters("stage");rememberNavigation();await list();
 });
 field("stage-sort").onchange=report(async()=>{
   stageSort=field("stage-sort").value;rememberNavigation();await list();
@@ -8454,7 +8432,7 @@ async function loadMoreLibrary(){
 }
 function maybeLoadMoreLibrary(){
   const sentinel=field("library-sentinel");
-  if(!sentinel.hidden&&sentinel.getBoundingClientRect().top<=window.innerHeight+200)void loadMoreLibrary();
+  if(!sentinel.hidden&&sentinel.getClientRects().length&&sentinel.getBoundingClientRect().top<=window.innerHeight+200)void loadMoreLibrary();
 }
 const libraryObserver=new IntersectionObserver(entries=>{
   if(entries.some(e=>e.isIntersecting))maybeLoadMoreLibrary();
@@ -8546,11 +8524,11 @@ for(const prefix of ["stage","library"]){
   const input=field(prefix+"-keyword"),state={choices:[],facets:{}};
   queueSearches[prefix]=state;
   state.suggestions=DardaUI.bindSearchSuggestions(input,field(prefix+"-suggestions"),{
-    suggest:term=>queueSearchMatches(prefix,term),
+    suggest:term=>desk.suggestions(prefix,term),
     choose:choice=>{
       state.facets[choice.facet]=choice.value;
       if(choice.facet==="website")syncLibraryWebsite();
-      input.value=(prefix==="stage"?stageApplied:librarySearch).query;
+      input.value=choice.query??(prefix==="stage"?stageApplied:librarySearch).query;
       renderQueueFacets(prefix);
       input.form.requestSubmit();
     },
@@ -8654,7 +8632,8 @@ async function library(offset=0,keepSelection=false,refreshTags=true) {
     ...(bookmarkMode?{bookmarked:true}:librarySourceScope?{monitored_source:librarySourceScope.id}:{}),
     author:librarySearch.author?[librarySearch.author]:[],
     kind:librarySearch.kind?[librarySearch.kind]:[],
-    website:librarySearch.website,
+    website:librarySearch.website,sort:librarySearch.sort||"default",
+    indexed:librarySearch.indexed?librarySearch.indexed==="true":null,
     tags:librarySearch.tag?[librarySearch.tag]:[],
     since:librarySearch.since||null,until:librarySearch.until||null,tag_origin:origin};
   const signature=JSON.stringify([mode,filters]),epoch=++libraryLoadEpoch,collection=selectedCollection;
@@ -8662,6 +8641,7 @@ async function library(offset=0,keepSelection=false,refreshTags=true) {
   const scope={all:"",manual:"Manual tags · ",automated:"Automated tags · ",semantic:"Semantic tags · "}[origin];
   field("library-tag-context").textContent=scope+(librarySelectedTag?librarySelectedTag+" · includes child tags":origin==="all"?"All saved documents":"All documents with these tags");
   if(!appendPage){
+    desk.loading("library");
     if(!keepSelection||signature!==libraryFilterSignature)librarySelection.clear();
     resetLibraryPagination();libraryFilterSignature=signature;
   }
@@ -8685,6 +8665,8 @@ async function library(offset=0,keepSelection=false,refreshTags=true) {
       filters.tags[0]&&"Tag: "+filters.tags[0],
       filters.kind[0]&&"Type: "+searchTypeLabel(filters.kind[0]),
       origin!=="all"&&selectedOption("library-source-tag-origin"),
+      filters.indexed!=null&&selectedOption("library-indexed",String(filters.indexed)),
+      filters.sort&&filters.sort!=="default"&&selectedOption("library-sort",filters.sort),
       filters.since&&"Since "+filters.since,filters.until&&"Until "+filters.until
     ],Boolean(filters.website));
     if(!appendPage){
@@ -8705,6 +8687,7 @@ async function library(offset=0,keepSelection=false,refreshTags=true) {
     // The sentinel moves as rows are inserted above it; never follow that movement.
     if(scrollPosition!==null&&window.scrollY!==scrollPosition)window.scrollTo({top:scrollPosition,behavior:"instant"});
     });
+    desk.loaded("library");
     libraryApplied={origin,filters,collection};
     libraryNext=Number.isSafeInteger(data.next_offset)&&data.next_offset>offset?data.next_offset:null;
     if(!appendPage&&!tagMode)void refreshSearchSuggestions("library",collection);
@@ -8758,6 +8741,7 @@ function libraryBookmarkControl(heading,row){
 }
 function renderLibraryCard(row,origin,historical=false){
   const section=document.createElement("section");section.className="library-card";
+  section.documentItem=row;
   section.dataset.sourceId=row.source_id;section.dataset.versionId=row.version_id;
   const heading=append(section,"div","");heading.className="library-card-heading";
   if(!historical){
@@ -8807,10 +8791,12 @@ function renderLibraryCard(row,origin,historical=false){
 }
 function submitLibrarySearch(){
   if(libraryBatchBusy)return;
+  desk.parse("library");
   const website=readLibraryWebsite();
   queueSearches.library.facets.website=website;
   syncLibraryWebsite();renderQueueFacets("library");
-  librarySearch={...readQueueSearch("library"),website,since:field("library-since").value.trim(),
+  librarySearch={...readQueueSearch("library"),website,sort:field("library-sort").value,indexed:field("library-indexed").value,
+    since:field("library-since").value.trim(),
     until:field("library-until").value.trim(),origin:field("library-source-tag-origin").value};
   rememberNavigation();
   return library();
@@ -8827,7 +8813,7 @@ field("library-source-tag-origin").onchange=report(submitLibrarySearch);
 field("library-clear-filters").onclick=report(()=>{
   if(libraryBatchBusy)return;
   field("library-keyword").focus({preventScroll:true});
-  resetLibraryFilters();closeQueueFilters("library");rememberNavigation();
+  resetLibraryFilters();desk.rememberOrder("library");closeQueueFilters("library");rememberNavigation();
   return library();
 });
 async function loadWithdrawnLibrary(){
@@ -8845,6 +8831,7 @@ async function loadWithdrawnLibrary(){
       button(footer,"Delete",()=>deletionPlan(item),"danger library-card-action");
     }
     if(!data.items.length)emptyState(panel,"No withdrawn documents.");
+    desk.loaded("library");
   }finally{
     if(epoch===libraryLoadEpoch){libraryLoading=false;syncLibrarySelection();syncLibraryPagination();}
   }
@@ -10177,6 +10164,7 @@ function expandableSource(parent,render){
     toggle.textContent=expanded?"Expand":"Collapse";toggle.setAttribute("aria-expanded",String(!expanded));
   },"quiet");
   toggle.setAttribute("aria-expanded","false");
+  reader.fullText=full;reader.clip=clip;
 }
 function renderSourceMarkdown(parent,nodes,cardTitle,inlineImagePath){
   const body=document.createElement("div");body.className="rendered-markdown";
@@ -10621,6 +10609,7 @@ for(const id of ["stage-keyword","library-keyword","library-website","library-si
   clearableSearch(field(id));
 for(const id of ["library-tag-search","index-topic-filter"])clearableSearch(field(id),()=>{});
 for(const id of ["index-authors","index-tags"])clearableSearch(field(id),markScopeUnchecked);
+desk.mount();
 void startDashboard();
 
 // Source identities belong to the collection; connector settings are shown
@@ -10772,11 +10761,26 @@ function connectorFinderEntries(){
   }
   return entries;
 }
+function connectorQuery(query){
+  const filters={};
+  const text=query.replace(/(^|\s)(connector|status):([a-z_-]+)(?=\s|$)/gi,(part,gap,key,value)=>{
+    filters[key.toLowerCase()]=value.toLowerCase();return gap;
+  }).trim();
+  if(filters.connector==="x")filters.connector="twitter";
+  return {...filters,text};
+}
 function rankedConnectorSources(query){
   const normalize=value=>sourceLabelKey(value).replace(/^@/,"");
-  const q=normalize(query);
-  if(!q)return [];
-  return connectorFinderEntries().map(entry=>{
+  const {text,connector,status}=connectorQuery(query),q=normalize(text);
+  if(!q&&!connector&&!status)return [];
+  const providers=new Map(connectorItems.map(item=>[item.generation,item]));
+  return connectorFinderEntries().filter(entry=>{
+    if(connector&&connector!==entry.kind)return false;
+    if(!status)return true;
+    const item=providers.get(entry.generation);
+    const member=entry.author_key?item.authors?.find(a=>a.author_url===entry.author_key):item;
+    return member&&({failed:member.error_code,paused:!item.enabled||!member.enabled,pending:member.pending_batch})[status];
+  }).map(entry=>{
     const rank=Math.min(...entry.terms.map(term=>{
       const value=normalize(term);
       return value===q?0:value.startsWith(q)?1:value.includes(q)?2:Infinity;
@@ -10848,6 +10852,18 @@ connectorFinder.onkeydown=event=>{
       (connectorFinderActive+(event.key==="ArrowDown"?1:-1)+n)%n);
   }else if(event.key==="Enter"){
     event.preventDefault();void report(()=>{
+      const {text,connector,status}=connectorQuery(connectorFinder.value);
+      const provider=connector||activeConnectorTab;
+      if(connectorFinderActive<0&&!text&&(status||connector)&&provider!=="overview"&&
+          (!status||["failed","paused","pending"].includes(status))&&configuredConnectorTabs().includes(provider)){
+        selectConnectorTab(provider,{navigate:false});
+        for(const item of connectorItems.filter(i=>i.definition.kind===provider)){
+          connectorSourceFilters.set(item.generation,status||"all");
+          Object.assign(desk.providerState(item),{mode:"sources",detail:null});
+        }
+        connectorFinder.value="";closeConnectorFinder();
+        renderConnectors(connectorItems,true);rememberNavigation();return;
+      }
       const match=connectorFinderOptions[connectorFinderActive]|| (connectorFinderOptions.length===1?connectorFinderOptions[0]:null);
       if(match&&!field("connector-source-options").hidden)chooseConnectorSource(match);
       else renderConnectorFinder();
@@ -10952,12 +10968,13 @@ async function loadSourceDirectory(){
 }
 function filterSourceDirectory(){
   if(sourceDirectoryEditor||sourceDirectoryRename||sourceDirectoryBusy)return;
-  preserveViewport(()=>renderSourceDirectory({keepOpen:false}));
+  preserveViewport(()=>renderSourceDirectory());
 }
 function visitSourceCategory(key){
   if(sourceDirectoryEditor||sourceDirectoryRename||sourceDirectoryBusy)
     throw Error("Save or cancel the current edit before opening a category.");
   const value="tag:"+key;
+  desk.setDirectory("details");
   field("source-directory-grouping").value="category";
   field("source-directory-priority").value="";
   field("source-directory-category").value=value;
@@ -10991,6 +11008,7 @@ function setMonitoredScope(prefix,scope){
 }
 function restoreLibrarySearch(){
   restoreQueueSearch("library",librarySearch);
+  for(const name of ["sort","indexed"])field("library-"+name).value=librarySearch[name]||"";
   field("library-since").value=librarySearch.since;
   field("library-until").value=librarySearch.until;
   field("library-source-tag-origin").value=librarySearch.origin;
@@ -11073,13 +11091,12 @@ function sourceCard(parent,item,groupKey,visibleEndpoints){
   button(quick,"Library",()=>visitSourceDocuments(item,"library-page"),"quiet");
   button(quick,"Staging",()=>visitSourceDocuments(item,"staging-page"),"quiet");
 }
-function renderSourceDirectory({keepOpen=true}={}){
+function renderSourceDirectory(){
   const list=field("source-directory-list"),query=sourceLabelKey(field("source-directory-query").value),
     category=field("source-directory-category").value,platform=field("source-directory-platform").value,
     status=field("source-directory-status").value,grouping=field("source-directory-grouping").value,
     priority=field("source-directory-priority").value;
-  const groups=new Map(),categoryNames=new Map(sourceCategoryOptions()),
-    oldOpen=new Map([...list.querySelectorAll(".source-directory-group")].map(group=>[group.dataset.scrollKey,group.open]));
+  const groups=new Map(),categoryNames=new Map(sourceCategoryOptions());
   // Filters select the visible endpoint rows as well as identities: a
   // removed connector must not remain on a configured source card.
   const visibleEndpoints=item=>visibleSourceEndpoints(item,platform,status);
@@ -11108,15 +11125,15 @@ function renderSourceDirectory({keepOpen=true}={}){
     if(!sourceDirectoryItems.length)button(list,"Configure connectors",()=>showPage("connectors-page"),"quiet");
     return;
   }
+  desk.directory(list,items,visibleEndpoints);
   const order=Object.keys(sourcePriorities);
   const label=key=>grouping==="priority"?sourcePriorities[key]:key==="uncategorized"?"Uncategorized":categoryNames.get(key.slice(4));
   for(const [key,members] of [...groups].sort((a,b)=>
     grouping==="priority"?order.indexOf(a[0])-order.indexOf(b[0]):
     a[0]==="uncategorized"?1:b[0]==="uncategorized"?-1:label(a[0]).localeCompare(label(b[0])))){
-    const group=append(list,"details","");group.className="source-directory-group";
+    const group=append(list,"section","");group.className="source-directory-group";
     group.dataset.scrollKey="source-"+grouping+":"+key;
-    group.open=!keepOpen||oldOpen.get(group.dataset.scrollKey)!==false;
-    const summary=append(group,"summary","");
+    const summary=append(group,"h3","");
     const name=append(summary,"span",label(key));
     if(grouping==="category"&&key!=="uncategorized"){
       name.className="source-category-name";categoryRenameTrigger(name,key.slice(4));
