@@ -3,12 +3,13 @@ from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
 
 from docsrc.acquisition.author_urls import youtube_channel_locator
-from docsrc.acquisition.native_io import NativeProcessError
+from docsrc.acquisition.native_io import NativeProcessError, bounded_stdout
 from docsrc.core import admission_classifier, delivery
 from docsrc.core.admission_policy import ClassifierSettings
 from docsrc.connectors.base import ScheduleDefinition
@@ -388,6 +389,47 @@ class YouTubeTest(unittest.TestCase):
             result=scheduler.poll(LOCAL_OWNER,cfg["id"],author_url=B)
             self.assertIsNone(result["error_code"],result.get("last_poll_error"))
             self.assertEqual(lib.list(LOCAL_OWNER)[0]["coverage"],"transcript")
+
+    def test_metadata_output_limit_identifies_video_and_retains_batch_for_retry(self):
+        self.raw[B]=feed(B,[(ONE,NOW-timedelta(days=8))])
+        limits=[]
+
+        def downloader(argv,**kwargs):
+            limits.append(kwargs["limit"])
+            if "--dump-single-json" not in argv:
+                return self.downloader(argv,**kwargs)
+            return bounded_stdout([sys.executable,"-c",
+                "import json, sys\n"
+                "print('WARNING: private provider diagnostic', file=sys.stderr)\n"
+                "print(json.dumps({'id': sys.argv[1], 'live_status': 'not_live', 'subtitles': {'en': []}, "
+                "'padding': 'x' * (8 * 1024**2)}))",ONE],**kwargs)
+
+        with open_installation(self.state) as (installation,db), patch.dict(os.environ), \
+             patch("docsrc.acquisition.transcripts.require"), \
+             patch("docsrc.acquisition.transcripts.bounded_stdout",side_effect=downloader):
+            lib=Library(installation,db)
+            scheduler=Scheduler(lib,get=self.get,clock=lambda:self.now)
+            connector=scheduler.configure(LOCAL_OWNER,self.definition())["id"]
+            with patch.dict(os.environ,{"DOCSRC_YOUTUBE_METADATA_MAX_MIB":"8"}):
+                failed=scheduler.poll(LOCAL_OWNER,connector,author_url=B)
+            error=failed["last_poll_error"]
+            self.assertEqual((error["code"],error["step"],error["video_id"]),("youtube_output_limit","Video metadata",ONE))
+            self.assertIn("yt-dlp video metadata output exceeded the 8 MiB limit",error["detail"])
+            self.assertIn("DOCSRC_YOUTUBE_METADATA_MAX_MIB above 8",error["next_action"])
+            self.assertEqual((error["item_index"],error["item_total"],error["intake_action"]),(1,1,"save"))
+            self.assertIn("docsrc.acquisition.native_io.bounded_stdout:",error["failure_site"])
+            self.assertNotIn("private provider diagnostic",json.dumps(failed))
+            self.assertTrue(failed["pending_batch"])
+            self.assertFalse(lib.list(LOCAL_OWNER))
+
+            os.environ.pop("DOCSRC_YOUTUBE_METADATA_MAX_MIB",None)
+            self.now+=timedelta(minutes=1)
+            done=scheduler.poll(LOCAL_OWNER,connector,author_url=B)
+            self.assertIsNone(done["error_code"],done.get("last_poll_error"))
+            self.assertFalse(done["pending_batch"])
+            self.assertEqual(self.calls,[B])
+            self.assertEqual(limits,[8*1024**2,32*1024**2,8*1024**2])
+            self.assertEqual([row["external_id"] for row in lib.list(LOCAL_OWNER)],[ONE])
 
     def test_backfill_downloader_error_reports_pending_and_retries_without_duplicate_discovery(self):
         self.raw[A]=feed(A,[(ONE,NOW-timedelta(days=2)),(TWO,NOW-timedelta(days=3)),(THREE,NOW)])

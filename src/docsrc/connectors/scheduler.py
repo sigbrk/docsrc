@@ -24,7 +24,7 @@ from uuid import uuid4
 
 from docsrc.acquisition.dispatch import MULTI_PROFILES, acquisition_cache_key, validate_request
 from docsrc.acquisition.identity_hint import acquisition_identity
-from docsrc.acquisition.media_native import NoCaptionTrack, YouTubeReplayPending, YouTubeAcquisitionError
+from docsrc.acquisition.media_native import NoCaptionTrack, YouTubeReplayPending, YouTubeAcquisitionError, YouTubeOutputLimit
 from docsrc.acquisition.network import fetch, failure_detail, NetworkFailure, ProviderResponseError
 from docsrc.acquisition.substack import (fetch_post as substack_fetch_post, fetch_archive as substack_fetch_archive,
     SubstackAccessError, SubstackCookieError)
@@ -92,7 +92,7 @@ def _activity_end(now: datetime) -> int:
 
 
 def _activity_error_key(error: dict) -> tuple:
-    return tuple(error.get(k) for k in ("scope","author_key","author_url","code","detail","phase","job_id"))
+    return tuple(error.get(k) for k in ("scope","author_key","author_url","code","detail","phase","job_id","video_id"))
 
 
 def _record_activity(accounting: dict,now: datetime,*,ok: int=0,failed: int=0,poll_errors: int=0,archive_errors: int=0,
@@ -436,6 +436,8 @@ def _poll_error_code(exc: Exception) -> str:
         code="conflict"
     elif isinstance(exc,IntegrityError):
         code="reconciliation_required"
+    elif isinstance(exc,YouTubeOutputLimit):
+        code="youtube_output_limit"
     elif isinstance(exc,YouTubeAcquisitionError):
         code="youtube_auth_required" if exc.authentication_required else "youtube_retrieval_failed"
     elif isinstance(exc,SubstackCookieError):
@@ -476,7 +478,7 @@ _ADMISSION_REASONS={
 
 
 def _admission_context(live: LivePoll|None,exc: Exception) -> dict:
-    """Only local operation names and code locations, never paths, locals or exception text."""
+    """Persist operation identifiers and safe local diagnostics for a retained item."""
     fields={}
     if live:
         step=live.steps.get("intake",{})
@@ -484,6 +486,10 @@ def _admission_context(live: LivePoll|None,exc: Exception) -> dict:
             fields.update(item_index=step["index"],item_total=live.steps["page"]["total"],
                           intake_action=step.get("action"))
     frame=exc.__traceback__
+    if isinstance(exc,YouTubeOutputLimit):
+        fields.update(step=exc.step,video_id=exc.video_id,next_action=exc.next_action)
+        if exc.__cause__ is not None:
+            frame=exc.__cause__.__traceback__
     while frame:
         module=frame.tb_frame.f_globals.get("__name__","")
         if module.startswith("docsrc."):

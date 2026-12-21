@@ -20,10 +20,11 @@ from docsrc.core.models import AcquisitionRequest, Artifact, DocumentMetadata, D
 from .cookies import CookieAccessError, CookieMissingError, cookie_directory, read_private_cookie
 from .documents import subtitles, _timestamp
 from .media_native import (
-    CAPTION_LANGUAGE, NoCaptionTrack, YouTubeAcquisitionError, canonical_video_url,
+    CAPTION_LANGUAGE, NoCaptionTrack, YouTubeAcquisitionError, YouTubeOutputLimit, canonical_video_url,
     choose_caption, download_caption, download_audio, require_completed_video, transcribe_file, video_id, youtube_metadata,
 )
-from .native_io import NativeProcessError, bounded_stdout, conversion_budget, require, sha256_file
+from .native_io import NativeOutputLimit, NativeProcessError, bounded_stdout, conversion_budget, require, sha256_file
+from .network import configured_mib
 from .render import markdown_text
 
 # Extension dispatch uses the original ingestor's format sets. Force the
@@ -44,6 +45,8 @@ DEMUXERS = {
     ".caf": "caf", ".mkv": "matroska", ".webm": "matroska", ".avi": "avi",
 }
 MAX_CAPTION_BYTES = 8 * 1024 * 1024
+DEFAULT_YOUTUBE_METADATA_BYTES = 32 * 1024 * 1024
+YOUTUBE_METADATA_LIMIT_ENV = "DOCSRC_YOUTUBE_METADATA_MAX_MIB"
 MAX_YOUTUBE_COOKIE_BYTES = 1024 * 1024
 YOUTUBE_COOKIES_ENV = "DOCSRC_YOUTUBE_COOKIES_FILE"
 MAX_AUDIO_SECONDS = 3600
@@ -187,6 +190,11 @@ def youtube(request: AcquisitionRequest, *, installation_state: Path | None = No
             require("yt-dlp", "Install current yt-dlp for public caption retrieval.")
         except CoreError as exc:
             raise YouTubeAcquisitionError("yt-dlp is not available to the service. Install or update yt-dlp and retry.") from exc
+        try:
+            metadata_limit = configured_mib(YOUTUBE_METADATA_LIMIT_ENV, DEFAULT_YOUTUBE_METADATA_BYTES)
+        except ValueError as exc:
+            raise YouTubeAcquisitionError(f"Set {YOUTUBE_METADATA_LIMIT_ENV} to a positive whole number of MiB in the "
+                                          "Docsrc server environment, restart the service, and retry.") from exc
         with tempfile.TemporaryDirectory(prefix="docsrc-captions-") as folder, conversion_budget(180):
             scratch = Path(folder)
             last_diagnostic = ""
@@ -198,21 +206,33 @@ def youtube(request: AcquisitionRequest, *, installation_state: Path | None = No
                 nonlocal last_diagnostic
                 # No download of executable plugins or video/audio. The
                 # original yt-dlp implementation receives only the canonical ID.
-                phase = "video metadata" if "--dump-single-json" in argv else "caption download"
+                fetching_metadata = "--dump-single-json" in argv
+                phase = "video metadata" if fetching_metadata else "caption download"
                 diagnostic = scratch / "yt-dlp.stderr"
                 if cookies is not None:
                     index = argv.index("--no-cookies")
                     argv = [*argv[:index], "--cookies", str(cookies), *argv[index + 1:]]
                 try:
-                    data = bounded_stdout(argv, timeout=90, limit=MAX_CAPTION_BYTES,
+                    data = bounded_stdout(argv, timeout=90, limit=metadata_limit if fetching_metadata else MAX_CAPTION_BYTES,
                                           env=dict(os.environ, YTDLP_NO_PLUGINS="1"),
                                           cwd=scratch, watch_directory=scratch, file_budget=MAX_CAPTION_BYTES,
                                           stderr_path=diagnostic)
                     last_diagnostic = _youtube_diagnostic(diagnostic)
                     # With ignore-no-formats-error, a blocked subtitle request
                     # can return zero without having downloaded any captions.
-                    if phase == "caption download" and _youtube_auth_blocked(last_diagnostic) and not any(scratch.glob("*.vtt")):
+                    if not fetching_metadata and _youtube_auth_blocked(last_diagnostic) and not any(scratch.glob("*.vtt")):
                         raise _youtube_auth_error(cookies is not None, request.youtube_completed_only)
+                except NativeOutputLimit as exc:
+                    size = exc.limit_bytes
+                    limit = f"{size // 1024**2} MiB" if size >= 1024**2 else f"{size // 1024} KiB"
+                    output = {"stdout":"output", "diagnostics":"diagnostics", "scratch":"temporary files"}[exc.output]
+                    if fetching_metadata and exc.output == "stdout":
+                        next_action = (f"Increase {YOUTUBE_METADATA_LIMIT_ENV} above {size // 1024**2} in the Docsrc server "
+                                       "environment, restart the service, then use Poll now on this channel.")
+                    else:
+                        next_action = "Update yt-dlp on the Docsrc server, then use Poll now on this channel."
+                    raise YouTubeOutputLimit(f"yt-dlp {phase} {output} exceeded the {limit} limit.",
+                                             step=phase.capitalize(), video_id=sid, next_action=next_action) from exc
                 except NativeProcessError as exc:
                     stderr = _youtube_diagnostic(diagnostic)
                     fatal = "\n".join(line for line in stderr.splitlines()

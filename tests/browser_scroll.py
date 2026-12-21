@@ -442,6 +442,15 @@ with sync_playwright() as pw:
         assert detail in dialog.inner_text(),dialog.inner_text()
     assert "A discovered item could not be admitted" not in dialog.inner_text()
     dialog.get_by_role("button",name="Close",exact=True).click()
+    page.evaluate("""()=>connectorFailureDialog({kind:"youtube",phase:"admission",step:"Video metadata",
+        video_id:"abcdef12345",code:"youtube_output_limit",item_index:1,item_total:5,intake_action:"save",
+        detail:"yt-dlp video metadata output exceeded the 32 MiB limit.",
+        next_action:"Increase DOCSRC_YOUTUBE_METADATA_MAX_MIB and restart Docsrc."},null)""")
+    assert dialog.get_by_role("link",name="Open video (abcdef12345)").get_attribute("href")=="https://www.youtube.com/watch?v=abcdef12345"
+    for detail in ("Video metadata","32 MiB limit","1 of 5","Retained for retry","DOCSRC_YOUTUBE_METADATA_MAX_MIB"):
+        assert detail in dialog.inner_text(),dialog.inner_text()
+    assert "A discovered item could not be admitted" not in dialog.inner_text()
+    dialog.get_by_role("button",name="Close",exact=True).click()
     page.evaluate("""()=>{
       const item=connectorItems[0],at=item.status_at;
       item.live_polls.push({id:"interrupted",source:"https://x.com/Fixture1",origin:"scheduled",

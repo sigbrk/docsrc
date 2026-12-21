@@ -72,6 +72,18 @@ class NativeProcessError(CoreError):
         self.diagnostic_stdout=diagnostic_stdout
 
 
+class NativeOutputLimit(CoreError):
+    """Report which read boundary was reached without retaining tool output."""
+    def __init__(self, output: str, limit_bytes: int):
+        super().__init__({
+            "stdout": "extraction output exceeds byte budget",
+            "diagnostics": "native diagnostic output exceeds byte budget",
+            "scratch": "native conversion scratch output exceeds byte budget",
+        }[output])
+        self.output = output
+        self.limit_bytes = limit_bytes
+
+
 def bounded_stdout(argv: list[str], *, timeout: float = 45, limit: int = MAX_ARTIFACT_BYTES,
                    env: Mapping[str, str] | None = None, cwd: Path | None = None,
                    watch_directory: Path | None = None, file_budget: int = MAX_ARTIFACT_BYTES,
@@ -104,10 +116,10 @@ def bounded_stdout(argv: list[str], *, timeout: float = 45, limit: int = MAX_ART
                 if i > 64 or not stat.S_ISREG(status.st_mode):
                     raise CoreError("unexpected native conversion scratch output")
                 if stderr_path is not None and Path(entry.path) == stderr_path and status.st_size > 256 * 1024:
-                    raise CoreError("native diagnostic output exceeds byte budget")
+                    raise NativeOutputLimit("diagnostics", 256 * 1024)
                 total += status.st_size
                 if total > file_budget:
-                    raise CoreError("native conversion scratch output exceeds byte budget")
+                    raise NativeOutputLimit("scratch", file_budget)
 
     check_files()
     pipe = subprocess.PIPE if input_bytes is not None else subprocess.DEVNULL
@@ -147,7 +159,7 @@ def bounded_stdout(argv: list[str], *, timeout: float = 45, limit: int = MAX_ART
                             break
                         output.extend(part)
                         if len(output) > limit:
-                            raise CoreError("extraction output exceeds byte budget")
+                            raise NativeOutputLimit("stdout", limit)
             while True:
                 try:
                     status = process.wait(timeout=wait_interval())

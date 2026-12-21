@@ -1287,6 +1287,9 @@ function connectorFailureDialog(error,record){
   const step=error?.step||({preparation:archival?"Preparing archive step":"Preparing poll",request:"Provider request",processing:"Processing response",
     credentials:"Reading the local subscriber session",discovery:"Discovery",admission:"Admission"})[error?.phase];
   const stoppedLocally=error?.phase==="credentials"||error?.code==="substack_archive_checkpoint_incompatible";
+  const videoId=typeof error?.video_id==="string"&&/^[A-Za-z0-9_-]{11}$/.test(error.video_id)?error.video_id:null;
+  const video=videoId?link(document.createDocumentFragment(),"Open video ("+videoId+")",
+    "https://www.youtube.com/watch?v="+videoId):null;
   dialog.setAttribute("aria-label",title);
   append(dialog,"h3",title);
   detailList(dialog,[["Connector",connectorProviderName(record?.kind||error.kind)],
@@ -1298,7 +1301,10 @@ function connectorFailureDialog(error,record){
     ...(error?.page?[["Poll page",String(error.page)]]:[]),
     ...(error?.item_index?[["Item",error.item_index+(error.item_total?" of "+error.item_total:"")],
       ["Action",intakeAction(error.intake_action)]]:[]),
+    ...(video?[["Video",video]]:[]),
     ...(error?.code||error?.detail?[["Error",error.code?connectorDiagnostic(error.code,error.detail):error.detail]]:[]),
+    ...(error?.code==="youtube_output_limit"&&error.phase==="admission"?[["Batch","Retained for retry"]]:[]),
+    ...(error?.next_action?[["Next action",error.next_action]]:[]),
     ...(error?.failure_site?[["Failure location",error.failure_site]]:[]),
     ...(error?.retry_at?[["Retry eligible",dateStamp(error.retry_at)]]:[]),
     ...(!record?[["HTTP response",stoppedLocally?"No request was sent":error?.response_id?
@@ -2285,6 +2291,7 @@ function connectorError(code){
     scheduler_preparation:"Could not start the poll. Check installation recovery status.",
     admission_blocked:"A discovered item could not be admitted; the current batch is retained.",
     archive_storage_io:"Local archive storage I/O failed. Check disk space and access to the Docsrc state and library folders, then resume.",
+    youtube_output_limit:"YouTube retrieval exceeded a local output limit.",
     youtube_retrieval_failed:"Transcript retrieval failed; the current batch is retained.",
     youtube_auth_required:"YouTube authentication required; the current batch is retained.",
     substack_cookie_lookup_failed:"The local Substack subscriber session could not be read.",
@@ -3383,7 +3390,7 @@ function connectorWindowStats(parent,source,key){
   if(pollDetails.length)connectorFacts(content,pollDetails);
 }
 function connectorDiagnostic(code,detail){
-  if(detail&&(code==="admission_blocked"||detail.startsWith("FxTwitter API ")))return detail;
+  if(detail&&(code==="admission_blocked"||code==="youtube_output_limit"||detail.startsWith("FxTwitter API ")))return detail;
   const message=connectorError(code);
   if(!detail||message.toLowerCase().includes(detail.toLowerCase()))return message;
   if(code?.startsWith("network_")||code?.startsWith("substack_")||code==="invalid_or_incomplete_provider_result")return detail;
@@ -3511,7 +3518,7 @@ function connectorActivity(parent,activity,generation,focusedStamp=null,lastErro
       errors.push({...lastError,scope:"poll",author_key:lastAuthor,count:1});
     const pairs=new Map();
     for(const error of errors){
-      const key=JSON.stringify([error.author_url||error.author_key,error.code,error.detail,error.phase,error.job_id]);
+      const key=JSON.stringify([error.author_url||error.author_key,error.code,error.detail,error.phase,error.job_id,error.video_id]);
       const pair=pairs.get(key)||{...error,requests:0,polls:0,archives:0};
       if(error.scope==="request")pair.requests+=error.count;
       else if(error.scope==="archive")pair.archives+=error.count;
@@ -3802,7 +3809,8 @@ function livePollView(item,run,history=false){
     const reason=connectorDiagnostic(run.code,run.detail);
     const blocked=intake?.index?"Item "+intake.index+" blocked":warning?"Provider error":state;
     if(!explained)row("error",ended,blocked,reason,tone,null,
-      {phase:run.phase,code:run.code,detail:run.detail,response_id:run.response_id,retry_at:retryAt,warning,routine,
+      {phase:run.phase,step:run.step,code:run.code,detail:run.detail,response_id:run.response_id,retry_at:retryAt,warning,routine,
+       video_id:run.video_id,next_action:run.next_action,
        failure_site:run.failure_site,item_index:intake?.index,item_total:page?.total,intake_action:intake?.action});
     const pending=page?Math.max(0,page.total-completed):null;
     const retained=run.retained?(pending==null?"Batch retained":pending+" pending · Batch retained"):"";
