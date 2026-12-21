@@ -48,7 +48,6 @@ function sessionDetails(session) {
     expiresAt:Date.now()+Math.max(0,session.expires_in)*1000};
   field("logout").hidden=session.session_mode==="trusted";
   field("session-label").textContent=session.session_mode==="trusted"?"Trusted local access":"Owner session";
-  field("trusted-warning").hidden=session.authentication!=="trusted"||["127.0.0.1","localhost"].includes(location.hostname);
 }
 function requireSignIn(message="Your session is no longer valid. Sign in again to continue.") {
   closeDashboardDialogs();closeSourceMenu();sessionSuspended=true;cancelPendingUndo();
@@ -975,7 +974,7 @@ function renderOverviewChart(parent,pulse,key,title,series,unit,{compact=false,c
   const buckets=pulse.buckets,chart=append(parent,"div","");chart.className="overview-chart";
   if(compact)chart.classList.add("overview-chart-compact");
   const header=append(chart,"div","");header.className="overview-chart-heading";
-  append(header,"h4",title);
+  append(header,"h4",title).className="dashboard-section-label";
   const values=buckets.map(b=>series.map(s=>s.value(b)||0));
   const peak=Math.max(0,...values.map(v=>v.reduce((a,n)=>a+n,0)));
   if(!peak&&collapseEmpty){

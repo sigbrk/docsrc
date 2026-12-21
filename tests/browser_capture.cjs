@@ -677,9 +677,8 @@ async function assertArchiveHttpInspector(page,publication){
     }
     if(lan){await page.locator("#lan-warning").waitFor({state:"visible"});assert.equal(await page.evaluate(()=>isSecureContext),false);}
     await page.locator("#overview .overview-health").waitFor();
-    const trustedNotice=page.locator(".sidebar .brand #trusted-warning");
-    assert.equal(await trustedNotice.count(),1);
-    assert.equal(await trustedNotice.isVisible(),trusted&&Boolean(lan));
+    assert.equal(await page.getByText("Full access without sign-in",{exact:true}).count(),0);
+    assert.equal(await page.locator("#session-label").textContent(),trusted?"Trusted local access":"Owner session");
     await assertDashboardHistory(page);
     await assertLibraryWebsiteFilters(page);
     if(process.argv.includes("--library-website")){
@@ -762,16 +761,19 @@ async function assertArchiveHttpInspector(page,publication){
     await appearance.selectOption("dark");
     assert.equal(await page.locator("html").getAttribute("data-theme"),"dark");
     const overviewHeading=page.locator("#overview-page h2");
-    await page.locator(".overview-reliability .overview-chart-heading h4").waitFor();
+    const discoveryHeading=page.locator(".overview-reliability .overview-chart-heading h4");
+    await discoveryHeading.waitFor();
+    assert.equal(await discoveryHeading.evaluate(el=>getComputedStyle(el).textTransform),"none");
     const defaultTypeface=await overviewHeading.evaluate(heading=>getComputedStyle(heading).fontFamily);
     const overviewFontSizes=()=>page.evaluate(()=>[
       "html","#overview-page h2",".overview-reliability .panel-heading h3",
-      ".overview-reliability .overview-chart-heading h4","#overview-capture",".brand-name>span",
+      ".overview-reliability .overview-chart-heading h4","#overview-updated","#overview-capture",".brand-name>span",
     ].map(selector=>getComputedStyle(document.querySelector(selector)).fontSize));
     const defaultFontSizes=await overviewFontSizes();
     await appearance.selectOption("terminal");
     assert.equal(await page.locator("html").getAttribute("data-theme"),"terminal");
     assert.deepEqual(await overviewFontSizes(),defaultFontSizes);
+    assert.equal(await discoveryHeading.evaluate(el=>getComputedStyle(el).textTransform),"uppercase");
     assert.ok(await page.evaluate(async()=>{
       const regular=await document.fonts.load('400 14px "JetBrainsMono Nerd Font Mono"',"\uE0B1");
       const bold=await document.fonts.load('700 14px "JetBrainsMono Nerd Font Mono"');

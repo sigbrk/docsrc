@@ -141,8 +141,10 @@
   font-variant-numeric:tabular-nums;
 }
 :root[data-theme="terminal"][data-terminal-palette="bloomberg"] .workspace-content a{color:var(--info)}
+:root[data-theme="terminal"][data-terminal-palette="hackerman"] :is(.page-heading h2,.dashboard-page>h2){color:var(--info)}
 :root[data-theme="terminal"] :is(pre,code){font-family:var(--terminal-font)}
 :root[data-theme="terminal"] :is(h1,h2,h3,h4,.brand strong,.count-strip strong,.metric-value){letter-spacing:-.025em}
+:root[data-theme="terminal"] :is(.nav-group,.dashboard-section-label,.panel-stat-section>h4){text-transform:uppercase;letter-spacing:.045em}
 :root[data-theme="terminal"] :is(button,summary,label,.state-pill){font-weight:400}
 :root[data-theme="terminal"] :is(button.primary,.dashboard-tabs button:is([aria-selected=true],[aria-pressed=true])){font-weight:700}
 :root[data-theme="terminal"] .rendered-markdown{line-height:1.45}
