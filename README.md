@@ -205,7 +205,40 @@ doc serve
 
 The CLI works without a persistent process. Starting the service makes the same library available through the authenticated local API and dashboard; recurring connectors are integrated in U5. No external database or container runtime is required.
 
-With a Terminal palette selected, use **Settings → Terminal appearance** to set the interface and reading fonts and sizes separately. Reading settings cover document previews, explanations, and hints. IBM Plex Mono is bundled. Bloomberg Prop Unicode N uses the copy installed on the device running your browser and falls back to IBM Plex Sans when that font is unavailable.
+### Working in the dashboard
+
+Hackerman is the default on a new browser. **Settings → Appearance** keeps your existing theme choice, including Light and Dark. Controls and numbers use IBM Plex Mono. Headings and reading text use IBM Plex Sans.
+
+**Staging** and **Library** open in Split. Drag the divider or focus it and use the arrow keys. Double-click to reset its width. List gives the whole screen to the queue, and Feed shows consecutive documents. Unread titles are bold. When a document appears in the reader or feed, its list title switches to regular weight. This browser remembers up to 10,000 recent IDs per queue, installation and collection. A new Library version starts unread. On a phone, tap a row to read it and use **Back** to return to the list.
+
+**Set aside** moves a candidate out of Inbox and keeps it in staging. Open **Staging → Set aside → Restore to inbox** to bring it back. An item you set aside manually is protected from automatic overflow eviction. Automatically filtered items share that view and are subject to recovery and capacity settings. **Discard** is a separate destructive action available in the source evidence, in Set aside and in bulk actions. You have 30 seconds to cancel it.
+
+Use the search field or Filters. For example, enter `author:"Ada Lovelace" tag:research` in either queue. Library also understands `website:youtube.com indexed:false after:2026-01-01`. Use **☆** to pin the applied view in this browser for the current installation and collection. Pinned views store the name and search filters locally. Recent text searches stay in memory until reload.
+
+| Shortcut | Action |
+| --- | --- |
+| c | Find a page, collection, setting, saved view or action |
+| / | Focus the page search |
+| j / k | Next / previous item |
+| Enter / Esc | Toggle the fullscreen reader / exit fullscreen |
+| o | Open the current document’s original URL in a new tab |
+| x | Toggle selection |
+| s | Save the open Staging item to Library |
+| f | Forward the open item in Staging or Library |
+| d | Set aside the open Inbox item or schedule deletion of the open Library document |
+| b | Toggle the Library bookmark |
+| u | Use the most recent available Undo |
+| ? | Show keyboard shortcuts |
+
+Single-key shortcuts pause while editing a field or using a dialog. If Vimium intercepts these keys, exclude `d` (scroll down) and `o` (Vomnibar) for the Docsrc site. The `o` shortcut uses the visible document’s recorded web URL. It skips documents without one.
+
+The reader advances as you set items aside or queue a Library deletion. Press `u` repeatedly to undo recent actions, newest first. Each action has its own 30-second window. Select the number beside **Undo** to see the remaining time and choose an individual action. Undo returns you to a restored item when it matches the current view. In Library, the same Undo controls are available in the page header when the reader is closed. Library forwarding opens the feed chooser. Press Esc to close it before submitting.
+
+Open **Activity** for background progress and the link to your most recent Staging save. Errors and warnings that need attention still appear as dismissible notifications.
+
+Select a dashboard column heading to sort descending, select it again for ascending, and a third time to restore the default order. This sorts the current page in paginated tables. In **Sources**, select a category to open its grouped list in **Details**.
+
+In **Connectors**, choose a provider and open **Telemetry** for the polling timeline, request charts and intake metrics. Select a source name to inspect it without leaving the table. Press Esc, click outside or use the close button to return. **Source details** still shows all matching cards. See [monitoring and poll history](docs/CONNECTORS.md#following-a-poll).
 
 Overview shows the total number of bookmarked documents and the most recent bookmarks. **Library → Bookmarks** uses the same search and filters as Documents.
 

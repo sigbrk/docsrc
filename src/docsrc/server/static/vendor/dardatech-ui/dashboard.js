@@ -25,7 +25,7 @@
     }
   }
 
-  function mountAppearance({themeSelect, readingSelect, readingPanel, storagePrefix}) {
+  function mountAppearance({themeSelect, readingSelect, readingPanel, storagePrefix, defaultTheme = "system"}) {
     const document = themeSelect.ownerDocument;
     const root = document.documentElement;
     const themeKey = `${storagePrefix}-appearance`;
@@ -51,7 +51,8 @@
 
     themeSelect.replaceChildren();
     addOptions(themeSelect, [...themes, ...terminalPalettes]);
-    themeSelect.value = stored(themeKey) || "system";
+    themeSelect.value = stored(themeKey) || defaultTheme;
+    if (themeSelect.selectedIndex === -1) themeSelect.value = defaultTheme;
     if (themeSelect.selectedIndex === -1) themeSelect.value = "system";
     themeSelect.addEventListener("change", applyTheme);
 
@@ -242,5 +243,133 @@
     return row;
   }
 
-  window.DardaUI = Object.freeze({mountAppearance, bindSectionPicker, bindDisclosure, bindSearchSuggestions, openDialog, closeDialogs, createMeter, updateMeter});
+  const labels = new Intl.Collator(undefined, {numeric:true, sensitivity:"base"});
+  function cellValue(row, name, index) {
+    const cell = row.cells[index];
+    if (!cell) return null;
+    if (cell.dataset.sortValue !== undefined) return cell.dataset.sortValue;
+    const time = cell.querySelector("time[datetime]");
+    return time ? Date.parse(time.dateTime) : cell.textContent.trim();
+  }
+
+  // Re-sort the original snapshot each time, including on ties and on reset.
+  // A renderer can sort the full data set before applying a display limit.
+  function bindTableSort(table, {
+    order = [], multiple = false, onChange, value = cellValue,
+    rows = [...table.tBodies[0].rows], render,
+  } = {}) {
+    const show = render ?? (sorted => table.tBodies[0].replaceChildren(...sorted));
+    const columns = new Map();
+    for (const th of table.tHead.rows[0].cells) {
+      const name = th.textContent.trim();
+      if (!name || th.childElementCount) continue;
+      th.scope = "col";
+      th.textContent = "";
+      const button = append(th, "button", name);
+      button.type = "button";
+      button.className = "table-sort";
+      const indicator = append(button, "span");
+      indicator.setAttribute("aria-hidden", "true");
+      columns.set(name, {th, button, indicator});
+      button.addEventListener("click", event => {
+        const add = multiple && event.shiftKey;
+        const i = order.findIndex(([key]) => key === name);
+        const dir = order[i]?.[1];
+        const next = add ? order.filter(([key]) => key !== name) : [];
+        if (dir !== 1) next.splice(add && i >= 0 ? i : next.length, 0, [name, dir === -1 ? 1 : -1]);
+        apply(next);
+      });
+    }
+    function apply(next, initial = false) {
+      order = next;
+      for (const [name, {th, button, indicator}] of columns) {
+        const i = order.findIndex(([key]) => key === name);
+        const dir = order[i]?.[1];
+        if (i === 0) th.setAttribute("aria-sort", dir === 1 ? "ascending" : "descending");
+        else th.removeAttribute("aria-sort");
+        indicator.textContent = dir ? (dir === 1 ? "↑" : "↓") + (order.length > 1 ? i + 1 : "") : "";
+        button.title = (dir === 1 ? "Restore default order" : "Sort by " + name + (dir ? " ascending" : " descending")) +
+          (multiple ? ". Shift-click to combine columns." : "");
+      }
+      if (order.length) {
+        const keyed = rows.map(row => ({row, values:order.map(([name]) => {
+          const key = value(row, name, columns.get(name)?.th.cellIndex);
+          return key === "" || key === "—" || Number.isNaN(key) ? null : key;
+        })}));
+        keyed.sort((a, b) => {
+          for (const [i, [, direction]] of order.entries()) {
+            const x = a.values[i], y = b.values[i];
+            if (x == null && y == null) continue;
+            if (x == null || y == null) return x == null ? 1 : -1;
+            const diff = typeof x === "number" && typeof y === "number" ? x - y : labels.compare(x, y);
+            if (diff) return direction * diff;
+          }
+          return 0;
+        });
+        show(keyed.map(entry => entry.row));
+      } else if (render || !initial) show(rows);
+      if (!initial) onChange?.(order);
+    }
+    apply(order, true);
+    return () => apply([]);
+  }
+
+  // Keep a single focusable control at the end of the reader toolbar.
+  function setReaderFullscreen(button, full) {
+    const label = full ? "Exit fullscreen" : "Enter fullscreen";
+    if (button.getAttribute("aria-label") === label && button.querySelector("svg")) return;
+    button.setAttribute("aria-label", label);
+    button.title = label + (full ? " (Esc)" : " (Enter)");
+    const svg = button.ownerDocument.createElementNS("http://www.w3.org/2000/svg", "svg");
+    svg.setAttribute("viewBox", "0 0 24 24");
+    svg.setAttribute("aria-hidden", "true");
+    svg.classList.add("reader-fullscreen-icon");
+    const path = svg.ownerDocument.createElementNS(svg.namespaceURI, "path");
+    path.setAttribute("d", full ?
+      "M3 9h6V3 M15 3v6h6 M21 15h-6v6 M9 21v-6H3" :
+      "M3 9V3h6 M15 3h6v6 M21 15v6h-6 M9 21H3v-6");
+    svg.append(path);
+    button.replaceChildren(svg);
+  }
+
+  // Pointer and keyboard resizing share the same bounds and storage format.
+  function bindSplitPane(container, handle, storageKey) {
+    const win = container.ownerDocument.defaultView;
+    let width = 41;
+    function resize(value) {
+      width = Math.min(60, Math.max(27, Math.round(value)));
+      container.style.setProperty("--list-width", width + "%");
+      handle.setAttribute("aria-valuenow", String(width));
+      handle.setAttribute("aria-valuetext", width + "%");
+    }
+    function save() {
+      try { win.localStorage.setItem(storageKey, String(width)); } catch {}
+    }
+    handle.tabIndex = 0;
+    handle.setAttribute("role", "separator");
+    handle.setAttribute("aria-orientation", "vertical");
+    handle.setAttribute("aria-valuemin", "27");
+    handle.setAttribute("aria-valuemax", "60");
+    try { width = Number(win.localStorage.getItem(storageKey)) || width; } catch {}
+    resize(width);
+    handle.addEventListener("keydown", event => {
+      const value = {ArrowLeft:width-2, ArrowRight:width+2, Home:27, End:60}[event.key];
+      if (typeof value !== "number") return;
+      event.preventDefault();
+      resize(value);
+      save();
+    });
+    handle.addEventListener("pointerdown", event => {
+      if (event.button === 0) handle.setPointerCapture(event.pointerId);
+    });
+    handle.addEventListener("pointermove", event => {
+      if (!handle.hasPointerCapture(event.pointerId)) return;
+      const box = container.getBoundingClientRect();
+      if (box.width) resize(100 * (event.clientX - box.left) / box.width);
+    });
+    handle.addEventListener("lostpointercapture", save);
+    handle.addEventListener("dblclick", () => { resize(41); save(); });
+  }
+
+  window.DardaUI = Object.freeze({bindTableSort, bindSplitPane, setReaderFullscreen, mountAppearance, bindSectionPicker, bindDisclosure, bindSearchSuggestions, openDialog, closeDialogs, createMeter, updateMeter});
 })();

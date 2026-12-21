@@ -503,7 +503,12 @@ serve(state,0,authentication="required")
         html=(STATIC/"capture.html").read_bytes()
         self.assertLess(html.index(b'href="/ui.css"'),html.index(b'href="/dashboard.css"'))
         self.assertLess(html.index(b'href="/dashboard.css"'),html.index(b'href="/capture.css"'))
-        self.assertLess(html.index(b'src="/dashboard.js"'),html.index(b'src="/capture.js"'))
+        self.assertLess(html.index(b'src="/dashboard.js"'),html.index(b'src="/workbench.js"'))
+        self.assertLess(html.index(b'src="/workbench.js"'),html.index(b'src="/capture.js"'))
+        handler.path="/workbench.js"
+        self.assertTrue(snapshot_route(handler.command,handler.path))
+        run_inline(handler._route())
+        self.assertEqual(response.pop(),(200,(STATIC/"workbench.js").read_bytes(),"text/javascript; charset=utf-8"))
 
     def test_extension_tag_suggestions_are_collection_scoped(self):
         from types import SimpleNamespace
@@ -2045,6 +2050,12 @@ serve(Path(sys.argv[1]),port=0,authentication="required")
         self.assertEqual([site["value"] for site in other_suggestions["websites"]],["separate.example.org"])
 
         endpoint="/api/v2/collections/reference/library/search"
+        ordered={"website":"youtube.com","limit":1,"sort":"title","indexed":False}
+        first=self.owner_call("POST",endpoint,ordered)
+        self.assertEqual((first["total"],first["items"][0]["metadata"]["title"]),(2,"browser-bookmark"))
+        second=self.owner_call("POST",endpoint,{**ordered,"offset":1})
+        self.assertEqual(second["items"][0]["metadata"]["title"],"native-video")
+        self.assertEqual(self.owner_call("POST",endpoint,{**ordered,"indexed":True})["total"],0)
         page=self.owner_call("POST",endpoint,{"website":"youtube.com","limit":1})
         self.assertEqual((page["total"],page["next_offset"],page["semantic_coverage"]["sources"]),(2,1,2))
         later=self.owner_call("POST",endpoint,{"website":"youtube.com","limit":1,"offset":1})

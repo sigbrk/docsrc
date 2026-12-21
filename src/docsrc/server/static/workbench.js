@@ -1,0 +1,1135 @@
+// Navigation, search and reading controls. All mutations go through the existing
+// dashboard handlers, including their scope, version and confirmation checks.
+const desk=(()=>{
+  const queues={}, mobile=matchMedia("(max-width:780px)");
+  const el=(parent,tag,name,text="")=>{const node=append(parent,tag,text);node.className=name;return node;};
+  const visible=node=>node&&!node.closest("[hidden],[inert]")&&node.getClientRects().length;
+  const scoped=key=>"docsrc-desk:"+undoScope()+":"+key;
+  function read(key,otherwise=null){
+    try{return JSON.parse(localStorage.getItem(key))??otherwise;}catch{return otherwise;}
+  }
+  function write(key,value){
+    try{localStorage.setItem(key,JSON.stringify(value));return true;}catch{return false;}
+  }
+  const preference=name=>read(scoped(name),"");
+  const recent=new Map();
+  function dialog(title,kind=""){
+    const panel=field("desk-dialog"),body=field("desk-content");
+    field("desk-heading").textContent=title;panel.dataset.kind=kind;
+    body.replaceChildren();
+    if(!panel.open)DardaUI.openDialog(panel);
+    return body;
+  }
+  function icon(parent,label,glyph,run){
+    const control=button(parent,glyph,run,"quiet desk-icon");
+    control.title=label;control.setAttribute("aria-label",label);return control;
+  }
+  function rail(value){
+    field("dashboard").dataset.rail=String(value);
+    const toggle=field("rail");
+    toggle.textContent=value?"»":"«";toggle.setAttribute("aria-pressed",String(value));
+    toggle.title=value?"Expand navigation":"Collapse navigation";
+    toggle.setAttribute("aria-label",toggle.title);
+  }
+  function savedViews(){
+    const pins=read(scoped("views"),[]);
+    return Array.isArray(pins)?pins.filter(p=>typeof p?.name==="string"&&typeof p.hash==="string"&&
+      new URLSearchParams(p.hash.slice(1)).get("collection")===selectedCollection):[];
+  }
+  function visit(pin){
+    if(pin.hash===location.hash)return restoreDashboardRoute(new URLSearchParams(pin.hash.slice(1)));
+    location.hash=pin.hash;
+  }
+  function renderPins(){
+    const panel=field("pins"),pins=savedViews();panel.replaceChildren();panel.hidden=!pins.length;
+    if(!pins.length)return;
+    el(panel,"span","nav-group","Saved views");
+    for(const pin of pins){
+      const row=el(panel,"div","desk-tools");
+      const go=button(row,pin.name,()=>visit(pin),"desk-fill");go.title=pin.name;
+      go.setAttribute("aria-pressed",String(viewHash()===pin.hash));
+      icon(row,"Unpin "+pin.name,"×",()=>{
+        if(!write(scoped("views"),savedViews().filter(p=>p.name!==pin.name)))throw Error("Cannot update saved views in this browser.");
+        renderPins();
+      });
+    }
+  }
+  function viewHash(){
+    const params=new URLSearchParams(location.hash.slice(1)),q=currentQueue();
+    if(q)params.set(q.prefix+"-sort",q.stage?stageSort:librarySearch.sort||"");
+    return "#"+params;
+  }
+  function pinView(){
+    if(!currentQueue()?.loaded)return;
+    const scope=undoScope(),hash=viewHash();
+    const body=dialog("Pin this view");
+    const form=append(body,"form","");
+    const name=append(append(form,"label","Name "), "input","");
+    name.required=true;name.maxLength=60;name.autocomplete="off";
+    name.placeholder="Saved view";
+    const save=append(form,"button","Pin view");save.className="primary";
+    quietText(body,"Saves the applied filters in this browser for this collection.");
+    const error=quietText(body,"");
+    form.onsubmit=event=>{
+      event.preventDefault();
+      const value=name.value.trim(),pins=savedViews();
+      if(!value||scope!==undoScope())return;
+      if(pins.some(p=>p.name===value)){error.textContent="That name is already pinned.";return;}
+      if(!write(scoped("views"),[...pins,{name:value,hash}])){error.textContent="Browser storage is unavailable.";return;}
+      renderPins();field("desk-dialog").close();
+    };
+    name.focus();
+  }
+  const settingGroups=new Map();
+  let group="General";
+  function settingsView(name,navigate=true){
+    group=settingGroups.has(name)?name:"General";
+    for(const [label,{control,cards}] of settingGroups){
+      control.setAttribute("aria-pressed",String(label===group));
+      for(const card of cards)card.hidden=label!==group;
+    }
+    if(navigate)rememberNavigation();
+  }
+  function setupSettings(){
+    const panel=field("settings-page"),grid=el(panel,"div","settings-grid card-grid");
+    function add(name,...cards){
+      for(const card of cards)grid.append(card);
+      const control=button(field("settings-tabs"),name,()=>settingsView(name));
+      settingGroups.set(name,{cards,control});
+    }
+    const card=id=>field(id).closest(".card");
+    function jump(title,label,page,tab){
+      const root=el(grid,"section","card");
+      append(root,"h4",title);
+      button(root,label,async()=>{
+        await showPage(page,{tab});
+        if(activePage!==page)return;
+        const target=page==="consumers-page"?"delivery-retention":"connector-classifier";
+        field(target).scrollIntoView({block:"start"});
+      });
+      return root;
+    }
+    add("General",card("scheduled-poll-notifications"),card("settings-source-grouping"),card("author-signal-form"),card("gpt-subscription-form"));
+    add("Appearance",field("appearance"));
+    add("Collections",card("settings-collections-title"),field("collection-menu"));
+    add("Acquisition",card("tag-form"));
+    add("Staging",card("staging-limits"));
+    add("Classification",jump("Collection defaults and examples","Open admission classifier","connectors-page","overview"));
+    add("Indexing",card("semantic-review-mode-form"));
+    add("Delivery",jump("Retention and recovery","Open delivery settings","consumers-page"));
+    add("Storage",card("obsidian-routing"),field("settings"));
+    add("Credentials",field("settings-installation").parentElement);
+    for(const id of ["settings-browser-preferences","settings-collection-preferences"])field(id).parentElement.remove();
+    const index=[];
+    for(const [name,{cards}] of settingGroups){
+      for(const node of cards.flatMap(card=>[...card.querySelectorAll("h3,h4,label")])){
+        const title=node.firstChild?.textContent.trim()||node.lastChild?.textContent.trim();
+        if(title)index.push({label:title,detail:name,node});
+      }
+      index.push({label:name,detail:"Settings"});
+    }
+    const input=field("find-setting");
+    function select(item){
+      settingsView(item.node?item.detail:item.label);
+      input.value="";
+      const node=item.node?.querySelector("input,select,textarea,button")||item.node;
+      if(node){node.scrollIntoView({block:"nearest"});node.focus({preventScroll:true});}
+    }
+    const matching=q=>index.filter(item=>(item.label+" "+item.detail).toLowerCase().includes(q.toLowerCase()));
+    DardaUI.bindSearchSuggestions(input,field("setting-choices"),{suggest:matching,choose:select});
+    input.addEventListener("keydown",event=>{
+      if(event.key==="Enter"&&!event.defaultPrevented&&matching(input.value).length)select(matching(input.value)[0]);
+    });
+    settingsView(group,false);
+  }
+  // Use the same canonical vocabulary, chips and form handlers as the visual filters.
+  const token=/^(author|tag|type|website|after|before|indexed):/i;
+  function suggestions(prefix,term){
+    const match=term.match(/(?:^|\s)(author|tag|type|website):"?([^"]*)$/i);
+    if(!match)return queueSearchMatches(prefix,term);
+    const type=match[1].toLowerCase(),facet=type==="type"?"kind":type;
+    return queueSearchMatches(prefix,match[2],facet).map(choice=>({...choice,query:term.slice(0,match.index).trim()}));
+  }
+  function parse(prefix){
+    const input=field(prefix+"-keyword"),state=queueSearches[prefix],facets={...state.facets},extra={};
+    const typedWebsite=/(^|\s)website:/i.test(input.value);
+    const query=input.value.replace(/(^|\s)((?:author|tag|type|website|after|before|indexed):)("[^"]+"|\S+)/gi,(all,gap,key,raw)=>{
+      const name=key.match(token)[1].toLowerCase(),value=raw.replace(/^"|"$/g,"");
+      if(prefix==="stage"&&(!["author","type","tag"].includes(name)||stageView==="audit"&&name==="tag"))return all;
+      if(name==="indexed"){
+        if(!/^(true|false)$/i.test(value))throw Error("Use indexed:true or indexed:false.");
+        extra.indexed=value.toLowerCase();
+      }else if(["after","before"].includes(name)){
+        if(!/^\d{4}-\d{2}-\d{2}$/.test(value))throw Error("Use YYYY-MM-DD for dates.");
+        extra[name==="after"?"since":"until"]=value;
+      }else{
+        const facet=name==="type"?"kind":name;
+        const matches=state.choices.filter(choice=>choice.facet===facet&&
+          [choice.value,choice.label,...choice.aliases].some(v=>queueSearchKey(v)===queueSearchKey(value)));
+        if(matches.length>1)throw Error("Choose a specific "+name+" from suggestions.");
+        facets[facet]=matches[0]?.value||value;
+      }
+      return gap;
+    });
+    state.facets=facets;input.value=query.trim();
+    for(const [name,value] of Object.entries(extra))field(prefix+"-"+name).value=value;
+    if(prefix==="library"&&typedWebsite)syncLibraryWebsite();
+    renderQueueFacets(prefix);
+  }
+  function queuePage(prefix){return prefix==="stage"?"staging-page":"library-page";}
+  const currentQueue=()=>activePage==="staging-page"?queues.stage:activePage==="library-page"?queues.library:null;
+  const mobileReader=()=>mobile.matches||document.documentElement.clientWidth<960;
+  function setupQueue(prefix){
+    const page=field(queuePage(prefix)),stage=prefix==="stage",panel=field(stage?"results":"library-results");
+    const sentinel=field(prefix+"-sentinel"),form=field(stage?"filters":"library-filters");
+    const heading=el(page,"div","reader-heading");page.prepend(heading);
+    heading.append(page.querySelector("h2"),page.querySelector(".dashboard-tabs"));
+    if(stage)page.querySelector(".page-heading").remove();
+    new ResizeObserver(alignNotificationDock).observe(heading);
+    const tools=el(heading,"div","desk-tools");
+    const mode=append(tools,"select","");mode.setAttribute("aria-label","Reading layout");
+    for(const layout of ["Split","List","Feed"])mode.add(new Option(layout,layout.toLowerCase()));
+    icon(tools,"Pin applied view","☆",pinView);
+    const summary=field(prefix+"-match-count").parentElement;
+    form.querySelector(".queue-search").append(summary);
+    const search=field(prefix+"-keyword");
+    search.title="Search with author:, tag: or type:"+(stage?"":" and website:, indexed:, after: or before:");
+    const container=el(panel.parentElement,"div","desk-split reading-queue");
+    panel.before(container);
+    const list=el(container,"div","desk-list");list.setAttribute("role","region");list.setAttribute("aria-label",stage?"Staging items":"Documents");
+    const rows=el(list,"div","reader-rows");list.append(sentinel);
+    const grip=el(container,"div","desk-grip");
+    grip.setAttribute("aria-label","List width");grip.setAttribute("aria-controls",panel.id);
+    DardaUI.bindSplitPane(container,grip,"docsrc-"+prefix+"-width");
+    const reader=el(container,"div","desk-reader"),bar=el(reader,"div","desk-bar");
+    const count=el(bar,"span","reader-count muted");
+    const space=el(bar,"span","desk-fill");
+    const prev=icon(bar,"Previous item (k)","↑",()=>move(q,-1));
+    const next=icon(bar,"Next item (j)","↓",()=>move(q,1));
+    const info=button(bar,"",()=>details(q),"quiet");
+    info.setAttribute("aria-label","Details");info.title="Details";
+    el(info,"span","details-label","Details");el(info,"span","details-icon","ⓘ");
+    const fullscreen=button(bar,"",()=>toggleReader(q),"quiet desk-icon");
+    reader.append(panel);
+    const q=queues[prefix]={prefix,stage,page,panel,mode,tools,container,list,rows,sentinel,reader,bar,count,space,prev,next,info,fullscreen,
+      items:[],key:null,full:false,loaded:false,positions:new Map(),rowCache:new WeakMap(),seen:new Set()};
+    q.observer=new IntersectionObserver(records=>markSeen(q,records));
+    document.addEventListener("visibilitychange",()=>{
+      if(!document.hidden&&currentQueue()===q)observeUnread(q,q.items);
+    });
+    mode.onchange=()=>{
+      write(scoped(prefix+"-layout"),mode.value);q.returnTo=null;q.full=false;layout(q);reveal(q);
+    };
+    list.addEventListener("scroll",()=>{
+      if(list.scrollHeight-list.clientHeight-list.scrollTop<180)more(q);
+    },{passive:true});
+    panel.addEventListener("scroll",()=>rememberPosition(q),{passive:true});
+    panel.addEventListener("focusin",event=>focusFeed(q,event));
+    panel.addEventListener("pointerdown",event=>focusFeed(q,event));
+    const select=button(tools,"Select",()=>{
+      page.classList.toggle("selecting");
+      select.setAttribute("aria-pressed",String(page.classList.contains("selecting")));
+    },"quiet");
+    q.select=select;
+    if(stage){
+      const badge=(view,id)=>{
+        const count=el(page.querySelector('[data-stage-view="'+view+'"]'),"span","nav-count");
+        count.id=id;count.hidden=true;count.setAttribute("aria-hidden","true");
+      };
+      badge("inbox","queue-inbox");badge("filtered","queue-aside");
+    }
+    const sort=field(prefix+"-sort");
+    sort.addEventListener("change",()=>rememberOrder(prefix));
+    if(!stage){
+      sort.onchange=field("library-indexed").onchange=report(submitLibrarySearch);
+    }else{
+      const toolbar=form.querySelector(".queue-search");
+      q.arrivals=button(toolbar,"",async()=>{
+        if(stageListBusy)return;
+        await list(0,true);
+        if(currentQueue()===q)choose(q,q.items[0],true);
+      },"quiet");
+      q.arrivals.hidden=true;
+      toolbar.append(field("stage-classify"));
+      const status=field("staging-capacity");
+      field("stage-filter-options").append(status);
+      form.querySelector(".stage-view-toolbar").remove();
+    }
+    form.addEventListener("submit",()=>{q.full=false;});
+  }
+  function inboxCount(count){
+    const q=queues.stage;
+    if(!q)return;
+    const fresh=count-stageTotal;
+    q.arrivals.hidden=!q.loaded||!Number.isInteger(stageTotal)||fresh<=0||stageSourceScope||
+      stageView!=="inbox"||Object.values(stageApplied).some(Boolean);
+    if(!q.arrivals.hidden)q.arrivals.textContent=formatNumber(fresh)+" new ↑";
+  }
+  function focusFeed(q,event){
+    if(q.mode.value!=="feed")return;
+    const item=q.items.find(entry=>entry.card.contains(event.target));
+    if(item&&item.key!==q.key)choose(q,item,false);
+  }
+  // Follow the focal document only. Rendered text can contain links to
+  // quoted posts, reply parents, attachments or unrelated sites.
+  function originalLink(card){
+    const item=card.documentItem||card.auditItem;
+    if(!item)return null;
+    for(const candidate of [item.tweet_preview?.url,item.metadata?.source_url,item.source_url,
+        item.outputs?.[0]?.metadata?.source_url,item.input?.locator]){
+      const url=typeof candidate==="string"&&captureURL(candidate);
+      if(url)return link(document.createDocumentFragment(),url,url);
+    }
+    return null;
+  }
+  function details(q){
+    const row=active(q)?.card;
+    if(!row)return;
+    const content=dialog("Document details");
+    const item=row.documentItem||row.auditItem,meta=item?.metadata||item?.outputs?.[0]?.metadata||{};
+    const url=originalLink(row)||item?.input?.locator;
+    const fields=[["Title",meta.title],["Author",meta.authors?.join(", ")],["Published",meta.published_at],
+      ["Received",item?.received_at||item?.accepted_at],["Type",item?.kind||item?.input?.kind],
+      ["Coverage",item?.coverage],["Versions",item?.version_count],["Source",url],["State",item?.state]].filter(([,value])=>value);
+    if(fields.length)detailList(content,fields);
+    const evidence=row.querySelector(".stage-details");
+    if(evidence){
+      button(content,"Source details & evidence",()=>{
+        field("desk-dialog").close();evidence.open=true;evidence.scrollIntoView({block:"nearest"});
+      });
+    }
+    if(!fields.length&&!evidence)quietText(content,"No additional details for this entry.");
+  }
+
+  function more(q){
+    if(!q.loaded||currentQueue()!==q||q.sentinel.hidden)return;
+    return q.stage?loadMoreStage():loadMoreLibrary();
+  }
+  const active=q=>q?.items.find(row=>row.key===q.key);
+  // Highlighting a row in List (including on phones) doesn't show the document.
+  function observeUnread(q,entries){
+    q.observer.disconnect();
+    for(const entry of entries)if(entry.seenKey&&!entry.row.dataset.seen)q.observer.observe(entry.card);
+  }
+  function markSeen(q,records){
+    if(document.hidden||currentQueue()!==q||!q.loaded)return;
+    let changed=false;
+    for(const {target,isIntersecting,intersectionRect} of records){
+      if(!isIntersecting||!intersectionRect.height||!target.isConnected)continue;
+      const entry=q.rowCache.get(target);
+      if(!entry||!q.items.includes(entry))continue;
+      q.observer.unobserve(target);
+      entry.row.dataset.seen="true";
+      if(!q.seen.has(entry.seenKey)){
+        q.seen.add(entry.seenKey);changed=true;
+      }
+    }
+    if(!changed)return;
+    // Bound local history. Store opaque candidate/version IDs only.
+    while(q.seen.size>10000)q.seen.delete(q.seen.values().next().value);
+    write(scoped(q.prefix+"-seen"),[...q.seen]);
+  }
+  function listEntry(q,card){
+    if(q.rowCache.has(card))return q.rowCache.get(card);
+    const item=card.documentItem||card.auditItem||{},meta=item.metadata||item.outputs?.[0]?.metadata||{};
+    const tweet=item.tweet_preview;
+    const key=card.dataset.candidate||card.dataset.sourceId||card.dataset.scrollKey;
+    const title=(tweet?.text?.trim()||meta.title||item.title||card.querySelector(".source-title h3")?.textContent||
+      item.input?.locator||"Document").replace(/\s+/g," ").slice(0,220);
+    const url=meta.source_url||item.input?.locator;
+    let host="";
+    try{host=new URL(url).hostname.replace(/^www\./,"");}catch{}
+    const byline=[tweet?"X":host,tweet?.handle?"@"+tweet.handle:meta.authors?.[0]||item.authors?.[0]||item.kind||item.input?.kind].filter(Boolean);
+    const row=document.createElement("div");row.className="desk-row";
+    const check=card.querySelector(".stage-select input,.library-select input");
+    let box;
+    if(check){
+      box=append(row,"input","");box.type="checkbox";box.setAttribute("aria-label","Select "+title);
+      box.onchange=()=>{check.click();box.checked=check.checked;};
+    }
+    const seenKey=card.dataset.versionId||card.dataset.candidate||item.request_id;
+    const entry={row,card,key,check,box,seenKey,title,byline:byline.join(" · ")};
+    if(q.seen.has(seenKey))row.dataset.seen="true";
+    const open=button(row,"",()=>choose(q,entry,true,true),"open-item");
+    open.title=title;open.setAttribute("aria-label","Read "+title);
+    append(open,"strong",title);
+    const metaRow=append(open,"span","");metaRow.className="item-meta";
+    append(metaRow,"small",byline.join(" · ")||humanLabel(item.state||item.action||"Document"));
+    const date=item.received_at||item.accepted_at||item.created_at||item.acted_at||meta.published_at;
+    if(date)append(metaRow,"small",dateStamp(date));
+    const heading=card.querySelector(".stage-card-heading");
+    if(heading&&byline.length){
+      const source=el(heading,"div","reader-byline",byline.join(" · "));
+      if(date){source.append(" · ");source.append(dateStamp(date));}
+      heading.prepend(source);
+    }
+    q.rowCache.set(card,entry);return entry;
+  }
+  function rememberPosition(q){
+    if(!q.loaded||!q.route||!q.key||currentQueue()!==q)return;
+    q.positions.set(q.route,{key:q.key,offset:q.panel.scrollTop,list:q.list.scrollTop,index:q.items.indexOf(active(q)),full:q.full});
+    if(q.positions.size>80)q.positions.delete(q.positions.keys().next().value);
+  }
+  function placeUndo(q){
+    const controls=field("undo-controls");
+    if(q?.loaded&&["focus","split"].includes(q.page.dataset.reading)){
+      if(controls.parentElement!==q.bar)q.space.before(controls);
+    }else if(q?.prefix==="library"){
+      if(controls.parentElement!==q.tools.parentElement)q.tools.before(controls);
+    }else if(mobile.matches){
+      const menu=field("section-picker");
+      if(controls.parentElement!==menu.parentElement)menu.before(controls);
+    }else if(controls.parentElement!==field("undo-home"))field("undo-home").append(controls);
+  }
+  function stageSubject(card){
+    if(!card)return;
+    const {key,title,byline}=listEntry(queues.stage,card);
+    return {key,title,byline,focus:queues.stage.full,state:card.documentItem.state};
+  }
+  // Advance immediately but leave the card intact until the server confirms.
+  function advanceStage(card){
+    const q=queues.stage,entry=listEntry(q,card);
+    const subject=stageSubject(card);
+    if(q===currentQueue()&&active(q)===entry&&["focus","split"].includes(q.page.dataset.reading)){
+      const next=q.items[q.items.indexOf(entry)+1];
+      if(next)choose(q,next,true);
+    }
+    return subject;
+  }
+  function libraryDeleteSubject(record){
+    return {key:record.source_id,focus:queues.library.full,byline:record.metadata?.authors?.join(", ")};
+  }
+  function returnOnUndo(subject,page="staging-page"){
+    const q=currentQueue();
+    if(!subject||!q?.loaded||q.page.id!==page)return;
+    if(q.stage&&!["all",subject.state].includes(stageView))return;
+    // Navigation or a later Undo supersedes this one. Only a refresh after
+    // confirmation may select the document, never a stale pre-move row.
+    const pending={...subject,confirmed:false};
+    q.returnTo=pending;
+    return pending;
+  }
+  function layout(q){
+    const special=!q.stage&&!["sources","bookmarks"].includes(activeLibraryTab);
+    const mode=special?"feed":q.mode.value;
+    const split=mode==="split"&&!mobileReader();
+    const full=!!active(q)&&q.full;
+    const view=!q.items.length||mode==="feed"&&!full?"feed":full?"focus":split?"split":"list";
+    q.page.dataset.reading=view;
+    if(currentQueue()===q)placeUndo(q);
+    q.tools.hidden=special;DardaUI.setReaderFullscreen(q.fullscreen,full);
+    q.bar.hidden=view==="feed";q.list.hidden=["feed","focus"].includes(view);
+    q.reader.hidden=view==="list";q.container.dataset.layout=view;
+    if(view==="feed"){
+      if(q.container.nextElementSibling!==q.sentinel)q.container.after(q.sentinel);
+    }else if(q.sentinel.parentElement!==q.list)q.list.append(q.sentinel);
+    q.select.hidden=q.stage&&stageView==="audit";
+    const index=q.items.findIndex(item=>item.key===q.key);
+    const total=Number(field(q.prefix+"-match-count").dataset.total)||q.items.length;
+    q.count.textContent=formatNumber(index+1)+" / "+formatNumber(total);
+    q.prev.disabled=index<=0;q.next.disabled=index===q.items.length-1&&q.sentinel.hidden;
+    for(const entry of q.items){
+      const current=entry.key===q.key;
+      entry.card.classList.toggle("current-item",current);
+      entry.row.setAttribute("aria-current",String(current));
+      if(entry.box){
+        entry.box.disabled=entry.check.disabled;entry.box.checked=entry.check.checked;
+      }
+      if(current||view==="feed")readingText(entry.card,view!=="feed");
+    }
+  }
+  function readingText(card,full){
+    for(const reader of card.querySelectorAll(".source-reading")){
+      if(!reader.fullText||reader.classList.contains("expanded"))continue;
+      if(full&&reader.clip.parentNode)reader.clip.replaceWith(reader.fullText);
+      if(!full&&reader.fullText.parentNode)reader.fullText.replaceWith(reader.clip);
+    }
+  }
+  function openItem(prefix,card){
+    const q=queues[prefix];
+    q.loaded=true;refresh(q);
+    choose(q,q.items.find(item=>item.card===card),true,true);
+  }
+  function ready(card){
+    const q=currentQueue();
+    if(q&&active(q)?.card===card&&q.page.dataset.reading!=="feed"){
+      readingText(card,true);
+      if(q.restoreOffset){q.panel.scrollTop=q.restoreOffset;q.restoreOffset=0;}
+    }
+  }
+  function reveal(q){
+    const entry=active(q);if(!entry)return;
+    if(q.page.dataset.reading==="feed"){entry.card.scrollIntoView({block:"start"});return;}
+    if(q.list.hidden)return;
+    const row=entry.row.getBoundingClientRect(),list=q.list.getBoundingClientRect();
+    if(row.top<list.top)q.list.scrollTop+=row.top-list.top;
+    else if(row.bottom>list.bottom)q.list.scrollTop+=row.bottom-list.bottom;
+  }
+  function choose(q,item,scroll=false,open=false){
+    if(!item||!q.loaded)return;
+    q.returnTo=null;
+    const changed=q.key!==item.key;
+    q.key=item.key;
+    if(open&&(mobileReader()||q.mode.value==="list"))q.full=true;
+    q.resume=null;
+    if(changed){q.panel.scrollTop=0;q.restoreOffset=0;}
+    layout(q);
+    if(scroll)reveal(q);
+    if(open&&q.full)q.fullscreen.focus({preventScroll:true});
+    rememberPosition(q);
+    if(item===q.items.at(-1)&&q.page.dataset.reading!=="feed")void more(q);
+  }
+  async function move(q,step){
+    const i=q.items.indexOf(active(q));
+    if(i<0)return;
+    const focused=q.rows.contains(document.activeElement),key=q.key;
+    if(step>0&&i===q.items.length-1)await more(q);
+    if(currentQueue()!==q||q.key!==key)return;
+    choose(q,q.items[q.items.indexOf(active(q))+step],true);
+    if(focused)active(q)?.row.querySelector("button").focus({preventScroll:true});
+  }
+  function toggleReader(q){
+    q.returnTo=null;q.full=!q.full;layout(q);
+    if(!q.full)reveal(q);
+    rememberPosition(q);
+    const target=q.reader.hidden?active(q)?.row.querySelector(".open-item"):q.fullscreen;
+    if(visible(target))target.focus({preventScroll:true});
+  }
+  function refresh(q){
+    if(!q?.loaded||currentQueue()!==q)return;
+    const route=location.hash,changed=q.route!==route,old=active(q),pos=changed?q.positions.get(route):null;
+    const index=pos?.index??q.items.indexOf(old);
+    const entries=[...q.panel.children].filter(card=>card.matches(".library-card,.stage-card")&&!card.hasAttribute("data-undo-pending")).map(card=>listEntry(q,card));
+    if(changed){q.resume=null;q.returnTo=null;q.full=false;q.route=route;q.page.classList.remove("selecting");q.select.setAttribute("aria-pressed","false");}
+    const restored=q.returnTo?.confirmed&&entries.find(entry=>entry.key===q.returnTo.key&&(!q.stage||entry.card.documentItem?.state===q.returnTo.state));
+    if(restored){
+      if(!old&&q.returnTo.focus)q.full=true;
+      q.resume=null;q.returnTo=null;
+    }
+    const desired=restored?.key||pos?.key||(changed?null:q.key);
+    const item=entries.find(entry=>entry.key===desired)||entries[Math.max(0,Math.min(changed&&!pos?0:index,entries.length-1))];
+    if(changed&&pos?.key===item?.key)q.full=!!pos?.full;
+    if(!item)q.full=false;
+    if(changed||entries.length!==q.items.length||entries.some((entry,i)=>entry!==q.items[i])){
+      const anchor=old?.row.isConnected?old.row.getBoundingClientRect().top:null;
+      observeUnread(q,entries);
+      // Reconcile by identity to retain focus, checkboxes and scroll while polling.
+      for(const entry of q.items){
+        if(!entry.card.isConnected||entry.card.hasAttribute("data-undo-pending")){
+          entry.card.classList.remove("current-item");entry.row.remove();
+        }
+      }
+      entries.forEach(({row},i)=>{if(q.rows.children[i]!==row)q.rows.insertBefore(row,q.rows.children[i]||null);});
+      while(q.rows.children.length>entries.length)q.rows.lastElementChild.remove();
+      if(!changed&&old&&entries.includes(old)&&anchor!=null)q.list.scrollTop+=old.row.getBoundingClientRect().top-anchor;
+    }
+    q.items=entries;q.key=item?.key;
+    layout(q);
+    if(changed||item!==old){
+      const offset=pos&&pos.key===q.key?pos.offset:!changed&&old?.key===q.key?q.panel.scrollTop:0;
+      q.restoreOffset=offset;q.panel.scrollTop=offset;
+      if(changed)q.list.scrollTop=pos?.list||0;
+      if(q.page.dataset.reading!=="feed"&&!(pos&&pos.key===q.key)&&old?.key!==q.key)reveal(q);
+      if(changed&&pos&&index>=entries.length&&entries.length){
+        q.resume=pos;
+      }
+    }
+    if(q.resume){
+      const found=entries.find(entry=>entry.key===q.resume.key);
+      if(found){
+        const {offset,full}=q.resume;q.resume=null;q.full=!!full;
+        choose(q,found,true);q.restoreOffset=offset;q.panel.scrollTop=offset;
+      }else if(entries.length<=q.resume.index&&!q.sentinel.hidden)void more(q);
+      else q.resume=null;
+    }
+  }
+  let queued=false;
+  function queueChanged(){
+    if(queued)return;
+    queued=true;queueMicrotask(()=>{queued=false;refresh(currentQueue());});
+  }
+  function rememberOrder(prefix){
+    write(scoped(prefix+"-sort"),field(prefix+"-sort").value);
+  }
+  function loading(prefix){
+    const q=queues[prefix];
+    if(!q||q.route===location.hash)return;
+    rememberPosition(q);q.loaded=false;q.resume=null;
+    q.panel.setAttribute("aria-busy","true");
+  }
+  function loaded(prefix){
+    const q=queues[prefix];q.loaded=true;q.panel.removeAttribute("aria-busy");
+    if(q.route!==location.hash)renderPins();
+    if(q.stage)q.arrivals.hidden=true;
+    const hash=location.hash;
+    if(currentQueue()===q&&new URLSearchParams(hash.slice(1)).has(prefix+"-query")){
+      const name=(q.stage?"Staging":"Library")+" · "+(q.stage?stageApplied:librarySearch).query;
+      recent.delete(hash);recent.set(hash,{name,hash});
+      if(recent.size>6)recent.delete(recent.keys().next().value);
+    }
+    queueChanged();
+  }
+  function leave(){
+    document.querySelector("dialog.source-inspector[open]")?.close();
+    const q=currentQueue();if(q)rememberPosition(q);
+  }
+  function navigate(page){
+    for(const q of Object.values(queues)){
+      q.loaded=false;q.resume=null;q.route=null;
+      if(q.page.id===page)q.panel.setAttribute("aria-busy","true");
+    }
+    placeUndo(currentQueue());
+    renderPins();
+    if(page==="settings-page")settingsView(group,false);
+  }
+  function collection(){
+    lastSave=null;recent.clear();providers.clear();tableOrders.clear();
+    field("settings-tabs").hidden=field("find-setting").hidden=false;
+    setDirectory(preference("directory")||"table");
+    settingsView("General",false);
+    for(const q of Object.values(queues)){
+      q.observer.disconnect();
+      const ids=read(scoped(q.prefix+"-seen"),[]);
+      q.seen=new Set(Array.isArray(ids)?ids:[]);
+      q.mode.value=preference(q.prefix+"-layout")||"split";
+      if(!q.mode.value)q.mode.value="split";
+      q.positions.clear();q.items=[];q.rows.replaceChildren();q.key=null;q.panel.replaceChildren();
+    }
+    const sort=restoreRouteOption("library-sort",preference("library-sort"));
+    librarySearch.sort=sort;
+    stageSort=restoreRouteOption("stage-sort",preference("stage-sort"));
+    renderPins();activity();
+    document.querySelector(".side-tools").hidden=!selectedCollection;
+    if(!selectedCollection){
+      field("settings-tabs").hidden=true;
+      field("find-setting").hidden=true;
+      rail(false);field("settings-page").hidden=false;
+      settingsView("Collections",false);
+      field("settings-collections-title").closest(".card").hidden=true;
+    }
+  }
+  let activitySnapshot=null;
+  // Keep the actionable destination for the last save without covering the
+  // next document. Only retain the two identifiers needed to open it.
+  let lastSave=null;
+  function saved(message,outputs){
+    lastSave={scope:undoScope(),message,outputs:(outputs||[]).map(({source_id,version_id})=>({source_id,version_id}))};
+    announce(message);renderSave();
+  }
+  function renderSave(){
+    const result=field("activity-save");
+    if(!result||lastSave?.scope!==undoScope())return;
+    savedNotice(lastSave.message,lastSave.outputs,result);
+    result.onclick=event=>{if(event.target.closest("button"))field("desk-dialog").close();};
+  }
+  function activity(){
+    const notices=[...progressNotices.values()].filter(n=>n.scope===undoScope());
+    const running=notices.filter(n=>["running","waiting"].includes(n.state)).length;
+    const issues=activitySnapshot?.scope===undoScope()?activitySnapshot.issues:[];
+    const trigger=field("activity");
+    trigger.textContent="Activity"+(running?" · "+running:"")+(issues.length?" ! "+issues.length:"");
+    trigger.classList.toggle("needs-attention",!!issues.length);
+    const pane=field("desk-dialog");
+    if(!pane.open||pane.dataset.kind!=="activity")return;
+    const log=field("activity-log");if(!log)return;
+    log.replaceChildren();
+    for(const {heading,message,row,state} of notices){
+      const line=el(log,"div","activity-line");
+      append(line,"strong",heading.textContent);
+      quietText(line,[humanLabel(state),message.textContent].filter(Boolean).join(" · "));
+      const progress=row.querySelector("progress");
+      if(progress&&!row.hidden)line.append(progress.cloneNode(true));
+    }
+    if(!notices.length)quietText(log,"No current task notifications.");
+  }
+  async function activityView(){
+    const scope=undoScope(),body=dialog("Activity","activity");
+    const alerts=el(body,"div","activity-alerts");
+    function showAlerts(issues){
+      alerts.replaceChildren();
+      for(const issue of issues){
+        const line=el(alerts,"div","activity-line");
+        append(line,"strong",issue.title);quietText(line,issue.detail);
+        if(issue.run)button(line,issue.action||"Inspect",()=>{field("desk-dialog").close();return issue.run();});
+      }
+    }
+    if(activitySnapshot?.scope===scope)showAlerts(activitySnapshot.issues);
+    const status=quietText(body,"Checking activity…");
+    append(body,"div","").id="activity-save";renderSave();
+    const log=append(body,"div","");log.id="activity-log";
+    const actions=el(body,"div","desk-tools");
+    for(const [label,page] of [["Polling","connectors-page"],["Indexing","index-page"],["Operations","operations-page"]])
+      button(actions,label,()=>{field("desk-dialog").close();return showPage(page);});
+    activity();
+    try{
+      const data=await call("/api/v2/overview");
+      if(!alerts.isConnected||!field("desk-dialog").open||scope!==undoScope())return;
+      const issues=overviewIssues(data,Date.parse(data.activity.as_of));
+      activitySnapshot={scope,issues};showAlerts(issues);activity();
+      status.textContent=plural(data.staging.inbox_items,"inbox item")+" · "+
+        plural(data.index.pending_review_documents,"document")+" awaiting index review · "+
+        "Pending deliveries "+formatNumber(data.activity.consumers.reduce((n,c)=>n+(c.counts?.pending||0),0));
+    }catch{status.textContent="Could not refresh activity. Showing last known status.";}
+  }
+  function readable(q,card){
+    if(!visible(card))return false;
+    if(q.page.dataset.reading!=="feed")return true;
+    const rect=card.getBoundingClientRect();
+    return rect.top<innerHeight&&rect.bottom>0;
+  }
+  function latestUndo(){return document.querySelector("#undo-latest:enabled");}
+  const keys=[["c","Commands and search"],["/","Search this page"],["j / k","Next / previous item"],
+    ["Enter","Toggle fullscreen reader"],["Esc","Exit fullscreen or close"],["o","Open original in a new tab"],["x","Select item"],["s","Save to Library"],["f","Forward in Staging or Library"],
+    ["d","Set aside in Staging or delete in Library"],["b","Toggle Library bookmark"],["u","Undo latest available action"],["?","Keyboard shortcuts"]];
+  function shortcuts(){
+    const body=dialog("Keyboard shortcuts");
+    for(const [key,text] of keys){
+      const line=el(body,"div","shortcut-line");
+      append(line,"span",text);append(line,"kbd",key);
+    }
+    quietText(body,"Shortcuts pause in form fields and dialogs. Undo is available for 30 seconds per action. Select the count beside Undo to choose an action.");
+  }
+  function commandList(input=""){
+    const commands=[];
+    const add=(label,run,key="")=>commands.push({label,run,key});
+    for(const nav of document.querySelectorAll("#dashboard-nav [data-panel]"))add(nav.title,()=>nav.click(),"Go to");
+    for(const pin of savedViews())add(pin.name,()=>visit(pin),"View");
+    for(const pin of [...recent.values()].reverse())add(pin.name,()=>visit(pin),"Recent");
+    for(const option of field("collection-select").options)if(option.value&&option.value!==selectedCollection)
+      add(option.textContent,()=>switchCollection(option.value),"Collection");
+    for(const name of settingGroups.keys())add(name,()=>{group=name;return showPage("settings-page");},"Settings");
+    add("Keyboard shortcuts",shortcuts,"?");add("Activity",activityView);
+    if(latestUndo())add("Undo latest action",()=>latestUndo()?.click(),"u");
+    const q=currentQueue();
+    if(q?.loaded&&active(q)&&readable(q,active(q).card)){
+      const source=originalLink(active(q).card);
+      if(source)add("Open original in a new tab",()=>source.click(),"o");
+      for(const action of active(q).card.querySelectorAll("footer button:enabled,.library-bookmark:enabled")){
+        if(visible(action)&&!action.closest("[inert]"))add(action.getAttribute("aria-label")||action.textContent||action.title,()=>action.click(),"Current item");
+      }
+      add("Pin this view",pinView);
+    }
+    const term=input.trim().toLowerCase();
+    const rank=c=>c.label.toLowerCase()===term?0:c.label.toLowerCase().startsWith(term)?1:2;
+    const matches=commands.filter(c=>(c.key+" "+c.label).toLowerCase().includes(term)).sort((a,b)=>rank(a)-rank(b));
+    if(term){
+      for(const [name,prefix] of [["Library","library"],["Staging","stage"]]){
+        matches.push({label:"Search "+name+" for “"+input+"”",key:"Search",run:()=>restoreDashboardRoute(new URLSearchParams({
+          page:queuePage(prefix),collection:selectedCollection,[prefix+"-query"]:input.slice(0,200)
+        }))});
+      }
+      matches.push({label:"Find source “"+input+"”",key:"Search",run:async()=>{
+        await showPage("sources-page");
+        if(activePage==="sources-page"){field("source-directory-query").value=input;field("source-directory-query").dispatchEvent(new Event("input"));}
+      }});
+    }
+    return matches;
+  }
+  function setupCommands(){
+    const modal=field("command-dialog"),input=field("command-input"),list=field("command-list");
+    let commands=[],selected=0;
+    function select(index){
+      selected=(index+commands.length)%commands.length;
+      for(const [i,row] of [...list.children].entries())row.setAttribute("aria-selected",String(i===selected));
+      const current=list.children[selected];
+      input.setAttribute("aria-activedescendant",current.id);current.scrollIntoView({block:"nearest"});
+    }
+    function render(){
+      commands=commandList(input.value);list.replaceChildren();
+      commands.forEach(({label,run,key},i)=>{
+        const row=append(list,"div",label);row.setAttribute("role","option");row.id="command-"+i;
+        if(key)quietText(row,key);
+        row.onclick=report(()=>{modal.close();return run();});
+      });
+      select(0);
+    }
+    input.oninput=render;
+    input.onkeydown=event=>{
+      if(event.isComposing)return;
+      if(event.key==="Enter"){event.preventDefault();list.children[selected]?.click();}
+      else if(["ArrowUp","ArrowDown"].includes(event.key)){event.preventDefault();select(selected+(event.key==="ArrowDown"?1:-1));}
+    };
+    field("commands").onclick=()=>{input.value="";DardaUI.openDialog(modal);render();input.focus();};
+  }
+  function keydown(event){
+    if(event.defaultPrevented||event.isComposing||event.altKey||(event.repeat&&!["j","k"].includes(event.key))||!selectedCollection||
+        sessionSuspended||field("dashboard").hidden||document.querySelector("dialog[open]"))return;
+    const key=event.key;
+    if(key==="Escape"&&event.target.matches("#library-keyword,#stage-keyword,#find-setting,#connector-source-finder")){
+      event.target.blur();return;
+    }
+    if(event.target.isContentEditable||event.target.closest("input,textarea,select,[contenteditable=true],[role=textbox]"))return;
+    if(event.ctrlKey||event.metaKey||event.shiftKey&&key!=="?")return;
+    const q=currentQueue(),item=active(q);
+    let run;
+    if(key==="c")run=()=>field("commands").click();
+    if(key==="?")run=shortcuts;
+    if(key==="Escape"&&field("section-picker").getAttribute("aria-expanded")==="true")run=()=>field("section-picker").click();
+    if(key==="u"&&latestUndo())run=()=>latestUndo().click();
+    if(key==="/"){
+      const target=[...field(activePage).querySelectorAll('input[type=search]')].find(visible);
+      run=()=>target?target.focus():field("commands").click();
+    }
+    if(q?.loaded&&item&&!q.panel.closest("[inert]")){
+      if(key==="j"||key==="k")run=()=>move(q,key==="j"?1:-1);
+      if(key==="Escape"&&q.full)run=()=>toggleReader(q);
+      if(key==="Enter"&&(!event.target.closest("button,a,summary,[role=button]")||event.target.matches(".open-item")))run=()=>toggleReader(q);
+      if(key==="x"&&item.check)run=()=>item.check.click();
+      // Never perform a disposition on an item hidden behind the mobile list.
+      if(readable(q,item.card)){
+        if(key==="o"){
+          const source=originalLink(item.card);
+          if(source)run=()=>source.click();
+        }
+        const action=key==="b"?item.card.querySelector(".library-bookmark"):
+          [...item.card.querySelectorAll("footer button[aria-keyshortcuts]")].find(b=>b.getAttribute("aria-keyshortcuts")===key);
+        if(visible(action)&&!action.disabled)run=()=>action.click();
+      }
+    }
+    if(run){event.preventDefault();void run();}
+  }
+
+  function overviewStatus(data,issues,root){
+    activitySnapshot={scope:undoScope(),issues};activity();
+    const strip=el(root,"div","overview-jumps");
+    const jobs=data.activity.connectors.filter(c=>["discovering","admitting"].includes(c.phase));
+    const pending=data.activity.consumers.reduce((count,c)=>count+(c.counts?.pending||0),0);
+    const queue=(page,extra={})=>restoreDashboardRoute(new URLSearchParams({collection:selectedCollection,page,...extra}));
+    for(const [label,value,go] of [
+      ["Inbox",data.staging.inbox_items,()=>queue("staging-page")],
+      ["Saved",data.documents,()=>queue("library-page")],
+      ["Polling",jobs.length,()=>showPage("connectors-page",{tab:jobs[0]?.kind||"overview"})],
+      ["Pending delivery",pending,()=>showPage("consumers-page")],
+      ["Review",data.index.pending_review_documents,()=>showPage("index-page",{tab:"index-review-view"})]
+    ]){
+      const control=button(strip,"",go,"quiet");
+      el(control,"span","desk-label",label);append(control,"strong",formatNumber(value||0));
+    }
+  }
+  // Keep header choices through the dashboard's background redraws.
+  const tableOrders=new Map();
+  function sortTable(table,key,options={}){
+    DardaUI.bindTableSort(table,{...options,order:tableOrders.get(key),
+      onChange:order=>order.length?tableOrders.set(key,order):tableOrders.delete(key)});
+  }
+  const providers=new Map();
+  function providerState(item){
+    if(!providers.has(item.generation)){
+      const key="provider-"+item.generation;
+      const saved=preference(key)||{};
+      providers.set(item.generation,{key,selected:new Set(),mode:"sources",sort:saved.sort||[],hide:saved.hide||["Review","Added","Failures","Routing"],
+        widths:saved.widths||{},left:0,busy:false});
+      if(saved.filter&&!connectorSourceFilters.has(item.generation))connectorSourceFilters.set(item.generation,saved.filter);
+      if(saved.order)connectorWatchOrder.set(item.generation,saved.order);
+    }
+    return providers.get(item.generation);
+  }
+  function rememberProvider(item){
+    const state=providerState(item),{key,sort,hide,widths}=state;
+    const value={sort,hide,widths,filter:connectorSourceFilters.get(item.generation),order:connectorWatchOrder.get(item.generation)};
+    const encoded=JSON.stringify(value);
+    if(state.snapshot!==encoded&&write(scoped(key),value))state.snapshot=encoded;
+  }
+  function providerMode(row,mode,navigate=true){
+    const state=providers.get(row.dataset.generation);
+    if(!state)return;
+    state.mode=mode;
+    row.dataset.view=mode;
+    for(const b of row.querySelectorAll("[data-provider-view]"))
+      b.setAttribute("aria-pressed",String(b.dataset.providerView===mode));
+    if(mode==="sources"){
+      const table=row.querySelector(".monitor-table .desk-grid");
+      if(table&&table.clientWidth)table.scrollLeft=state.left;
+    }
+    sourceDrafts(row);
+    if(navigate)rememberNavigation();
+  }
+  function sourceDrafts(row){
+    // A hidden editor still holds a configuration draft. Keep it reachable
+    // when the dialog is dismissed, including from the Telemetry tab.
+    const tabs=row.querySelector(".provider-tabs");
+    for(const button of tabs.querySelectorAll(".resume-source"))button.remove();
+    if(row.dataset.view==="details")return;
+    for(const {panel} of authorDrafts.values()){
+      const card=panel.closest(".watched-author");
+      if(!card||!row.contains(card)||card.closest("dialog"))continue;
+      const label=card.querySelector("h3")?.textContent||card.dataset.author;
+      const resume=button(tabs,"Resume edit · "+label,()=>showSource(row,card.dataset.author),"quiet resume-source");
+      resume.setAttribute("aria-haspopup","dialog");
+    }
+  }
+  // Move the actual source card, including any editor, into the modal.
+  // A provider refresh rebuilds the underlying list but keeps the dialog alive.
+  function inspectCard(panel,card){
+    if(!card){panel.close();return;}
+    const previous=panel.querySelector(".watched-author"),scroll=panel.scrollTop;
+    const focus=previous?.contains(document.activeElement)?document.activeElement:null;
+    const slot=document.createElement("div");
+    slot.style.height=card.offsetHeight+"px";
+    card.before(slot);panel.slotMarker=slot;
+    if(previous)previous.replaceWith(card);
+    else panel.append(card);
+    if(focus){
+      const key=viewportKey(focus);
+      const controls=[...card.querySelectorAll("button,select,input")];
+      const next=key?card.querySelector(key):controls.find(c=>c.localName===focus.localName&&c.textContent===focus.textContent);
+      (next||panel.querySelector(".dialog-close")).focus({preventScroll:true});
+    }
+    panel.scrollTop=scroll;
+  }
+  function showSource(row,locator){
+    const card=[...row.querySelectorAll(".connector-members-card .watched-author")].find(c=>c.dataset.author===locator);
+    if(!card||card.hasAttribute("data-undo-pending"))throw Error("This source is no longer available.");
+    const opener=document.activeElement;
+    const panel=el(row,"dialog","source-inspector");
+    panel.locator=locator;
+    panel.setAttribute("aria-label","Source details");
+    el(panel,"p","desk-label","Source details");
+    el(panel,"p","inspector-error").setAttribute("role","alert");
+    inspectCard(panel,card);
+    panel.onclose=()=>{
+      const content=panel.querySelector(".watched-author");
+      if(content&&panel.slotMarker.isConnected)panel.slotMarker.replaceWith(content);
+      panel.remove();
+      if(!row.isConnected||row.hidden||activePage!=="connectors-page")return;
+      sourceDrafts(row);
+      const trigger=opener.isConnected?opener:[...row.querySelectorAll(".source-open")].find(b=>b.title===locator);
+      (trigger||row.querySelector('[data-provider-view][aria-pressed=true]'))?.focus({preventScroll:true});
+    };
+    DardaUI.openDialog(panel);
+    panel.querySelector(".author-edit-trigger")?.focus({preventScroll:true});
+  }
+  async function configure(item,state,members,patch){
+    if(state.busy||!members.length)return;
+    const scope=undoScope(),kind=item.definition.kind,key=watchMemberField(kind),desired=editableConnectorDefinition(item);
+    const current=connectorItems.find(c=>c.generation===item.generation);
+    if(!current||editableConnectorRevision(current)!==editableConnectorRevision(item))
+      throw Error("Source settings changed. Review your selection and try again.");
+    const sources=desired.settings[key].map(source=>members.some(m=>sameWatchMember(kind,source,m))?{...source,...patch}:source);
+    state.busy=true;
+    try{
+      const updated=await call("/api/v2/connectors/configure",{definition:{...desired,settings:{...desired.settings,[key]:sources}},revision:editableConnectorRevision(item)});
+      if(scope!==undoScope()||sessionSuspended)return;
+      ++connectorStatusLoad;
+      state.selected.clear();
+      connectorItems=connectorItems.map(c=>c.generation===updated.generation?newestConnectorSnapshot(c,updated):c);
+      if(updated.pending_configuration)field("status").textContent="Source changes queued for the next poll.";
+      else announce("Source settings saved.");
+    }finally{
+      state.busy=false;
+      if(scope===undoScope()&&activePage==="connectors-page")renderConnectors(connectorItems,true);
+    }
+  }
+  function tableView(parent,item,state,sources){
+    const kind=item.definition.kind,desired=editableConnectorDefinition(item).settings[watchMemberField(kind)];
+    const columns=[
+      ["Source",s=>isFeedKind(kind)?rssFeedName(s.endpoint):connectorHandle(s)||s.endpoint],
+      ["Status",s=>s.queued_addition?"Queued":s.error_code?"Failed":s.pending_batch?"Pending":!s.enabled||!item.enabled?"Paused":
+        item.progress?.account===s.author_url&&["discovering","admitting"].includes(item.progress.phase)?"Polling":s.overdue_seconds>0?"Overdue":"Enabled"],
+      ["Last success",s=>s.last_success],
+      ["Next poll",s=>s.due_at],
+      ["Discovered",s=>s.intake_progress?.discovered??s.acceptance?.discovered],
+      ["Accepted",s=>s.acceptance?.discovered?s.acceptance.accepted/s.acceptance.discovered:null],
+      ["Review",s=>s.acceptance?.pending_review],
+      ["Added",s=>s.monitoring_started_at],
+      ["Failures",s=>s.failure_count],
+      ["Routing",s=>humanLabel(sourceRouting(s,item).mode||"")],
+    ];
+    if(kind==="twitter")columns.splice(2,0,["Tier",s=>xPollTier(s)]);
+    const ordered=orderWatchMembers(sources,connectorWatchOrder.get(item.generation));
+    const root=el(parent,"div","monitor-table");
+    const tools=el(root,"div","desk-tools");
+    const summary=el(tools,"span","muted desk-fill",plural(sources.length,"source"));
+    const edit=button(tools,"Columns",()=>{
+      const form=dialog("Source columns");
+      for(const [name] of columns){
+        const line=el(form,"div","shortcut-line"),label=append(line,"label","");
+        const box=append(label,"input","");box.type="checkbox";box.checked=!state.hide.includes(name);box.disabled=name==="Source";
+        label.append(name);
+        const size=append(line,"select","");size.setAttribute("aria-label",name+" width");
+        for(const [label,value] of [["Auto",""],["Narrow","120"],["Medium","180"],["Wide","280"]])size.add(new Option(label,value));
+        size.value=state.widths[name]||"";
+        box.onchange=()=>{state.hide=box.checked?state.hide.filter(n=>n!==name):[...state.hide,name];};
+        size.onchange=()=>{state.widths[name]=size.value;};
+      }
+      button(form,"Done",()=>field("desk-dialog").close(),"primary");
+      field("desk-dialog").addEventListener("close",()=>{rememberProvider(item);renderConnectors(connectorItems,true);},{once:true});
+    },"quiet");
+    edit.setAttribute("aria-haspopup","dialog");
+    const reset=button(tools,"Reset sort",()=>resetSort(),"quiet");
+    reset.hidden=!state.sort.length;
+    const bulk=el(root,"div","desk-tools monitor-bulk");
+    const scroll=el(root,"div","desk-grid");
+    scroll.tabIndex=0;scroll.setAttribute("role","region");scroll.setAttribute("aria-label","Monitored sources");
+    const table=append(scroll,"table",""),head=append(append(table,"thead",""),"tr",""),body=append(table,"tbody","");
+    const all=append(append(head,"th",""),"input","");all.type="checkbox";all.setAttribute("aria-label","Select visible sources");
+    const visible=columns.filter(([name])=>!state.hide.includes(name));
+    for(const [name] of visible)append(head,"th",name);
+    const boxes=new Map();
+    function update(){
+      const selected=[...boxes.keys()].filter(s=>state.selected.has(s.author_url));
+      summary.textContent=plural(sources.length,"source")+(selected.length?" · "+selected.length+" selected":"");
+      bulk.replaceChildren();bulk.hidden=!selected.length;
+      all.checked=!!selected.length&&selected.length===boxes.size;all.disabled=!boxes.size;
+      all.indeterminate=!!selected.length&&!all.checked;
+      for(const [s,box] of boxes)box.checked=state.selected.has(s.author_url);
+      if(!selected.length)return;
+      const action=(label,patch)=>{
+        const control=button(bulk,label,()=>configure(item,state,selected,patch));
+        control.disabled=state.busy;
+      };
+      action("Pause selected",{enabled:false});action("Resume selected",{enabled:true});
+      if(kind==="twitter")for(const [value,label] of xPollTiers)action(label+" tier",{poll_tier:value,priority:value==="high"});
+      button(bulk,"Clear",()=>{state.selected.clear();update();},"quiet");
+    }
+    all.onchange=()=>{for(const s of boxes.keys())if(all.checked)state.selected.add(s.author_url);else state.selected.delete(s.author_url);update();};
+    for(const source of ordered){
+      const tr=append(body,"tr","");tr.dataset.scrollKey="monitor:"+item.generation+":"+source.author_url;
+      tr.dataset.undoKey="author:"+item.generation+":"+source.author_url;
+      tr.source=source;
+      const box=append(append(tr,"td",""),"input","");box.type="checkbox";box.setAttribute("aria-label","Select "+connectorHandle(source));
+      const configured=desired.find(m=>sameWatchMember(kind,m,source));
+      box.disabled=!configured||source.queued_addition;
+      if(!box.disabled)boxes.set(source,box);
+      box.onchange=()=>{if(box.checked)state.selected.add(source.author_url);else state.selected.delete(source.author_url);update();};
+      for(const [name,get] of visible){
+        const value=get(source),cell=append(tr,"td","");
+        const width=Number(state.widths[name]);
+        if(width){cell.style.width=width+"px";cell.style.maxWidth=width+"px";}
+        if(name==="Source"){
+          const go=button(cell,value,()=>showSource(parent.parentElement,source.author_url),"quiet");
+          go.title=source.author_url;
+          go.classList.add("source-open");go.setAttribute("aria-haspopup","dialog");
+        }else if(name==="Status"){
+          const label=!configured?"Removal queued":configured.enabled!==source.enabled?configured.enabled?"Resume queued":"Pause queued":value;
+          tr.statusLabel=label;
+          const pill=badge(cell,label,label==="Failed"?"danger":label==="Enabled"?"good":label==="Overdue"?"warn":"neutral");
+          if(source.error_code)pill.title=connectorDiagnostic(source.error_code,source.last_poll_error?.detail);
+        }else if(name==="Next poll"){
+          const [label,when,tone]=connectorDue(item,source,item.progress?.account===source.author_url&&["discovering","admitting"].includes(item.progress.phase));
+          cell.textContent=when;cell.title=label;
+          if(tone==="warn")cell.classList.add("warning-text");
+        }else if(["Last success","Added"].includes(name))cell.append(value?dateStamp(value):"—");
+        else if(name==="Accepted"&&value!=null)cell.textContent=Math.round(value*100)+"%";
+        else cell.textContent=value??"—";
+      }
+    }
+    const getters=new Map(columns);
+    const resetSort=DardaUI.bindTableSort(table,{
+      multiple:true,order:state.sort,
+      value:(row,name)=>{
+        const value=getters.get(name)?.(row.source);
+        if(name==="Tier")return -xPollTiers.findIndex(([tier])=>tier===value);
+        if(name==="Status")return row.statusLabel??value;
+        if(["Last success","Next poll","Added"].includes(name))return Date.parse(value);
+        return value;
+      },
+      onChange:order=>{
+        state.sort=order;reset.hidden=!order.length;rememberProvider(item);
+      }
+    });
+    update();
+    scroll.scrollLeft=state.left;scroll.onscroll=()=>{state.left=scroll.scrollLeft;};
+  }
+  function provider(row,item,members,sources){
+    const state=providerState(item),header=row.querySelector(".connector-header-card");
+    const tabs=el(row,"nav","desk-tabs provider-tabs");header.after(tabs);
+    tabs.setAttribute("aria-label",connectorProviderName(item.definition.kind)+" sections");
+    for(const [id,label] of [["sources","Sources"],["telemetry","Telemetry"],["details","Source details"]]){
+      if(id==="details"&&!sources)continue;
+      const tab=button(tabs,label,()=>providerMode(row,id));tab.dataset.providerView=id;
+    }
+    if(sources){
+      const failed=sources.filter(s=>s.error_code);
+      if(failed.length){
+        const errors=el(row,"div","monitor-alert desk-tools");tabs.after(errors);
+        el(errors,"span","desk-fill",plural(failed.length,"source")+" with errors · "+connectorDiagnostic(failed[0].error_code,failed[0].last_poll_error?.detail));
+        button(errors,"Inspect "+connectorHandle(failed[0]),()=>showSource(row,failed[0].author_url),"quiet");
+      }
+      tableView(members,item,state,sources);
+    }
+    providerMode(row,state.mode,false);
+    const panel=row.querySelector("dialog.source-inspector[open]");
+    if(panel){
+      const cards=members?.querySelectorAll(".watched-author")||[];
+      inspectCard(panel,[...cards].find(card=>card.dataset.author===panel.locator));
+    }
+    rememberProvider(item);
+  }
+  function directory(parent,items,visibleEndpoints){
+    const root=el(parent,"div","desk-grid directory-table");
+    const table=append(root,"table",""),head=append(append(table,"thead",""),"tr","");
+    for(const title of ["Source","Priority","Platforms","Monitoring","Category"])append(head,"th",title).scope="col";
+    const body=append(table,"tbody",""),priorities=Object.keys(sourcePriorities);
+    for(const item of items){
+      const row=append(body,"tr",""),endpoints=visibleEndpoints(item);
+      button(append(row,"td",""),sourceDisplayName(item),()=>{
+        setDirectory("details");
+        const card=[...parent.querySelectorAll(".source-directory-card")].find(c=>c.dataset.scrollKey.startsWith("directory:"+item.id+":"));
+        card?.scrollIntoView({block:"start"});card?.querySelector("button")?.focus({preventScroll:true});
+      },"quiet");
+      const priority=item.research_priority||"standard";
+      append(row,"td",sourcePriorities[priority]).dataset.sortValue=priorities.length-priorities.indexOf(priority);
+      append(row,"td",[...new Set(endpoints.map(e=>sourcePlatforms[e.platform]))].join(", "));
+      const count=endpoints.filter(e=>e.status==="monitoring").length;
+      append(row,"td",plural(count,"active endpoint")).dataset.sortValue=count;
+      const cell=append(row,"td",item.categories.length?"":"—");
+      cell.className="source-categories";
+      cell.dataset.sortValue=item.categories.join(", ");
+      sourceCategoryButtons(cell,item);
+    }
+    sortTable(table,"source-directory");
+  }
+  function setDirectory(mode){
+    field("source-directory-list").dataset.mode=mode;
+    for(const tab of document.querySelectorAll("[data-directory]"))tab.setAttribute("aria-pressed",String(tab.dataset.directory===mode));
+    write(scoped("directory"),mode);
+  }
+  function mount(){
+    for(const nav of document.querySelectorAll("#dashboard-nav [data-panel]")){
+      nav.title=nav.querySelector("span").textContent;nav.setAttribute("aria-label",nav.title);
+    }
+    el(field("dashboard-nav"),"div","desk-wide").id="pins";
+    field("server-host").textContent=location.host;
+    rail(read("docsrc-rail",false));
+    field("rail").onclick=()=>{const value=field("dashboard").dataset.rail!=="true";rail(value);write("docsrc-rail",value);};
+    field("show-keys").onclick=shortcuts;
+    field("activity").onclick=activityView;
+
+    for(const name of ["stage","library"])setupQueue(name);
+    const tabs=el(field("sources-page"),"div","desk-tabs directory-tabs");
+    field("source-directory-count").before(tabs);
+    for(const [key,name] of [["table","Table"],["details","Details"]])button(tabs,name,()=>setDirectory(key)).dataset.directory=key;
+    setupSettings();setupCommands();document.addEventListener("keydown",keydown);
+    window.addEventListener("resize",()=>{const q=currentQueue();if(q?.loaded)layout(q);else placeUndo();});
+  }
+  function restore(params){
+    group=params.get("settings")||"General";
+  }
+  function currentProvider(){
+    const item=connectorItems.find(c=>c.definition.kind===activeConnectorTab);
+    if(!item)return {};
+    const row=[...field("connector-list").children].find(node=>node.dataset.generation===item.generation);
+    return {item,row,state:providers.get(item.generation)};
+  }
+  function restoreProvider(params){
+    const {item,row}=currentProvider();
+    if(!row||params.get("connector")!==activeConnectorTab)return;
+    const mode=params.get("section")||"sources";
+    const ref=params.get("member");
+    const member=ref&&item.authors?.find(a=>a.source_ref===ref);
+    const detail=member&&[...row.querySelectorAll(".watched-author")].some(c=>c.dataset.author===member.author_url);
+    providerMode(row,["telemetry","details"].includes(mode)&&row.querySelector('[data-provider-view="'+mode+'"]')?
+      mode:"sources",false);
+    if(detail)showSource(row,member.author_url);
+    rememberNavigation("replace");
+  }
+  function route(params){
+    if(activePage==="settings-page")params.set("settings",group);
+    if(activePage!=="connectors-page")return;
+    const {state}=currentProvider();
+    if(state&&state.mode!=="sources")params.set("section",state.mode);
+  }
+  return {mount,leave,navigate,collection,stageSubject,advanceStage,libraryDeleteSubject,returnOnUndo,saved,parse,suggestions,restore,route,settingsView,activity,overviewStatus,
+    inboxCount,restoreProvider,rememberOrder,loading,loaded,queueChanged,ready,openItem,provider,providerState,showSource,sortTable,directory,setDirectory,preference};
+})();

@@ -407,11 +407,13 @@ class Catalog:
              *, query: str | None = None, limit: int = 100, offset: int = 0,
              semantic_unindexed: bool = False,
              version_ids: tuple[str, ...] | None = None, tag_origin: str = "all", source_filter: SourceFilter | None = None,
-             bookmarked: bool = False, website: str = ""):
+             bookmarked: bool = False, website: str = "", indexed: bool | None = None, sort: str = "default"):
         actor.require(collection)
         if not 1 <= limit <= 10001 or not 0 <= offset <= 1_000_000:
             raise ValueError("invalid library page")
         conditions,args=self._scope(selection,collection,tag_origin=tag_origin,source_filter=source_filter,website=website)
+        if indexed is not None:
+            conditions.append("sc.document_id IS NOT NULL" if indexed else "sc.document_id IS NULL")
         if semantic_unindexed:
             conditions.append("""sc.document_id IS NULL AND NOT EXISTS (SELECT 1 FROM semantic_reindex_results rp
                 WHERE rp.collection=s.collection AND rp.document_id=s.id AND rp.state='pending')""")
@@ -480,6 +482,11 @@ class Catalog:
         if bookmarked:
             joins+=" JOIN library_bookmarks b ON (b.collection,b.document_id)=(s.collection,s.id)"
             order="b.marked_at DESC,s.id"
+        orders={"default":order,"newest":"v.accepted_at DESC,s.id","oldest":"v.accepted_at,s.id",
+                "title":"json_extract(v.metadata,'$.title') COLLATE NOCASE,s.id"}
+        if sort not in orders:
+            raise ValueError("invalid library sort")
+        order=orders[sort]
         columns="""SELECT s.id AS document_id,s.namespace,s.external_id,v.id AS version_id,
                   v.coverage,v.metadata,v.accepted_at,c.kind,c.date_key,c.year,a.path AS markdown_path,
                   a.sha256 AS markdown_sha256,coalesce(p.path,a.path) AS visible_markdown_path,
@@ -515,13 +522,15 @@ class Catalog:
                *, query: str | None = None, limit: int = 50, offset: int = 0,
                dashboard_preview: Callable[[bytes,str,list[dict[str,str]]],dict] | None = None,
                tag_origin: str = "all", monitored_source: str = "",
-               bookmarked: bool = False, website: str = "", include_source_priority: bool = False) -> dict:
+               bookmarked: bool = False, website: str = "", include_source_priority: bool = False,
+               indexed: bool | None = None, sort: str = "default") -> dict:
         if not 1<=limit<=100:
             raise ValueError("search limit must be 1–100")
         from .source_filter import load_source_filter
         source_filter=load_source_filter(self.db,actor,collection,monitored_source) if monitored_source else None
         sql,args,count_sql,count_args=self._rows_sql(actor,selection,collection,query=query,
-            limit=limit+1,offset=offset,tag_origin=tag_origin,source_filter=source_filter,bookmarked=bookmarked,website=website)
+            limit=limit+1,offset=offset,tag_origin=tag_origin,source_filter=source_filter,bookmarked=bookmarked,website=website,
+            indexed=indexed,sort=sort)
         rows=self._page_rows(sql,args)
         total=len(rows) if not offset and len(rows)<=limit else self.db.execute(count_sql,count_args).fetchone()[0]
         images={}

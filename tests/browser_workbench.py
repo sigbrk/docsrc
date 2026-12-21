@@ -1,0 +1,468 @@
+"""End-to-end workbench checks against an isolated installation, without providers."""
+from dataclasses import replace
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+import time
+
+from playwright.sync_api import sync_playwright, expect
+
+from docsrc.connectors.base import ScheduleDefinition
+from docsrc.connectors.scheduler import Scheduler
+from docsrc.core.commands import LOCAL_OWNER
+from docsrc.core.installation import initialize, open_installation
+from docsrc.core.library import Library
+from docsrc.core.models import AdmissionPolicy
+from docsrc.core.staging import Staging
+from test_staging import command, packet
+
+
+def check_dialog_rows(page):
+    dialog = page.locator("#desk-dialog")
+    for width in (375, 1280):
+        page.set_viewport_size({"width":width,"height":850})
+        assert dialog.evaluate("""dialog => {
+          const close=dialog.querySelector(".dialog-close").getBoundingClientRect();
+          const rows=dialog.querySelectorAll(".shortcut-line");
+          return rows.length>1 && [...rows].every(row=>{
+            const rect=row.getBoundingClientRect();
+            return rect.top>=close.bottom && Math.abs(rect.right-close.right)<1;
+          });
+        }""")
+
+
+def check_original(page, path):
+    before = page.url
+    with page.context.expect_page(timeout=5000) as opened:
+        page.keyboard.press("o")
+    tab = opened.value
+    expect(tab).to_have_url("https://reader.example.org/"+path)
+    assert tab.evaluate("window.opener===null && !document.referrer")
+    tab.close()
+    expect(page).to_have_url(before)
+
+
+def check(page):
+    errors = []
+    page.on("pageerror", lambda error: errors.append(str(error)))
+    page.set_default_timeout(6000)
+    find = page.locator
+    nav = lambda page_id: find(f'#dashboard-nav [data-panel="{page_id}-page"]').click()
+    press = page.keyboard.press
+    expect(find("html")).to_have_attribute("data-terminal-palette", "hackerman")
+    find("#activity").click()
+    expect(find("#desk-content")).to_contain_text("Pending deliveries 0")
+    press("Escape")
+    press("?")
+    expect(find("#desk-content")).to_contain_text("Undo latest available action")
+    expect(find(".shortcut-line").filter(has_text="Set aside in Staging").locator("kbd")).to_have_text("d")
+    expect(find(".shortcut-line").filter(has_text="Open original").locator("kbd")).to_have_text("o")
+    check_dialog_rows(page)
+    press("Escape")
+    nav("staging")
+    row = find("#staging-page .desk-row")
+    heading = find("#results .current-item h3").first
+    expect(row).to_have_count(25)
+    expect(heading).to_have_text("Entry 34")
+    check_original(page,"post/34")
+    toolbar = find("#staging-page .desk-bar")
+    toggle = toolbar.locator("button").last
+    expect(toggle).to_have_accessible_name("Enter fullscreen")
+    right = toggle.evaluate("el=>el.getBoundingClientRect().right")
+    toggle.click()
+    expect(toggle).to_have_accessible_name("Exit fullscreen")
+    assert toggle.evaluate("el=>el.getBoundingClientRect().right")==right
+    expect(toolbar).not_to_contain_text("Back")
+    toggle.click()
+    expect(toggle).to_have_accessible_name("Enter fullscreen")
+    expect(row.first.locator("strong")).to_have_css("font-weight", "400")
+    expect(row.nth(1).locator("strong")).to_have_css("font-weight", "600")
+    press("j")
+    expect(heading).to_have_text("Entry 33")
+    # Unlinked documents and invalid locators must not open embedded links.
+    assert page.evaluate("""() => {
+      const item=document.querySelector("#results .current-item").documentItem;
+      const input=item.input;
+      try {
+        return [null,"javascript:alert(1)","file:///notes","https://user:pass@reader.example.org/"].every(locator=>{
+          item.input={locator};
+          return document.body.dispatchEvent(new KeyboardEvent("keydown",{key:"o",bubbles:true,cancelable:true}));
+        });
+      } finally {item.input=input;}
+    }""")
+    expect(row.nth(1).locator("strong")).to_have_css("font-weight", "400")
+    press("k")
+    expect(heading).to_have_text("Entry 34")
+    press("x")
+    expect(find("#bulk")).to_be_visible()
+    press("x")
+    expect(find("#bulk")).to_be_hidden()
+    press("Enter")
+    expect(find("#staging-page")).to_have_attribute("data-reading", "focus")
+    expect(toggle).to_be_focused()
+    # Prefer the focal post over a quoted post, reply, or secondary output.
+    page.evaluate("""() => {
+      document.querySelector("#results .current-item").documentItem.tweet_preview={
+        url:"https://reader.example.org/focal", quote:{url:"https://reader.example.org/quote"}
+      };
+    }""")
+    check_original(page,"focal")
+    page.evaluate('delete document.querySelector("#results .current-item").documentItem.tweet_preview')
+    reader = find("#results")
+    reader.evaluate("el=>{el.scrollTop=180}")
+    nav("overview")
+    nav("staging")
+    expect(find("#staging-page")).to_have_attribute("data-reading","focus")
+    expect(heading).to_have_text("Entry 34")
+    assert reader.evaluate("el=>el.scrollTop")==180
+    press("Escape")
+    expect(find("#staging-page")).to_have_attribute("data-reading","split")
+    press("/")
+    expect(find("#stage-keyword")).to_be_focused()
+    page.keyboard.type("jsfucdo")
+    expect(find("#stage-keyword")).to_have_value("jsfucdo")
+    expect(find("#command-input")).to_be_hidden()
+    expect(heading).to_have_text("Entry 34")
+    press("Escape")
+    aside = find("#results .current-item footer").get_by_role("button",name="Set aside",exact=True)
+    expect(aside).to_have_attribute("aria-keyshortcuts","d")
+    expect(aside.locator("kbd")).to_be_visible()
+    # Browser shortcuts and key repeat must never act on a new item.
+    assert page.evaluate("""() => ["d","o"].every(key=>["ctrlKey","metaKey","altKey","shiftKey","repeat"].every(flag=>
+      document.body.dispatchEvent(new KeyboardEvent("keydown",
+        {key,bubbles:true,cancelable:true,[flag]:true}))))""")
+    press("?")
+    press("d")
+    expect(find("#desk-dialog")).to_be_visible()
+    press("Escape")
+    count = find("#undo-count")
+    history = find("#undo-actions .undo-action")
+    expect(toolbar.locator("#undo-latest")).to_be_disabled()
+    top = toolbar.bounding_box()
+    # Hold the first acknowledgement. The reader can move again, and
+    # returning receipts in reverse order must leave Undo in input order.
+    page.evaluate("""() => {
+        const review = reviewAction;
+        const hold = new Promise(resolve=>window.releaseFirst=resolve);
+        reviewAction = async (...args)=>{
+            reviewAction=review;
+            const result=await review(...args);
+            await hold;
+            return result;
+        };
+    }""")
+    for title in ["Entry 33","Entry 32","Entry 31"]:
+        press("d")
+        expect(heading).to_have_text(title)
+        expect(find("#notification-dock")).to_be_hidden()
+    expect(count).to_have_text("2")
+    page.evaluate("releaseFirst()")
+    expect(count).to_have_text("3")
+    assert toolbar.bounding_box() == top
+    expect(find("#undo-dialog")).to_be_hidden()
+    count.click()
+    expect(history.locator("strong")).to_have_text(["Entry 32","Entry 33","Entry 34"])
+    expect(history.first).to_contain_text("Fixture Author")
+    expect(history.first.locator("small").last).to_contain_text("expires in")
+    history.nth(1).get_by_role("button",name="Undo").click()
+    expect(find("#undo-dialog")).to_be_hidden()
+    expect(heading).to_have_text("Entry 33")
+    expect(count).to_have_text("2")
+    # A slower earlier Undo must not reclaim the reader on completion.
+    page.evaluate("""() => {
+        const execute = executePendingAction;
+        const hold = new Promise(resolve=>window.releaseUndo=resolve);
+        executePendingAction = async job=>{
+            executePendingAction=execute;
+            await hold;
+            await execute(job);
+        };
+    }""")
+    press("u")
+    press("u")
+    expect(heading).to_have_text("Entry 34")
+    page.evaluate("releaseUndo()")
+    expect(row.filter(has_text="Entry 32")).to_have_count(1)
+    expect(heading).to_have_text("Entry 34")
+    expect(history).to_have_count(0)
+    expect(count).to_be_disabled()
+    expect(find("#notification-dock")).to_be_hidden()
+    # Save keeps the link available in Activity, out of the reading pane.
+    # Restoration changes the server sort key. Save advances by position.
+    selected = find('#staging-page .desk-row[aria-current="true"]')
+    next_title = selected.locator("xpath=following-sibling::*[1]/button/strong").inner_text()
+    press("s")
+    expect(heading).to_have_text(next_title)
+    expect(find("#routine-status")).to_contain_text("Saved")
+    expect(find("#notification-dock")).to_be_hidden()
+    find("#staging-page .desk-list").evaluate("list=>list.scrollTop=list.scrollHeight")
+    expect(row).to_have_count(29)
+    row.last.locator("button").click()
+    expect(heading).to_have_text("Entry 05")
+    nav("library")
+    library = find("#library-page .desk-row")
+    expect(library).to_have_count(6)
+    expect(library.first.locator("strong")).to_have_css("font-weight", "400")
+    expect(library.nth(2).locator("strong")).to_have_css("font-weight", "600")
+    nav("staging")
+    expect(heading).to_have_text("Entry 05")
+    nav("library")
+    search = find("#library-keyword")
+    search.fill('author:"Fixture Author" indexed:false')
+    search.press("Enter")
+    expect(find("#library-match-count")).to_contain_text("6 matching")
+    expect(find("#library-facets")).to_contain_text("Fixture Author")
+    expect(page).to_have_url(re.compile("library-indexed=false"))
+    find("#library-filter-toggle").click()
+    find("#library-sort").select_option("title")
+    expect(find("#library-page .desk-row").first).to_contain_text("Entry 00")
+    find("#library-page .reader-heading select").select_option("list")
+    find("#library-page .desk-row").first.locator("button").click()
+    expect(find("#library-page")).to_have_attribute("data-reading","focus")
+    check_original(page,"post/0")
+    expect(find("#library-page .desk-bar #undo-count")).to_have_text("0")
+    press("f")
+    forward = page.get_by_role("dialog",name="Forward to consumers")
+    expect(forward).to_contain_text("Entry 00")
+    press("Escape")
+    expect(forward).to_be_hidden()
+    press("d")
+    expect(find("#library-page .desk-bar #undo-count")).to_have_text("1")
+    expect(find("#library-results .current-item h3")).to_have_text("Entry 01")
+    press("u")
+    expect(find("#library-results .current-item h3")).to_have_text("Entry 00")
+    expect(find("#library-page .desk-bar #undo-count")).to_have_text("0")
+    press("b")
+    expect(find(".current-item .library-bookmark")).to_have_attribute("aria-pressed","true")
+    press("Escape")
+    expect(find("#library-page .reader-heading #undo-controls")).to_be_visible()
+    find('#library-page [title="Pin applied view"]').click()
+    find("#desk-content input").fill("To index")
+    find("#desk-content button.primary").click()
+    nav("overview")
+    # Leave browser search to Firefox, including on macOS.
+    assert page.evaluate("""() => ["ctrlKey","metaKey"].every(modifier=>
+        document.body.dispatchEvent(new KeyboardEvent("keydown",
+            {key:"k",bubbles:true,cancelable:true,[modifier]:true})))""")
+    expect(find("#command-input")).to_be_hidden()
+    press("c")
+    expect(find("#command-input")).to_be_focused()
+    find("#command-input").fill("To index")
+    press("Enter")
+    expect(find("#library-page")).to_be_visible()
+    expect(find("#library-page .reader-heading select")).to_have_value("list")
+    expect(find("#library-indexed")).to_have_value("false")
+    expect(find("#library-sort")).to_have_value("title")
+    find("#rail").click()
+    assert find(".sidebar").bounding_box()["width"] <= 62
+    find("#rail").click()
+    nav("sources")
+    directory = find(".directory-table")
+    expect(directory.locator("tbody tr")).to_have_count(3)
+    original = directory.locator("tbody td:first-child").all_text_contents()
+    for title in ("Source","Priority","Platforms","Monitoring","Category"):
+        header = directory.get_by_role("columnheader",name=title,exact=True)
+        control = header.get_by_role("button")
+        control.click()
+        expect(header).to_have_attribute("aria-sort","descending")
+        if title == "Source":
+            assert directory.locator("tbody td:first-child").all_text_contents() == sorted(original,reverse=True)
+        if title == "Priority":
+            assert directory.locator("tbody td:nth-child(2)").all_text_contents() == ["High","Standard","Experimental"]
+        control.click()
+        expect(header).to_have_attribute("aria-sort","ascending")
+        control.click()
+        expect(directory.locator("th[aria-sort]")).to_have_count(0)
+        assert directory.locator("tbody td:first-child").all_text_contents() == original
+    nav("connectors")
+    page.get_by_role("tab",name="X / Twitter").click()
+    group = find(".connector-group:visible")
+    expect(group.locator(".monitor-table tbody tr")).to_have_count(3)
+    group.get_by_role("button",name="Columns",exact=True).click()
+    check_dialog_rows(page)
+    press("Escape")
+    tier = group.get_by_role("columnheader",name="Tier",exact=True).get_by_role("button")
+    tiers = group.locator(".monitor-table tbody td:nth-child(4)")
+    original = tiers.all_text_contents()
+    tier.click()
+    assert tiers.all_text_contents() == ["high","standard","low"]
+    page.evaluate("renderConnectors(connectorItems,true)")
+    assert tiers.all_text_contents() == ["high","standard","low"]
+    tier.click()
+    assert tiers.all_text_contents() == ["low","standard","high"]
+    tier.click()
+    assert tiers.all_text_contents() == original
+    group.locator(".monitor-table th").get_by_text("Source",exact=True).click()
+    group.locator(".monitor-table th").get_by_text("Status",exact=True).click(modifiers=["Shift"])
+    expect(group.locator(".monitor-table thead")).to_contain_text("↓2")
+    group.locator("tbody input").first.check()
+    group.get_by_text("Pause selected",exact=True).click()
+    expect(find("#routine-status")).to_contain_text("saved")
+    assert page.evaluate("connectorItems[0].authors.filter(a=>!a.enabled).length") == 1
+    finder = find("#connector-source-finder")
+    finder.fill("connector:x status:paused")
+    expect(find("#connector-source-options [role=option]")).to_have_count(3)
+    finder.press("Enter")
+    expect(group.locator(".author-filter-bar button[aria-pressed=true]")).to_contain_text("Paused")
+    tabs = group.locator(".provider-tabs")
+    page.evaluate("window.scrollTo(0,0)")
+    top = tabs.bounding_box()["y"]
+    for name in ("telemetry","details","sources","telemetry"):
+        group.locator(f'[data-provider-view="{name}"]').click()
+        expect(group.locator(".connector-header-card p").filter(has_text="watched")).to_be_visible()
+        assert abs(tabs.bounding_box()["y"]-top) < 1
+    expect(group.locator(".connector-live-polls")).to_be_visible()
+    expect(group.locator(".connector-poll-status")).to_be_visible()
+    expect(group.locator(".connector-collection-metrics").first).to_be_visible()
+    expect(page).to_have_url(re.compile("section=telemetry"))
+    page.reload()
+    expect(group.locator(".connector-poll-status")).to_be_visible()
+    group.locator('[data-provider-view="sources"]').click()
+    first = group.locator(".monitor-table tbody button").first
+    panel = group.locator("dialog.source-inspector")
+    url = page.url
+    for close in ("keyboard", "button", "backdrop"):
+        first.click()
+        expect(panel).to_be_visible()
+        expect(group.locator(".watched-author:visible")).to_have_count(1)
+        assert page.url == url
+        if close == "keyboard":
+            page.set_viewport_size({"width":390,"height":620})
+            assert panel.evaluate("el=>el.scrollWidth<=el.clientWidth")
+            panel.evaluate("el=>el.scrollTop=100")
+            before = panel.evaluate("el=>el.scrollTop")
+            assert before > 0
+            page.evaluate("renderConnectors(connectorItems,true)")
+            expect(panel).to_be_visible()
+            assert panel.evaluate("el=>el.scrollTop") == before
+            press("Escape")
+        elif close == "button":
+            panel.get_by_role("button",name="Close",exact=True).click()
+        else:
+            page.mouse.click(3,3)
+        expect(panel).to_have_count(0)
+        expect(first).to_be_focused()
+        expect(group.locator(".monitor-table")).to_be_visible()
+        page.set_viewport_size({"width":1280,"height":850})
+    first.click()
+    panel.get_by_role("button",name="Edit",exact=True).click()
+    expect(panel.locator(".connector-inline-editor")).to_be_visible()
+    press("Escape")
+    expect(panel).to_have_count(0)
+    group.get_by_role("button",name=re.compile("Resume edit")).click()
+    panel.get_by_role("button",name="Cancel",exact=True).click()
+    expect(panel.locator(".connector-inline-editor")).to_have_count(0)
+    press("Escape")
+    expect(panel).to_have_count(0)
+    expect(group.locator(".resume-source")).to_have_count(0)
+    page.reload()
+    expect(group.locator(".monitor-table")).to_be_visible()
+    # The taxonomy view limits rendering to 100 topics. Sort before that limit.
+    nav("index")
+    find("#index-tab-taxonomy").click()
+    expect(find("#index-topics")).to_contain_text("No matching topics")
+    page.evaluate("""() => {
+        indexTopics=Array.from({length:105},(_,i)=>({id:String(i),path:"topic "+i,
+          label:"Topic "+i,description:"Example",aliases:[],provisional:false,
+          direct_sources:i,pending_sources:105-i}));
+        renderIndexTopics();
+    }""")
+    topics = find("#index-topics")
+    expect(topics.locator("tbody tr")).to_have_count(100)
+    assigned = topics.get_by_role("button",name="Assigned",exact=True)
+    assigned.click()
+    expect(topics.locator("tbody tr").first).to_have_attribute("data-topic-id","104")
+    assert topics.locator("th").evaluate_all("cells=>cells.every(th=>th.scrollWidth<=th.clientWidth)")
+    assigned.click()
+    assigned.click()
+    expect(topics.locator("tbody tr").first).to_have_attribute("data-topic-id","0")
+    nav("staging")
+    page.set_viewport_size({"width":390,"height":844})
+    expect(find("#staging-page")).to_have_attribute("data-reading","list")
+    expect(row.first.locator("strong")).to_have_css("font-weight", "400")
+    expect(row.nth(3).locator("strong")).to_have_css("font-weight", "600")
+    assert page.evaluate("""document.body.dispatchEvent(new KeyboardEvent("keydown",
+      {key:"d",bubbles:true,cancelable:true}))""")
+    row.nth(3).locator("button").click()
+    expect(find("#staging-page")).to_have_attribute("data-reading","focus")
+    expect(find("#results .current-item footer").get_by_text("Save",exact=True)).to_be_in_viewport()
+    expect(find("#dashboard-shortcuts")).to_be_hidden()
+    title = heading.inner_text()
+    for width in (390, 320):
+        page.set_viewport_size({"width":width,"height":844})
+        before = toolbar.bounding_box()
+        press("d")
+        expect(count).to_have_text("1")
+        assert toolbar.bounding_box()==before and before["height"]<60
+        expect(count).to_be_in_viewport()
+        assert toolbar.locator(".reader-count").evaluate("n=>n.scrollWidth<=n.clientWidth")
+        count.click()
+        expect(history.first.locator("strong")).to_have_text(title)
+        assert find("#undo-dialog").evaluate("el=>el.scrollWidth<=el.clientWidth")
+        press("Escape")
+        find("#undo-latest").click()
+        expect(heading).to_have_text(title)
+        expect(find("#notification-dock")).to_be_hidden()
+    expect(find("#results .current-item footer")).to_have_js_property("inert",False)
+    # The reader already advanced when a failed move is reported. The
+    # failure must remain visible and the original document must survive.
+    page.evaluate("""() => {
+        reviewAction=async()=>{throw Error("Fixture request failure")};
+    }""")
+    press("d")
+    expect(find("#notice.error")).to_contain_text("Fixture request failure")
+    expect(count).to_have_text("0")
+    find("#dismiss-status").click()
+    expect(find("#notification-dock")).to_be_hidden()
+    expect(toolbar).not_to_contain_text("Back")
+    toolbar.get_by_role("button",name="Exit fullscreen").click()
+    expect(row.filter(has_text=title)).to_have_count(1)
+    expect(row.first).to_be_visible()
+    expect(row.nth(3).locator("strong")).to_have_css("font-weight", "400")
+    assert page.evaluate("document.documentElement.scrollWidth<=innerWidth")
+    assert not errors, errors
+
+
+with tempfile.TemporaryDirectory() as tmp:
+    state = Path(tmp)/"state"
+    initialize(state,Path(tmp)/"notes")
+    with open_installation(state) as (inst,db):
+        library = Library(inst,db)
+        stage = Staging(library)
+        for i in range(35):
+            doc = packet(f"item{i}", "Paragraph.\n\n"*100, title=f"Entry {i:02d}")
+            if i in (0,34):
+                doc = replace(doc,metadata=replace(doc.metadata,source_url=f"https://reader.example.org/post/{i}"))
+            if i < 5:
+                library.save(LOCAL_OWNER,command(f"save{i}",doc,AdmissionPolicy.AUTO_SAVE))
+            else:
+                stage.stage(LOCAL_OWNER,command(f"stage{i}",doc))
+        Scheduler(library).configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",settings={
+            "accounts":[{"author_url":f"https://x.com/Fixture{i}", "poll_tier":tier, "research_priority":priority}
+                        for i,(tier,priority) in enumerate([("standard","standard"),("low","experimental"),("high","high")])]}))
+    service = subprocess.Popen([os.environ.get("DOCSRC_PYTHON",sys.executable),"-m","docsrc",
+        "--installation",str(state),"serve","--port","0","--auth","trusted"],stdout=subprocess.DEVNULL)
+    try:
+        for _ in range(150):
+            if (state/"service.json").exists():
+                break
+            time.sleep(.1)
+        origin = json.loads((state/"service.json").read_text())["http_origin"]
+        with sync_playwright() as pw:
+            browser = (pw.firefox.launch(executable_path=os.environ["CAPTURE_TEST_FIREFOX"])
+                       if os.environ.get("CAPTURE_TEST_FIREFOX") else
+                       pw.chromium.launch(executable_path=os.environ.get("CAPTURE_TEST_CHROMIUM")))
+            page = browser.new_page(viewport={"width":1280,"height":850})
+            page.route("**/*",lambda route: route.continue_() if route.request.url.startswith(origin) else route.abort())
+            page.context.route("https://reader.example.org/**",lambda route:route.fulfill(content_type="text/html",body="Post"))
+            page.goto(origin)
+            check(page)
+            browser.close()
+            print("Workbench browser checks passed")
+    finally:
+        service.terminate()
+        service.wait(timeout=20)
