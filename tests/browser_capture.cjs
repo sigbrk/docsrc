@@ -1940,9 +1940,10 @@ async function assertArchiveHttpInspector(page,publication){
     await assertConnectorFilters(twitterCard,"authors");
     assert.ok(!(await page.locator("#connector-list").innerText()).includes("reference-twitter"));
     const networkStatus=twitterRow.locator(':scope > [aria-label="Network and polling status"]');
+    const networkFact=label=>networkStatus.locator(":scope > .connector-facts > div")
+      .filter({has:page.getByText(label,{exact:true})}).locator("dd");
     for(const label of ["Last successful page","Last attempt"]){
-      const fact=networkStatus.locator(".connector-facts > div").filter({has:page.getByText(label,{exact:true})});
-      assert.equal(await fact.locator("dd").textContent(),"Never");
+      assert.equal(await networkFact(label).textContent(),"Never");
     }
     assert.equal(await networkStatus.locator(".connector-last-error").count(),0);
     assert.equal(await networkStatus.locator(".connector-activity-column").last().getAttribute("aria-pressed"),"true");
@@ -2531,14 +2532,15 @@ async function assertArchiveHttpInspector(page,publication){
       await hourDetail.getByText("No errors recorded in this slot.",{exact:true}).waitFor();
       await busyAuthor.getByRole("button",{name:"timeline provider returned invalid JSON · 3 consecutive failures",exact:true}).waitFor();
       assert.equal(await networkStatus.locator(".connector-last-error").count(),0);
-      assert.equal(await networkStatus.locator('.connector-facts time[datetime="'+stamp+'"]').count(),1);
+      for(const label of ["Last successful page","Last attempt"]){
+        assert.equal(await networkFact(label).locator("time").getAttribute("datetime"),stamp);
+      }
       health={...health,provider_backoff_until:new Date(Date.now()+120000).toISOString(),
         poll_health:{...health.poll_health,state:"healthy",persistent_overdue:0,active:1},
         authors:health.authors.map(a=>({...a,enabled:a.error_code?false:a.enabled}))};
       await networkStatus.getByText("Healthy",{exact:true}).waitFor();
       assert.deepEqual(await summaryLabels.allTextContents(),recoveryFields);
-      assert.equal(await networkStatus.locator(":scope > .connector-facts > div").filter({hasText:"Coverage overdue"})
-        .locator("dd").textContent(),"0 of 2 authors");
+      assert.equal(await networkFact("Coverage overdue").textContent(),"0 of 1 author");
       assert.ok((await networkStatus.textContent()).includes("Retrying after"));
       assert.equal(await networkStatus.getAttribute("data-persistent-error"),"false",
         "A paused failing author does not accent the connector");
@@ -2553,6 +2555,7 @@ async function assertArchiveHttpInspector(page,publication){
         authors:health.authors.map(a=>({...a,error_code:null,
         failure_count:0,last_success:stamp,overdue_seconds:0}))};
       await networkStatus.getByText("Healthy",{exact:true}).waitFor();
+      assert.equal(await networkFact("Coverage overdue").textContent(),"0 of 2 authors");
       assert.equal(await hasErrorBorder(),false,"Successful recovery clears the card accent despite recorded errors");
       assert.equal(await busyAuthor.locator(".connector-author-error").count(),0);
       await failedColumn.click();
