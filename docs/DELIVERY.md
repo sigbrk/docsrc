@@ -45,12 +45,11 @@ Filter by feed, period and outcome. Acknowledged means the consumer confirmed
 receipt. Pending rows show their scheduled attempt time, expired rows show their
 expiry, and cancelled rows show their last scheduled time.
 
-In **Library**, use **Forward** on a document or **Forward selected** on a batch,
-then choose the recipient feeds. This queues the selected current versions for
-those feeds using their saved filters and expiry rules. An explicit one-time
-filter override can include unclassified documents without editing the feed.
-Existing offers and acknowledgments are reused. This explicit choice leaves
-automatic routing for the source and other feeds unchanged.
+In **Library**, use **Forward** on a document or **Forward selected** on a batch.
+Docsrc queues the selected current versions for all matching feeds in the
+collection, honoring their filters and expiry rules. Existing offers and
+acknowledgments are reused. If no feed matches, the version appears under
+**Consumers → Waiting for consumer**.
 
 **Save to library** in the Firefox popup or dashboard Capture page retains the
 item and any capture note privately. A capture saved this way is excluded from
@@ -241,7 +240,7 @@ collection. The attachment becomes a `user_context` artifact named
 `user-context.md`, with its own size and SHA-256 in the delivery manifest.
 The original document and classifier inputs and feedback remain independent.
 **Library → Forward** routes the existing admitted version and its existing
-attachments to the selected feeds. Previously admitted events cannot receive
+attachments to all matching feeds. Previously admitted events cannot receive
 new context. The note is accessible
 only under an authorized content lease, survives exact replay and collection
 transfer, and is purged on delivery revocation or transient custody expiry

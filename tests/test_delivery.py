@@ -55,6 +55,32 @@ class DeliveryTest(unittest.TestCase):
         with open_installation(self.state) as (i,db):
             create_collection(db,"finance",library=i.library)
 
+    def test_library_forward_routes_to_all_matching_feeds_or_holds_the_version(self):
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            bio=local_collection_actor(db,"biology")
+            fin=local_collection_actor(db,"finance")
+            saved=lib.save(bio,command("biology","article","Private article"),delivery_enabled=False)
+            version=((saved.document_id,saved.version_id),)
+            held=delivery.forward_archived(lib,bio,"biology",version)
+            self.assertEqual(held["waiting_for_consumer"],1)
+            filtered=delivery.create_subscription(lib,bio,"biology","filtered","from_now",filter="relevant")
+            self.assertEqual(delivery.forward_archived(lib,bio,"biology",version)["waiting_for_consumer"],1)
+            first=start(lib,bio,"biology","first")
+            second=start(lib,bio,"biology","second")
+            delivery.control_subscription(lib,bio,"biology",second["id"],second["revision"],"pause")
+            revoked=start(lib,bio,"biology","revoked")
+            delivery.control_subscription(lib,bio,"biology",revoked["id"],revoked["revision"],"revoke")
+            other=start(lib,fin,"finance","other")
+            result=delivery.forward_archived(lib,bio,"biology",version)
+            self.assertEqual((result["queued"],result["filtered"],result["waiting_for_consumer"]),(2,1,0))
+            self.assertEqual({r[0] for r in db.execute("SELECT subscription_id FROM consumer_deliveries")},
+                             {first["id"],second["id"]})
+            self.assertEqual(db.execute("SELECT count(*) FROM delivery_waiting").fetchone()[0],0)
+            self.assertEqual(delivery.forward_archived(lib,bio,"biology",version)["already_offered"],2)
+            self.assertIsNone(delivery.pull(lib,filtered["id"])["event"])
+            self.assertIsNone(delivery.pull(lib,other["id"])["event"])
+
     def test_atomic_events_independent_consumers_and_exact_history(self):
         with open_installation(self.state) as (i,db):
             lib=Library(i,db)

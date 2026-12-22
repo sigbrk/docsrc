@@ -8299,73 +8299,35 @@ function setLibrarySelected(row,checked){
   }else librarySelection.delete(row.source_id);
   syncLibrarySelection();
 }
-async function openLibraryForward(items){
-  if(librarySelectionLocked()||!items.length||items.some(item=>undoPending("library:"+item.source_id)))return;
-  const scope=undoScope(),result=await call("/api/v2/consumers");
-  if(scope!==undoScope()||activePage!=="library-page")return;
-  const feeds=result.items.filter(item=>item.state!=="revoked");
-  const dialog=append(document.body,"dialog","");dialog.className="dashboard-dialog-wide";
-  dialog.setAttribute("aria-label","Forward to consumers");
-  append(dialog,"h3","Forward to consumers");
-  quietText(dialog,items.length===1?(items[0].title||items[0].metadata?.title||"Selected document"):
-    formatNumber(items.length)+" selected documents");
-  const form=append(dialog,"form",""),choices=append(form,"fieldset","");
-  choices.className="forward-feed-list";
-  append(choices,"legend","Choose feeds");
-  quietText(choices,"Selected feeds can publish the admitted document and its existing delivery attachments to Git.");
-  const selected=new Set();
-  for(const item of feeds){
-    const label=append(choices,"label","");label.className="consumer-check";
-    const check=append(label,"input","");check.type="checkbox";check.setAttribute("aria-label",item.name);
-    const filter=consumerFilters.find(([value])=>value===item.filter)?.[1]||humanLabel(item.filter);
-    label.append(item.name+" · "+filter+(item.state==="paused"?" · Paused":""));
-    check.onchange=()=>{
-      if(check.checked)selected.add(item.id);else selected.delete(item.id);
-      submit.disabled=!selected.size;
-      overrideRow.hidden=!feeds.some(feed=>selected.has(feed.id)&&["relevant","time_sensitive"].includes(feed.filter));
-      if(overrideRow.hidden)override.checked=false;
-    };
-  }
-  if(!feeds.length)quietText(choices,"Create a feed on the Consumers page to forward documents.");
-  const overrideRow=append(choices,"label","");overrideRow.hidden=true;
-  const override=append(overrideRow,"input","");override.type="checkbox";
-  overrideRow.append("Include documents that don’t match the selected feed filters");
-  const message=quietText(form,"");message.setAttribute("role","status");
-  const actions=panelActions(form),submit=append(actions,"button","Forward");
-  submit.type="submit";submit.className="primary";submit.disabled=true;
-  const cancel=button(actions,"Cancel",()=>dialog.close());
-  let sending=false;
-  dialog.addEventListener("cancel",event=>{if(sending)event.preventDefault();});
-  dialog.addEventListener("close",()=>dialog.remove(),{once:true});
-  form.onsubmit=async event=>{
-    event.preventDefault();
-    if(sending||!selected.size)return;
-    if(scope!==undoScope()){dialog.close();return;}
-    sending=true;submit.disabled=cancel.disabled=choices.disabled=true;
-    message.textContent="Queuing delivery…";message.classList.remove("error-text");
-    try{
-      const receipt=await call("/api/v2/library/forward",{
-        items:items.map(({source_id,version_id})=>({source_id,version_id})),
-        subscriptions:feeds.filter(item=>selected.has(item.id)).map(({id,revision})=>({id,revision})),
-        override_filters:override.checked});
-      dialog.close();
-      if(scope!==undoScope())return;
-      field("status").textContent=[formatNumber(receipt.queued)+" queued for delivery",
-        receipt.already_offered?formatNumber(receipt.already_offered)+" already offered":"",
-        receipt.filtered?formatNumber(receipt.filtered)+" did not match feed filters":"",
-        receipt.expired?formatNumber(receipt.expired)+" past feed expiry":""].filter(Boolean).join(" · ")+".";
-      if(activePage==="library-page"){
-        for(const card of field("library-results").querySelectorAll(".library-card")){
-          const state=receipt.forwarding_states?.[card.dataset.sourceId],status=card.querySelector(".library-forward-status");
-          if(state&&status)showLibraryForwardStatus(status,state);
-        }
+const libraryForwarding=new Set();
+async function forwardLibrary(items){
+  const scope=undoScope();
+  const keys=items.map(item=>scope+"|"+item.source_id);
+  if(librarySelectionLocked()||!items.length||keys.some(key=>libraryForwarding.has(key))||
+      items.some(item=>undoPending("library:"+item.source_id)))return;
+  for(const key of keys)libraryForwarding.add(key);
+  try{
+    const receipt=await call("/api/v2/library/forward",{
+      items:items.map(({source_id,version_id})=>({source_id,version_id}))});
+    if(scope!==undoScope()||sessionSuspended)return;
+    announce([receipt.queued?formatNumber(receipt.queued)+" queued for delivery":"",
+      receipt.already_offered?formatNumber(receipt.already_offered)+" already offered":"",
+      receipt.waiting_for_consumer?formatNumber(receipt.waiting_for_consumer)+" waiting for consumer":"",
+      receipt.expired?formatNumber(receipt.expired)+" past feed expiry":""].filter(Boolean).join(" · ")+".");
+    if(activePage==="library-page"){
+      for(const card of field("library-results").querySelectorAll(".library-card")){
+        const state=receipt.forwarding_states?.[card.dataset.sourceId],status=card.querySelector(".library-forward-status");
+        if(state&&status)showLibraryForwardStatus(status,state);
       }
-    }catch(error){message.textContent=error.message;message.classList.add("error-text");}
-    finally{sending=false;submit.disabled=!selected.size;cancel.disabled=choices.disabled=false;}
-  };
-  showDashboardDialog(dialog);
+    }
+    if(receipt.expired&&!receipt.queued&&!receipt.waiting_for_consumer){
+      field("status").textContent="The matching feed’s delivery window has expired.";
+    }
+  }finally{
+    for(const key of keys)libraryForwarding.delete(key);
+  }
 }
-field("library-forward-selected").onclick=report(()=>openLibraryForward([...librarySelection.values()]));
+field("library-forward-selected").onclick=report(()=>forwardLibrary([...librarySelection.values()]));
 field("library-select-page").onchange=report(()=>{
   if(librarySelectionLocked())return;
   const checked=field("library-select-page").checked;
@@ -9103,7 +9065,7 @@ function renderLibraryCard(row,origin,historical=false){
   }
   const footer=append(section,"footer","");footer.className="toolbar source-card-footer";
   if(!historical){
-    desk.shortcutControl(button(footer,"Forward",()=>openLibraryForward([row]),"library-card-action"),"forward");
+    desk.shortcutControl(button(footer,"Forward",()=>forwardLibrary([row]),"library-card-action"),"forward");
     desk.shortcutControl(button(footer,"Delete",()=>deletionPlan(row),"danger library-card-action"),"setAside");
     button(footer,"Correct metadata",()=>metadataForm(row),"library-card-action");
     button(footer,"Reindex",()=>openReindex([{source_id:row.source_id,version_id:row.version_id,title:row.metadata.title}]),"library-card-action");

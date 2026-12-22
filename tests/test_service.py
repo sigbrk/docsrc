@@ -432,14 +432,15 @@ serve(state,0,authentication="required")
             code,_,raw=self.http("POST",base+"/pull",{},auth|pin)
             self.assertEqual(code,200,raw)
             self.assertIsNone(json.loads(raw)["event"])
-        backfill=self.owner_call("POST","/api/v2/consumers",{"name":"library-backfill","backfill":"current"})
+        backfill=self.owner_call("POST","/api/v2/consumers",{"name":"library-backfill","backfill":"current","filter":"relevant"})
         self.assertEqual(backfill["counts"].get("pending",0),0)
         row,=self.owner_call("GET","/api/v2/library")["items"]
         forwarded=self.owner_call("POST","/api/v2/library/forward",{
             "items":[{key:row[key] for key in ("source_id","version_id")}],
-            "subscriptions":[{"id":feed["id"],"revision":feed["revision"]} for feed in (one,two)],
         })
         self.assertEqual(forwarded["queued"],2)
+        self.assertEqual(forwarded["filtered"],1)
+        self.assertEqual(forwarded["waiting_for_consumer"],0)
         code,_,raw=self.http("POST",base1+"/pull",{},auth1|pin)
         self.assertEqual(code,200,raw)
         lease=json.loads(raw)

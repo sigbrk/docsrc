@@ -212,7 +212,7 @@ class ForwardDestination(Strict):
 
 class LibraryForwardInput(Strict):
     items: list[LibrarySelection]=Field(min_length=1,max_length=delivery.MAX_FORWARD_DOCUMENTS)
-    subscriptions: list[ForwardDestination]=Field(min_length=1,max_length=delivery.MAX_SUBSCRIPTIONS)
+    subscriptions: list[ForwardDestination] | None=Field(default=None,min_length=1,max_length=delivery.MAX_SUBSCRIPTIONS)
     override_filters: bool=Field(default=False,strict=True)
 
 
@@ -1270,9 +1270,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path=="/api/v2/library/forward" and post:
             m=self._model(LibraryForwardInput)
+            targets=tuple((target.id,target.revision) for target in m.subscriptions) if m.subscriptions is not None else None
             result=delivery.forward_archived(lib,actor,collection,
-                tuple((item.document_id,item.version_id) for item in m.items),
-                tuple((target.id,target.revision) for target in m.subscriptions),override_filters=m.override_filters)
+                tuple((item.document_id,item.version_id) for item in m.items),targets,override_filters=m.override_filters)
             catalog=Catalog(lib)
             self._json(200,{**result,"forwarding_states":{
                 item.document_id:catalog.dashboard_state(collection,item.document_id)["forwarding_state"] for item in m.items}})

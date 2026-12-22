@@ -615,24 +615,30 @@ def delete_subscription(library: Library, actor: Actor, collection: str, subscri
 
 
 def forward_archived(library: Library, actor: Actor, collection: str,
-                     documents: tuple[tuple[str,str],...], targets: tuple[tuple[str,int],...], *,
+                     documents: tuple[tuple[str,str],...], targets: tuple[tuple[str,int],...] | None=None, *,
                      override_filters: bool=False) -> dict[str,int]:
-    """Explicitly offer the selected current versions to the chosen feeds only."""
+    """Offer the current versions to matching feeds or explicitly selected targets."""
     _owner(library,actor,collection,write=True)
     if (type(override_filters) is not bool or not 1<=len(documents)<=MAX_FORWARD_DOCUMENTS or len({key for key,_ in documents})!=len(documents)
-            or not 1<=len(targets)<=MAX_SUBSCRIPTIONS or len({key for key,_ in targets})!=len(targets)
+            or targets is None and override_filters
+            or targets is not None and (not 1<=len(targets)<=MAX_SUBSCRIPTIONS or len({key for key,_ in targets})!=len(targets))
             or any(not HEX.fullmatch(key) or not HEX.fullmatch(version) for key,version in documents)):
         raise ValueError("invalid library forwarding selection")
     db=library.db
     now=_stamp(_now())
     counts={"queued":0,"already_offered":0,"filtered":0,"expired":0}
     with db:
-        feeds=[]
-        for sid,revision in targets:
-            feed=_subscription(db,sid,collection)
-            if type(revision) is not int or feed["revision"]!=revision or feed["state"]=="revoked":
-                raise Conflict("consumer changed or revoked; select the feed again")
-            feeds.append(feed)
+        if targets is None:
+            counts["waiting_for_consumer"]=0
+            feeds=db.execute("SELECT * FROM consumer_subscriptions WHERE collection=? AND state<>'revoked'",
+                             (collection,)).fetchall()
+        else:
+            feeds=[]
+            for sid,revision in targets:
+                feed=_subscription(db,sid,collection)
+                if type(revision) is not int or feed["revision"]!=revision or feed["state"]=="revoked":
+                    raise Conflict("consumer changed or revoked; select the feed again")
+                feeds.append(feed)
         for document,version in documents:
             event=db.execute("""SELECT e.id FROM documents s JOIN delivery_events e
                 ON (e.collection,e.document_id,e.version_id)=(s.collection,s.id,s.current_version_id)
@@ -646,15 +652,21 @@ def forward_archived(library: Library, actor: Actor, collection: str,
             assessment=assessment_for(db,collection,event_id)
             offered={r[0] for r in db.execute("SELECT subscription_id FROM consumer_deliveries WHERE collection=? AND event_id=?",
                                               (collection,event_id))}
+            unmatched=0
             for feed in feeds:
                 if feed["id"] in offered:
                     counts["already_offered"]+=1
                 elif not override_filters and not _matches_filter(feed["filter"],assessment,archived=True):
                     counts["filtered"]+=1
+                    unmatched+=1
                 elif (deadline:=_deadline(feed,assessment,now)[0]) is not None and deadline<=now:
                     counts["expired"]+=1
                 elif _enqueue(db,collection,feed["id"],event_id,now):
                     counts["queued"]+=1
+            if targets is None and not offered and unmatched==len(feeds):
+                db.execute("INSERT OR IGNORE INTO delivery_waiting VALUES (?,?,?,?,?)",
+                           (collection,event_id,now,"archive","no_matching_subscription" if feeds else "no_subscription"))
+                counts["waiting_for_consumer"]+=1
     return counts
 
 
