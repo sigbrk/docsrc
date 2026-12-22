@@ -28,6 +28,9 @@ interface ExtensionPermissions {
     data_collection?: string[];
 }
 declare const browser: {
+    action?: {
+        setIcon(details: {path: string} | {imageData: Record<number, ImageData>}): Promise<void>;
+    };
     runtime: {
         id: string;
         getURL(path: string): string;

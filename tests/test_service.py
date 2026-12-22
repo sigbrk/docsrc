@@ -2376,6 +2376,67 @@ serve(Path(sys.argv[1]),0,authentication="required")
         self.assertEqual(self.owner_call("GET",base+latest.version_id+"/preview")["images"],[])
         self.assertEqual(self.http("GET",image_route+urlencode({"role":"original","name":"photo.png"}),headers=self.bearer())[0],403)
 
+    def test_capture_progress_is_live_scoped_and_cleared_after_receipt(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        launcher="""
+from datetime import datetime, timezone
+from pathlib import Path
+import sys, time
+from docsrc.cli import main
+from docsrc.core import intake
+from docsrc.core.models import DocumentIdentity, DocumentMetadata, DocumentPacket, Provenance
+from docsrc.acquisition.progress import report
+state=Path(sys.argv[1])
+def produce(request, **kwargs):
+    for phase in ('captions','transcribing'):
+        report(phase)
+        (state/phase).touch()
+        deadline=time.monotonic()+8
+        while not (state/(phase+'-done')).exists() and time.monotonic()<deadline:
+            time.sleep(0.02)
+    return DocumentPacket(DocumentIdentity('tweet_status','42'),DocumentMetadata('Fixture',source_url=request.locator),
+                          b'Fixture transcript',(),'full_text',Provenance('fixture',datetime.now(timezone.utc)))
+intake.produce=produce
+main(['--installation',str(state),'serve','--port','0','--auth','required'])
+"""
+        self.start(launcher=launcher)
+        value=envelope(sensitivity="public")
+        value["items"]=[{"item_id":"1","locator":"https://x.com/fixture/status/42","profile_hint":"tweet",
+                         "capture_intent":"link_only","acquisition_policy":"server_if_allowed","handling_intent":"retain"}]
+        body=json.dumps(value).encode()
+        base="/api/v2/collections/reference/captures"
+        route=base+"/by-request/"+value["capture_id"]+"?progress=1"
+        binding_key="X-Docsrc-Capture-Binding"
+        binding=sha256(body).hexdigest()
+        def phase(credential=None, digest=binding):
+            code,headers,raw=self.http("GET",route,headers=self.bearer(credential)|{binding_key:digest})
+            self.assertEqual(code,200,raw)
+            self.assertEqual(headers[binding_key],digest)
+            return json.loads(raw)["phase"]
+
+        self.assertIsNone(phase())
+        self.assertEqual(self.http("GET",route,headers=self.bearer())[0],400)
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            response=executor.submit(self.http,"POST",base,body,self.bearer())
+            try:
+                for expected in ("captions","transcribing"):
+                    deadline=time.monotonic()+4
+                    while not (self.state/expected).exists() and time.monotonic()<deadline:
+                        time.sleep(0.02)
+                    self.assertEqual(phase(),expected)
+                    self.assertFalse(response.done())
+                    self.assertIsNone(phase(self.other))
+                    self.assertIsNone(phase(digest="0"*64))
+                    (self.state/(expected+"-done")).touch()
+                code,_,raw=response.result(timeout=4)
+                self.assertEqual(code,202,raw)
+                self.assertEqual(json.loads(raw)["items"][0]["processing_state"],"registered")
+                self.assertIsNone(phase())
+            finally:
+                for expected in ("captions","transcribing"):
+                    (self.state/(expected+"-done")).touch()
+
     def test_concurrent_exact_capture_replays_committed_receipt_when_provider_content_changes(self):
         from docsrc.core.models import DocumentIdentity, DocumentMetadata, DocumentPacket, Provenance
         from docsrc.server.capture import submit_steps

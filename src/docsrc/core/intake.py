@@ -10,6 +10,7 @@ from subprocess import TimeoutExpired
 from docsrc.acquisition.dispatch import MULTI_PROFILES, acquisition_cache_key, produce, request_fingerprint, validate_request
 from .acquisition_group import cached_plan, create_group, finish_group, group_row
 from docsrc.acquisition.network import failure_detail
+from docsrc.acquisition.progress import with_progress
 
 
 def acquire(library: Library, actor: Actor, command: IntakeRequest) -> Receipt | MultiReceipt | StageReceipt:
@@ -17,7 +18,7 @@ def acquire(library: Library, actor: Actor, command: IntakeRequest) -> Receipt |
 
 
 def acquire_steps(library: Library, actor: Actor, command: IntakeRequest, *, before_commit=None, tweet_transport=None,
-                  allow_staged_revisions: bool=False, capture_at: str | None=None):
+                  allow_staged_revisions: bool=False, capture_at: str | None=None, progress=None):
     """Reserve on the writer, produce outside it, and revalidate before admission."""
     if command.admission in {AdmissionPolicy.STAGE, AdmissionPolicy.CLASSIFY}:
         from .staging import Staging
@@ -127,9 +128,13 @@ def acquire_steps(library: Library, actor: Actor, command: IntakeRequest, *, bef
     if request.vision_model is not None:
         with db:
             db.execute("UPDATE acquisition_requests SET vision_attempted=1 WHERE actor=? AND collection=? AND id=?", args)
+    if progress:
+        progress("acquiring")
+    def retrieve():
+        return produce(request, installation_state=library.installation.state,
+                       **({"tweet_transport":tweet_transport} if profile=="tweet" and tweet_transport is not None else {}))
     try:
-        packet = yield IO(lambda: produce(request, installation_state=library.installation.state,
-            **({"tweet_transport":tweet_transport} if profile=="tweet" and tweet_transport is not None else {})))
+        packet = yield IO(lambda: with_progress(retrieve, progress))
     except (OSError, TimeoutExpired) as exc:
         # Reservation exists, but no save command has started. Retrying the
         # identical request is safe; this is an acquisition failure, not an
@@ -137,6 +142,8 @@ def acquire_steps(library: Library, actor: Actor, command: IntakeRequest, *, bef
         raise CoreError(f"retrieval or extraction I/O failed before save: {failure_detail(exc)}") from exc
     # The producer has no registry access. Other local writes may have
     # committed during retrieval, so never rely on its pre-I/O snapshot.
+    if progress:
+        progress("saving")
     if before_commit is not None:
         before_commit()
     library.require_promotion_fence(command.collection)

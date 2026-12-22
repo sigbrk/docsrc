@@ -26,7 +26,8 @@ export function makeMock({trusted=false,collections=['fixture.reference','other.
     await controls.beforeCapabilities?.();
     if(controls.capabilityStatus)return reply(controls.capabilityStatus,{detail:'fixture_unavailable'});
     return reply(200,{...caps,destinations:allowed,destination_profiles:allowed.map(id=>({...caps.destination_profiles[0],id})),
-      dashboard_path:'/',installation_id:controls.installationId,principal_id:principal,authentication:trusted?'trusted':'required'});
+      capture_progress:!!controls.capturePhase,dashboard_path:'/',installation_id:controls.installationId,
+      principal_id:principal,authentication:trusted?'trusted':'required'});
   }
   const match=/^\/api\/v2\/collections\/([^/]+)(\/.*)$/.exec(path);
   if(!match)return reply(404,{detail:'not_found'});
@@ -34,6 +35,11 @@ export function makeMock({trusted=false,collections=['fixture.reference','other.
   if(!allowed.includes(collection))return reply(403,{detail:'collection_scope'});
   if(pinned!==controls.installationId||req.headers['x-docsrc-principal']!==principal)return reply(409,{detail:'missing_pin'});
   path='/api/v2'+match[2];
+  if(req.method==='GET'&&/^\/api\/v2\/captures\/by-request\/[0-9a-f-]+\?progress=1$/.test(path)&&controls.capturePhase){
+    const binding=req.headers['x-docsrc-capture-binding'];
+    const phase=controls.capturePhase(binding);
+    return reply(200,{phase},{'X-Docsrc-Capture-Binding':binding});
+  }
   if(req.method==='GET'&&/^\/api\/v2\/captures\/(?:by-request\/)?[0-9a-f-]+$/.test(path)){
     statusRequests.push(path);
     await controls.beforeStatus?.();

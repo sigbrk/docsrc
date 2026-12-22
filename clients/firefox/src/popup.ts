@@ -76,14 +76,23 @@ const pendingActions=new Set<string>();
 const pendingFeedback=new Map<string,string>();
 let pendingSignature='';
 let pendingRefresh=0;
+let localCapture: {id:string;operation:string;message:string} | undefined;
 browser.runtime.onMessage?.addListener((message,sender)=>{
-    if(sender.id!==browser.runtime.id||(message as {type?:string}|null)?.type!=='outboxChanged')return undefined;
+    const change=message as {type?:string;completed?:boolean}|null;
+    if(sender.id!==browser.runtime.id||change?.type!=='outboxChanged')return undefined;
     const mark=++pendingRefresh;
     void call<PendingCapture[]>('pendingCaptures').then(entries=>{
         if(mark!==pendingRefresh)return;
         state={...state,pendingCaptures:entries};
         renderPending();
     }).catch(()=>{});
+    if(change.completed&&!localCapture){
+        void call<ViewState>('popupState').then(s=>{
+            if(s.activeProfile!==state.activeProfile||s.viewBinding!==state.viewBinding)return;
+            state={...state,recent:s.recent,last:s.last};
+            renderReceipts(state);
+        }).catch(()=>{});
+    }
     return undefined;
 });
 type PendingAction='checkPending'|'retry'|'discard';
@@ -104,10 +113,19 @@ async function updatePending(id:string,kind:PendingAction) {
 }
 function renderPending() {
     const entries=state.pendingCaptures??[];
+    renderProgress(entries);
     hide('pendingPanel',!entries.length);
     text('pendingCount',String(entries.length));
-    const signature=JSON.stringify([entries,[...pendingActions],[...pendingFeedback]]);
-    if(signature===pendingSignature)return;
+    const message=(p:PendingCapture)=>p.working?p.message:pendingFeedback.get(p.id)??p.message;
+    const signature=JSON.stringify([entries.map(p=>({...p,message:p.working?undefined:message(p)})),[...pendingActions]]);
+    if(signature===pendingSignature){
+        const rows=$('pendingCaptures').children;
+        entries.forEach((p,i)=>{
+            const detail=rows[i]?.querySelector('.receipt-detail');
+            if(detail && detail.textContent!==message(p))detail.textContent=message(p);
+        });
+        return;
+    }
     pendingSignature=signature;
     const rows=entries.map(p=>{
         const row=document.createElement('li');
@@ -117,11 +135,11 @@ function renderPending() {
         title.textContent=p.label;
         const destination=document.createElement('p');
         destination.className='hint';
-        destination.textContent=p.destination+' · '+p.base;
+        destination.textContent=[p.operation,p.destination,p.base].filter(Boolean).join(' · ');
         const info=document.createElement('p');
         info.className='receipt-detail';
         info.setAttribute('role','status');
-        info.textContent=pendingFeedback.get(p.id)??p.message;
+        info.textContent=message(p);
         const identity=document.createElement('p');
         identity.className='hint';
         identity.title=p.id;
@@ -142,6 +160,20 @@ function renderPending() {
         return row;
     });
     $('pendingCaptures').replaceChildren(...rows);
+}
+function renderProgress(entries=state.pendingCaptures??[]) {
+    const active=entries.filter(p=>p.working);
+    const foreground=localCapture && (active.find(p=>p.id===localCapture?.id)??localCapture);
+    const current=foreground??active[0];
+    const count=active.length+Number(!!localCapture&&!active.some(p=>p.id===localCapture?.id));
+    if (current) {
+        const operation=count>1&&!foreground?`${count} captures in progress`:current.operation;
+        const phase=count>1?(foreground?`${current.message} · ${count-1} other in progress`:'See Pending submissions'):current.message;
+        if($('captureOperation').textContent!==operation)text('captureOperation',operation);
+        if($('capturePhase').textContent!==phase)text('capturePhase',phase);
+    }
+    hide('captureProgress',!current);
+    hide('captureHeader',$('captureActions').hidden&&!current);
 }
 function renderReceipts(s: ViewState) {
     const entries = s.recent ?? [];
@@ -392,10 +424,11 @@ async function submitCapture(handling:Handling) {
     const captionLanguage = field('tweetCaptionLanguage').disabled ? '' : val('tweetCaptionLanguage').trim();
     const tweetMedia = field('tweetMedia').disabled ? undefined : field('tweetMedia').checked ? 'all' : 'none';
     const largeMediaOverride = !field('largeMediaOverride').disabled && field('largeMediaOverride').checked;
-    const chosen=captureActions[handling];
-    const progress=handling==='forward'?'Forwarding…':'Capturing…';
-    text(chosen, progress);
-    notice(progress);
+    const bookmarkOnSave=handling!=='forward'&&!field('bookmarkOnSave').disabled&&field('bookmarkOnSave').checked;
+    const operation=handling==='forward'?'Forward':handling==='stage'?'Stage':bookmarkOnSave?'Save and bookmark':'Save';
+    localCapture={id:clientKey,operation,message:'Preparing capture in Firefox…'};
+    notice('');
+    renderProgress();
     try {
         const requestedMode = choice('mode') as Mode;
         let mode = requestedMode;
@@ -427,26 +460,27 @@ async function submitCapture(handling:Handling) {
         const fetch = !!obs.locator && sensitivity === 'public' && (mode==='url' || mode==='paired' || article || tweetSnapshotFallback);
         const youtubeAudioFallback=(requestedMode==='auto'||largeMediaOverride) && mode==='url' && fetch &&
             obs.profile_hint==='youtube' && caps.youtubeAudioFallback;
-        if(article&&fetch) notice(handling==='retain'?'Saving X Article and its images…':'Archiving X Article images…');
-        if(youtubeAudioFallback) notice('Retrieving YouTube captions or transcribing audio…');
         const draft: Draft = {
             destination, mode, sensitivity, acquisition: fetch ? 'server_if_allowed' : 'none',
             note: val('note'), tags: val('tags').split(/[\s,]+/).filter(Boolean),
             confidence: 'unassessed', rationale: '', handling,
             observation: obs, confirmed: true, ...(!article && tweetMedia ? {tweetMedia} : {}),
-            ...(handling!=='forward' && !field('bookmarkOnSave').disabled && field('bookmarkOnSave').checked
-                ? {bookmarkOnSave:true} : {}),
+            ...(bookmarkOnSave ? {bookmarkOnSave:true} : {}),
             ...(!article && captionLanguage ? {tweetCaptionLanguage: captionLanguage} : {}),
             ...(tweetSnapshotFallback ? {tweetSnapshotFallback} : {}),
             ...(youtubeAudioFallback ? {youtubeAudioFallback} : {}),
             ...(largeMediaOverride && fetch && !article && ['tweet','youtube'].includes(obs.profile_hint) ? {largeMediaOverride} : {}),
         };
         if (article && fetch && caps.xArticleImages && obs.snapshot) {
+            localCapture.message='Collecting X Article images in Firefox…';
+            renderProgress();
             const base = envelope(draft, caps, clientKey, new Date().toISOString());
             const space = caps.limits.request - byteLength(JSON.stringify(base));
             const images = await browserArticleImages(obs.snapshot.content, space);
             if (Object.keys(images).length) draft.articleImages = images;
         }
+        localCapture.message='Submitting to Docsrc…';
+        renderProgress();
         const result = await call<ViewState>('submit', { draft: { ...draft, clientKey },profileId,viewBinding:binding });
         const completed=result.completedCapture===clientKey;
         const receipt=completed&&result.last?.id===clientKey?result.last:undefined;
@@ -466,6 +500,8 @@ async function submitCapture(handling:Handling) {
             (result.statusMessage?result.statusMessage+' ':'')+'Check this capture under Pending submissions.';
         notice(result.submissionError??feedback,!completed);
     } finally {
+        localCapture=undefined;
+        renderProgress();
         $('captureActions').inert = false;
         $('capturePanel').inert = false;
         $('sourcePanel').inert = false;

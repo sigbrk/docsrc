@@ -17,6 +17,7 @@ export type PendingCapture = {
     nextAt: number;
     blocked: boolean;
     working: boolean;
+    operation: string;
     message: string;
 };
 export type ViewState = {

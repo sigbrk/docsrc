@@ -1,4 +1,4 @@
-import {rmSync, mkdirSync, cpSync, existsSync, renameSync} from 'node:fs';
+import {rmSync, mkdirSync, cpSync, existsSync, renameSync, readFileSync, writeFileSync} from 'node:fs';
 import {spawnSync} from 'node:child_process';
 import {resolve} from 'node:path';
 const artifact = resolve('artifacts/docsrc-firefox.xpi');
@@ -16,6 +16,10 @@ cpSync('static','dist',{recursive:true});
 const sharedUi='../../src/docsrc/server/static/vendor/dardatech-ui';
 for (const name of ['ui.css','ibm-plex-mono-bold.woff2','ibm-plex-mono-OFL.txt'])
   cpSync(sharedUi+'/'+name,'dist/'+name);
+// Reuse the pinned dashboard meter without importing the rest of the dashboard layout.
+const meter=readFileSync(sharedUi+'/dashboard.css','utf8').match(/^\.meter\{[^]*?(?=^\.reader-task-header\{)/m)?.[0];
+if (!meter?.includes('@keyframes meter-sweep')) throw Error('The shared dashboard meter styles changed.');
+writeFileSync('dist/meter.css',meter);
 for (const name of ['PRIVACY.md','THIRD_PARTY_NOTICES.md']) cpSync(name,'dist/'+name);
 
 // An XPI is a ZIP of dist's contents, not of the containing directory.

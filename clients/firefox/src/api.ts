@@ -11,14 +11,23 @@ export const ROUTES = { capabilities: '/api/v2/capabilities', captures: '/api/v2
 const CAPTURE_ERRORS=new Set(['already_saved_for_staging','capture_rejected','capture_state_conflict','capture_id_conflict','capture_destination_changed']);
 // Give media acquisition time to settle before offering receipt reconciliation.
 const MEDIA_CAPTURE_WAIT_MS = 120_000;
+export const CAPTURE_PHASES = {
+    preparing: 'Preparing capture on Docsrc…', acquiring: 'Retrieving source…',
+    media: 'Downloading media…', captions: 'Looking for captions…', preparing_audio: 'Preparing audio for Whisper…',
+    transcribing: 'Transcribing with Whisper…', saving: 'Saving to library…',
+    forwarding: 'Queuing for forwarding…', staging: 'Sending to staging…',
+} as const;
+export type CapturePhase = keyof typeof CAPTURE_PHASES;
 export async function request(options: Options, token: string, path: string, body?: string, binding?: string,
-                              timeout = path === ROUTES.captureLookup ? 4000 : 20000): Promise<{
+                              timeout = path === ROUTES.captureLookup ? 4000 : 20000,
+                              timing?: { active?: () => boolean; signal?: AbortSignal }): Promise<{
     status: number;
     data: unknown;
 }> {
     const monitoring = /^\/api\/v2\/monitoring\/twitter\/[A-Za-z0-9_]{1,15}$/.test(path);
     const lookup = path === ROUTES.captureLookup;
-    if (!monitoring && !lookup && path !== ROUTES.capabilities && path !== ROUTES.captures && path !== '/api/v2/capture-tags' && !/^\/api\/v2\/captures\/(?:by-request\/)?[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(path))
+    const route = path.endsWith('?progress=1') && binding ? path.slice(0, -'?progress=1'.length) : path;
+    if (!monitoring && !lookup && path !== ROUTES.capabilities && path !== ROUTES.captures && path !== '/api/v2/capture-tags' && !/^\/api\/v2\/captures\/(?:by-request\/)?[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(route))
         fail('Disallowed API route.');
     if (body !== undefined && (!monitoring && !lookup && path !== ROUTES.captures || byteLength(body) > (lookup ? 8192 : monitoring ? 131072 : 2097152)))
         fail('Disallowed submission route or body limit.');
@@ -35,11 +44,17 @@ export async function request(options: Options, token: string, path: string, bod
     const url = new URL(options.base + boundPath);
     if (url.origin !== base.origin || url.href !== options.base + boundPath)
         fail('API origin or base path mismatch.');
-    const controller = new AbortController(), timer = setTimeout(() => controller.abort(), timeout);
+    const controller = new AbortController();
+    const signal = timing?.signal ? AbortSignal.any([timing.signal, controller.signal]) : controller.signal;
+    function onTimeout() {
+        if (timing?.active?.()) timer = setTimeout(onTimeout, 5000);
+        else controller.abort();
+    }
+    let timer = setTimeout(onTimeout, timeout);
     try {
         let r: Response;
         try {
-            r = await fetch(url.href, { method: body === undefined ? 'GET' : 'POST', headers: { ...(token ? {Authorization: 'Bearer ' + token} : {'X-Docsrc-Client':'1'}), ...(options.installationId ? {'X-Docsrc-Installation': options.installationId} : {}), ...(options.principalId ? {'X-Docsrc-Principal': options.principalId} : {}), ...(binding ? {'X-Docsrc-Capture-Binding':binding} : {}), Accept: 'application/json', ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}) }, body, credentials: 'omit', redirect: 'error', cache: 'no-store', referrerPolicy: 'no-referrer', signal: controller.signal });
+            r = await fetch(url.href, { method: body === undefined ? 'GET' : 'POST', headers: { ...(token ? {Authorization: 'Bearer ' + token} : {'X-Docsrc-Client':'1'}), ...(options.installationId ? {'X-Docsrc-Installation': options.installationId} : {}), ...(options.principalId ? {'X-Docsrc-Principal': options.principalId} : {}), ...(binding ? {'X-Docsrc-Capture-Binding':binding} : {}), Accept: 'application/json', ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}) }, body, credentials: 'omit', redirect: 'error', cache: 'no-store', referrerPolicy: 'no-referrer', signal });
         }
         catch {
             throw new ApiError('Network, TLS, redirect or timeout error. Outcome may be unknown.');
@@ -93,7 +108,7 @@ export async function request(options: Options, token: string, path: string, bod
 export async function discover(options: Options, token: string): Promise<Capabilities> {
     return richCapabilities((await request(options, token, ROUTES.capabilities)).data);
 }
-export async function send(options: Options, token: string, body: string, dest: string): Promise<Receipt> {
+export async function send(options: Options, token: string, body: string, dest: string, active?: () => boolean): Promise<Receipt> {
     if (options.destination !== dest) fail('Submission collection binding conflict.');
     const capture = JSON.parse(body);
     const id = uuid(capture.capture_id);
@@ -101,9 +116,19 @@ export async function send(options: Options, token: string, body: string, dest: 
     const archivesArticleImages = item?.snapshot?.extractor === 'x_article_dom' && item.acquisition_policy === 'server_if_allowed';
     const retrievesYoutube = item?.profile_hint === 'youtube' && item.acquisition_policy === 'server_if_allowed';
     const r = await request(options, token, ROUTES.captures, body, undefined,
-        archivesArticleImages || retrievesYoutube ? MEDIA_CAPTURE_WAIT_MS : undefined);
+        archivesArticleImages || retrievesYoutube ? MEDIA_CAPTURE_WAIT_MS : undefined, {active});
     if (r.status !== 202) throw new ApiError('No durable HTTP 202 receipt; reconcile before retry.');
     return receipt(r.data,dest,id,id);
+}
+export async function capturePhase(options: Options, token: string, id: string, binding: string,
+                                   signal: AbortSignal): Promise<CapturePhase | null> {
+    const r = await request(options, token, ROUTES.captures+'/by-request/'+uuid(id)+'?progress=1',
+        undefined, binding, 4000, {signal});
+    const phase=(r.data as {phase?:unknown}|null)?.phase;
+    if (phase === null) return null;
+    if (typeof phase !== 'string' || !Object.hasOwn(CAPTURE_PHASES,phase))
+        throw new ApiError('Invalid capture progress.');
+    return phase as CapturePhase;
 }
 export async function status(options: Options, token: string, id: string, dest: string, key: string): Promise<Receipt> {
     if (options.destination !== dest) fail('Receipt collection binding conflict.');

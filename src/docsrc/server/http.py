@@ -36,7 +36,7 @@ from docsrc.connectors.scheduler import Scheduler,MAX_CONFIG_BYTES,PollTierConfl
 from docsrc.connectors.base import ScheduleDefinition
 from docsrc.connectors.twitter import PollTier
 from .auth import AuthenticationError,AuthorizationError,Credentials,SESSION_SECONDS,TRUSTED_OWNER
-from .capture import (MAX_REQUEST,MAX_IMAGE_REQUEST,CaptureConflict,CaptureLookup,capabilities,capture_lookup,capture_status,submit_steps,
+from .capture import (MAX_REQUEST,MAX_IMAGE_REQUEST,CaptureConflict,CaptureLookup,CaptureProgress,capabilities,capture_lookup,capture_status,submit_steps,
                       capture_acquisition_requested,capture_tag_suggestions)
 from .address import allowed_peer,authority,listener_address
 
@@ -333,6 +333,7 @@ def snapshot_route(method,path):
         return False
     if method=="GET":
         return (route in STATIC_ASSETS or route=="/api/v2/research/capabilities" or route in _METADATA_GET
+            or (urlsplit(path).query=="progress=1" and bool(re.fullmatch(r"/api/v2/captures/by-request/[0-9a-fA-F-]{36}",route)))
             or bool(re.fullmatch(r"/api/v2/library/"+HEX+r"/versions(?:/"+HEX+r"/(?:preview|body-preview|image))?",route))
             or bool(re.fullmatch(r"/api/v2/staging/"+HEX+r"(?:/preview|/image)?",route))
             or bool(re.fullmatch(r"/api/v2/connectors/errors/"+HEX,route))
@@ -350,6 +351,7 @@ class HttpServer(ThreadingMixIn, HTTPServer):
     def __init__(self,address,app,*,dispatch=None):
         self.app=app
         self.dispatch=dispatch
+        self.capture_progress=CaptureProgress()
         self._slots=BoundedSemaphore(32)
         bind,port=address
         self.bind=listener_address(None if bind=="127.0.0.1" else bind)
@@ -811,7 +813,7 @@ class Handler(BaseHTTPRequestHandler):
         if path in {"/api/v2/captures","/api/v2/images"} and post:
             body=self._body(MAX_IMAGE_REQUEST if path.endswith("/images") else MAX_REQUEST)
             try:
-                result=yield from submit_steps(lib,actor,body,image=path.endswith("/images"))
+                result=yield from submit_steps(lib,actor,body,image=path.endswith("/images"),progress=self.server.capture_progress)
             except delivery.WaitingCapacity as exc:
                 raise HttpError(429,str(exc)) from exc
             self._json(202,result)
@@ -821,6 +823,12 @@ class Handler(BaseHTTPRequestHandler):
             binding=self.headers.get_all("X-Docsrc-Capture-Binding")
             if binding is not None and (not match[1] or len(binding)!=1 or not re.fullmatch(r"[0-9a-f]{64}",binding[0])):
                 raise HttpError(400,"invalid capture binding")
+            if parsed.query=="progress=1" and match[1]:
+                if not binding:
+                    raise HttpError(400,"capture progress requires an exact request binding")
+                phase=self.server.capture_progress.phase(actor,match[2],binding[0])
+                self._json(200,{"phase":phase},{"X-Docsrc-Capture-Binding":binding[0]})
+                return
             result=capture_status(lib,actor,match[2],binding=binding[0] if binding else None)
             if result is None:
                 raise HttpError(404,"unknown capture")

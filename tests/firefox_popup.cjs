@@ -196,7 +196,7 @@ serve(state, 0)
   });
   await page.route("https://extension.fixture/**",route=>{
    const name=new URL(route.request().url()).pathname.slice(1);
-   if(!/^(popup\.html|style\.css|ui\.css|icon\.svg|js\/[a-z-]+\.js)$/.test(name))return route.abort();
+   if(!/^(popup\.html|style\.css|ui\.css|meter\.css|icon\.svg|js\/[a-z-]+\.js)$/.test(name))return route.abort();
    const mime=name.endsWith(".js")?"application/javascript":name.endsWith(".css")?"text/css":name.endsWith(".svg")?"image/svg+xml":"text/html";
    return route.fulfill({status:200,contentType:mime,body:fs.readFileSync(path.join(dist,name))});
   });
@@ -221,8 +221,9 @@ serve(state, 0)
   assert.ok(controls.every(height=>height>=35&&height<=55),String(controls));
   await page.evaluate(()=>window.scrollTo(0,document.body.scrollHeight));
   await page.waitForFunction(()=>{
-   const toolbar=document.getElementById("captureActions").getBoundingClientRect();
-   return window.scrollY>0&&toolbar.top===0&&toolbar.bottom<innerHeight;
+   const toolbar=document.getElementById("captureHeader").getBoundingClientRect();
+   const actions=document.getElementById("captureActions").getBoundingClientRect();
+   return window.scrollY>0&&toolbar.top===0&&actions.top>=0&&actions.bottom<innerHeight;
   });
   await page.evaluate(()=>window.scrollTo(0,0));
   await page.setViewportSize({width:360,height:300});

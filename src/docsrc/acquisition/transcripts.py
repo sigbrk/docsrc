@@ -25,6 +25,7 @@ from .media_native import (
 )
 from .native_io import NativeOutputLimit, NativeProcessError, bounded_stdout, conversion_budget, require, sha256_file
 from .network import configured_mib
+from .progress import report
 from .render import markdown_text
 
 # Extension dispatch uses the original ingestor's format sets. Force the
@@ -177,6 +178,7 @@ def _youtube_cookie_copy(scratch: Path, *, installation_state: Path | None = Non
 
 def youtube(request: AcquisitionRequest, *, installation_state: Path | None = None) -> DocumentPacket:
     assert request.locator is not None
+    report("captions")
     sid = video_id(request.locator)
     origin = canonical_video_url(request.locator)
     language = caption_language(request)
@@ -335,6 +337,7 @@ def _youtube_audio(request: AcquisitionRequest, metadata: dict) -> DocumentPacke
     except CoreError as exc:
         raise YouTubeAcquisitionError(str(exc)) from exc
     # Provision only after the absence of a matching track is established.
+    report("preparing_audio")
     local_model(request.transcription_model)
     max_bytes = MAX_ARTIFACT_BYTES
     if request.large_media_override:
@@ -348,6 +351,7 @@ def _youtube_audio(request: AcquisitionRequest, metadata: dict) -> DocumentPacke
                                   cwd=scratch, watch_directory=scratch, file_budget=max_bytes)
             return subprocess.CompletedProcess(argv, 0, data.decode("utf-8", "replace") if capture else None, "")
         try:
+            report("media")
             path = download_audio(origin, scratch, max_bytes, runner=runner)
         except NativeOutputLimit as exc:
             if exc.output != "scratch" or not request.large_media_override:
@@ -542,6 +546,7 @@ def _transcript_result(raw: bytes, duration: float) -> tuple[str, str | None, in
 
 def transcribe(request: AcquisitionRequest, profile: str, *, max_seconds: int = MAX_AUDIO_SECONDS) -> DocumentPacket:
     assert request.file is not None
+    report("preparing_audio")
     original = request.file
     model = local_model(request.transcription_model)
     language = transcription_language(request)
@@ -560,6 +565,7 @@ def transcribe(request: AcquisitionRequest, profile: str, *, max_seconds: int = 
                                     file_budget=len(original.data) + MAX_ARTIFACT_BYTES + audio.stat().st_size)
             return subprocess.CompletedProcess(argv, 0, output.decode("utf-8", "replace") if capture else None, "")
 
+        report("transcribing")
         path = transcribe_file(audio, scratch, model=str(model.path), language=language,
                                continuous_context=request.continuous_context, runner=runner)
         raw = read_regular(path, MAX_ARTIFACT_BYTES)

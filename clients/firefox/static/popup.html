@@ -1,11 +1,18 @@
 <!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>docsrc Capture</title><link rel="stylesheet" href="ui.css"><link rel="stylesheet" href="style.css"></head>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>docsrc Capture</title><link rel="stylesheet" href="ui.css"><link rel="stylesheet" href="meter.css"><link rel="stylesheet" href="style.css"></head>
 <body class="popup"><main>
-<section id="captureActions" class="capture-actions" aria-label="Capture actions">
+<section id="captureHeader" class="capture-header" aria-label="Capture" hidden>
+  <div id="captureActions" class="capture-actions" aria-label="Capture actions">
     <button id="submit" class="primary" type="button" disabled>Save to library</button>
     <button id="forwardSubmit" type="button" disabled>Forward</button>
     <button id="stageSubmit" type="button" disabled>Send to staging</button>
+  </div>
+  <div id="captureProgress" class="meter" hidden>
+    <div class="meter-heading" role="status"><strong id="captureOperation"></strong><span id="capturePhase"></span></div>
+    <div class="meter-track" data-indeterminate><progress aria-labelledby="captureOperation capturePhase"></progress><span class="meter-fill" aria-hidden="true"></span></div>
+  </div>
 </section>
+<div id="notice" role="status" aria-live="polite"></div>
 <section id="capturePanel" aria-label="Capture notes">
   <p id="captureLookup" class="hint" role="status" hidden></p>
   <div id="annotations">
@@ -24,7 +31,6 @@
   <p id="activeDestination" class="hint value" hidden></p>
   <p id="connectionError" class="hint warning" hidden></p>
 </section>
-<div id="notice" role="status" aria-live="polite"></div>
 <section id="sourcePanel" hidden>
   <div id="captureDetails">
     <div id="sourcePreview">

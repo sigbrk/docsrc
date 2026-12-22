@@ -14,6 +14,7 @@ from docsrc.core.filesystem import read_regular
 from docsrc.core.models import AcquisitionRequest, Artifact
 from .media_native import YTDLP, CAPTION_LANGUAGE, choose_caption
 from .native_io import bounded_stdout, conversion_budget, require
+from .progress import report
 from .render import markdown_text
 from .transcripts import MAX_CAPTION_BYTES, _caption_text, manual_audio_seconds, transcribe
 from .tweet_identity import live_status_id
@@ -81,6 +82,7 @@ def retrieve(focal: dict, locator: str, language: str,
                               watch_directory=scratch, file_budget=MAX_CAPTION_BYTES)
 
             try:
+                report("captions")
                 require("yt-dlp", "Install current yt-dlp for public X caption retrieval.")
                 info = json.loads(run(["--dump-single-json"]))
                 if (not isinstance(info, dict) or info.get("_type", "video") != "video"

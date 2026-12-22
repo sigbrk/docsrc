@@ -1,8 +1,9 @@
 import { type Options, type Capabilities, type CaptureMatch, type Receipt, type Target, type Mode, type Observation, validateOptions, validateToken, permissionPattern, dashboardUrl, uuid, obj, envelope, safeId, safeCaptureTag, fail, LIMITS, byteLength, locator } from './contracts.js';
-import { discover, send, status, byRequest, ApiError, checkPermissions, request, ROUTES } from './api.js';
+import { discover, send, status, byRequest, capturePhase, CAPTURE_PHASES, ApiError, checkPermissions, request, ROUTES } from './api.js';
 import { inspectTab, extract, locatorObservation } from './extraction.js';
 import { monitorProfile, monitoringPath, monitoringResult } from './monitoring.js';
 import { RECENT_LIMIT, outcome, redactReceipt, type ReceiptEntry } from './receipt-status.js';
+import { setToolbarProgress } from './toolbar-progress.js';
 
 type Pin = { collection: string; principalId: string };
 type Server = {
@@ -15,11 +16,11 @@ type Pending = {
     profileId: string; base: string; binding: string; destination: string; id: string;
     body: string; requestDigest: string; attempts: number; nextAt: number; blocked: boolean; message: string;
 };
-type PendingSummary = Omit<Pending,'body'|'requestDigest'> & {label:string;submittedAt:string};
+type PendingSummary = Omit<Pending,'body'|'requestDigest'> & {label:string;submittedAt:string;operation:string};
 const session = browser.storage.session, local = browser.storage.local;
 // Only the compact index stays in memory. Each exact submission is stored
 // separately, subject to Firefox storage and the server's per-request limit.
-const outbox=new Map<string,PendingSummary>(), sending=new Set<string>();
+const outbox=new Map<string,PendingSummary>(), sending=new Map<string,string>();
 const outboxKey=(id:string)=>'pending:'+id;
 const awaitingReceipt='Sending; no durable receipt yet.';
 let serial: Promise<unknown> = Promise.resolve();
@@ -32,14 +33,17 @@ async function activeId(): Promise<string|undefined> { return get<string>(local,
 async function active(): Promise<Server|undefined> { const id=await activeId(); return (await servers()).find(s=>s.id===id); }
 function indexPending(p:Pending) {
     const {body,requestDigest,...summary}=p;
-    let label='Captured content',submittedAt='';
+    let label='Captured content',submittedAt='',operation='Capture';
     try{
-        const value=JSON.parse(body) as {submitted_at:string;items:{locator?:string;metadata?:{title?:string}}[]};
+        const value=JSON.parse(body) as {submitted_at:string;items:{locator?:string;metadata?:{title?:string};
+            handling_intent?:string; bookmark_on_save?:boolean}[]};
         const item=value.items[0];
         label=item?.metadata?.title||item?.locator||label;
+        operation=item?.handling_intent==='forward'?'Forward':item?.handling_intent==='stage'?'Stage':
+            item?.bookmark_on_save?'Save and bookmark':'Save';
         submittedAt=value.submitted_at||'';
     }catch{/* An unreadable envelope remains visible for explicit discard. */}
-    outbox.set(p.id,{...summary,label,submittedAt});
+    outbox.set(p.id,{...summary,label,submittedAt,operation});
 }
 async function loadOutbox() {
     const saved=await local.get(null);
@@ -61,18 +65,22 @@ async function savePending(p:Pending) {
     await local.set({[outboxKey(p.id)]:p});
     indexPending(p);
 }
-async function removePending(id:string) {
+async function removePending(id:string, completed=false) {
     await local.remove(outboxKey(id));
     outbox.delete(id);
-    outboxChanged();
+    outboxChanged(completed);
 }
 function pending(id:string) {return get<Pending>(local,outboxKey(id));}
-function outboxChanged() {void browser.runtime.sendMessage({type:'outboxChanged'}).catch(()=>{});}
+function outboxChanged(completed=false) {
+    setToolbarProgress(sending.size>0);
+    void browser.runtime.sendMessage({type:'outboxChanged',completed}).catch(()=>{});
+}
 function pendingCaptures() {
     return [...outbox.values()].sort((a,b)=>b.submittedAt.localeCompare(a.submittedAt)).map(p=>{
-        const working=sending.has(p.id);
+        const progress=sending.get(p.id);
         return {id:p.id,label:p.label,base:p.base,destination:p.destination,attempts:p.attempts,nextAt:p.nextAt,
-            blocked:p.blocked,working,message:!working&&p.message===awaitingReceipt?'No receipt confirmed. Check this attempt or retry it.':p.message};
+            operation:p.operation,blocked:p.blocked,working:!!progress,message:progress??
+                (p.message===awaitingReceipt?'No receipt confirmed. Check this attempt or retry it.':p.message)};
     });
 }
 async function putServer(server: Server) {
@@ -283,7 +291,7 @@ async function acceptReceipt(server:Server,a:Connection,p:Pending,r:Receipt) {
         requestedRetrieval:submitted.acquisition_policy==='server_if_allowed'&&submitted.snapshot?.extractor!=='x_article_dom'};
     const history=await recentFor(server,a);
     await saveRecent(server,a,[last,...history.filter(e=>e.receipt.id!==r.id)]);
-    await removePending(p.id);
+    await removePending(p.id,true);
 }
 async function checkPending(id:string) {
     const p=await pending(id);
@@ -312,7 +320,7 @@ async function attempt(id:string) {
         p.attempts++;
         p.message=awaitingReceipt;
         await savePending(p);
-        sending.add(id);
+        sending.set(id,p.attempts>1?'Checking for a receipt…':'Waiting for Docsrc…');
         outboxChanged();
         return {p,...bound};
     });
@@ -320,10 +328,12 @@ async function attempt(id:string) {
     try {
         // Reconcile the original request before replay after a crash/lost reply.
         const prior=p.attempts>1?await byRequest(opts,a.token,p.id,p.destination,p.requestDigest):undefined;
-        receipt=prior&&prior.items[0]?.state!=='needs_reconciliation'?prior:await send(opts,a.token,p.body,p.destination);
+        if(prior&&prior.items[0]?.state!=='needs_reconciliation')receipt=prior;
+        else receipt=await sendWithProgress(p,opts,a);
     }catch(e){error=e;}
     return locked(async()=>{
         sending.delete(id);
+        setToolbarProgress(sending.size>0);
         if(!outbox.has(id)) return state();
         if(receipt){
             try{
@@ -346,6 +356,45 @@ async function attempt(id:string) {
         outboxChanged();
         return {...await state(),statusMessage:p.message};
     });
+}
+
+async function sendWithProgress(p:Pending,opts:Options,a:Connection):Promise<Receipt> {
+    const waiting='Waiting for Docsrc…';
+    function showProgress(message:string) {
+        if(sending.get(p.id)===message)return;
+        sending.set(p.id,message);
+        outboxChanged();
+    }
+    showProgress(waiting);
+    if(!a.capabilities.captureProgress)return send(opts,a.token,p.body,p.destination);
+
+    const controller=new AbortController();
+    const interval=2500;
+    let confirmedAt=-Infinity;
+    let timer=setTimeout(()=>void refreshPhase(),550);
+    async function refreshPhase() {
+        try {
+            const phase=await capturePhase(opts,a.token,p.id,p.requestDigest,controller.signal);
+            if(controller.signal.aborted)return;
+            if(phase){
+                confirmedAt=performance.now();
+                const savingBookmark=phase==='saving'&&outbox.get(p.id)?.operation==='Save and bookmark';
+                showProgress(savingBookmark?'Saving and bookmarking…':CAPTURE_PHASES[phase]);
+            } else if(confirmedAt!==-Infinity){
+                showProgress('Confirming receipt…');
+            }
+        } catch {
+            if(!controller.signal.aborted&&performance.now()-confirmedAt>3*interval)showProgress(waiting);
+        } finally {
+            if(!controller.signal.aborted)timer=setTimeout(()=>void refreshPhase(),interval);
+        }
+    }
+    try {
+        return await send(opts,a.token,p.body,p.destination,()=>performance.now()-confirmedAt<3*interval);
+    } finally {
+        controller.abort();
+        clearTimeout(timer);
+    }
 }
 async function submit(input:unknown,profileId:unknown,binding:unknown) {
     const {server,opts,a}=await requireConnection();

@@ -101,6 +101,7 @@ export type Capabilities = {
     tweetSnapshotFallback?: boolean;
     captureUserContext?: boolean;
     captureBookmarkOnSave?: boolean;
+    captureProgress?: boolean;
     captureLargeMedia?: boolean;
     youtubeAudioFallback?: boolean;
 };
@@ -373,6 +374,7 @@ export function richCapabilities(v: unknown): Capabilities {
         authorMonitoring: o.author_monitoring === true && authentication === 'trusted', tweetCaptions: o.tweet_captions === true,
         xArticleCapture: o.x_article_capture === true, xArticleImages: o.x_article_images === true,
         captureUserContext: o.capture_user_context === true, captureBookmarkOnSave: o.capture_bookmark_on_save === true,
+        captureProgress: o.capture_progress === true,
         youtubeAudioFallback: o.youtube_audio_fallback === true,
         captureLargeMedia: o.capture_large_media === true,
         tweetSnapshotFallback: o.tweet_snapshot_fallback === true };

@@ -6,12 +6,14 @@ capture row binds wire bytes and keeps human notes outside portable Markdown.
 from __future__ import annotations
 
 import base64
+from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from datetime import datetime, timezone
 import json
 import re
 import shutil
 from subprocess import TimeoutExpired
+from threading import Lock
 from typing import Annotated, Literal
 from urllib.parse import unquote_plus, urlsplit
 from uuid import UUID, uuid5, NAMESPACE_URL
@@ -19,6 +21,7 @@ from uuid import UUID, uuid5, NAMESPACE_URL
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError, field_validator
 
 from docsrc.acquisition.dispatch import produce, resolve_profile, validate_request
+from docsrc.acquisition.progress import with_progress
 from docsrc.acquisition.images import validate_image
 from docsrc.acquisition.identity_hint import reference_identity
 from docsrc.acquisition.network import clean_url, failure_detail
@@ -261,6 +264,43 @@ def _validate_destination(actor: Actor,collection: str) -> None:
         raise AuthorizationError("capture destination is not authorized")
 
 
+class CaptureProgress:
+    """Live phase of exact, authorized submissions, with no durable state."""
+
+    def __init__(self):
+        self._lock=Lock()
+        self._active: dict[tuple[str,str,str,str],dict[object,str]]={}
+
+    @contextmanager
+    def track(self, actor: Actor, collection: str, cid: str, binding: str):
+        key=(actor.id,collection,cid,binding)
+        attempt=object()
+        with self._lock:
+            phases=self._active.setdefault(key,{})
+            phases[attempt]="preparing"
+
+        def update(phase: str):
+            with self._lock:
+                if attempt in phases:
+                    phases[attempt]=phase
+
+        try:
+            yield update
+        finally:
+            with self._lock:
+                phases.pop(attempt)
+                if not phases:
+                    del self._active[key]
+
+    def phase(self, actor: Actor, cid: str, binding: str) -> str | None:
+        collection=select_collection(actor.collections,None)
+        actor.require(collection)
+        key=(actor.id,collection,_uuid(cid),binding)
+        with self._lock:
+            phases=self._active.get(key,{})
+            return next(iter(phases.values()),None)
+
+
 def capabilities(actor: Actor, *, capture_only: bool) -> dict:
     profiles=["explicit_bookmark","browser_snapshot","https_plain_text","https_html","public_focal_post"]
     if shutil.which("pdftotext"):
@@ -277,7 +317,7 @@ def capabilities(actor: Actor, *, capture_only: bool) -> dict:
             "acquisition_policies":["none","server_if_allowed"],"retrieval_profiles":profiles[2:],
             "processing_states":["queued","leased","registered","needs_review","needs_reconciliation","failed","dismissed","blocked_clinical"],
             "stage":True,"forward":actor.can_save,"capture_user_context":actor.can_save,
-            "capture_bookmark_on_save":True,
+            "capture_bookmark_on_save":True,"capture_progress":True,
             "capture_large_media":actor.can_save,
             "capture_lookup":True,"tweet_preview":True,"tweet_captions":caption_tool_available,
             "x_article_capture":True,"x_article_images":True,
@@ -643,7 +683,8 @@ def submit(library: Library,actor: Actor,raw: bytes,*,image: bool=False) -> dict
     return run_inline(submit_steps(library,actor,raw,image=image))
 
 
-def _forward_steps(library: Library, actor: Actor, command: IntakeRequest, capture_id: str, user_context: str | None):
+def _forward_steps(library: Library, actor: Actor, command: IntakeRequest, capture_id: str, user_context: str | None,
+                   progress):
     from docsrc.core.retention import require_request
     from docsrc.core.transient import admit
 
@@ -655,8 +696,12 @@ def _forward_steps(library: Library, actor: Actor, command: IntakeRequest, captu
     packet=command.input
     if isinstance(packet,AcquisitionRequest):
         request=packet
+        if progress:
+            progress("acquiring")
+        def retrieve():
+            return produce(request,installation_state=library.installation.state)
         try:
-            packet=yield IO(lambda:produce(request,installation_state=library.installation.state))
+            packet=yield IO(lambda:with_progress(retrieve,progress))
         except (OSError,TimeoutExpired) as exc:
             raise CoreError(f"retrieval failed before forwarding: {failure_detail(exc)}") from exc
     if not isinstance(packet,DocumentPacket):
@@ -675,10 +720,12 @@ def _forward_steps(library: Library, actor: Actor, command: IntakeRequest, captu
         db.execute("""UPDATE capture_requests SET delivery_event_id=?,delivery_coverage=?,accepted_scope=COALESCE(?,accepted_scope)
             WHERE (actor,collection,capture_id)=(?,?,?)""",(event_id,packet.coverage,scope,*binding))
 
+    if progress:
+        progress("forwarding")
     admit(library,actor,collection,packet,assessment,record_forward=record)
 
 
-def submit_steps(library: Library,actor: Actor,raw: bytes,*,image: bool=False):
+def submit_steps(library: Library,actor: Actor,raw: bytes,*,image: bool=False,progress: CaptureProgress | None=None):
     try:
         model=(ImageCapture if image else Capture).model_validate_json(raw)
     except ValidationError as exc:
@@ -734,15 +781,21 @@ def submit_steps(library: Library,actor: Actor,raw: bytes,*,image: bool=False):
                         meta["client_item_id"],meta["handling"],meta["scope"],int(meta["retrieval"]),
                         meta["confidence"],meta["note"],meta["rationale"],received_at))
     try:
-        if meta.get("archive_article_images") and isinstance(command.input,DocumentPacket):
-            packet=command.input
-            browser_images=model.items[0].x_article_images if isinstance(model,Capture) else None
-            packet=yield IO(lambda:render_x_article(packet,archive_images=True,browser_images=browser_images))
-            command=replace(command,input=packet)
-        if forwarding:
-            yield from _forward_steps(library,actor,command,cid,meta["user_context"])
-        else:
-            yield from acquire_steps(library,actor,command,capture_at=capture_at if meta["handling"]=="retain" else None)
+        with (progress.track(actor,collection,cid,binding) if progress else nullcontext()) as report:
+            if meta.get("archive_article_images") and isinstance(command.input,DocumentPacket):
+                if report:
+                    report("media")
+                packet=command.input
+                browser_images=model.items[0].x_article_images if isinstance(model,Capture) else None
+                packet=yield IO(lambda:render_x_article(packet,archive_images=True,browser_images=browser_images))
+                command=replace(command,input=packet)
+            if forwarding:
+                yield from _forward_steps(library,actor,command,cid,meta["user_context"],report)
+            else:
+                if report:
+                    report("saving" if meta["handling"]=="retain" else "staging")
+                yield from acquire_steps(library,actor,command,progress=report,
+                                         capture_at=capture_at if meta["handling"]=="retain" else None)
     except (CoreError,ValueError,OSError) as exc:
         # A rejected submission keeps only the wire binding. Exact retry
         # can restore annotations from the original submitted bytes.

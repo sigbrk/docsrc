@@ -1,5 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import {createHash} from 'node:crypto';
+import {setTimeout as delay} from 'node:timers/promises';
 import {makeMock,TOKEN,SECOND_TOKEN} from './mock-server.mjs';
 import {DATA_TYPES} from '../dist/js/contracts.js';
 import {locatorObservation} from '../dist/js/extraction.js';
@@ -54,6 +56,36 @@ test('Updating preserves the previous pending request byte for byte',async()=>{
  assert.deepEqual(savedPending(olderId),olderCapture);
  assert.equal(local.data.pending,undefined);
  await clean();
+});
+
+test('A slow capture exposes its verified current phase to a reopened popup', {timeout:8000},async t=>{
+ await clean();
+ const m=await fixture(t,{trusted:true,collections:['reference']});
+ let release, phase='captions', observedBinding;
+ const held=new Promise(resolve=>{release=resolve;});
+ m.controls.beforeSubmit=()=>held;
+ m.controls.capturePhase=binding=>{observedBinding=binding;return phase;};
+ const view=await connect(m,'Home');
+ const entry=draft(view,undefined,{handling:'retain'});
+ const result=send(view,entry);
+ async function expectPhase(message){
+  const deadline=Date.now()+4000;
+  while(Date.now()<deadline){
+   const item=(await msg('popupState')).pendingCaptures.find(p=>p.id===entry.clientKey);
+   if(item?.message===message){assert.equal(item.working,true);assert.equal(item.operation,'Save');return;}
+   await delay(20);
+  }
+  assert.fail('Missing current phase '+message);
+ }
+ try{
+  await expectPhase('Looking for captions…');
+  assert.equal(observedBinding,createHash('sha256').update(m.requests[0].body).digest('hex'));
+  phase='transcribing';
+  await expectPhase('Transcribing with Whisper…');
+ }finally{release();}
+ assert.equal((await result).completedCapture,entry.clientKey);
+ assert.deepEqual((await msg('popupState')).pendingCaptures,[]);
+ assert.equal(m.requests.length,1);
 });
 
 test('Server-dependent collections, remembered choice per server and explicit first choice',async t=>{

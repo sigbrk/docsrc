@@ -48,10 +48,13 @@ label.check input{margin:0}
 #sourceLabel{margin:5px 0 12px}
 .form-section{margin-top:14px;border-top:1px solid var(--border);padding-top:12px}
 .submit-action{width:100%;margin-top:14px;min-height:40px}
-:root:has(#captureActions:not([hidden])){scroll-padding-top:var(--capture-actions-clearance,110px)}
-.capture-actions{position:sticky;top:0;z-index:30;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px;padding-block:8px}
+:root:has(.capture-header:not([hidden])){scroll-padding-top:var(--capture-actions-clearance,110px)}
+:root:has(#captureProgress:not([hidden])){scroll-padding-top:calc(var(--capture-actions-clearance,110px) + 52px)}
+.capture-header{position:sticky;top:0;z-index:30;padding-block:8px}
+.capture-actions{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px}
 .capture-actions #submit{grid-column:1/-1}
 .capture-actions button{min-height:40px;padding-inline:8px;text-wrap:balance}
+.capture-header .meter{margin:8px 0 2px}
 #monitorStatus:empty,#receiptFeedback:empty{display:none}
 .preview{white-space:pre-wrap;overflow-wrap:anywhere;border-left:2px solid var(--border-strong);padding:8px 12px;background:var(--surface-2);font-size:13px;margin:8px 0}
 .receipt-list{list-style:none;margin:6px 0 0;padding:0}

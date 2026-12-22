@@ -14,6 +14,7 @@ from docsrc.core.commands import CoreError
 from docsrc.core.filesystem import MAX_ARTIFACT_BYTES, MAX_PACKET_BYTES, manual_media_limits
 from docsrc.core.models import Artifact, DocumentMetadata, DocumentPacket, Provenance, DocumentIdentity, sha256
 from .network import clean_url
+from .progress import report
 from .render import markdown_text
 from .tweet_fetch import (LIVE_TWEET_SETTINGS, LiveTweetFetcher, image_request_url,
                           live_check_http_url, live_http, live_media_extension)
@@ -97,6 +98,7 @@ def _bounded_transport(remaining_bytes: int = MAX_PACKET_BYTES - 8 * 1024 * 1024
                 raise CoreError("tweet acquisition budget exhausted")
             requests += 1
             try:
+                report("media" if media else "acquiring")
                 data=(request_transport or live_http)(url,media=media,retries=retries,limit=cap)
             except HTTPError as exc:
                 if exc.code == 429:
