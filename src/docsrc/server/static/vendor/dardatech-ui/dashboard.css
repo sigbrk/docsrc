@@ -505,6 +505,7 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:480px;overflow-y:auto
 .shortcut-binding label{display:grid;align-content:end;gap:4px}
 .shortcut-binding :is(input,button){min-height:40px}
 .shortcut-binding input{width:100%}
+kbd.shortcut-hint[data-key]::after{content:attr(data-key);text-transform:uppercase}
 .desk-fill{flex:1;min-width:0}
 .desk-split{display:grid;grid-template-columns:minmax(240px,var(--list-width,41%)) 0 minmax(0,1fr);min-width:0;min-height:0;isolation:isolate}
 .desk-list,.desk-reader{min-width:0;min-height:0;overflow:auto;overscroll-behavior:contain;scrollbar-width:thin}
