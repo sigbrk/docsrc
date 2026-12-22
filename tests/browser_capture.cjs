@@ -60,6 +60,66 @@ async function assertDashboardHistory(page) {
   await choose("Overview");
 }
 
+async function assertDashboardPosition(page,{source=false}={}){
+  const nav=page.getByRole("navigation",{name:"Dashboard sections"});
+  const choose=name=>nav.getByRole("button",{name,exact:true}).click();
+  const settled=()=>waitUntil(()=>page.evaluate(()=>dashboardVisit===null),"dashboard navigation has restored its view");
+  const recovery=page.locator('[data-scroll-key="overview-recovery"]');
+  await recovery.locator("summary").click();
+  await recovery.evaluate(el=>el.scrollIntoView({block:"start",behavior:"instant"}));
+  const scroll=await page.evaluate(()=>window.scrollY);
+  assert.ok(scroll>150);
+  await choose("Settings");await settled();
+  await settingsTab(page,"Credentials");
+  const credential=page.locator("#credentials details").first();
+  await credential.locator("summary").click();
+  await choose("Overview");await settled();
+  assert.equal(await recovery.evaluate(el=>el.open),true);
+  assert.ok(Math.abs(await page.evaluate(()=>window.scrollY)-scroll)<3,"sidebar navigation restores the overview scroll position");
+  await page.goBack();await settled();
+  assert.equal(await page.locator("#settings-tabs").getByRole("button",{name:"Credentials"}).getAttribute("aria-pressed"),"true");
+  assert.equal(await credential.evaluate(el=>el.open),true,"settings disclosure survives fresh server data");
+  await page.goForward();await settled();
+  assert.ok(Math.abs(await page.evaluate(()=>window.scrollY)-scroll)<3,"history restores the same overview position");
+  await choose("Settings");await settled();
+  assert.equal(await page.locator("#settings-tabs").getByRole("button",{name:"Credentials"}).getAttribute("aria-pressed"),"true");
+  await settingsTab(page,"General");
+  if(source){
+    await choose("Connectors");await settled();
+    const rss=page.getByRole("tab",{name:"RSS",exact:true});
+    await rss.click();
+    const group=page.locator('#connector-list > [data-connector-kind="rss"]');
+    await group.locator(".source-open").click();
+    const dialog=page.getByRole("dialog",{name:"Source details",exact:true});
+    await dialog.waitFor();
+    await page.goBack();await settled();
+    await dialog.waitFor({state:"hidden"});
+    await page.goForward();await settled();
+    await dialog.waitFor();
+    assert.equal(await rss.getAttribute("aria-selected"),"true");
+    await page.keyboard.press("Escape");await dialog.waitFor({state:"hidden"});
+    await providerView(group,"telemetry");
+    await choose("Settings");await settled();
+    await choose("Connectors");await settled();
+    assert.equal(await rss.getAttribute("aria-selected"),"true");
+    assert.equal(await group.locator('[data-provider-view="telemetry"]').getAttribute("aria-pressed"),"true");
+  }
+  await choose("Overview");await settled();
+  if(source){
+    const desktop=page.viewportSize();
+    await page.setViewportSize({width:390,height:780});
+    try{
+      await recovery.evaluate(el=>el.scrollIntoView({block:"start",behavior:"instant"}));
+      const mobileScroll=await page.evaluate(()=>window.scrollY);
+      await page.locator('#dashboard-shortcuts [data-shortcut="library-page"]').click();await settled();
+      await page.goBack();await settled();
+      assert.ok(Math.abs(await page.evaluate(()=>window.scrollY)-mobileScroll)<3,"mobile history restores the overview position");
+    }finally{await page.setViewportSize(desktop);}
+  }
+  if(await recovery.evaluate(el=>el.open))await recovery.locator("summary").click();
+  await page.evaluate(()=>window.scrollTo({top:0,behavior:"instant"}));
+}
+
 async function holdConnectorCatalogue(page){
   const path="**/collections/reference/connectors";
   let release,requests=0;
@@ -755,6 +815,13 @@ async function assertArchiveHttpInspector(page,publication){
   try {
     cli("init","--library",path.join(root,"library"));
     const owner=cli("auth","create","--role","owner","--label","browser fixture");
+    const positionFixture=process.argv.includes("--dashboard-position");
+    if(positionFixture){
+      const filename=path.join(root,"position-rss.json");
+      fs.writeFileSync(filename,JSON.stringify({kind:"rss",settings:{endpoint:"https://fixture.example/feed",enabled:false,
+        monitoring_reason:"Test the monitored-source inspector across navigation."}}));
+      cli("connectors","configure",filename);
+    }
     const trusted=process.argv.includes("--trusted");
     service=spawn(python,[...prefix,"serve","--port","0",...(trusted?["--auth","trusted"]:["--auth","required"]),...(lan?["--lan",lan]:[])],{stdio:"ignore"});
     let origin;
@@ -802,6 +869,12 @@ async function assertArchiveHttpInspector(page,publication){
     if(process.argv.includes("--settings-textareas")){
       assert.deepEqual(errors,[]);
       console.log("Chromium settings textarea sizing passed");
+      return;
+    }
+    await assertDashboardPosition(page,{source:positionFixture});
+    if(positionFixture){
+      assert.deepEqual(errors,[]);
+      console.log("Chromium dashboard scroll, tab, disclosure and source inspector restoration passed");
       return;
     }
     await assertDashboardHistory(page);
@@ -3902,6 +3975,18 @@ async function assertArchiveHttpInspector(page,publication){
       const beforeHeight=await long.boundingBox();
       await long.getByRole("button",{name:"Expand",exact:true}).click();
       assert.ok((await long.boundingBox()).height>beforeHeight.height*2);
+      const libraryNav=page.getByRole("navigation",{name:"Dashboard sections"});
+      const reopenLibrary=async()=>{
+        await libraryNav.getByRole("button",{name:"Overview",exact:true}).click();
+        await waitUntil(()=>page.evaluate(()=>dashboardVisit===null),"overview navigation");
+        await libraryNav.getByRole("button",{name:"Library",exact:true}).click();
+        await waitUntil(()=>page.evaluate(()=>dashboardVisit===null),"library navigation");
+      };
+      await long.evaluate(el=>window.scrollTo({top:window.scrollY+el.getBoundingClientRect().top+410,behavior:"instant"}));
+      const withinExpanded=(await long.boundingBox()).y;
+      await reopenLibrary();
+      assert.equal(await long.getByRole("button",{name:"Collapse",exact:true}).count(),1);
+      assert.ok(Math.abs((await long.boundingBox()).y-withinExpanded)<3,"an expanded document retains its reading position");
       await page.setViewportSize({width:390,height:740});
       try{
         await page.locator("#library-page .reader-heading").getByRole("button",{name:"Select",exact:true}).click();
@@ -3921,7 +4006,12 @@ async function assertArchiveHttpInspector(page,publication){
       // The sentinel appends the next page without displacing existing cards
       // or replacing the scrolled list.
       await page.locator("#library-sentinel").evaluate(el=>el.scrollIntoView({block:"end"}));
-      await page.getByRole("heading",{name:"Automatically appended fixture",exact:true}).waitFor();
+      const appended=page.getByRole("heading",{name:"Automatically appended fixture",exact:true});
+      await appended.waitFor();
+      await appended.evaluate(el=>el.scrollIntoView({block:"end",behavior:"instant"}));
+      const appendedTop=(await appended.boundingBox()).y;
+      await reopenLibrary();
+      await waitUntil(async()=>Math.abs(((await appended.boundingBox())?.y??0)-appendedTop)<3,"position in appended library results");
       assert.ok(libraryOffsets.includes(25));
       assert.equal(await inline.count(),1);
       assert.equal(await long.count(),1);

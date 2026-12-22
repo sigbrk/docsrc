@@ -376,5 +376,30 @@
     if (!textarea.placeholder) textarea.placeholder = " ";
   }
 
-  window.DardaUI = Object.freeze({bindTableSort, bindSplitPane, setReaderFullscreen, mountAppearance, bindSectionPicker, bindDisclosure, bindSearchSuggestions, openDialog, closeDialogs, createMeter, updateMeter, fitTextarea});
+  function captureViewScroll(root, {selector, key, inset = 0}) {
+    const y = window.scrollY;
+    const anchors = y ? [...root.querySelectorAll(selector)].map(element => {
+      const rect = element.getBoundingClientRect();
+      return {key:key(element), offset:rect.top - inset, bottom:rect.bottom, height:rect.height};
+    }).filter(anchor => anchor.key && anchor.height && anchor.bottom > inset && anchor.offset + inset < window.innerHeight)
+      .sort((a, b) => {
+        const above = a.offset <= 0, otherAbove = b.offset <= 0;
+        if (above !== otherAbove) return above ? -1 : 1;
+        return above ? b.offset - a.offset : a.offset - b.offset;
+      }).slice(0, 4).map(({key, offset}) => ({key, offset})) : [];
+    return {y, anchors};
+  }
+
+  function restoreViewScroll(root, position, inset = 0) {
+    let top = position?.y ?? 0;
+    for (const anchor of position?.anchors ?? []) {
+      const rect = root.querySelector(anchor.key)?.getBoundingClientRect();
+      if (!rect?.height || rect.height <= -anchor.offset) continue;
+      top = window.scrollY + rect.top - inset - anchor.offset;
+      break;
+    }
+    window.scrollTo({top, behavior:"instant"});
+  }
+
+  window.DardaUI = Object.freeze({bindTableSort, bindSplitPane, setReaderFullscreen, mountAppearance, bindSectionPicker, bindDisclosure, bindSearchSuggestions, openDialog, closeDialogs, createMeter, updateMeter, fitTextarea, captureViewScroll, restoreViewScroll});
 })();

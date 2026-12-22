@@ -84,17 +84,17 @@ const desk=(()=>{
   let group="General";
   function settingsView(name,navigate=true){
     group=settingGroups.has(name)?name:"General";
+    if(navigate)rememberNavigation();
     for(const [label,{control,cards}] of settingGroups){
       control.setAttribute("aria-pressed",String(label===group));
       for(const card of cards)card.hidden=label!==group;
     }
-    if(navigate)rememberNavigation();
   }
   function setupSettings(){
     const panel=field("settings-page"),grid=el(panel,"div","settings-grid card-grid");
     function add(name,...cards){
       for(const card of cards)grid.append(card);
-      const control=button(field("settings-tabs"),name,()=>settingsView(name));
+      const control=button(field("settings-tabs"),name,()=>visitDashboardView(()=>settingsView(name)));
       settingGroups.set(name,{cards,control});
     }
     const card=id=>field(id).closest(".card");
@@ -130,7 +130,8 @@ const desk=(()=>{
     }
     const input=field("find-setting");
     function select(item){
-      settingsView(item.node?item.detail:item.label);
+      if(!item.node){void visitDashboardView(()=>settingsView(item.label));input.value="";return;}
+      settingsView(item.detail);
       input.value="";
       const node=item.node?.querySelector("input,select,textarea,button")||item.node;
       if(node){node.scrollIntoView({block:"nearest"});node.focus({preventScroll:true});}
@@ -368,8 +369,20 @@ const desk=(()=>{
   }
   function rememberPosition(q){
     if(!q.loaded||!q.route||!q.key||currentQueue()!==q)return;
-    q.positions.set(q.route,{key:q.key,offset:q.panel.scrollTop,list:q.list.scrollTop,index:q.items.indexOf(active(q)),full:q.full});
+    const top=visibleViewportTop();
+    // In Feed the visible document is independent of the split reader's selection.
+    const feed=q.page.dataset.reading==="feed"&&window.scrollY>0?q.items.find(({card})=>{
+      const rect=card.getBoundingClientRect();
+      return rect.height&&rect.bottom>top&&rect.top<window.innerHeight;
+    }):null;
+    const entry=feed||active(q);
+    if(!entry)return;
+    q.positions.set(q.route,{key:entry.key,offset:q.panel.scrollTop,list:q.list.scrollTop,index:q.items.indexOf(entry),full:q.full,
+      feedOffset:feed?feed.card.getBoundingClientRect().top-top:null});
     if(q.positions.size>80)q.positions.delete(q.positions.keys().next().value);
+  }
+  function restoreFeedPosition(entry,position){
+    window.scrollTo({top:window.scrollY+entry.card.getBoundingClientRect().top-visibleViewportTop()-position.feedOffset,behavior:"instant"});
   }
   function placeUndo(q){
     const controls=field("undo-controls");
@@ -509,7 +522,7 @@ const desk=(()=>{
     }
     const desired=restored?.key||pos?.key||(changed?null:q.key);
     const item=entries.find(entry=>entry.key===desired)||entries[Math.max(0,Math.min(changed&&!pos?0:index,entries.length-1))];
-    if(changed&&pos?.key===item?.key)q.full=!!pos?.full;
+    if(changed&&pos&&item?.key===pos.key)q.full=!!pos.full;
     if(!item)q.full=false;
     if(changed||entries.length!==q.items.length||entries.some((entry,i)=>entry!==q.items[i])){
       const anchor=old?.row.isConnected?old.row.getBoundingClientRect().top:null;
@@ -531,6 +544,7 @@ const desk=(()=>{
       q.restoreOffset=offset;q.panel.scrollTop=offset;
       if(changed)q.list.scrollTop=pos?.list||0;
       if(q.page.dataset.reading!=="feed"&&!(pos&&pos.key===q.key)&&old?.key!==q.key)reveal(q);
+      if(changed&&pos&&pos.key===q.key&&pos.feedOffset!=null)restoreFeedPosition(item,pos);
       if(changed&&pos&&index>=entries.length&&entries.length){
         q.resume=pos;
       }
@@ -538,8 +552,9 @@ const desk=(()=>{
     if(q.resume){
       const found=entries.find(entry=>entry.key===q.resume.key);
       if(found){
-        const {offset,full}=q.resume;q.resume=null;q.full=!!full;
-        choose(q,found,true);q.restoreOffset=offset;q.panel.scrollTop=offset;
+        const pos=q.resume;q.resume=null;q.full=!!pos.full;
+        choose(q,found,pos.feedOffset==null);q.restoreOffset=pos.offset;q.panel.scrollTop=pos.offset;
+        if(pos.feedOffset!=null)restoreFeedPosition(found,pos);
       }else if(entries.length<=q.resume.index&&!q.sentinel.hidden)void more(q);
       else q.resume=null;
     }
@@ -698,7 +713,7 @@ const desk=(()=>{
     for(const pin of [...recent.values()].reverse())add(pin.name,()=>visit(pin),"Recent");
     for(const option of field("collection-select").options)if(option.value&&option.value!==selectedCollection)
       add(option.textContent,()=>switchCollection(option.value),"Collection");
-    for(const name of settingGroups.keys())add(name,()=>{group=name;return showPage("settings-page");},"Settings");
+    for(const name of settingGroups.keys())add(name,()=>showPage("settings-page",{tab:name}),"Settings");
     add("Keyboard shortcuts",shortcuts,"?");add("Activity",activityView);
     if(latestUndo())add("Undo latest action",()=>latestUndo()?.click(),"u");
     const q=currentQueue();
@@ -899,6 +914,7 @@ const desk=(()=>{
     };
     DardaUI.openDialog(panel);
     panel.querySelector(".author-edit-trigger")?.focus({preventScroll:true});
+    return panel;
   }
   async function configure(item,state,members,patch){
     if(state.busy||!members.length)return;
@@ -1038,7 +1054,7 @@ const desk=(()=>{
     tabs.setAttribute("aria-label",connectorProviderName(item.definition.kind)+" sections");
     for(const [id,label] of [["sources","Sources"],["telemetry","Telemetry"],["details","Source details"]]){
       if(id==="details"&&!sources)continue;
-      const tab=button(tabs,label,()=>providerMode(row,id));tab.dataset.providerView=id;
+      const tab=button(tabs,label,()=>visitDashboardView(()=>providerMode(row,id)));tab.dataset.providerView=id;
     }
     if(sources){
       const failed=sources.filter(s=>s.error_code);
@@ -1104,14 +1120,24 @@ const desk=(()=>{
     setupSettings();setupCommands();document.addEventListener("keydown",keydown);
     window.addEventListener("resize",()=>{const q=currentQueue();if(q?.loaded)layout(q);else placeUndo();});
   }
-  function restore(params){
-    group=params.get("settings")||"General";
-  }
   function currentProvider(){
     const item=connectorItems.find(c=>c.definition.kind===activeConnectorTab);
     if(!item)return {};
     const row=[...field("connector-list").children].find(node=>node.dataset.generation===item.generation);
     return {item,row,state:providers.get(item.generation)};
+  }
+  function inspectedSource(){
+    if(activePage!=="connectors-page")return;
+    const {row}=currentProvider();
+    const panel=row?.querySelector(":scope > .source-inspector[open]");
+    return panel&&{generation:row.dataset.generation,locator:panel.locator,offset:panel.scrollTop};
+  }
+  function restoreSource(source){
+    if(activePage!=="connectors-page"||document.querySelector("dialog[open]"))return;
+    const {row}=currentProvider();
+    if(row?.dataset.generation!==source.generation)return;
+    const card=[...row.querySelectorAll(".connector-members-card .watched-author")].find(card=>card.dataset.author===source.locator);
+    if(card&&!card.hasAttribute("data-undo-pending"))showSource(row,source.locator).scrollTop=source.offset;
   }
   function restoreProvider(params){
     const {item,row}=currentProvider();
@@ -1131,6 +1157,6 @@ const desk=(()=>{
     const {state}=currentProvider();
     if(state&&state.mode!=="sources")params.set("section",state.mode);
   }
-  return {mount,leave,navigate,collection,stageSubject,advanceStage,libraryDeleteSubject,returnOnUndo,saved,parse,suggestions,restore,route,settingsView,activity,overviewStatus,
-    inboxCount,restoreProvider,rememberOrder,loading,loaded,queueChanged,ready,openItem,provider,providerState,showSource,sortTable,directory,setDirectory,preference};
+  return {mount,leave,navigate,collection,stageSubject,advanceStage,libraryDeleteSubject,returnOnUndo,saved,parse,suggestions,route,settingsView,activity,overviewStatus,
+    inboxCount,restoreProvider,inspectedSource,restoreSource,rememberOrder,loading,loaded,queueChanged,ready,openItem,provider,providerState,showSource,sortTable,directory,setDirectory,preference};
 })();
