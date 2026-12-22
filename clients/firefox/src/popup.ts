@@ -198,7 +198,7 @@ function renderProgress(entries=state.pendingCaptures??[]) {
     showElapsed(aggregate?undefined:localCapture?.progress.startedAt??current?.progress?.startedAt);
     hide('captureSteps',aggregate);
     hide('captureProgress',!current);
-    hide('captureHeader',$('captureActions').hidden&&!current);
+    hide('captureHeader',$('captureActions').hidden&&$('monitorActions').hidden&&!current);
 }
 function renderReceipts(s: ViewState) {
     const entries = s.recent ?? [];
@@ -257,6 +257,7 @@ function show(s: ViewState, showReceipt = false) {
     hide('activeDestination',!s.options?.base);
     const monitor=!!monitorProfile(target.url),draft=!showReceipt;
     hide('captureActions',!draft||monitor);
+    hide('monitorActions',!draft||!monitor||!targetReady||!s.connected);
     hide('capturePanel',!draft||monitor);
     hide('sourcePanel',!draft||!targetReady);
     hide('captureDetails',monitor);

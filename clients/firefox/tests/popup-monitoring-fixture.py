@@ -152,21 +152,28 @@ with sync_playwright() as pw:
     # A newly discovered profile opens its setup form directly, even at narrow width.
     view.update(monitored=False,queued=False,generation=None,revision=None,
         source_choices=[{"id":"1"*32,"revision":2,"name":"Linked source","monitoring_reason":"Shared reason",
-                         "research_priority":"experimental","aliases":[],"endpoints":[]}])
+                         "research_priority":"experimental","aliases":[],"endpoints":[]}]+[
+                             {"id":f"{n:032x}","revision":1,"name":f"Archived source {n}",
+                              "monitoring_reason":"","research_priority":"standard","aliases":[],"endpoints":[]}
+                             for n in range(2,65)])
     view["account"]["initial_mode"]="from_now"
     view["account"]["research_priority"]=None
     fresh=open_popup(315)
-    expect(fresh.get_by_role("button",name="Monitor author",exact=True)).to_be_visible()
+    submit=fresh.get_by_role("button",name="Monitor author",exact=True)
+    expect(submit).to_be_in_viewport()
+    assert submit.bounding_box()["y"]<fresh.locator("#destinationPanel").bounding_box()["y"]
     expect(fresh.get_by_role("group",name="Start collecting",exact=True)).to_be_visible()
     expect(fresh.locator("#capturePanel")).to_be_hidden()
-    source=fresh.get_by_role("group",name="Source identity",exact=True)
+    source=fresh.get_by_role("combobox",name="Source identity",exact=True)
+    expect(source.locator("option")).to_have_count(65)
+    assert fresh.evaluate("document.documentElement.scrollWidth===innerWidth")
     fresh_priority=fresh.get_by_role("group",name="Research priority",exact=True)
     expect(fresh_priority.get_by_role("radio",name="Standard",exact=True)).to_be_checked()
-    source.get_by_role("radio",name="Linked source",exact=True).check()
+    source.select_option(label="Linked source")
     expect(fresh_priority.get_by_role("radio",name="Experimental",exact=True)).to_be_checked()
-    source.get_by_role("radio",name="New source",exact=True).check()
+    source.select_option(label="New source")
     expect(fresh_priority.get_by_role("radio",name="Standard",exact=True)).to_be_checked()
-    source.get_by_role("radio",name="Linked source",exact=True).check()
+    source.select_option(label="Linked source")
     fresh.get_by_role("radio",name="Backfill",exact=True).check()
     expect(fresh.get_by_label("Backfill days")).to_be_visible()
     fresh.get_by_label("Backfill days").fill("30")
@@ -175,12 +182,26 @@ with sync_playwright() as pw:
     fresh.close()
     view["source_choices"][0].update(revision=3,monitoring_reason="Updated shared reason")
     fresh=open_popup(315)
-    expect(fresh.get_by_role("radio",name="Linked source",exact=True)).to_be_checked()
+    expect(fresh.get_by_role("combobox",name="Source identity",exact=True)).to_have_value("1"*32)
     expect(fresh.get_by_role("radio",name="Low",exact=True)).to_be_checked()
     expect(fresh.get_by_label("Backfill days")).to_have_value("30")
     expect(fresh.get_by_label("Monitoring reason (used by classifier)")).to_have_value("Updated shared reason")
-    fresh.get_by_role("button",name="Monitor author",exact=True).click()
-    expect(fresh.get_by_role("button",name="Save changes",exact=True)).to_be_visible()
+    submit=fresh.get_by_role("button",name="Monitor author",exact=True)
+    fresh.get_by_label("Backfill days").fill("")
+    submit.click()
+    assert [m["type"] for m in messages].count("saveAuthor")==1
+    expect(fresh.get_by_label("Backfill days")).to_be_focused()
+    fresh.get_by_label("Backfill days").fill("30")
+    fresh.evaluate("window.scrollTo(0, document.documentElement.scrollHeight)")
+    expect(submit).to_be_in_viewport()
+    assert submit.evaluate("""button => {
+        const rect=button.getBoundingClientRect();
+        return window.scrollY>300 && rect.top<20 &&
+            button.contains(document.elementFromPoint(rect.x+rect.width/2, rect.y+rect.height/2));
+    }""")
+    submit.click()
+    expect(fresh.get_by_role("button",name="Save changes",exact=True)).to_be_in_viewport()
+    expect(fresh.locator("#monitorStatus")).to_contain_text("Author settings saved")
     # Existing capture tokens must not fall back to capture on author pages.
     state["capabilities"]["authorMonitoring"]=False
     state["options"]["authentication"]="required"

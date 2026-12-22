@@ -13,7 +13,7 @@ const sensitivity:Choice[]=[['time_sensitive','Time-sensitive'],['not_time_sensi
 const horizons:Choice[]=[['hours','Hours'],['days','Days'],['weeks','Weeks'],['unknown','Unknown']];
 const groups = [['positive_examples','Positive examples','relevant'],['negative_examples','Negative examples','irrelevant'],['borderline_examples','Borderline examples','uncertain']] as const;
 const criteria = [['relevance_boundaries','Relevance boundaries'],['archival_criteria','Archival criteria'],['time_sensitivity_criteria','Time-sensitivity criteria']] as const;
-type EditorField = HTMLInputElement | HTMLTextAreaElement | HTMLFieldSetElement;
+type EditorField = HTMLInputElement | HTMLTextAreaElement | HTMLFieldSetElement | HTMLSelectElement;
 type DraftValues = Record<string,string | boolean | Example[]>;
 type AuthorDraft = { revision: string; changes: DraftValues };
 function el<K extends keyof HTMLElementTagNameMap>(tag:K,value='',className=''):HTMLElementTagNameMap[K] {
@@ -133,6 +133,10 @@ function restoreField(field:EditorField,value:string|boolean):boolean {
         if(field.disabled||typeof value!=='string'||!Array.from(field.querySelectorAll('input')).some(input=>input.value===value&&!input.disabled))return false;
         choose(field,value);
         field.dispatchEvent(new Event('change'));
+    }else if(field instanceof HTMLSelectElement){
+        if(typeof value!=='string'||!Array.from(field.options).some(option=>option.value===value))return false;
+        field.value=value;
+        field.dispatchEvent(new Event('change'));
     }else if(field instanceof HTMLInputElement&&field.type==='checkbox'){
         field.checked=value===true;
     }else if(typeof value==='string'){
@@ -154,13 +158,14 @@ function renderForm(m:Monitoring,form:HTMLFormElement,storageKey:string,draft:Au
     reason.placeholder='Why this author matters to this collection';
     reason.title='Shared by all platforms linked to this source.';
     let sourceIdentity=a.source_identity??null;
-    let source:HTMLFieldSetElement|undefined;
+    let source:HTMLSelectElement|undefined;
     if(!m.monitored&&!sourceIdentity&&m.source_choices?.length){
-        const choices:Choice[]=[['','New source'],...m.source_choices.map(s=>[s.id,s.name+(s.endpoints.length?' — '+s.endpoints[0]:'')] as Choice)];
-        const selector=optionField(form,'Source identity',choices,'');
-        source=selector;
-        form.insertBefore(source,researchPriority??reason.parentElement!);
-        source.onchange=()=>{const selected=m.source_choices!.find(s=>s.id===choiceValue(selector));
+        const selector=el('select');
+        selector.append(new Option('New source',''),...m.source_choices.map(s=>
+            new Option(s.name+(s.endpoints.length?' — '+s.endpoints[0]:''),s.id)));
+        source=field(form,'Source identity',selector);
+        form.insertBefore(source.parentElement!,researchPriority??reason.parentElement!);
+        source.onchange=()=>{const selected=m.source_choices!.find(s=>s.id===selector.value);
             sourceIdentity=selected?{id:selected.id,revision:selected.revision}:null;
             if(researchPriority)choose(researchPriority,selected?.research_priority??'standard');
             reason.value=selected?.monitoring_reason??'';validateReason();};
@@ -224,8 +229,10 @@ function renderForm(m:Monitoring,form:HTMLFormElement,storageKey:string,draft:Au
         limits.hidden=image.disabled&&video.disabled;
     };
     media.onchange=updateMedia;updateMedia();
-    const submit=el('button',m.monitored?'Save changes':'Monitor author','primary submit-action');submit.type='submit';
-    form.append(submit);
+    const submitLabel=m.monitored?'Save changes':'Monitor author';
+    const submit=el('button',submitLabel,'primary');
+    submit.type='submit';submit.setAttribute('form',form.id);
+    $('monitorPrimary').replaceChildren(submit);
     const fields:Record<string,EditorField>={
         ...(source?{source}:{}),...(researchPriority?{researchPriority}:{}),reason,
         ...origin.fields,admission,archive,delivery,...Object.fromEntries(rubrics),
@@ -275,10 +282,13 @@ function renderForm(m:Monitoring,form:HTMLFormElement,storageKey:string,draft:Au
                 draft.revision!==revision()?'Server settings changed. Review your restored draft before saving.':'Unsaved author edits restored.');
         }else keepDraft();
     }
-    form.oninput=e=>{if(!(e.target instanceof HTMLInputElement)||e.target.type!=='radio')keepDraft();};
-    form.onchange=e=>{if(e.target instanceof HTMLInputElement&&e.target.type==='radio')keepDraft();};
+    const savesOnChange=(target:EventTarget|null)=>target instanceof HTMLSelectElement||
+        target instanceof HTMLInputElement&&target.type==='radio';
+    form.oninput=e=>{if(!savesOnChange(e.target))keepDraft();};
+    form.onchange=e=>{if(savesOnChange(e.target))keepDraft();};
     form.onsubmit=async e=>{
         e.preventDefault();
+        if(form.inert||formEpoch!==epoch)return;
         try {
             const classifier:Rubric={...r};
             delete classifier.research_interests;
@@ -301,21 +311,20 @@ function renderForm(m:Monitoring,form:HTMLFormElement,storageKey:string,draft:Au
                 initial_mode:m.monitored?a.initial_mode:initialValue,
                 backfill_days:m.monitored?a.backfill_days:initialValue==='backfill'?Number(days.value):null,
                 policy:{admission:optional(choiceValue(admission)),archive:optional(choiceValue(archive)),delivery_enabled:deliveryValue===''?null:deliveryValue==='true',classifier}};
-            form.inert=true;
+            form.inert=true;submit.disabled=true;
             submit.textContent='Saving…';await onSave(account);
-        } catch(e){if(formEpoch===epoch)setStatus((e as Error).message,true);} finally{
+        } catch(e){if(formEpoch===epoch)setStatus((e as Error).message);} finally{
             if(formEpoch===epoch) form.inert=false;
-            submit.textContent=m.monitored?'Save changes':'Monitor author';
+            submit.disabled=false;submit.textContent=submitLabel;
         }
     };
 }
 
 let key='', storageKey='', epoch=0, args:Record<string,unknown>={};
 const form=()=> $<HTMLFormElement>('monitorForm');
-function setStatus(message:string,reveal=false){
+function setStatus(message:string){
     text('monitorStatus',message);
     hide('monitorStatus',!message);
-    if(reveal&&message)$('monitorStatus').scrollIntoView({block:'nearest'});
 }
 function showBadge(m?:Monitoring){
     const badge=$('monitorBadge');
@@ -336,10 +345,11 @@ function edit(m:Monitoring,mark:number,draft?:AuthorDraft){
         if(mark!==epoch)return;
         showBadge(result);
         edit(result,mark);
-        setStatus(result.queued?'Saved. Changes will apply after the current poll.':result.connector_enabled===false?'Saved. Connector remains paused.':'Author settings saved.',true);
+        setStatus(result.queued?'Saved. Changes will apply after the current poll.':result.connector_enabled===false?'Saved. Connector remains paused.':'Author settings saved.');
     });
 }
 async function load(mark:number){
+    $('monitorPrimary').replaceChildren();
     hide('monitorRetry',true);hide('monitorForm',true);setStatus('Checking monitoring…');
     try{
         const boundKey=storageKey;
@@ -356,7 +366,7 @@ export function syncMonitoring(s:ViewState,target:Target,receiptOnly:boolean){
     const next=p?[s.viewBinding,s.connected,s.capabilities?.authorMonitoring,s.options?.authentication,receiptOnly,
         p.url,target.tabId,!!target.linkTarget,location.hash].join('|'):'';
     if(next===key)return;
-    key=next;epoch++;form().replaceChildren();form().inert=false;
+    key=next;epoch++;form().replaceChildren();form().inert=false;$('monitorPrimary').replaceChildren();
     hide('monitorForm',true);hide('monitorRetry',true);setStatus('');showBadge();
     if(!p||receiptOnly||!s.connected)return;
     if(target.linkTarget||location.hash){

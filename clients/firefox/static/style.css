@@ -47,12 +47,14 @@ label.check input{margin:0}
 .state-pill[data-tone="warn"]{color:var(--warn);background:var(--warn-soft)}
 #sourceLabel{margin:5px 0 12px}
 .form-section{margin-top:14px;border-top:1px solid var(--border);padding-top:12px}
-.submit-action{width:100%;margin-top:14px;min-height:40px}
+#monitorForm select{width:100%;min-width:0}
 :root:has(#captureActions:not([hidden])){--capture-actions-height:var(--capture-actions-clearance,110px);scroll-padding-top:var(--capture-actions-height)}
+:root:has(#monitorActions:not([hidden])){--capture-actions-height:56px;scroll-padding-top:var(--capture-actions-height)}
+:root:has(#monitorActions:not([hidden]) #monitorStatus:not([hidden])){--capture-actions-height:104px}
 :root:has(#captureProgress:not([hidden])){scroll-padding-top:calc(var(--capture-actions-height,0px) + 76px)}
 .capture-header{position:sticky;top:0;z-index:30;padding-block:8px}
 .capture-actions{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px}
-.capture-actions #submit{grid-column:1/-1}
+.capture-actions .primary{grid-column:1/-1}
 .capture-actions button{min-height:40px;padding-inline:8px;text-wrap:balance}
 .capture-header .meter{margin:8px 0 2px}
 .capture-header .meter-heading{flex-wrap:nowrap;align-items:baseline;gap:6px}

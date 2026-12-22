@@ -1,11 +1,16 @@
 <!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>docsrc Capture</title><link rel="stylesheet" href="ui.css"><link rel="stylesheet" href="meter.css"><link rel="stylesheet" href="style.css"></head>
 <body class="popup"><main>
-<section id="captureHeader" class="capture-header" aria-label="Capture" hidden>
+<section id="captureHeader" class="capture-header" aria-label="Popup actions" hidden>
   <div id="captureActions" class="capture-actions" aria-label="Capture actions">
     <button id="submit" class="primary" type="button" disabled>Save to library</button>
     <button id="forwardSubmit" type="button" disabled>Forward</button>
     <button id="stageSubmit" type="button" disabled>Send to staging</button>
+  </div>
+  <div id="monitorActions" hidden>
+    <div id="monitorPrimary" class="capture-actions"></div>
+    <p id="monitorStatus" class="hint" role="status" hidden></p>
+    <button id="monitorRetry" type="button" hidden>Retry monitoring</button>
   </div>
   <div id="captureProgress" class="meter" hidden>
     <div class="meter-heading"><strong id="capturePhase" role="status"></strong><span id="captureElapsed" hidden></span></div>
@@ -65,8 +70,6 @@
     <div class="status-title"><h2 id="pageTitle"></h2><span id="monitorBadge" class="state-pill" hidden></span></div>
     <p id="sourceLabel" class="hint value"></p>
     <form id="monitorForm" hidden></form>
-    <p id="monitorStatus" class="hint" role="status" hidden></p>
-    <button id="monitorRetry" type="button" hidden>Retry monitoring</button>
   </div>
 </section>
 <section id="receiptPanel" hidden><div class="receipt-heading"><h2>Recent captures</h2><button id="refresh" type="button">Refresh</button></div><ul id="recentReceipts" class="receipt-list" aria-label="Recent capture outcomes"></ul><p id="receiptFeedback" class="hint" role="status" aria-live="polite"></p><div id="receiptDetails" class="form-section" hidden><h3>Latest receipt</h3><p class="value hint" id="receiptText"></p></div><button id="newCapture" hidden>New capture</button></section>
