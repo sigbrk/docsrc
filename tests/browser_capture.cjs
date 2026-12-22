@@ -4009,9 +4009,11 @@ async function assertArchiveHttpInspector(page,publication){
       const appended=page.getByRole("heading",{name:"Automatically appended fixture",exact:true});
       await appended.waitFor();
       await appended.evaluate(el=>el.scrollIntoView({block:"end",behavior:"instant"}));
-      const appendedTop=(await appended.boundingBox()).y;
+      const appendedPosition=()=>appended.evaluate(el=>el.getBoundingClientRect().top-visibleViewportTop());
+      const appendedTop=await appendedPosition();
       await reopenLibrary();
-      await waitUntil(async()=>Math.abs(((await appended.boundingBox())?.y??0)-appendedTop)<3,"position in appended library results");
+      await appended.waitFor();
+      await waitUntil(async()=>Math.abs(await appendedPosition()-appendedTop)<3,"position in appended library results");
       assert.ok(libraryOffsets.includes(25));
       assert.equal(await inline.count(),1);
       assert.equal(await long.count(),1);

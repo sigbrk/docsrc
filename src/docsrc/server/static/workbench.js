@@ -371,14 +371,15 @@ const desk=(()=>{
     if(!q.loaded||!q.route||!q.key||currentQueue()!==q)return;
     const top=visibleViewportTop();
     // In Feed the visible document is independent of the split reader's selection.
-    const feed=q.page.dataset.reading==="feed"&&window.scrollY>0?q.items.find(({card})=>{
+    const feed=q.page.dataset.reading==="feed"&&window.scrollY>0?q.items.filter(({card})=>{
       const rect=card.getBoundingClientRect();
       return rect.height&&rect.bottom>top&&rect.top<window.innerHeight;
-    }):null;
-    const entry=feed||active(q);
+    }):[];
+    const entry=feed[0]||active(q);
     if(!entry)return;
     q.positions.set(q.route,{key:entry.key,offset:q.panel.scrollTop,list:q.list.scrollTop,index:q.items.indexOf(entry),full:q.full,
-      feedOffset:feed?feed.card.getBoundingClientRect().top-top:null});
+      feedOffset:feed.length?entry.card.getBoundingClientRect().top-top:null,
+      feedThrough:feed.length?q.items.indexOf(feed.at(-1)):null});
     if(q.positions.size>80)q.positions.delete(q.positions.keys().next().value);
   }
   function restoreFeedPosition(entry,position){
@@ -545,17 +546,20 @@ const desk=(()=>{
       if(changed)q.list.scrollTop=pos?.list||0;
       if(q.page.dataset.reading!=="feed"&&!(pos&&pos.key===q.key)&&old?.key!==q.key)reveal(q);
       if(changed&&pos&&pos.key===q.key&&pos.feedOffset!=null)restoreFeedPosition(item,pos);
-      if(changed&&pos&&index>=entries.length&&entries.length){
+      if(changed&&pos&&(pos.feedThrough??index)>=entries.length&&entries.length){
         q.resume=pos;
       }
     }
     if(q.resume){
       const found=entries.find(entry=>entry.key===q.resume.key);
-      if(found){
+      const hasMore=entries.length<=(q.resume.feedThrough??q.resume.index)&&!q.sentinel.hidden;
+      // Even when the top row is present, the next page may be needed to
+      // make the saved scroll offset reachable without clamping at the end.
+      if(found&&!(q.resume.feedThrough!=null&&hasMore)){
         const pos=q.resume;q.resume=null;q.full=!!pos.full;
         choose(q,found,pos.feedOffset==null);q.restoreOffset=pos.offset;q.panel.scrollTop=pos.offset;
         if(pos.feedOffset!=null)restoreFeedPosition(found,pos);
-      }else if(entries.length<=q.resume.index&&!q.sentinel.hidden)void more(q);
+      }else if(hasMore)void more(q);
       else q.resume=null;
     }
   }
