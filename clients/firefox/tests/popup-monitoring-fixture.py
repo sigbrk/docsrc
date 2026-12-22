@@ -79,11 +79,12 @@ with sync_playwright() as pw:
     expect(page.locator("#monitorBadge")).to_have_text("Monitoring")
     expect(page.locator("#capturePanel")).to_be_hidden()
     expect(page.locator("#receiptPanel")).to_be_hidden()
-    priority=page.get_by_label("Research priority",exact=True)
+    priority=page.get_by_role("group",name="Research priority",exact=True)
     expect(priority).to_be_visible()
-    expect(priority).to_have_value("high")
-    assert priority.locator("option").all_text_contents()==["High","Standard","Experimental"]
-    priority.select_option("experimental")
+    expect(priority.get_by_role("radio",name="High",exact=True)).to_be_checked()
+    assert priority.locator("label").all_text_contents()==["High","Standard","Experimental"]
+    priority.get_by_role("radio",name="Experimental",exact=True).check()
+    assert page.locator("select, details").count()==0
     assert page.locator("#sourcePaths,#confidence,#rationale").count()==0
     assert page.locator("#sourcePanel").inner_text().count("@Example")==1
     assert page.locator("#sourcePanel").inner_text().count("https://x.com/Example")==1
@@ -91,14 +92,12 @@ with sync_playwright() as pw:
     if os.environ.get("DOCSRC_POPUP_SCREENSHOT"):
         page.screenshot(path=os.environ["DOCSRC_POPUP_SCREENSHOT"],full_page=True)
     expect(page.locator(".monitor-criteria")).to_be_hidden()
-    page.get_by_text("Polling and media",exact=True).click()
-    assert page.get_by_label("Replies",exact=True).locator("option").all_text_contents()==["Yes","No"]
-    page.get_by_text("Admission policy",exact=True).click()
-    page.get_by_label("Archive policy",exact=True).select_option("relevant_and_durable")
-    assert page.get_by_label("Replies",exact=True).locator("option").all_text_contents()==["Selective","Normal","Disabled"]
-    assert page.get_by_label("Replies",exact=True).input_value()=="selective"
-    page.get_by_label("Replies",exact=True).select_option("normal")
-    page.get_by_text("Classification criteria",exact=True).click()
+    replies=page.get_by_role("group",name="Replies",exact=True)
+    assert replies.locator("label").all_text_contents()==["Yes","No"]
+    page.get_by_role("group",name="Archive policy",exact=True).locator("input[value=relevant_and_durable]").check()
+    assert replies.locator("label").all_text_contents()==["Selective","Normal","Disabled"]
+    expect(replies.get_by_role("radio",name="Selective",exact=True)).to_be_checked()
+    replies.get_by_role("radio",name="Normal",exact=True).check()
     expect(page.locator(".monitor-criteria")).to_be_visible()
     expect(page.get_by_label("Relevance boundaries",exact=True)).to_have_value("Ignore jokes")
     page.get_by_label("Monitoring reason (used by classifier)").fill("New reason")
@@ -108,7 +107,7 @@ with sync_playwright() as pw:
     expect(page.locator("#monitorStatus")).to_contain_text("Changes will apply after the current poll")
     expect(page.locator("#capturePanel")).to_be_hidden()
     expect(page.locator("#monitorForm")).to_be_visible()
-    expect(priority).to_have_value("experimental")
+    expect(priority.get_by_role("radio",name="Experimental",exact=True)).to_be_checked()
     assert [m["type"] for m in messages].count("saveAuthor")==1
     # A newly discovered profile opens its setup form directly, even at narrow width.
     view.update(monitored=False,queued=False,generation=None,revision=None,
@@ -118,20 +117,20 @@ with sync_playwright() as pw:
     view["account"]["research_priority"]=None
     fresh=open_popup(315)
     expect(fresh.get_by_role("button",name="Monitor author",exact=True)).to_be_visible()
-    expect(fresh.get_by_label("Start collecting")).to_be_visible()
+    expect(fresh.get_by_role("group",name="Start collecting",exact=True)).to_be_visible()
     expect(fresh.locator("#capturePanel")).to_be_hidden()
-    source=fresh.get_by_label("Source identity",exact=True)
-    fresh_priority=fresh.get_by_label("Research priority",exact=True)
-    expect(fresh_priority).to_have_value("standard")
-    source.select_option("1"*32)
-    expect(fresh_priority).to_have_value("experimental")
-    source.select_option("")
-    expect(fresh_priority).to_have_value("standard")
-    source.select_option("1"*32)
-    fresh.get_by_label("Start collecting").select_option("backfill")
+    source=fresh.get_by_role("group",name="Source identity",exact=True)
+    fresh_priority=fresh.get_by_role("group",name="Research priority",exact=True)
+    expect(fresh_priority.get_by_role("radio",name="Standard",exact=True)).to_be_checked()
+    source.get_by_role("radio",name="Linked source",exact=True).check()
+    expect(fresh_priority.get_by_role("radio",name="Experimental",exact=True)).to_be_checked()
+    source.get_by_role("radio",name="New source",exact=True).check()
+    expect(fresh_priority.get_by_role("radio",name="Standard",exact=True)).to_be_checked()
+    source.get_by_role("radio",name="Linked source",exact=True).check()
+    fresh.get_by_role("radio",name="Backfill",exact=True).check()
     expect(fresh.get_by_label("Backfill days")).to_be_visible()
-    expect(fresh.get_by_label("Polling tier",exact=True)).to_be_visible()
-    fresh.get_by_label("Polling tier",exact=True).select_option("low")
+    expect(fresh.get_by_role("group",name="Polling tier",exact=True)).to_be_visible()
+    fresh.get_by_role("radio",name="Low",exact=True).check()
     fresh.get_by_role("button",name="Monitor author",exact=True).click()
     expect(fresh.get_by_role("button",name="Save changes",exact=True)).to_be_visible()
     # Existing capture tokens must not fall back to capture on author pages.

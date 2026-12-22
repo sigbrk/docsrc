@@ -11,14 +11,15 @@ function area(){
   remove:async k=>{for(const key of Array.isArray(k)?k:[k])delete data[key];},
   clear:async()=>{for(const key of Object.keys(data))delete data[key];}};
 }
-const local=area(),session=area();let listener,revoked=false;
+const local=area(),session=area();let listener,tabRemoved,revoked=false;
 const noop={addListener(){}},ext='moz-extension://test/';
 const olderId=crypto.randomUUID();
 const olderCapture={id:olderId,profileId:crypto.randomUUID(),base:'http://127.0.0.1:8765',binding:'fixture-binding',
- destination:'biology',body:'{"items":[{"locator":"https://example.org/older"}]}',requestDigest:'fixture-digest',
+ destination:'biology',body:'{"items":[{"locator":"https://example.org/older","bookmark_on_save":true}]}',requestDigest:'fixture-digest',
  attempts:1,nextAt:0,blocked:true,message:'Earlier version pending'};
 local.data.pending=structuredClone(olderCapture);
 globalThis.browser={storage:{local,session},runtime:{id:'test',getURL:p=>ext+p,sendMessage:async()=>{},onMessage:{addListener:f=>listener=f},onInstalled:noop},
+ tabs:{onRemoved:{addListener:f=>tabRemoved=f}},
  permissions:{getAll:async()=>({data_collection:DATA_TYPES}),contains:async()=>!revoked,remove:async()=>true,onRemoved:noop},menus:{onClicked:noop}};
 await import('../dist/js/background.js');
 const sender={id:'test',url:ext+'popup.html'};
@@ -35,6 +36,15 @@ const refresh=s=>msg('refresh',{profileId:s.activeProfile,viewBinding:s.viewBind
 const collections=s=>s.capabilities?.destinations.map(d=>d.id)??[];
 const clean=()=>msg('disconnect',{discard:true,clear:true});
 const savedPending=id=>local.data['pending:'+id];
+
+test('Closing a tab removes only its unsubmitted capture drafts',async()=>{
+ await session.set({'capture-draft:1:home':{note:'one'},'capture-draft:1:office':{note:'two'},'capture-draft:12:home':{note:'keep'}});
+ tabRemoved(1);
+ await new Promise(resolve=>setImmediate(resolve));
+ assert.equal(session.data['capture-draft:1:home'],undefined);
+ assert.equal(session.data['capture-draft:1:office'],undefined);
+ assert.equal(session.data['capture-draft:12:home'].note,'keep');
+});
 
 test('Updating preserves the previous pending request byte for byte',async()=>{
  const view=await msg('popupState');

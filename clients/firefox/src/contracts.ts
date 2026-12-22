@@ -100,7 +100,6 @@ export type Capabilities = {
     xArticleImages?: boolean;
     tweetSnapshotFallback?: boolean;
     captureUserContext?: boolean;
-    captureBookmarkOnSave?: boolean;
     captureLargeMedia?: boolean;
     youtubeAudioFallback?: boolean;
 };
@@ -115,7 +114,6 @@ export type Draft = {
     confidence: Confidence;
     rationale: string;
     handling: Handling;
-    bookmarkOnSave?: boolean;
     largeMediaOverride?: boolean;
     observation: Observation;
     tweetMedia?: 'all' | 'none';
@@ -372,7 +370,7 @@ export function richCapabilities(v: unknown): Capabilities {
         captureTags: o.capture_tags === true, captureLookup: o.capture_lookup === true,
         authorMonitoring: o.author_monitoring === true && authentication === 'trusted', tweetCaptions: o.tweet_captions === true,
         xArticleCapture: o.x_article_capture === true, xArticleImages: o.x_article_images === true,
-        captureUserContext: o.capture_user_context === true, captureBookmarkOnSave: o.capture_bookmark_on_save === true,
+        captureUserContext: o.capture_user_context === true,
         youtubeAudioFallback: o.youtube_audio_fallback === true,
         captureLargeMedia: o.capture_large_media === true,
         tweetSnapshotFallback: o.tweet_snapshot_fallback === true };
@@ -491,10 +489,6 @@ export function envelope(input: unknown, caps: Capabilities, captureId: string, 
     const content = supplied ? { text: str(obs.snapshot?.content, caps.limits.text) } : obs.snapshot ? { snapshot: { ...obs.snapshot, extractor: safeId(obs.snapshot.extractor), warnings: [...new Set([...obs.snapshot.warnings, ...obs.warnings])].slice(0,20) } } : {};
     if (!supplied && obs.snapshot && new Set([...obs.snapshot.warnings,...obs.warnings]).size > 20) fail('Too many provenance warnings.');
     const item: Record<string, unknown> = { item_id: '1', kind: 'web_capture', capture_intent: intent, acquisition_policy: acquisition, profile_hint: ['community','content'].includes(obs.profile_hint) ? 'generic' : obs.profile_hint, user_assessment: { confidence, ...(rationale ? { rationale } : {}) }, handling_intent: handling, ...(obs.locator ? { locator: obs.locator } : {}), observed_at: obs.observed_at, metadata: wireMetadata, ...content };
-    if (d.bookmarkOnSave !== undefined && bool(d.bookmarkOnSave) && handling !== 'forward') {
-        if (!caps.captureBookmarkOnSave) fail('Update the Docsrc server to bookmark on Save.');
-        item.bookmark_on_save = true;
-    }
     if (d.articleImages !== undefined) {
         if (!caps.xArticleImages || obs.snapshot?.extractor !== 'x_article_dom' || mode !== 'page' ||
             sensitivity !== 'public' || acquisition !== 'server_if_allowed') fail('Browser images require a public X Article capture.');

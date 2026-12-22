@@ -4,7 +4,7 @@ import { syncTagPicker } from './tag-picker.js';
 import { syncMonitoring } from './monitor-editor.js';
 import { monitorProfile, profileTitle } from './monitoring.js';
 import { contentObservation, locatorObservation } from './extraction.js';
-import { $, val, notice, action, call, setOptions, text, hide, type PendingCapture, type ViewState } from './ui.js';
+import { $, val, notice, action, call, choose, choiceValue, setChoices, text, hide, type PendingCapture, type ViewState } from './ui.js';
 let state: ViewState = {connected:false};
 let target: Target = { mode: 'auto' };
 let targetReady = false;
@@ -20,11 +20,55 @@ let lookup: Lookup | undefined;
 let lookupTimer: ReturnType<typeof setTimeout> | undefined;
 const captureActions = {retain: 'submit', forward: 'forwardSubmit', stage: 'stageSubmit'} as const;
 const field = (id: string) => $<HTMLInputElement>(id);
-const select = (id: string) => $<HTMLSelectElement>(id);
-const bookmarkOnSave = $<HTMLButtonElement>('bookmarkOnSave');
-function setBookmarkOnSave(marked: boolean) {
-    bookmarkOnSave.setAttribute('aria-pressed', String(marked));
+const group = (id: string) => $<HTMLFieldSetElement>(id);
+const choice = (id: string) => choiceValue(group(id));
+const draftText=['url','content','tags','note','tweetCaptionLanguage'] as const;
+const draftChecks=['tweetMedia','largeMediaOverride'] as const;
+let draftKey='', draftRevision=0, restoringDraft=false;
+function syncDraft() {
+    const key=targetReady&&target.tabId!==undefined&&target.url&&state.viewBinding&&!location.hash&&!monitorProfile(target.url)
+        ? `capture-draft:${target.tabId}:${state.viewBinding}` : '';
+    if(key===draftKey)return;
+    draftKey=key;
+    const revision=++draftRevision;
+    restoringDraft=!!key;
+    if(!key)return;
+    const page=target.url;
+    void browser.storage.session.get(key).then(items=>{
+        if(key!==draftKey||revision!==draftRevision)return;
+        const draft=items[key] as {page:string;mode:string;sensitivity:string;values:Record<string,unknown>}|undefined;
+        if(draft?.page!==page||!draft?.values)return;
+        choose(group('mode'),draft.mode);
+        choose(group('sensitivity'),target.observation?.privateSignals?'restricted':draft.sensitivity);
+        for(const id of draftText){
+            const value=draft.values[id];
+            if(typeof value==='string')field(id).value=value;
+        }
+        for(const id of draftChecks)field(id).checked=draft.values[id]===true;
+    }).catch(()=>{}).finally(()=>{
+        if(key!==draftKey||revision!==draftRevision)return;
+        restoringDraft=false;
+        updateConstraints();
+    });
 }
+function keepDraft() {
+    if(!draftKey||receiptOnly||busy)return;
+    const key=draftKey;
+    const revision=++draftRevision;
+    if(restoringDraft){restoringDraft=false;updateConstraints();}
+    const snapshot={page:target.url,mode:choice('mode'),sensitivity:choice('sensitivity'),values:Object.fromEntries([
+        ...draftText.map(id=>[id,val(id)]),...draftChecks.map(id=>[id,field(id).checked]),
+    ])};
+    void browser.storage.session.set({[key]:snapshot}).catch(()=>{
+        if(key===draftKey&&revision===draftRevision)notice('Firefox couldn’t keep this draft after the popup closes.',true);
+    });
+}
+async function forgetDraft() {
+    ++draftRevision;
+    restoringDraft=false;
+    if(draftKey)await browser.storage.session.remove(draftKey).catch(()=>{});
+}
+for(const id of ['capturePanel','captureOptions'])$(id).addEventListener('input',keepDraft);
 const pendingActions=new Set<string>();
 const pendingFeedback=new Map<string,string>();
 let pendingSignature='';
@@ -59,11 +103,6 @@ function renderPending() {
     const entries=state.pendingCaptures??[];
     hide('pendingPanel',!entries.length);
     text('pendingCount',String(entries.length));
-    if(!$('pendingDisclosure').matches('[open]')){
-        if(pendingSignature)$('pendingCaptures').replaceChildren();
-        pendingSignature='';
-        return;
-    }
     const signature=JSON.stringify([entries,[...pendingActions],[...pendingFeedback]]);
     if(signature===pendingSignature)return;
     pendingSignature=signature;
@@ -101,7 +140,6 @@ function renderPending() {
     });
     $('pendingCaptures').replaceChildren(...rows);
 }
-$('pendingDisclosure').addEventListener('toggle',renderPending);
 function renderReceipts(s: ViewState) {
     const entries = s.recent ?? [];
     hide('receiptPanel', !entries.length || (!!monitorProfile(target.url) && !receiptOnly));
@@ -133,6 +171,7 @@ function renderReceipts(s: ViewState) {
         else row.title = detail.textContent;
         rows.append(row);
     }
+    hide('receiptDetails',!s.last);
     if (s.last) {
         const i = s.last.items[0]!;
         text('receiptText', `ID: ${s.last.id}\nDestination: ${s.last.destination}\nLast known server state: ${i.state}${i.reason ? ' (' + i.reason + ')' : ''}${i.version_id ? '\nVersion: ' + i.version_id : ''}${i.reference_state ? '\nReference: ' + i.reference_state : ''}${i.disposition ? '\nDisposition: ' + i.disposition : ''}${i.retention ? '\nRetention: ' + i.retention : ''}${i.accepted_scope ? '\nAccepted scope: ' + i.accepted_scope : ''}${i.coverage ? '\nCoverage: ' + i.coverage : ''}${i.retrieval_state ? '\nRetrieval: ' + i.retrieval_state : ''}${i.handling_intent ? '\nHandling: ' + i.handling_intent : ''}${i.confidence && i.confidence !== 'unassessed' ? '\nHuman confidence: ' + i.confidence : ''}${i.delivery_state ? '\nDelivery: ' + i.delivery_state : ''}`);
@@ -148,9 +187,9 @@ function show(s: ViewState, showReceipt = false) {
         checkingConnection?'Checking connection…':selected?'Disconnected · '+selected.label:'Choose a server in Settings');
     text('connectionError',s.connectionError??'');
     hide('connectionError',!s.connectionError);
-    hide('profilePicker',profiles.length<=1);
-    setOptions('profileSelect',profiles.map(p=>({value:p.id,label:p.label})),s.activeProfile);
-    select('profileSelect').disabled=busy;
+    hide('profileSelect',profiles.length<=1);
+    setChoices(group('profileSelect'),profiles.map(p=>[p.id,p.label]),s.activeProfile??'');
+    group('profileSelect').disabled=busy;
     const dest=s.options?.destination??'',available=s.capabilities?.destinations??[];
     const activeDestination=$('activeDestination');
     activeDestination.textContent=s.options?.base??'';
@@ -164,9 +203,10 @@ function show(s: ViewState, showReceipt = false) {
     hide('dashboard', !s.dashboard);
     renderPending();
     renderReceipts(s);
-    setOptions('destination',[...(dest?[]:[{label:'Choose collection',value:''}]),...available.map(d=>({label:d.label,value:d.id}))],dest);
-    hide('collectionPicker',!s.connected||available.length===1&&!!dest);
-    select('destination').disabled=busy;
+    setChoices(group('destination'),available.map(d=>[d.id,d.label]),dest);
+    hide('destination',!s.connected||available.length===1&&!!dest);
+    group('destination').disabled=busy;
+    syncDraft();
     updateConstraints();
     if(targetReady)syncMonitoring(s,target,showReceipt);
     syncTagPicker(s);
@@ -192,13 +232,13 @@ async function refreshConnection() {
     }
     refreshRecentOnOpen();
 }
-select('profileSelect').addEventListener('change',async()=>{
+group('profileSelect').addEventListener('change',async()=>{
     if(busy) return;
     stopConnectionCheck();
     busy=true;
-    const profileId=val('profileSelect');
-    select('profileSelect').disabled=true;
-    select('destination').disabled=true;
+    const profileId=choice('profileSelect');
+    group('profileSelect').disabled=true;
+    group('destination').disabled=true;
     updateConstraints();
     try {
         const s=await call<ViewState>('switchProfile',{id:profileId,deferDiscovery:true});
@@ -209,41 +249,39 @@ select('profileSelect').addEventListener('change',async()=>{
     } catch(e) { show(state,receiptOnly); notice((e as Error).message,true); }
     finally {busy=false;void refreshConnection();}
 });
-select('destination').addEventListener('change',async()=>{
-    if(busy||!val('destination')) return;
+group('destination').addEventListener('change',async()=>{
+    if(busy||!choice('destination')) return;
     stopConnectionCheck();
     const previous=state;
     busy=true;
-    select('profileSelect').disabled=true;
-    select('destination').disabled=true;
+    group('profileSelect').disabled=true;
+    group('destination').disabled=true;
     updateConstraints();
     try {
-        const s=await call<ViewState>('remember',{profileId:state.activeProfile,destination:val('destination')});
+        const s=await call<ViewState>('remember',{profileId:state.activeProfile,destination:choice('destination')});
         clientKey=crypto.randomUUID();
         field('largeMediaOverride').checked=false;
         show(s,false);
         notice('Collection selected.');
     } catch(e) {show(previous,receiptOnly);notice((e as Error).message,true);}
-    finally {busy=false;select('profileSelect').disabled=false;select('destination').disabled=false;updateConstraints();}
+    finally {busy=false;group('profileSelect').disabled=false;group('destination').disabled=false;updateConstraints();}
 });
 function updateConstraints() {
-    const mode = val('mode') as Mode;
-    const cap = state.capabilities?.destinations.find(d => d.id === val('destination'));
-    bookmarkOnSave.hidden = !state.capabilities?.captureBookmarkOnSave;
-    bookmarkOnSave.disabled = busy || !targetReady || !state.viewBinding || !cap?.handling.includes('retain');
+    const mode = choice('mode') as Mode;
+    const cap = state.capabilities?.destinations.find(d => d.id === choice('destination'));
     hide('contentPanel', mode !== 'content' && mode !== 'paired');
     field('url').readOnly = ['auto', 'page', 'selection'].includes(mode) || !!target.linkTarget;
     hide('urlPanel', mode === 'content' || field('url').readOnly);
     for(const handling of HANDLINGS)
-        $<HTMLButtonElement>(captureActions[handling]).disabled=busy||!targetReady||!state.viewBinding||!cap?.handling.includes(handling);
+        $<HTMLButtonElement>(captureActions[handling]).disabled=busy||restoringDraft||!targetReady||!state.viewBinding||!cap?.handling.includes(handling);
     $('forwardSubmit').title=cap?.handling.includes('forward')
         ? 'Forward to consumers in this collection without saving to the Library'
         : 'Update the Docsrc server to enable forwarding';
     const profile=monitorProfile(target.url);
     const url=val('url');
     const articlePage=!!target.xArticle && (mode==='page' || mode==='auto' && !target.selectionAvailable);
-    const automaticProfile=mode==='auto'&&!target.selectionAvailable&&val('sensitivity')==='public'?target.observation?.profile_hint:undefined;
-    const retrievalProfile=cap && !articlePage && val('sensitivity')==='public' &&
+    const automaticProfile=mode==='auto'&&!target.selectionAvailable&&choice('sensitivity')==='public'?target.observation?.profile_hint:undefined;
+    const retrievalProfile=cap && !profile && !articlePage && choice('sensitivity')==='public' &&
         (mode==='url'||mode==='auto'&&!target.selectionAvailable) && retrievalAvailable(cap,url)
         ? recognize(locator(url)).profile : undefined;
     const canRetrieveTweet=retrievalProfile==='tweet'&&!!cap?.mechanisms?.includes('public_focal_post');
@@ -291,8 +329,8 @@ function renderCaptureLookup() {
     text('captureLookup',detail||(lookup?.failed?'Could not check saved or forwarding status.':''));
     hide('captureLookup',!detail&&!lookup?.failed);
     if(!busy){
-        $<HTMLButtonElement>('stageSubmit').disabled=!targetReady||!!match?.saved||!state.viewBinding||
-            !state.capabilities?.destinations.find(d=>d.id===val('destination'))?.handling.includes('stage');
+        $<HTMLButtonElement>('stageSubmit').disabled=restoringDraft||!targetReady||!!match?.saved||!state.viewBinding||
+            !state.capabilities?.destinations.find(d=>d.id===choice('destination'))?.handling.includes('stage');
         $('stageSubmit').title=match?.saved?'This item is already in the Library.':'';
         text('submit',match?.saved?'Save again':'Save to library');
         text('forwardSubmit',forwarded?'Forward again':'Forward');
@@ -305,8 +343,8 @@ function syncCaptureLookup(mode:Mode) {
     const {activeProfile,viewBinding}=state;
     let url='';
     if(state.capabilities?.captureLookup&&viewBinding&&!receiptOnly&&
-        activeProfile===val('profileSelect')&&state.options?.destination===val('destination')&&
-        val('sensitivity')==='public'&&!target.observation?.privateSignals&&!monitorProfile(target.url)&&
+        activeProfile===choice('profileSelect')&&state.options?.destination===choice('destination')&&
+        choice('sensitivity')==='public'&&!target.observation?.privateSignals&&!monitorProfile(target.url)&&
         mode!=='content'&&mode!=='paired'&&mode!=='selection'&&(mode!=='auto'||!target.selectionAvailable)&&
         !(target.xArticle&&(mode==='auto'||mode==='page'))){
         try { url=locator(val('url')); } catch { /* An invalid locator cannot be looked up. */ }
@@ -329,7 +367,7 @@ function syncCaptureLookup(mode:Mode) {
 }
 
 async function submitCapture(handling:Handling) {
-    if (busy) return;
+    if (busy||restoringDraft) return;
     if (monitorProfile(target.url)) throw Error('Author profiles are monitoring-only.');
     const caps = state.capabilities;
     if (!caps || !state.connected || !state.viewBinding) throw Error('Select a server and collection first.');
@@ -337,9 +375,9 @@ async function submitCapture(handling:Handling) {
     busy = true;
     $('capturePanel').inert = true;
     $('sourcePanel').inert = true;
-    select('profileSelect').disabled=true;
-    select('destination').disabled=true;
-    const binding=state.viewBinding,profileId=state.activeProfile,destination=val('destination');
+    group('profileSelect').disabled=true;
+    group('destination').disabled=true;
+    const binding=state.viewBinding,profileId=state.activeProfile,destination=choice('destination');
     const captionLanguage = field('tweetCaptionLanguage').disabled ? '' : val('tweetCaptionLanguage').trim();
     const tweetMedia = field('tweetMedia').disabled ? undefined : field('tweetMedia').checked ? 'all' : 'none';
     const largeMediaOverride = !field('largeMediaOverride').disabled && field('largeMediaOverride').checked;
@@ -348,9 +386,9 @@ async function submitCapture(handling:Handling) {
     text(chosen, progress);
     notice(progress);
     try {
-        const requestedMode = val('mode') as Mode;
+        const requestedMode = choice('mode') as Mode;
         let mode = requestedMode;
-        const sensitivity = val('sensitivity') as Sensitivity;
+        const sensitivity = choice('sensitivity') as Sensitivity;
         let obs: Observation;
         if (mode === 'content' || mode === 'paired') {
             obs = contentObservation(val('content'), mode === 'paired' ? val('url') : undefined);
@@ -384,8 +422,6 @@ async function submitCapture(handling:Handling) {
             destination, mode, sensitivity, acquisition: fetch ? 'server_if_allowed' : 'none',
             note: val('note'), tags: val('tags').split(/[\s,]+/).filter(Boolean),
             confidence: 'unassessed', rationale: '', handling,
-            ...(handling !== 'forward' && caps.captureBookmarkOnSave &&
-                bookmarkOnSave.getAttribute('aria-pressed') === 'true' ? {bookmarkOnSave: true} : {}),
             observation: obs, confirmed: true, ...(!article && tweetMedia ? {tweetMedia} : {}),
             ...(!article && captionLanguage ? {tweetCaptionLanguage: captionLanguage} : {}),
             ...(tweetSnapshotFallback ? {tweetSnapshotFallback} : {}),
@@ -401,8 +437,8 @@ async function submitCapture(handling:Handling) {
         const result = await call<ViewState>('submit', { draft: { ...draft, clientKey },profileId,viewBinding:binding });
         const completed=result.completedCapture===clientKey;
         const receipt=completed&&result.last?.id===clientKey?result.last:undefined;
+        if(completed||result.pendingCaptures?.some(p=>p.id===clientKey))await forgetDraft();
         clientKey=crypto.randomUUID();
-        setBookmarkOnSave(false);
         field('largeMediaOverride').checked=false;
         lookup=undefined;
         show(result,!!receipt);
@@ -417,13 +453,12 @@ async function submitCapture(handling:Handling) {
         $('capturePanel').inert = false;
         $('sourcePanel').inert = false;
         busy = false;
-        select('profileSelect').disabled=false;
-        select('destination').disabled=false;
+        group('profileSelect').disabled=false;
+        group('destination').disabled=false;
     }
 }
 for(const handling of HANDLINGS)
     action(captureActions[handling],()=>submitCapture(handling),updateConstraints);
-action('bookmarkOnSave', () => setBookmarkOnSave(bookmarkOnSave.getAttribute('aria-pressed') !== 'true'));
 action('settings', () => browser.runtime.openOptionsPage());
 async function refreshRecent() {
     if (refreshing || !state.connected || !state.recent?.length || (monitorProfile(target.url) && !receiptOnly)) return;
@@ -457,9 +492,9 @@ function refreshRecentOnOpen() {
     void refreshRecent();
 }
 action('refresh', refreshRecent);
-action('newCapture', () => {
+action('newCapture', async () => {
+    await forgetDraft();
     clientKey = crypto.randomUUID();
-    setBookmarkOnSave(false);
     field('largeMediaOverride').checked=false;
     for (const id of ['content', 'note', 'tags', 'tweetCaptionLanguage']) {
         const input=field(id);
@@ -485,8 +520,12 @@ async function init() {
         target = { mode: 'auto', error: (e as Error).message };
     }
     field('url').value = target.observation?.locator || target.url || '';
-    select('mode').value = target.mode;
-    select('sensitivity').value = target.observation?.privateSignals ? 'restricted' : 'public';
+    setChoices(group('mode'),[
+        ['auto','Automatic'],['selection','Selected text'],['url','Retrieve a URL'],['page','Page text'],
+        ['bookmark','Bookmark only'],['content','Pasted text'],['paired','URL and pasted text'],
+    ],target.mode);
+    setChoices(group('sensitivity'),[['public','Public'],['restricted','Restricted'],['unknown','Unknown']],
+        target.observation?.privateSignals ? 'restricted' : 'public');
     targetReady=true;
     show(state,receiptOnly);
     if (target.error)

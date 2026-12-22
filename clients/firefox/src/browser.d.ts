@@ -66,6 +66,9 @@ declare const browser: {
         create(p: {
             url: string;
         }): Promise<Tab>;
+        onRemoved?: {
+            addListener(fn: (id: number) => void): void;
+        };
     };
     scripting: {
         executeScript<T, A extends unknown[]>(p: {

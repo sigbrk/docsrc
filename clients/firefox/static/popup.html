@@ -4,7 +4,6 @@
 <section id="capturePanel" aria-label="Capture">
   <div class="capture-actions">
     <button id="submit" class="primary" type="button" disabled>Save to library</button>
-    <button id="bookmarkOnSave" type="button" aria-label="Bookmark when saved" aria-pressed="false" title="Bookmark when saved. Applies to Save and Stage." hidden disabled><svg width="18" height="18" viewBox="0 0 20 20" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"><path d="M5 3h10v14l-5-3-5 3z"></path></svg></button>
     <button id="forwardSubmit" type="button" disabled>Forward</button>
     <button id="stageSubmit" type="button" disabled>Send to staging</button>
   </div>
@@ -12,15 +11,15 @@
   <div id="annotations">
     <label for="tags">Tags</label><input id="tags" placeholder="Comma-separated tags" role="combobox" aria-autocomplete="list" aria-controls="tagSuggestions" aria-expanded="false" autocomplete="off" spellcheck="false">
     <div id="tagSuggestions" class="topic-suggestions" role="listbox" hidden></div><p id="tagFeedback" class="hint" role="status" hidden></p>
-    <label for="note">User context</label><textarea id="note" rows="2" maxlength="2000" aria-describedby="userContextHelp"></textarea>
+    <label for="note">User context</label><textarea id="note" class="fit-textarea" rows="2" maxlength="2000" placeholder="Add context (optional)" aria-describedby="userContextHelp"></textarea>
     <p id="userContextHelp" class="hint">Save and Stage keep this private. Forward includes it for matching feeds in the selected collection, including Git consumers.</p>
   </div>
 </section>
 <section id="destinationPanel" aria-label="Destination">
   <div class="destination-heading"><p id="connection" class="hint" role="status">Checking connection…</p><button id="settings" type="button">Settings</button></div>
   <div class="destination-fields">
-    <div id="profilePicker" hidden><label for="profileSelect">Server</label><select id="profileSelect"></select></div>
-    <div id="collectionPicker" hidden><label for="destination">Collection</label><select id="destination"></select></div>
+    <fieldset id="profileSelect" class="choices" hidden><legend>Server</legend></fieldset>
+    <fieldset id="destination" class="choices" hidden><legend>Collection</legend></fieldset>
   </div>
   <p id="activeDestination" class="hint value" hidden></p>
   <p id="connectionError" class="hint warning" hidden></p>
@@ -28,11 +27,17 @@
 <div id="notice" role="status" aria-live="polite"></div>
 <section id="sourcePanel" hidden>
   <div id="captureDetails">
-    <details id="captureOptions" class="flat-disclosure"><summary>Capture options</summary>
-      <label for="mode">Input mode</label><select id="mode"><option value="auto">Automatic</option><option value="selection">Selected text</option><option value="url">Retrieve a URL</option><option value="page">Page text</option><option value="bookmark">Bookmark only</option><option value="content">Pasted text</option><option value="paired">URL and pasted text</option></select>
+    <div id="sourcePreview">
+      <h2 id="sourceKind"></h2>
+      <p id="previewTitle" class="value"></p>
+      <p id="previewUrl" class="hint value"></p>
+    </div>
+    <div id="captureOptions" class="form-section">
+      <h2>Capture options</h2>
+      <fieldset id="mode" class="choices"><legend>Input mode</legend></fieldset>
       <div id="urlPanel"><label for="url">URL</label><input id="url" type="url" spellcheck="false"></div>
-      <div id="contentPanel" hidden><label for="content">Text to save</label><textarea id="content" rows="4"></textarea></div>
-      <label for="sensitivity">Sensitivity</label><select id="sensitivity"><option value="public">Public</option><option value="restricted">Restricted</option><option value="unknown">Unknown</option></select>
+      <div id="contentPanel" hidden><label for="content">Text to save</label><textarea id="content" class="fit-textarea" placeholder="Paste the text to capture" rows="4"></textarea></div>
+      <fieldset id="sensitivity" class="choices"><legend>Sensitivity</legend></fieldset>
       <label class="check" id="tweetMediaOption" hidden><input id="tweetMedia" type="checkbox" checked disabled> Include images and videos</label>
       <div id="largeMediaOption" hidden>
         <label class="check"><input id="largeMediaOverride" type="checkbox" aria-describedby="largeMediaHint" disabled> Allow larger media for this capture</label>
@@ -43,21 +48,17 @@
         <input id="tweetCaptionLanguage" value="en" maxlength="32" spellcheck="false" autocomplete="off" aria-describedby="tweetCaptionHint">
         <p id="tweetCaptionHint" class="hint">Leave blank to skip captions.</p>
       </div>
-    </details>
-    <details id="sourcePreview" class="flat-disclosure"><summary>Page preview</summary>
-      <p id="sourceKind" class="hint"></p>
-      <p id="previewTitle" class="value"></p>
-      <p id="previewUrl" class="hint value"></p>
-    </details>
+    </div>
   </div>
   <div id="monitorPanel" hidden>
     <div class="status-title"><h2 id="pageTitle"></h2><span id="monitorBadge" class="state-pill" hidden></span></div>
     <p id="sourceLabel" class="hint value"></p>
+    <form id="monitorForm" hidden></form>
     <p id="monitorStatus" class="hint" role="status" hidden></p>
-    <button id="monitorRetry" type="button" hidden>Retry monitoring</button><form id="monitorForm" hidden></form>
+    <button id="monitorRetry" type="button" hidden>Retry monitoring</button>
   </div>
 </section>
-<section id="receiptPanel" hidden><div class="receipt-heading"><h2>Recent captures</h2><button id="refresh" type="button">Refresh</button></div><ul id="recentReceipts" class="receipt-list" aria-label="Recent capture outcomes"></ul><p id="receiptFeedback" class="hint" role="status" aria-live="polite"></p><details class="flat-disclosure"><summary>Latest receipt details</summary><p class="value" id="receiptText"></p></details><button id="newCapture" hidden>New capture</button></section>
-<section id="pendingPanel" hidden><details id="pendingDisclosure" class="flat-disclosure"><summary>Pending submissions <span id="pendingCount" class="state-pill"></span></summary><ul id="pendingCaptures" class="receipt-list" aria-label="Pending submissions"></ul></details></section>
+<section id="receiptPanel" hidden><div class="receipt-heading"><h2>Recent captures</h2><button id="refresh" type="button">Refresh</button></div><ul id="recentReceipts" class="receipt-list" aria-label="Recent capture outcomes"></ul><p id="receiptFeedback" class="hint" role="status" aria-live="polite"></p><div id="receiptDetails" class="form-section" hidden><h3>Latest receipt</h3><p class="value hint" id="receiptText"></p></div><button id="newCapture" hidden>New capture</button></section>
+<section id="pendingPanel" hidden><div class="status-title"><h2>Pending submissions</h2><span id="pendingCount" class="state-pill"></span></div><ul id="pendingCaptures" class="receipt-list" aria-label="Pending submissions"></ul></section>
 <footer><button id="dashboard" hidden>Open central dashboard</button></footer>
 </main><script type="module" src="js/popup.js"></script></body></html>

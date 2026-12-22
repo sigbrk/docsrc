@@ -20,7 +20,9 @@ function choose(tag:string){
     const head=input.value.slice(0,start), tail=input.value.slice(end);
     const prefix=head+(head?' ':'')+tag;
     input.value=prefix+(tail||', ');
-    input.focus();input.setSelectionRange(prefix.length+(tail?1:2),prefix.length+(tail?1:2));close();
+    input.focus();input.setSelectionRange(prefix.length+(tail?1:2),prefix.length+(tail?1:2));
+    input.dispatchEvent(new Event('input',{bubbles:true}));
+    close();
 }
 function select(index:number){
     selected=index;

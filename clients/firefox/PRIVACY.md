@@ -16,6 +16,8 @@ Opening the popup on an eligible public page sends its validated URL to the sele
 
 Recent status checks use only the configured API and the stored opaque receipt IDs, once per popup opening or manual Refresh. No background polling. Receipt history contains only session-bound identifiers, processing metadata and last-check times, not source bodies, URLs, titles, notes or assessment rationale. History is isolated per server and collection; it never follows a changed principal or installation.
 
+Unsubmitted capture edits, including entered URLs, pasted text, tags and notes, stay in private extension session storage so the popup can restore them for the same tab, page and verified destination. They are cleared after submission, when the tab closes, or when the Firefox session ends.
+
 The optional capture reason is private commentary about why you saved a reference. The server attributes it to your submission principal (shared trusted-capture when credentials are disabled). The current document delivery API does not release this private commentary to consumers. Reference files, publication bundles and status receipts exclude the text. Use a new deliberate capture to record a different reason.
 
 On a supported X author profile, explicitly opening the popup checks that author's monitoring settings in the selected collection on a trusted Docsrc listener. Saving the author form sends the author URL, monitoring reason, selected policies, criteria/examples and polling/media settings to that same destination. These edits are not stored in the browser capture outbox and are not automatically replayed. No new browser permissions or background browsing monitor are introduced. Scoped bearer capture credentials do not have access to this management API.

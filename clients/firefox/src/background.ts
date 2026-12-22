@@ -563,6 +563,9 @@ browser.runtime.onMessage.addListener((m, sender) => {
 });
 browser.runtime.onInstalled.addListener(() => { void browser.menus.removeAll().then(() => { browser.menus.create({ id: 'capture-page', title: 'Capture page', contexts: ['page'] }); browser.menus.create({ id: 'capture-selection', title: 'Capture selected text', contexts: ['selection'] }); browser.menus.create({ id: 'capture-link', title: 'Capture this link', contexts: ['link'] }); }); });
 browser.menus.onClicked.addListener((i, t) => { void locked(async () => { await init; await contextAction(i, t); }).catch(() => { }); });
+browser.tabs.onRemoved?.addListener(id=>{
+    void session.get(null).then(entries=>session.remove(Object.keys(entries).filter(key=>key.startsWith(`capture-draft:${id}:`)))).catch(()=>{});
+});
 browser.permissions.onRemoved.addListener(()=>{void locked(async()=>{
     for(const server of await servers()) {
         try {await checkPermissions(server.options.base);}

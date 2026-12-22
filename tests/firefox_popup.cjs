@@ -189,7 +189,11 @@ serve(state, 0)
    }
    return listener(message,sender);
   });
-  await page.addInitScript(()=>{globalThis.browser={runtime:{sendMessage:message=>globalThis.fixtureMessage(message)}};});
+  await page.exposeFunction("draftStorage",(method,value)=>session[method](value));
+  await page.addInitScript(()=>{
+   globalThis.browser={runtime:{sendMessage:message=>globalThis.fixtureMessage(message)},
+    storage:{session:Object.fromEntries(["get","set","remove"].map(name=>[name,value=>globalThis.draftStorage(name,value)]))}};
+  });
   await page.route("https://extension.fixture/**",route=>{
    const name=new URL(route.request().url()).pathname.slice(1);
    if(!/^(popup\.html|style\.css|ui\.css|icon\.svg|js\/[a-z-]+\.js)$/.test(name))return route.abort();
@@ -198,58 +202,77 @@ serve(state, 0)
   });
   const warm=pauseDiscovery();
   await page.goto("https://extension.fixture/popup.html");
-  const server=page.getByLabel("Server",{exact:true}),collection=page.getByLabel("Collection",{exact:true});
+  const server=page.getByRole("group",{name:"Server",exact:true}),collection=page.getByRole("group",{name:"Collection",exact:true});
+  const pick=(group,value)=>group.locator('input[type="radio"][value="'+value+'"]').check();
+  const chosen=group=>group.locator('input:checked').inputValue();
+  const mode=page.getByRole("group",{name:"Input mode",exact:true});
   await warm.waiting.promise;
   await page.getByRole("button",{name:"Save to library",exact:true}).and(page.locator(":enabled")).waitFor({timeout:5000});
-  const positions=await page.evaluate(()=>["submit","tags","note","destinationPanel","captureOptions","sourcePreview"]
+  const positions=await page.evaluate(()=>["submit","tags","note","destinationPanel","sourcePreview","captureOptions"]
    .map(id=>document.getElementById(id).getBoundingClientRect().top));
   assert.equal(positions[0]<60,true);
   assert.deepEqual(positions,[...positions].sort((a,b)=>a-b));
+  assert.equal(await page.locator("select, details, #bookmarkOnSave").count(),0);
+  await page.setViewportSize({width:300,height:300});
+  const controls=await page.locator("#capturePanel button").evaluateAll(items=>items.map(item=>Math.round(item.getBoundingClientRect().height)));
+  assert.ok(controls.every(height=>height>=35&&height<=55),String(controls));
+  await page.setViewportSize({width:360,height:300});
   assert.equal(await page.locator("#note").isVisible(),true);
   await page.locator("#note").fill("Draft while the server is slow");
   await collection.waitFor({state:"visible"});
-  const values=()=>collection.locator("option").evaluateAll(opts=>opts.map(o=>o.value));
+  const values=()=>collection.locator('input[type="radio"]').evaluateAll(opts=>opts.map(o=>o.value));
   assert.deepEqual(await values(),["history","physics"]);
-  assert.equal(await collection.inputValue(),"history");
-  assert.equal(await server.inputValue(),officeId);
+  assert.equal(await chosen(collection),"history");
+  assert.equal(await chosen(server),officeId);
   pausedDiscovery=undefined;warm.release.resolve();
-  await server.selectOption(homeId);
-  await page.waitForFunction(()=>document.getElementById("destination").value==="finance");
+  await pick(server,homeId);
+  await page.waitForFunction(()=>document.querySelector("#destination input:checked")?.value==="finance");
   assert.deepEqual(await values(),["biology","finance"]);
-  await collection.selectOption("biology");
-  await page.waitForFunction(()=>document.getElementById("submit").disabled===false&&document.getElementById("destination").value==="biology");
+  await pick(collection,"biology");
+  await page.waitForFunction(()=>document.getElementById("submit").disabled===false&&document.querySelector("#destination input:checked")?.value==="biology");
+  await pick(mode,"bookmark");
+  await page.locator("#url").fill("https://example.org/draft-bookmark");
+  await page.locator("#tags").fill("reading");
+  await page.locator("#note").fill("Finish this bookmark later.");
+  await page.reload();
+  await page.waitForFunction(()=>!document.getElementById("submit").disabled&&document.querySelector("#mode input:checked")?.value==="bookmark");
+  assert.equal(await page.locator("#url").inputValue(),"https://example.org/draft-bookmark");
+  assert.equal(await page.locator("#tags").inputValue(),"reading");
+  assert.equal(await page.locator("#note").inputValue(),"Finish this bookmark later.");
+  assert.equal(biologyCaptures.length,0);
+  tabUrl="https://example.org/other-page";
+  await page.reload();
+  await page.locator("#submit:enabled").waitFor();
+  assert.equal(await chosen(mode),"auto");
+  assert.equal(await page.locator("#note").inputValue(),"");
+  tabUrl="https://example.org/article";
+  await page.reload();
+  await page.waitForFunction(()=>document.querySelector("#mode input:checked")?.value==="bookmark");
+  assert.equal(await page.locator("#note").inputValue(),"Finish this bookmark later.");
   const feed=home.cli("--collection","biology","consumers","create","browser-forward","--backfill","from_now");
-  await page.locator("#captureOptions summary").click();
-  await page.locator("#mode").selectOption("content");
+  await pick(mode,"content");
+  await page.locator("#tags").fill("");
   await page.locator("#content").fill("Synthetic browser content routed to biology.");
   await page.locator("#note").fill("Private note from Save");
-  const bookmarkOnSave=page.getByRole("button",{name:"Bookmark when saved",exact:true});
-  assert.equal(await bookmarkOnSave.getAttribute("aria-pressed"),"false");
-  await bookmarkOnSave.press("Space");
-  assert.equal(await bookmarkOnSave.getAttribute("aria-pressed"),"true");
   dropReceipt=true;
   await page.getByRole("button",{name:"Save to library",exact:true}).click();
   await page.locator("#notice").filter({hasText:"Check this capture under Pending submissions."}).waitFor();
   await page.reload();
   await page.locator("#pendingPanel").waitFor();
-  assert.equal(await page.locator("#pendingDisclosure").getAttribute("open"),null);
+  assert.equal(await page.locator("#content").inputValue(),"");
   assert.equal(home.cli("--collection","biology","library","list").length,1);
   assert.equal(home.cli("--collection","finance","library","list").length,0);
   assert.equal(office.cli("--collection","history","library","list").length,0);
   assert.equal(home.cli("--collection","biology","consumers","list").items.find(s=>s.id===feed.id).counts.pending??0,0);
-  await page.locator("#captureOptions summary").click();
-  await page.locator("#mode").selectOption("content");
+  await pick(mode,"content");
   await page.locator("#content").fill("Forward only from the browser popup.");
   await page.locator("#note").fill("Please analyze this company.");
-  assert.equal(await bookmarkOnSave.getAttribute("aria-pressed"),"false");
-  await bookmarkOnSave.click();
   await page.getByRole("button",{name:"Forward",exact:true}).click();
   await page.locator(".receipt-label").filter({hasText:/^Forward queued$/}).waitFor();
-  assert.deepEqual(biologyCaptures.map(capture=>capture.items[0].bookmark_on_save),[true,undefined]);
+  assert.deepEqual(biologyCaptures.map(capture=>capture.items[0].bookmark_on_save),[undefined,undefined]);
   assert.deepEqual(biologyCaptures.map(capture=>capture.context),[
    {tags:[],user_note:"Private note from Save"},{tags:[],user_context:"Please analyze this company."},
   ]);
-  await page.locator("#pendingDisclosure summary").click();
   await page.getByRole("button",{name:"Check status",exact:true}).click();
   await page.locator(".receipt-label").filter({hasText:"Saved"}).waitFor();
   assert.equal(await page.locator("#pendingPanel").isHidden(),true);
@@ -258,8 +281,7 @@ serve(state, 0)
   home.cli("--collection","biology","add","--bookmark","https://example.org/article");
   pausedLookup=Promise.withResolvers();
   await page.reload();
-  await page.locator("#captureOptions summary").click();
-  await page.locator("#mode").selectOption("bookmark");
+  await pick(mode,"bookmark");
   await page.getByRole("button",{name:"Send to staging",exact:true}).click();
   await page.getByText("This item is already saved in the Library. You can still forward it.",{exact:true}).waitFor();
   assert.equal(await page.locator("#pendingPanel").isHidden(),true);
@@ -268,17 +290,16 @@ serve(state, 0)
   await page.getByRole("button",{name:"Forward again",exact:true}).waitFor();
   assert.match(await page.locator("#captureLookup").textContent(),/Already saved · Forward queued/);
   assert.equal(await page.getByRole("button",{name:"Send to staging",exact:true}).isDisabled(),true);
-  await collection.selectOption("finance");
+  await pick(collection,"finance");
   await page.locator("#captureLookup").waitFor({state:"hidden"});
   assert.equal(await page.getByRole("button",{name:"Save to library",exact:true}).isEnabled(),true);
   tabUrl="https://mobile.twitter.com/renamed/status/12345?s=20";
   await page.reload();
   await page.locator("#captureLookup").filter({hasText:/^Already forwarded$/}).waitFor();
   assert.equal(await page.getByRole("button",{name:"Save to library",exact:true}).isEnabled(),true);
-  await page.locator("#captureOptions summary").click();
   const media=page.getByLabel("Include images and videos",{exact:true});
   assert.equal(await media.isChecked(),true);
-  await page.locator("#mode").selectOption("url");
+  await pick(mode,"url");
   const language=page.getByLabel("Video caption language",{exact:true});
   const largeMedia=page.getByLabel("Allow larger media for this capture",{exact:true});
   assert.equal(await language.inputValue(),"en");
@@ -300,13 +321,13 @@ serve(state, 0)
   await media.uncheck();
   assert.equal(await largeMedia.isVisible(),false);
   assert.equal(await largeMedia.isChecked(),false);
-  await collection.selectOption("biology");
+  await pick(collection,"biology");
   await page.locator("#captureLookup").filter({hasText:/^No forward recorded$/}).waitFor();
   tabUrl="https://example.org/article";
   await page.reload();
   await page.getByRole("button",{name:"Save again",exact:true}).waitFor();
-  await server.selectOption(officeId);
-  await page.waitForFunction(()=>document.getElementById("destination").value==="history");
+  await pick(server,officeId);
+  await page.waitForFunction(()=>document.querySelector("#destination input:checked")?.value==="history");
   assert.deepEqual(await values(),["history","physics"]);
   // Firefox session storage cleared; non-secret server defaults remain.
   const cold=pauseDiscovery();
@@ -317,20 +338,19 @@ serve(state, 0)
   assert.equal(await page.getByRole("button",{name:"Save to library",exact:true}).isDisabled(),true);
   await page.locator("#note").fill("Draft during first connection");
   pausedDiscovery=undefined;cold.release.resolve();
-  await page.waitForFunction(()=>document.getElementById("destination").value==="history");
+  await page.waitForFunction(()=>document.querySelector("#destination input:checked")?.value==="history");
   assert.equal(await page.locator("#note").inputValue(),"Draft during first connection");
-  await server.selectOption(homeId);
-  await page.waitForFunction(()=>document.getElementById("destination").value==="biology");
+  await pick(server,homeId);
+  await page.waitForFunction(()=>document.querySelector("#destination input:checked")?.value==="biology");
   const destination=page.locator("#activeDestination");
   assert.equal(await destination.textContent(),home.origin);
   assert.equal(await destination.getAttribute("title"),"Collection ID: biology");
-  assert.equal(await server.locator("option:checked").textContent(),"Home");
+  assert.equal(await server.locator("label").filter({has:page.locator("input:checked")}).textContent(),"Home");
   const old=home.cli("--collection","biology","library","list").find(item=>item.coverage!=="bookmark");
   const plan=home.cli("--collection","biology","delete",old.source_id,"--plan");
   assert.equal(home.cli("--collection","biology","delete",old.source_id,"--confirm",plan.digest).status,"completed");
   await page.reload();
-  await page.locator("#captureOptions summary").click();
-  await page.locator("#mode").selectOption("content");
+  await pick(mode,"content");
   const deletedText="Synthetic browser content routed to biology.";
   await page.locator("#content").fill(deletedText);
   await page.getByRole("button",{name:"Save to library",exact:true}).click();
@@ -373,9 +393,7 @@ serve(state, 0)
    return [{frameId:0,result:await article.evaluate(`(${func.toString()})(...${JSON.stringify(args)})`)}];
   }};
   await page.reload();
-  await page.locator("#sourcePreview summary").click();
   await page.locator("#sourceKind").filter({hasText:/^X Article$/}).waitFor();
-  await page.locator("#captureOptions summary").click();
   assert.equal(await page.locator("#tweetMediaOption").isHidden(),true);
   await page.getByRole("button",{name:"Save to library",exact:true}).click();
   await page.locator("#notice").filter({hasText:"X Article saved to the Library."}).waitFor()
@@ -423,8 +441,7 @@ serve(state, 0)
    await page.reload();
    const override=page.getByLabel("Allow larger media for this capture",{exact:true});
    if(overrideMedia){
-    await page.locator("#captureOptions summary").click();
-    await page.getByLabel("Input mode",{exact:true}).selectOption("url");
+    await pick(mode,"url");
     await override.check();
    }
    const count=biologyCaptures.length;

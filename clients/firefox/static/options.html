@@ -1,5 +1,5 @@
 <!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>docsrc Capture — Settings</title><link rel="stylesheet" href="ui.css"><link rel="stylesheet" href="style.css"></head><body class="options"><main><header><img src="icon.svg" alt="" width="34" height="34"><div><h1><span class="brand-wordmark">docsrc</span> Capture</h1><p>Servers, collections & privacy</p></div></header>
-<section><h2>Servers</h2><label for="profiles">Configured server</label><select id="profiles"></select><button id="removeProfile" class="danger" hidden>Remove selected server</button>
+<section><h2>Servers</h2><fieldset id="profiles" class="choices"><legend>Configured server</legend></fieldset><button id="removeProfile" class="danger" hidden>Remove selected server</button>
 <label for="profile-name">Server name</label><input id="profile-name" maxlength="48" placeholder="Home server" autocomplete="off">
 <label for="base">Server base URL</label><input id="base" type="url" value="http://127.0.0.1:8765" autocomplete="off">
 <label class="check"><input type="checkbox" id="dev"> Allow HTTP on localhost or a trusted private LAN</label>

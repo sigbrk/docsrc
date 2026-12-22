@@ -59,12 +59,33 @@ finally {
     b.disabled = false;
     settled?.();
 } }); }
-export function setOptions(id: string, options: {
-    value: string;
-    label: string;
-}[], selected?: string) {
-    const e=$<HTMLSelectElement>(id);
-    if(e.options.length!==options.length||options.some((o,i)=>e.options[i]?.value!==o.value||e.options[i]?.text!==o.label))
-        e.replaceChildren(...options.map(o=>new Option(o.label,o.value)));
-    if(selected!==undefined&&e.value!==selected&&options.some(o=>o.value===selected))e.value=selected;
+export type Choice = readonly [value:string,label:string,disabled?:boolean];
+export const choiceValue = (group:HTMLFieldSetElement) => group.querySelector<HTMLInputElement>('input:checked')?.value??'';
+export function choose(group:HTMLFieldSetElement,value:string) {
+    for(const input of group.querySelectorAll('input')) input.checked=input.value===value;
+}
+export function setChoices(group:HTMLFieldSetElement,choices:Choice[],selected:string) {
+    let list=group.querySelector<HTMLDivElement>('.choice-list');
+    if(!list){
+        list=document.createElement('div');
+        list.className='choice-list';
+        group.append(list);
+    }
+    const inputs=list.querySelectorAll('input');
+    if(inputs.length!==choices.length||choices.some(([value,label],i)=>inputs[i]?.value!==value||inputs[i]?.parentElement?.textContent!==label)){
+        list.replaceChildren(...choices.map(([value,label])=>{
+            const option=document.createElement('label');
+            option.className='choice';
+            const input=document.createElement('input');
+            input.type='radio';
+            input.name=group.id;
+            input.value=value;
+            const caption=document.createElement('span');
+            caption.textContent=label;
+            option.append(input,caption);
+            return option;
+        }));
+    }
+    for(const [i,input] of Array.from(list.querySelectorAll('input')).entries()) input.disabled=!!choices[i]?.[2];
+    choose(group,selected);
 }

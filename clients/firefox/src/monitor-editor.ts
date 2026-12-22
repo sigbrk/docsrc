@@ -1,8 +1,7 @@
 import { type Account, type DiscoveryContext, type Example, type Monitoring, type PollTier, type ResearchPriority, type Rubric, monitorProfile, researchPriorities } from './monitoring.js';
-import { $, call, hide, text, type ViewState } from './ui.js';
+import { $, call, choose, choiceValue, hide, setChoices, text, type Choice, type ViewState } from './ui.js';
 import type { Target } from './contracts.js';
 
-type Choice = [string,string];
 const processing:Choice[]=[['automatic','Automatic — apply policies'],['review','Manual approval']];
 const archives:Choice[]=[['all','Archive everything'],['all_relevant','Archive relevant material'],['relevant_and_durable','Archive relevant material worth keeping long-term'],['none','Do not archive']];
 const deliveries:Choice[]=[['true','Yes'],['false','No']];
@@ -23,16 +22,19 @@ function field<T extends HTMLElement>(parent:HTMLElement,name:string,input:T,tit
     if(title){label.title=title;input.title=title;} const wrapper=el('div');wrapper.append(label,input);parent.append(wrapper);return input;
 }
 function optionField(parent:HTMLElement,name:string,choices:Choice[],value:string|null,inherit?:string) {
-    const input=el('select'); const options=inherit===undefined?choices:[['','Inherit · '+inherit] as Choice,...choices];
-    input.replaceChildren(...options.map(([v,l])=>new Option(l,v))); input.value=value??'';
-    return field(parent,name,input);
+    const group=el('fieldset','','choices');
+    group.id='monitor-'+crypto.randomUUID();
+    group.append(el('legend',name));
+    setChoices(group,inherit===undefined?choices:[['','Inherit · '+inherit],...choices],value??'');
+    parent.append(group);
+    return group;
 }
 function labelFor(choices:Choice[],v:unknown){return choices.find(([key])=>key===String(v))?.[1]??String(v);}
 function box(parent:HTMLElement,name:string,value:boolean,title?:string){
     const input=el('input');input.type='checkbox';input.checked=value;const label=el('label','','check');label.append(input,document.createTextNode(name));if(title) label.title=title;parent.append(label);return input;
 }
 function textarea(parent:HTMLElement,name:string,value:string,max:number,rows=3) {
-    const input=el('textarea');input.value=value;input.maxLength=max;input.rows=rows;return name?field(parent,name,input):(parent.append(input),input);
+    const input=el('textarea','','fit-textarea');input.value=value;input.maxLength=max;input.rows=rows;return name?field(parent,name,input):(parent.append(input),input);
 }
 function number(parent:HTMLElement,name:string,value:number|null,min:number,max:number,step:number|string=1){
     const input=el('input');input.type='number';input.min=String(min);input.max=String(max);input.step=String(step);
@@ -57,12 +59,13 @@ function exampleEditor(parent:HTMLElement,group:typeof groups[number],existing:E
         const time=optionField(node,'Time sensitivity',[['','Not specified'],...sensitivity],example.time_sensitivity);
         const horizonDiv=el('div');node.append(horizonDiv);
         const horizon=optionField(horizonDiv,'Useful lifetime',[['','Not specified'],...horizons],example.horizon);
-        const update=()=>{horizonDiv.hidden=time.value!=='time_sensitive';};time.onchange=update;update();
+        const update=()=>{horizonDiv.hidden=choiceValue(time)!=='time_sensitive';};time.onchange=update;update();
         const explanation=textarea(node,'Explanation (optional)',example.explanation,512,2);
         editors.push({node,read:()=>{
-            if(!excerpt.value.trim()||!(rel.value||arch.value||time.value)) throw Error('Each example needs an excerpt and at least one expected classification.');
-            return {excerpt:excerpt.value,relevance:optional(rel.value),archival_value:optional(arch.value),
-                time_sensitivity:optional(time.value),horizon:time.value==='time_sensitive'?optional(horizon.value):null,explanation:explanation.value};
+            const timeValue=choiceValue(time);
+            if(!excerpt.value.trim()||!(choiceValue(rel)||choiceValue(arch)||timeValue)) throw Error('Each example needs an excerpt and at least one expected classification.');
+            return {excerpt:excerpt.value,relevance:optional(choiceValue(rel)),archival_value:optional(choiceValue(arch)),
+                time_sensitivity:optional(timeValue),horizon:timeValue==='time_sensitive'?optional(choiceValue(horizon)):null,explanation:explanation.value};
         }});
         addButton.disabled=editors.length>=12;
     };
@@ -71,11 +74,11 @@ function exampleEditor(parent:HTMLElement,group:typeof groups[number],existing:E
     return ()=>editors.map(e=>e.read());
 }
 
-function disclosure(parent:HTMLElement,title:string){
-    const details=el('details','','flat-disclosure');details.append(el('summary',title));parent.append(details);return details;
+function formSection(parent:HTMLElement,title:string){
+    const section=el('div','','form-section');section.append(el('h2',title));parent.append(section);return section;
 }
 function originEditor(parent:HTMLElement,value:DiscoveryContext|null|undefined){
-    const details=disclosure(parent,'Followed because');
+    const details=formSection(parent,'Followed because');
     const note=textarea(details,'Discovery note',value?.note??'',800,2);
     note.placeholder='What made you follow this author?';
     const url=el('input');url.type='url';url.maxLength=2048;url.value=value?.url??'';field(details,'Origin link',url);
@@ -91,7 +94,6 @@ function originEditor(parent:HTMLElement,value:DiscoveryContext|null|undefined){
         excerpt.parentElement!.hidden=!!post;excerpt.disabled=!!post;
         include.parentElement!.hidden=!post&&!excerpt.value.trim();
     };
-    details.addEventListener('invalid',()=>{details.open=true;},true);
     url.addEventListener('input',()=>{post=null;refresh();});
     excerpt.addEventListener('input',refresh);refresh();
     return ()=>{
@@ -114,67 +116,64 @@ function renderForm(m:Monitoring,form:HTMLFormElement,onSave:(account:Account)=>
     if(!m.monitored&&!sourceIdentity&&m.source_choices?.length){
         const choices:Choice[]=[['','New source'],...m.source_choices.map(s=>[s.id,s.name+(s.endpoints.length?' — '+s.endpoints[0]:'')] as Choice)];
         const source=optionField(form,'Source identity',choices,'');
-        form.insertBefore(source.parentElement!,(researchPriority??reason).parentElement!);
-        source.onchange=()=>{const selected=m.source_choices!.find(s=>s.id===source.value);
+        form.insertBefore(source,researchPriority??reason.parentElement!);
+        source.onchange=()=>{const selected=m.source_choices!.find(s=>s.id===choiceValue(source));
             sourceIdentity=selected?{id:selected.id,revision:selected.revision}:null;
-            if(researchPriority)researchPriority.value=selected?.research_priority??'standard';
+            if(researchPriority)choose(researchPriority,selected?.research_priority??'standard');
             reason.value=selected?.monitoring_reason??'';reason.dispatchEvent(new Event('input'));};
     }
     const validateReason=()=>reason.setCustomValidity(reason.value.length>2048?'Shorten the monitoring reason to 2,048 characters.':'');
     reason.addEventListener('input',validateReason);validateReason();
-    const initialFields=el('div','','two');
-    if(!m.monitored){form.append(initialFields);form.append(el('p','Collect posts as they are discovered, or choose an initial backfill.','hint'));}
+    const initialFields=el('div');
+    if(!m.monitored)form.append(initialFields);
     const readOrigin=originEditor(form,a.discovery_context);
-    const policy=disclosure(form,'Admission policy');
+    const policy=formSection(form,'Admission policy');
     const admission=optionField(policy,'Processing',processing,p?.admission??null,labelFor(processing,m.parent_policy.admission));
     const archive=optionField(policy,'Archive policy',archives,p?.archive??null,labelFor(archives,m.parent_policy.archive));
     const delivery=optionField(policy,'Allow delivery',deliveries,p?.delivery_enabled==null?null:String(p.delivery_enabled),labelFor(deliveries,m.parent_policy.delivery_enabled));
-    const criteriaPanel=disclosure(form,'Classification criteria');
+    const criteriaPanel=formSection(form,'Classification criteria');
     const classifiers=el('fieldset');classifiers.className='monitor-criteria';criteriaPanel.append(classifiers);classifiers.append(el('p','Optional additions to collection and connector criteria.','hint'));
     const rubrics=criteria.map(([key,label])=>[key,textarea(classifiers,label,r[key]??'',4096)] as const);
     const examples=groups.map(group=>[group[0],exampleEditor(classifiers,group,r[group[0]]??[])] as const);
-    classifiers.addEventListener('invalid',()=>{criteriaPanel.open=true;},true);
-    const discovery=disclosure(form,'Polling and media');
+    const discovery=formSection(form,'Polling and media');
     const checks=el('div','','checks');discovery.append(checks);
     const enabled=box(checks,'Monitor this author',a.enabled);
     const thread=box(checks,'Include author thread',a.include_thread);
-    const timing=el('div','','two');discovery.append(timing);
+    const timing=el('div');discovery.append(timing);
+    const selectedTier=a.poll_tier??(a.priority?'high':'standard');
+    const atHighLimit=selectedTier!=='high'&&m.priority_count>=m.priority_author_limit;
     const tier=optionField(m.monitored?timing:initialFields,'Polling tier',
-        [['high','High'],['standard','Standard'],['low','Low']],a.poll_tier??(a.priority?'high':'standard'));
-    const atHighLimit=tier.value!=='high'&&m.priority_count>=m.priority_author_limit;
-    for(const option of tier.options){
-        option.disabled=(option.value==='high'&&atHighLimit)||(option.value==='low'&&a.poll_tier===undefined);
-    }
+        [['high','High',atHighLimit],['standard','Standard'],['low','Low',a.poll_tier===undefined]],selectedTier);
     if(atHighLimit)tier.title='Connector High tier limit reached.';
     const initial=optionField(m.monitored?timing:initialFields,'Start collecting',history,a.initial_mode??m.initial_mode);
     initial.disabled=m.monitored;
     const poll=number(timing,'Author poll override (minutes)',a.poll_interval_seconds==null?null:a.poll_interval_seconds/60,m.min_interval_seconds/60,m.max_interval_seconds/60,'any');
     poll.placeholder='Automatic';
     const days=number(m.monitored?timing:initialFields,'Backfill days',a.backfill_days??m.backfill_days??7,1,90);days.required=true;
-    const updateDays=()=>{days.parentElement!.hidden=initial.value!=='backfill';days.disabled=m.monitored||initial.value!=='backfill';};initial.onchange=updateDays;updateDays();
-    const mediaFields=el('div','','two');discovery.append(mediaFields);
+    const updateDays=()=>{days.parentElement!.hidden=choiceValue(initial)!=='backfill';days.disabled=m.monitored||choiceValue(initial)!=='backfill';};initial.onchange=updateDays;updateDays();
+    const mediaFields=el('div');discovery.append(mediaFields);
     const media=optionField(mediaFields,'Download media',mediaOptions,a.media,labelFor(mediaOptions,m.default_media));
     const replies=optionField(mediaFields,'Replies',[['selective','Selective'],['normal','Normal'],['disabled','Disabled']],a.include_replies?(a.reply_criteria??'selective'):'disabled');
     let preferred=a.reply_criteria??'selective',archiveAll:boolean|undefined;
     const updateCriteria=()=>{
-        const all=(archive.value||m.parent_policy.archive)==='all';
+        const all=(choiceValue(archive)||m.parent_policy.archive)==='all';
         criteriaPanel.hidden=all;classifiers.disabled=all;
         if(archiveAll===all)return;
-        const on=replies.value!=='disabled';
-        if(archiveAll===false&&on)preferred=replies.value==='normal'?'normal':'selective';
+        const replyValue=choiceValue(replies);
+        const on=replyValue!=='disabled';
+        if(archiveAll===false&&on)preferred=replyValue==='normal'?'normal':'selective';
         archiveAll=all;
-        const choices=all?[['normal','Yes'],['disabled','No']]:[['selective','Selective'],['normal','Normal'],['disabled','Disabled']];
-        replies.replaceChildren(...choices.map(([v,l])=>new Option(l,v)));
-        replies.value=on?(all?'normal':preferred):'disabled';
+        const choices:Choice[]=all?[['normal','Yes'],['disabled','No']]:[['selective','Selective'],['normal','Normal'],['disabled','Disabled']];
+        setChoices(replies,choices,on?(all?'normal':preferred):'disabled');
     };
-    replies.addEventListener('change',()=>{if(!archiveAll&&replies.value!=='disabled')preferred=replies.value==='normal'?'normal':'selective';});
+    replies.addEventListener('change',()=>{const value=choiceValue(replies);if(!archiveAll&&value!=='disabled')preferred=value==='normal'?'normal':'selective';});
     archive.onchange=updateCriteria;updateCriteria();
     const limits=el('div','','two');discovery.append(limits);
     const image=number(limits,'Max image size (MiB)',a.image_max_bytes/1048576,1/1048576,25,'any');
     const video=number(limits,'Max video size (MiB)',a.video_max_bytes/1048576,1/1048576,25,'any');
     image.required=true;video.required=true;
     const updateMedia=()=>{
-        const mode=media.value||m.default_media;
+        const mode=choiceValue(media)||m.default_media;
         for(const [field,show,original] of [[image,['images','all'].includes(mode),a.image_max_bytes],[video,['videos','all'].includes(mode),a.video_max_bytes]] as const){
             if(!show&&!field.validity.valid)field.value=String(original/1048576);
             field.disabled=!show;field.parentElement!.hidden=!show;
@@ -182,9 +181,8 @@ function renderForm(m:Monitoring,form:HTMLFormElement,onSave:(account:Account)=>
         limits.hidden=image.disabled&&video.disabled;
     };
     media.onchange=updateMedia;updateMedia();
-    const actions=el('div','','monitor-actions');const submit=el('button',m.monitored?'Save changes':'Monitor author','primary submit-action');submit.type='submit';
-    actions.append(submit);form.append(actions);
-    for(const details of [discovery,policy])details.addEventListener('invalid',()=>{details.open=true;},true);
+    const submit=el('button',m.monitored?'Save changes':'Monitor author','primary submit-action');submit.type='submit';
+    form.append(submit);
     form.onsubmit=async e=>{
         e.preventDefault();
         try {
@@ -195,18 +193,19 @@ function renderForm(m:Monitoring,form:HTMLFormElement,onSave:(account:Account)=>
                 for(const [key,input] of rubrics) classifier[key]=optional(input.value);
                 for(const [key,read] of examples) classifier[key]=read();
             }
-            const account:Account={...a,admission:null,enabled:enabled.checked,priority:tier.value==='high',
-                ...(a.poll_tier===undefined?{}:{poll_tier:tier.value as PollTier}),monitoring_reason:reason.value,source_identity:sourceIdentity,
-                ...(researchPriority?{research_priority:researchPriority.value as ResearchPriority}:{}),
-                discovery_context:readOrigin(),media:optional(media.value),include_replies:replies.value!=='disabled',reply_criteria:preferred,include_thread:thread.checked,
+            const tierValue=choiceValue(tier),initialValue=choiceValue(initial),deliveryValue=choiceValue(delivery);
+            const account:Account={...a,admission:null,enabled:enabled.checked,priority:tierValue==='high',
+                ...(a.poll_tier===undefined?{}:{poll_tier:tierValue as PollTier}),monitoring_reason:reason.value,source_identity:sourceIdentity,
+                ...(researchPriority?{research_priority:choiceValue(researchPriority) as ResearchPriority}:{}),
+                discovery_context:readOrigin(),media:optional(choiceValue(media)),include_replies:choiceValue(replies)!=='disabled',reply_criteria:preferred,include_thread:thread.checked,
                 poll_interval_seconds:poll.value?Math.round(Number(poll.value)*60):null,
                 image_max_bytes:Math.round(Number(image.value)*1048576),video_max_bytes:Math.round(Number(video.value)*1048576),
-                initial_mode:m.monitored?a.initial_mode:initial.value,
-                backfill_days:m.monitored?a.backfill_days:initial.value==='backfill'?Number(days.value):null,
-                policy:{admission:optional(admission.value),archive:optional(archive.value),delivery_enabled:delivery.value===''?null:delivery.value==='true',classifier}};
+                initial_mode:m.monitored?a.initial_mode:initialValue,
+                backfill_days:m.monitored?a.backfill_days:initialValue==='backfill'?Number(days.value):null,
+                policy:{admission:optional(choiceValue(admission)),archive:optional(choiceValue(archive)),delivery_enabled:deliveryValue===''?null:deliveryValue==='true',classifier}};
             form.inert=true;
             submit.textContent='Saving…';await onSave(account);
-        } catch(e){if(formEpoch===epoch)setStatus((e as Error).message);} finally{
+        } catch(e){if(formEpoch===epoch)setStatus((e as Error).message,true);} finally{
             if(formEpoch===epoch) form.inert=false;
             submit.textContent=m.monitored?'Save changes':'Monitor author';
         }
@@ -215,7 +214,11 @@ function renderForm(m:Monitoring,form:HTMLFormElement,onSave:(account:Account)=>
 
 let key='', epoch=0, args:Record<string,unknown>={};
 const form=()=> $<HTMLFormElement>('monitorForm');
-function setStatus(message:string){text('monitorStatus',message);hide('monitorStatus',!message);}
+function setStatus(message:string,reveal=false){
+    text('monitorStatus',message);
+    hide('monitorStatus',!message);
+    if(reveal&&message)$('monitorStatus').scrollIntoView({block:'nearest'});
+}
 function showBadge(m?:Monitoring){
     const badge=$('monitorBadge');
     const status=m?.queued?'Queued':m?.monitored?(m.connector_enabled===false||!m.account.enabled?'Paused':'Monitoring'):'';
@@ -231,8 +234,8 @@ function edit(m:Monitoring,mark:number){
         const result=await call<Monitoring>('saveAuthor',{...boundArgs,generation:m.generation,revision:m.revision,account});
         if(mark!==epoch)return;
         showBadge(result);
-        setStatus(result.queued?'Saved. Changes will apply after the current poll.':result.connector_enabled===false?'Saved. Connector remains paused.':'Author settings saved.');
         edit(result,mark);
+        setStatus(result.queued?'Saved. Changes will apply after the current poll.':result.connector_enabled===false?'Saved. Connector remains paused.':'Author settings saved.',true);
     });
 }
 async function load(mark:number){
