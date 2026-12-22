@@ -1202,3 +1202,36 @@ html:has(.source-inspector[open]){overflow:hidden}
 
 .document-copy[data-copied] svg{display:none}
 .document-copy[data-copied]::after{content:"✓";color:var(--good)}
+
+/* The shared Console layout supplies the shell, tables, meters and controls.
+   These insets belong to Docsrc's overview, source inspector and queue reader. */
+:root[data-dashboard-layout="console"]{
+  & #overview, & #dashboard :is(.overview-grid,.overview-jumps), & #connector-list .connector-group{gap:1ch}
+  & #dashboard .overview-jumps button{padding:.4em 1ch;gap:0}
+  & #dashboard .overview-jumps strong{font-size:1.15rem}
+  & .overview-panel>.panel-heading{margin-bottom:.35em}
+  & .overview-chart{margin-block:.5em}
+  & :is(.overview-chart-plot,.connector-activity-plot){gap:1px}
+  & :is(.overview-chart-plot,.connector-activity-plot)>button{padding:0;min-inline-size:0}
+  & :is(.connector-activity-column>span,.overview-chart-bar){
+    mask-image:repeating-linear-gradient(to top,#000 0 3px,transparent 3px 4px);
+  }
+  & .reader-heading{padding:.4em 1ch;gap:1ch}
+  & #dashboard .dashboard-page[data-reading] :is(.staging-toolbar,.queue-toolbar){padding:.35em 1ch}
+  & #dashboard .reading-queue:not([data-layout=feed]) .rows>.current-item{--reading-inset:1.5ch}
+  & #dashboard .reading-queue:not([data-layout=feed]) :is(.stage-card-header,.library-card-heading){padding-top:.65em}
+  & #dashboard .reading-queue:not([data-layout=feed]) .source-title>h3{font-size:1.1rem;letter-spacing:0}
+  & #dashboard .reading-queue .desk-bar{padding:.25em 1ch}
+  & #dashboard .reading-queue .source-card-footer{padding:.45em var(--reading-inset,1ch)}
+  & #dashboard .reading-queue .open-item{padding:2px 0;gap:1px}
+  & .reading-queue .desk-row{padding:0 1ch;min-height:44px}
+  & #dashboard .reading-queue .desk-row[aria-current=true] :is(.open-item,strong,small,a){color:var(--accent-ink)}
+  & #dashboard .reading-queue :is(.rendered-markdown,.staged-tweet-text){line-height:1.45}
+  & :is(.connector-scheduler-status,.watched-author){padding:.65em 1ch}
+
+  @media(min-width:781px){
+    & #dashboard .overview-jumps button{min-height:0}
+    & #dashboard .reading-queue .desk-bar{min-height:34px}
+    & #dashboard .desk-grid :is(td,th){padding-block:2px}
+  }
+}

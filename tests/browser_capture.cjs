@@ -790,6 +790,20 @@ async function checkAppearance(page){
     await theme.selectOption(option);
     assert.deepEqual(await styles(),baseline);
   }
+  const layout=page.getByRole("combobox",{name:"Layout",exact:true});
+  assert.equal(await layout.inputValue(),"standard");
+  await layout.selectOption("console");
+  await theme.selectOption({label:"Terminal"});
+  await page.reload();
+  await layout.waitFor();
+  assert.equal(await layout.inputValue(),"console");
+  assert.equal(await theme.inputValue(),"terminal");
+  assert.match((await styles())[1][1],/JetBrainsMono/);
+  await theme.selectOption("tokyo-night");
+  assert.equal(await root.getAttribute("data-dashboard-layout"),"console");
+  await layout.selectOption("standard");
+  assert.equal(await theme.inputValue(),"tokyo-night");
+  assert.deepEqual(await styles(),baseline);
   await theme.selectOption("dark");
   await page.reload();
   await theme.waitFor();
@@ -1365,7 +1379,7 @@ async function assertArchiveHttpInspector(page,publication){
       // and incorrectly display the owner-token form.
       await page.context().clearCookies();
       await page.evaluate(()=>{browserSession.expiresAt=Date.now()-1;});
-      const renewedOverview=page.waitForResponse(r=>r.url().endsWith("/overview")&&r.status()===200);
+      const renewedOverview=page.waitForResponse(r=>new URL(r.url()).pathname.endsWith("/overview")&&r.status()===200);
       await page.getByRole("button",{name:"Overview",exact:true}).click();
       await renewedOverview;
       await waitUntil(()=>page.evaluate(previous=>csrf!==previous&&!sessionSuspended,csrfBefore),"trusted session renewal");

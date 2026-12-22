@@ -102,6 +102,15 @@
   --danger:#ff8dad; --danger-soft:#4b2b45; --info:#9ccfd8; --info-soft:#273948;
   --terminal-selection:#60527f;
 }
+/* Dark htop reference: lime column headings, cyan cursor, periwinkle text. */
+:root[data-theme="terminal"][data-terminal-palette="terminal"]{
+  --bg:#1a1b26; --sidebar:#1a1b26; --surface:#1d1e2b; --surface-2:#191a24; --surface-3:#2c3045;
+  --text:#c0caf5; --muted:#a4aecf; --border:#414868; --border-strong:#727d9f;
+  --accent:#5bd2fa; --accent-hover:#89e2ff; --accent-ink:#1a1b26; --accent-soft:#213847;
+  --good:#92ce59; --good-soft:#293726; --warn:#ecaa50; --warn-soft:#392f24;
+  --danger:#ff698b; --danger-soft:#402736; --info:#5bd2fa; --info-soft:#213847;
+  --terminal-selection:var(--accent); --terminal-selection-text:var(--accent-ink);
+}
 /* Solitude by HANCORE-linux, adapted from the Omarchy theme. */
 :root[data-theme="terminal"][data-terminal-palette="solitude"]{
   --bg:#101315; --sidebar:#0c0e10; --surface:#191d20; --surface-2:#121618; --surface-3:#252b2e;
@@ -663,4 +672,90 @@ kbd.shortcut-hint[data-key]::after{content:attr(data-key);text-transform:upperca
   .desk-grid{--table-inset:6px}
   .desk-grid :is(td,th){padding-block:6px}
   .desk-command [role=option]{min-height:44px}
+}
+
+/* Console keeps each component in place and draws it on a character-cell grid.
+   All inks come from the active palette, including the standard light themes. */
+:root[data-theme][data-dashboard-layout="console"]{
+  --console-font:"JetBrainsMono Nerd Font Mono",ui-monospace,monospace;
+  --desk-ui:var(--console-font); --desk-prose:var(--console-font); --terminal-font:var(--console-font);
+  --dashboard-title-size:1.35rem; --dashboard-section-size:1.05rem; --dashboard-card-title-size:1rem;
+  --dashboard-reading-size:1rem; --dashboard-meta-size:.9rem;
+  --control-radius:0; --radius:0; --shadow:none;
+  font-family:var(--console-font); line-height:1.4; font-variant-numeric:tabular-nums;
+
+  /* Some consumers have hard-coded radii on nested controls and status badges. */
+  & :where(.dashboard-shell,.dashboard-dialog,dialog) :where(*), & dialog{border-radius:0!important}
+  & :is(.dashboard-shell,.dashboard-dialog) :is(h1,h2,h3,h4){letter-spacing:0}
+  & :is(.page-heading h1,.page-heading h2,.dashboard-page>h2,.brand strong){color:var(--info)}
+  & :is(.panel-heading,.panel-stat-section) :is(h2,h3,h4){color:var(--good)}
+  & .card>.panel-heading{background:color-mix(in srgb,var(--good) 12%,var(--bg))}
+  & .card>.panel-heading :is(h2,h3,h4){
+    background:var(--good);color:var(--bg);padding-inline:.65ch;
+  }
+  & :is(.nav-group,.metric-label,.desk-label,.meter-heading){color:var(--info)}
+  & .dashboard-shell{--workspace-gutter:1.5ch;--workspace-content-padding:1ch var(--workspace-gutter) 3ch}
+  & :is(.sidebar,.desk-reader,.desk-bar,.topbar){background:var(--bg)}
+  & :is(.card,.rows>section,.health-banner,.metric-card){
+    background:var(--bg);border-width:1px 0 0;padding:1ch 0;box-shadow:none;
+  }
+  & :is(.card-grid,.metric-grid,.rows){gap:1ch}
+  & :is(.metric-grid,.rows,.meter,.disclosure,.table-scroll){margin-block:.65em}
+  & .card+.card{margin-block-start:.65em}
+  & .card-grid>.card{margin-block:0}
+  & .metric-card{min-height:0}
+  & .metric-value{font-size:1.25rem}
+  & :is(.page-heading,.panel-heading,.metric-label,.metric-value){margin-bottom:.35em}
+  & .count-strip{gap:.5em 1ch;padding-block:.5em}
+  & .count-strip>div>span:first-child{min-height:0}
+  & .count-strip strong{font-size:1.1rem;letter-spacing:0}
+  & :is(.desk-tabs,.dashboard-tabs,.dashboard-nav){gap:0}
+  & :is(.desk-tabs,.dashboard-tabs){padding:0;border:0;background:transparent}
+  & .disclosure{padding:.4em 1ch;background:var(--bg)}
+  & .state-pill{padding:0 .5ch}
+  & kbd{background:var(--accent);color:var(--accent-ink);border:0;opacity:1;padding:0 .4ch}
+
+  & :is(.desk-grid,.table-scroll) thead th{
+    background:var(--good);color:var(--bg);border-color:var(--good);letter-spacing:0;
+  }
+  & :is(.desk-grid,.table-scroll) thead th[aria-sort]{background:var(--accent);color:var(--accent-ink)}
+  & thead th button.table-sort, & thead th button.table-sort:hover:enabled{
+    background:transparent;color:inherit;border-color:color-mix(in srgb,currentColor 45%,transparent);
+  }
+  & thead th .table-sort span, & thead th .table-sort span:empty::before{color:inherit;opacity:1}
+  & thead th button.table-sort:focus-visible{outline:2px solid currentColor;outline-offset:-2px}
+  & :is(.desk-grid,.table-scroll) tbody tr:is(:hover,:focus-within){
+    background:color-mix(in srgb,var(--accent) 15%,var(--bg));
+  }
+  & :is(.dashboard-nav,.dashboard-shortcuts,.dashboard-tabs,.desk-tabs) :is(button,a):is([aria-current=page],[aria-pressed=true],[aria-selected=true]),
+  & .desk-list .desk-row[aria-current=true], & [role=listbox] [role=option][aria-selected=true],
+  & :is(.desk-grid,.table-scroll) tbody tr[aria-selected=true]{
+    color:var(--accent-ink);background:var(--accent);border-color:var(--accent);box-shadow:none;
+    --focus-ring:2px solid var(--accent-ink);
+  }
+  & .desk-row[aria-current=true] :is(strong,small,a[href]),
+  & [role=option][aria-selected=true] :is(.muted,.search-suggestion-detail){color:var(--accent-ink)}
+  & :is(.dashboard-nav,.dashboard-shortcuts,.desk-row) :focus-visible{outline-offset:-2px}
+
+  /* Mask the stationary track so the ticks keep their pitch at every fill level. */
+  & .meter-track{
+    background:var(--border);border-radius:0;
+    mask-image:repeating-linear-gradient(to right,#000 0 2px,transparent 2px 1ch);
+  }
+  & .meter-fill{background:var(--good);box-shadow:none}
+  & .meter-track[data-indeterminate] .meter-fill{background:var(--info)}
+  & .meter-heading{margin-bottom:2px}
+
+  @media(min-width:781px){
+    & .brand{min-height:44px}
+    & .nav-group{margin:.65em 0 .15em;padding:0 1ch}
+    & .dashboard-nav :is(a,button){padding:.2em 1ch;min-height:25px}
+    & :is(.dashboard-tabs,.desk-tabs) button, & th button.table-sort{min-height:25px;padding-block:2px}
+    & .desk-row{padding:.35em 1ch}
+    & :is(.desk-grid,.table-scroll) :is(td,th){padding-block:.2em}
+  }
+  @media(max-width:780px){
+    & .workspace-content{padding-inline:1ch}
+    & :is(.dashboard-nav,.dashboard-tabs,.desk-tabs,.dashboard-shortcuts) :is(button,a){min-height:44px}
+  }
 }

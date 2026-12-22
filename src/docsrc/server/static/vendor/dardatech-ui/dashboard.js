@@ -4,7 +4,7 @@
   const terminalPalettes = [
     ["solarized", "Solarized"], ["tokyo-night", "Tokyo Night"], ["everforest", "Everforest"],
     ["rose-pine-moon", "Rosé Pine Moon"], ["solitude", "Solitude"], ["hackerman", "Hackerman"],
-    ["ethereal", "Ethereal"], ["bloomberg", "Bloomberg"],
+    ["ethereal", "Ethereal"], ["bloomberg", "Bloomberg"], ["terminal", "Terminal"],
   ];
   const readingFonts = [
     ["theme", "Theme default"], ["jetbrains-mono", "JetBrainsMono"], ["plex-sans", "IBM Plex Sans"],
@@ -25,7 +25,7 @@
     }
   }
 
-  function mountAppearance({themeSelect, readingSelect, readingPanel, storagePrefix, defaultTheme = "system"}) {
+  function mountAppearance({themeSelect, layoutSelect, readingSelect, readingPanel, storagePrefix, defaultTheme = "system"}) {
     const document = themeSelect.ownerDocument;
     const root = document.documentElement;
     const themeKey = `${storagePrefix}-appearance`;
@@ -51,12 +51,23 @@
 
     themeSelect.replaceChildren();
     addOptions(themeSelect, [...themes, ...terminalPalettes]);
-    if (defaultTheme === "terminal") defaultTheme = "solarized";
-    const savedTheme = stored(themeKey);
-    themeSelect.value = savedTheme === "terminal" ? "solarized" : savedTheme || defaultTheme;
+    themeSelect.value = stored(themeKey) || defaultTheme;
     if (themeSelect.selectedIndex === -1) themeSelect.value = defaultTheme;
     if (themeSelect.selectedIndex === -1) themeSelect.value = "system";
     themeSelect.addEventListener("change", applyTheme);
+
+    if (layoutSelect) {
+      const key = `${storagePrefix}-layout`;
+      layoutSelect.replaceChildren();
+      addOptions(layoutSelect, [["standard", "Standard"], ["console", "Console"]]);
+      layoutSelect.value = stored(key) === "console" ? "console" : "standard";
+      const applyLayout = () => { root.dataset.dashboardLayout = layoutSelect.value; };
+      applyLayout();
+      layoutSelect.addEventListener("change", () => {
+        applyLayout();
+        store(key, layoutSelect.value);
+      });
+    }
 
     if (readingSelect) {
       readingSelect.replaceChildren();

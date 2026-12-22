@@ -2240,7 +2240,7 @@ field("dismiss-status").onclick=()=>preserveViewport(()=>{
   if(field("notice").contains(document.activeElement))document.activeElement.blur();
   field("status").textContent="";field("notice").classList.remove("error");
 });
-DardaUI.mountAppearance({themeSelect:field("theme-select"),storagePrefix:"docsrc",defaultTheme:"hackerman"});
+DardaUI.mountAppearance({themeSelect:field("theme-select"),layoutSelect:field("layout-select"),storagePrefix:"docsrc",defaultTheme:"hackerman"});
 let retentionRevision=0;
 const consumerFilters=[["all_admitted","All forwarded documents"],["relevant","Relevant documents"],
   ["time_sensitive","Relevant and time-sensitive"],["archived","Archived documents only"]];
