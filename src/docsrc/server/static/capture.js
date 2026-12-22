@@ -842,7 +842,7 @@ function metricCard(parent,label,value,caption,tone,action) {
 }
 const {createMeter:meter,updateMeter}=DardaUI;
 const progressNotices=new Map();
-function progressNotice(id,title,{value=0,total=null,detail="",state="running",scope=undoScope()}={}){
+function progressNotice(id,title,{value=0,total=null,detail="",state="running",scope=undoScope(),stageForward=false}={}){
   if(scope!==undoScope()||sessionSuspended)return;
   let notice=progressNotices.get(id);
   if(!notice){
@@ -862,7 +862,7 @@ function progressNotice(id,title,{value=0,total=null,detail="",state="running",s
     notice.dismiss.setAttribute("aria-label","Dismiss "+title+" notification");
     notice.row.querySelector("progress").setAttribute("aria-label",title);
   }
-  notice.state=state;notice.card.dataset.state=state;
+  Object.assign(notice,{state,value,total,stageForward});notice.card.dataset.state=state;
   // Routine progress belongs in Activity. Keep failures and explicit polling alerts visible.
   notice.card.hidden=notice.dismissed||!(["failed","blocked"].includes(state)||id==="scheduled-poll");
   if(notice.message.textContent!==detail)notice.message.textContent=detail;
@@ -7014,7 +7014,7 @@ function addSourcePreferences(head,item,controls=head){
 function stageCard(item){
   const row=document.createElement("section");row.className="stage-card";row.dataset.candidate=item.candidate_id;
   row.documentItem=item;
-  const head=append(row,"div","");head.className="stage-card-header";
+  const head=append(row,"div","");head.className="stage-card-header reader-task-header";
   if(["inbox","filtered"].includes(item.state)&&!awaitingAcquisition(item)){
     const selection=append(head,"label","");selection.className="stage-select";
     const check=append(selection,"input","");check.type="checkbox";check.checked=selectedStage.has(item.candidate_id);
@@ -7523,7 +7523,8 @@ function reviewStatusText(item,action){
 }
 async function showStageActionFailure(card,item,action,label,error,feedback,message,controls){
   feedback.setAttribute("role","alert");
-  if(!card.row.getClientRects().length){
+  const rect=card.row.getBoundingClientRect();
+  if(!rect.height||rect.bottom<=visibleViewportTop()||rect.top>=innerHeight){
     field("notice").classList.add("error");
     field("status").textContent=label+" not confirmed: "+error.message;
   }
@@ -7552,7 +7553,8 @@ async function showStageActionFailure(card,item,action,label,error,feedback,mess
 async function runStageAction(card,item,action,label,key,media=null,labels=null){
   const id=item.candidate_id;
   if(stageItemBusy(id)||!contextAllowsAction(action,[item]))return;
-  const draftKey=contextDraftKey(item),userContext=forwardingAction(action,item)?stageUserContext(item):null;
+  const forwarding=forwardingAction(action,item);
+  const draftKey=contextDraftKey(item),userContext=forwarding?stageUserContext(item):null;
   if(action==="discard"){queueStageDiscard([item]);return;}
   const hosted=action==="acquire"&&!!item.input?.vision_model;
   if(hosted&&!await confirmDashboardAction("Authorize hosted vision?",
@@ -7560,17 +7562,18 @@ async function runStageAction(card,item,action,label,key,media=null,labels=null)
   if(stageItemBusy(id))return;
   const scope=undoScope(),order=++undoSequence;
   const moving=action==="filter"||action==="restore";
-  const subject=moving?desk.advanceStage(card.row):null;
-  stageActions.add(id);syncStageSelection();
+  stageActions.add(id);
+  const subject=moving||forwarding?desk.advanceStage(card.row,{forward:forwarding}):null;
+  syncStageSelection();
   const controls=[...card.row.querySelectorAll("button,input,select,textarea")];
   for(const c of controls)c.disabled=true;
   card.row.querySelector(".stage-action-feedback")?.remove();
   const feedback=append(card.row,"div","");feedback.className="stage-action-feedback";feedback.setAttribute("role","status");
-  const progress=moving?null:meter(feedback,label+" in progress",0,null);
-  const detail=action==="promote"?"Saving to library…":action==="acquire"?"Acquiring content…":label+" in progress…";
+  const progress=moving||forwarding?null:meter(feedback,label+" in progress",0,null);
+  const detail=forwarding?"Preparing delivery…":action==="promote"?"Saving to library…":action==="acquire"?"Acquiring content…":label+" in progress…";
   const message=quietText(feedback,detail);
-  feedback.hidden=moving;
-  if(!moving)progressNotice("stage-action-"+id,label,{detail});
+  feedback.hidden=moving||forwarding;
+  if(!moving)progressNotice("stage-action-"+id,label,{detail,stageForward:forwarding});
   let failed=false;
   try{
     const receipt=await reviewAction(item,action,hosted,key,media,labels,userContext);
@@ -7582,8 +7585,7 @@ async function runStageAction(card,item,action,label,key,media=null,labels=null)
       desk.saved("Saved to library.",receipt.outputs);
     }else if(action==="deliver"){
       const confirmation=forwardingMessage(receipt);
-      if(item.forwarding_approved)announce("Archival review closed. Forwarding unchanged.");
-      else if(receipt.waiting_for_consumer||!receipt.matched_subscriptions)field("status").textContent=confirmation;
+      if(receipt.waiting_for_consumer||!receipt.matched_subscriptions)field("status").textContent=confirmation;
       else announce(confirmation);
     }else if(action==="save_and_forward"){
       if(receipt.status!=="saved_and_forwarded")throw Error("Save and forward not confirmed.");
@@ -7598,10 +7600,18 @@ async function runStageAction(card,item,action,label,key,media=null,labels=null)
     }else announce(label+" completed.");
     stageContextDrafts.delete(draftKey);
     reconcileNavigationSoon();
-    if(activePage==="staging-page")await list(stageOffset,true);
     feedback.remove();
+    if(forwarding)removeProgressNotice("stage-action-"+id);
+    if(activePage==="staging-page")try{await list(stageOffset,true);}
+    catch(error){
+      if(scope===undoScope()&&!sessionSuspended){
+        field("notice").classList.add("error");
+        field("status").textContent=label+" completed. Could not refresh Staging: "+error.message;
+      }
+    }
   }catch(error){
     if(scope!==undoScope()||sessionSuspended)return;
+    if(forwarding){desk.cancelStageAdvance(id);removeProgressNotice("stage-action-"+id);}
     failed=true;feedback.hidden=false;
     progress?.remove();
     await showStageActionFailure(card,item,action,label,error,feedback,message,controls);
@@ -7832,12 +7842,10 @@ async function loadStageCard(card){
         const media=button(primary,"Save + media",()=>runStageAction(card,item,"archive_only","Save + media",requestId(),"all",null));
         media.title="Save to the library with attachments, without initiating delivery.";
       }
-      const forwardLabel=item.forwarding_approved?"Don't save":"Forward";
-      const forward=button(primary,forwardLabel,()=>runStageAction(card,item,"deliver",forwardLabel,requestId(),null,null));
-      if(!item.forwarding_approved)stageShortcut(forward,"f");
-      forward.title=item.forwarding_approved?"Close this review without sending again or saving to the library.":
-        "Queue for matching consumers without archiving and complete the review. Subscription filters and expiry apply.";
       if(!item.forwarding_approved){
+        const forward=button(primary,"Forward",()=>runStageAction(card,item,"deliver","Forward",requestId()));
+        stageShortcut(forward,"f");
+        forward.title="Queue for matching consumers without archiving and complete the review. Subscription filters and expiry apply.";
         const both=button(primary,"Save & forward",()=>runStageAction(card,item,"save_and_forward","Save & forward",requestId(),null,null));
         both.title="Save to the library and queue for matching consumers using the source's configured acquisition settings.";
       }
@@ -7884,8 +7892,7 @@ function updateBulkContent(){
   for(const [label,action,eligible,media] of [
     ["Save selected","archive_only",items.every(canForwardStage)],
     ["Save selected + media","archive_only",items.every(canSaveTweet)&&items.some(tweetHasMedia),"all"],
-    [items.every(i=>i.forwarding_approved)?"Don't save selected":items.some(i=>i.forwarding_approved)?
-      "Forward / don't save selected":"Forward selected","deliver",items.every(canForwardStage)],
+    ["Forward selected","deliver",items.every(i=>canForwardStage(i)&&!i.forwarding_approved)],
     ["Save & forward selected","save_and_forward",items.every(canForwardStage)&&items.every(i=>!i.forwarding_approved)],
     ["Acquire selected","acquire",items.every(i=>i.state==="inbox"&&i.retrieval==="unacquired"&&!i.tweet_preview&&!i.input?.vision_model&&!awaitingAcquisition(i))],
     ["Set aside selected","filter",items.every(i=>i.state==="inbox")],
@@ -7901,11 +7908,12 @@ function updateBulkContent(){
       for(const control of contextControls)control.disabled=true;
       stageBatchCount++;
       for(const item of items){stageActions.add(item.candidate_id);selectedStage.delete(item.candidate_id);}
-      const progress=meter(box,label,0,items.length);
+      const forwarding=action==="deliver"||action==="save_and_forward";
+      const progress=forwarding?null:meter(box,label,0,items.length);
       const progressId="stage-batch-"+requestId();
-      stageBatchProgress.set(progressId,progress);
+      if(progress)stageBatchProgress.set(progressId,progress);
       syncStageSelection();
-      progressNotice(progressId,label,{total:items.length});
+      progressNotice(progressId,label,{total:items.length,stageForward:forwarding});
       let errors=0,completed=0,firstError="";
       const saved=[];
       try{
@@ -7924,13 +7932,13 @@ function updateBulkContent(){
             stageContextDrafts.delete(key);
             completed++;
           }catch(error){errors++;if(!firstError)firstError=error.message;}
-          updateMeter(progress,completed+errors,items.length);
+          if(progress)updateMeter(progress,completed+errors,items.length);
           progressNotice(progressId,label,{value:completed+errors,total:items.length,
-            detail:errors?formatNumber(errors)+" require review":""});
+            detail:errors?formatNumber(errors)+" require review":"",stageForward:forwarding});
         }
         if(activePage==="staging-page")await list();
-        const message=completed+(action==="filter"?" moved to Set aside. Restore from the Set aside tab.":action==="restore"?" restored to Inbox.":action==="deliver"?items.every(i=>i.forwarding_approved)?" archival reviews closed. Forwarding unchanged.":
-          items.some(i=>i.forwarding_approved)?" completed (forwarded or archival review closed).":" approved for forwarding.":action==="archive_only"?" saved to library.":action==="save_and_forward"?" saved and approved for forwarding.":" completed")+(errors?" · "+errors+" require review":"");
+        const message=completed+(action==="filter"?" moved to Set aside. Restore from the Set aside tab.":action==="restore"?" restored to Inbox.":action==="deliver"?
+          " approved for forwarding.":action==="archive_only"?" saved to library.":action==="save_and_forward"?" saved and approved for forwarding.":" completed")+(errors?" · "+errors+" require review":"");
         if(!errors){
           if(saved.length)desk.saved(message,saved);else announce(message);
         }else if(saved.length)savedNotice(message,saved);
@@ -7944,7 +7952,7 @@ function updateBulkContent(){
         stageBatchCount--;
         for(const item of items)stageActions.delete(item.candidate_id);
         stageBatchProgress.delete(progressId);
-        progress.remove();removeProgressNotice(progressId);
+        progress?.remove();removeProgressNotice(progressId);
         for(const control of contextControls)control.disabled=false;
         syncStageSelection();
       }

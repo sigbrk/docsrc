@@ -205,15 +205,21 @@ const desk=(()=>{
     const reader=el(container,"div","desk-reader"),bar=el(reader,"div","desk-bar");
     const count=el(bar,"span","reader-count muted");
     const space=el(bar,"span","desk-fill");
-    const prev=icon(bar,"Previous item (k)","↑",()=>move(q,-1));
-    const next=icon(bar,"Next item (j)","↓",()=>move(q,1));
+    const prev=icon(bar,"Previous item (Alt+K)","↑",()=>move(q,-1));prev.setAttribute("aria-keyshortcuts","Alt+K");
+    const next=icon(bar,"Next item (Alt+J)","↓",()=>move(q,1));next.setAttribute("aria-keyshortcuts","Alt+J");
     const info=button(bar,"",()=>details(q),"quiet");
     info.setAttribute("aria-label","Details");info.title="Details";
     el(info,"span","details-label","Details");el(info,"span","details-icon","ⓘ");
     const fullscreen=button(bar,"",()=>toggleReader(q),"quiet desk-icon");
+    fullscreen.setAttribute("aria-keyshortcuts","Space Enter");
     reader.append(panel);
-    const q=queues[prefix]={prefix,stage,page,panel,mode,tools,container,list,rows,sentinel,reader,bar,count,space,prev,next,info,fullscreen,
+    const q=queues[prefix]={prefix,stage,page,panel,mode,tools,container,list,rows,sentinel,reader,bar,heading,count,space,prev,next,info,fullscreen,
       items:[],key:null,full:false,loaded:false,positions:new Map(),rowCache:new WeakMap(),seen:new Set()};
+    if(stage){
+      bar.classList.add("reader-task-header");heading.classList.add("reader-task-header");
+      q.progress=meter(bar,"Forwarding staged items",0,null);
+      q.progress.classList.add("meter-strip");q.progress.hidden=true;
+    }
     q.observer=new IntersectionObserver(records=>markSeen(q,records));
     document.addEventListener("visibilitychange",()=>{
       if(!document.hidden&&currentQueue()===q)observeUnread(q,q.items);
@@ -402,14 +408,22 @@ const desk=(()=>{
     return {key,title,byline,focus:queues.stage.full,state:card.documentItem.state};
   }
   // Advance immediately but leave the card intact until the server confirms.
-  function advanceStage(card){
+  function nextStageItem(q,entry){
+    return q.items.slice(q.items.indexOf(entry)+1).find(({key})=>!stageItemBusy(key));
+  }
+  function advanceStage(card,{forward=false}={}){
     const q=queues.stage,entry=listEntry(q,card);
     const subject=stageSubject(card);
-    if(q===currentQueue()&&active(q)===entry&&["focus","split"].includes(q.page.dataset.reading)){
-      const next=q.items[q.items.indexOf(entry)+1];
+    const view=q.page.dataset.reading;
+    if(q===currentQueue()&&active(q)===entry&&(["focus","split"].includes(view)||forward&&view==="feed")){
+      const next=nextStageItem(q,entry);
       if(next)choose(q,next,true);
+      else if(forward&&!q.sentinel.hidden){q.forwardAdvance=entry.key;void more(q);}
     }
     return subject;
+  }
+  function cancelStageAdvance(key){
+    if(queues.stage.forwardAdvance===key)queues.stage.forwardAdvance=null;
   }
   function libraryDeleteSubject(record){
     return {key:record.source_id,focus:queues.library.full,byline:record.metadata?.authors?.join(", ")};
@@ -435,6 +449,11 @@ const desk=(()=>{
     q.tools.hidden=special;DardaUI.setReaderFullscreen(q.fullscreen,full);
     q.bar.hidden=view==="feed";q.list.hidden=["feed","focus"].includes(view);
     q.reader.hidden=view==="list";q.container.dataset.layout=view;
+    if(q.stage){
+      const postHeader=view==="feed"?active(q)?.card.querySelector(".stage-card-header.reader-task-header"):null;
+      const header=postHeader||(view==="feed"||view==="list"?q.heading:q.bar);
+      if(q.progress.parentElement!==header)header.append(q.progress);
+    }
     if(view==="feed"){
       if(q.container.nextElementSibling!==q.sentinel)q.container.after(q.sentinel);
     }else if(q.sentinel.parentElement!==q.list)q.list.append(q.sentinel);
@@ -482,7 +501,7 @@ const desk=(()=>{
   }
   function choose(q,item,scroll=false,open=false){
     if(!item||!q.loaded)return;
-    q.returnTo=null;
+    q.returnTo=null;q.forwardAdvance=null;
     const changed=q.key!==item.key;
     q.key=item.key;
     if(open&&(mobileReader()||q.mode.value==="list"))q.full=true;
@@ -504,6 +523,8 @@ const desk=(()=>{
     if(focused)active(q)?.row.querySelector("button").focus({preventScroll:true});
   }
   function toggleReader(q){
+    if(!q.full&&q.page.dataset.reading==="feed"&&!readable(q,active(q)?.card))
+      choose(q,q.items.find(({card})=>readable(q,card)));
     q.returnTo=null;q.full=!q.full;layout(q);
     if(!q.full)reveal(q);
     rememberPosition(q);
@@ -515,7 +536,7 @@ const desk=(()=>{
     const route=location.hash,changed=q.route!==route,old=active(q),pos=changed?q.positions.get(route):null;
     const index=pos?.index??q.items.indexOf(old);
     const entries=[...q.panel.children].filter(card=>card.matches(".library-card,.stage-card")&&!card.hasAttribute("data-undo-pending")).map(card=>listEntry(q,card));
-    if(changed){q.resume=null;q.returnTo=null;q.full=false;q.route=route;q.page.classList.remove("selecting");q.select.setAttribute("aria-pressed","false");}
+    if(changed){q.resume=null;q.forwardAdvance=null;q.returnTo=null;q.full=false;q.route=route;q.page.classList.remove("selecting");q.select.setAttribute("aria-pressed","false");}
     const restored=q.returnTo?.confirmed&&entries.find(entry=>entry.key===q.returnTo.key&&(!q.stage||entry.card.documentItem?.state===q.returnTo.state));
     if(restored){
       if(!old&&q.returnTo.focus)q.full=true;
@@ -562,6 +583,15 @@ const desk=(()=>{
       }else if(hasMore)void more(q);
       else q.resume=null;
     }
+    if(q.forwardAdvance){
+      const pending=active(q);
+      if(pending?.key!==q.forwardAdvance)q.forwardAdvance=null;
+      else{
+        const next=nextStageItem(q,pending);
+        if(next)choose(q,next,true);
+        else if(!q.sentinel.hidden)void more(q);
+      }
+    }
   }
   let queued=false;
   function queueChanged(){
@@ -595,7 +625,7 @@ const desk=(()=>{
   }
   function navigate(page){
     for(const q of Object.values(queues)){
-      q.loaded=false;q.resume=null;q.route=null;
+      q.loaded=false;q.resume=null;q.forwardAdvance=null;q.route=null;
       if(q.page.id===page)q.panel.setAttribute("aria-busy","true");
     }
     placeUndo(currentQueue());
@@ -644,7 +674,17 @@ const desk=(()=>{
   }
   function activity(){
     const notices=[...progressNotices.values()].filter(n=>n.scope===undoScope());
-    const running=notices.filter(n=>["running","waiting"].includes(n.state)).length;
+    const pending=notices.filter(n=>["running","waiting"].includes(n.state));
+    const running=pending.length;
+    const strip=queues.stage?.progress;
+    if(strip){
+      const forwards=pending.filter(n=>n.stageForward);
+      strip.hidden=!forwards.length;
+      if(forwards.length){
+        const total=forwards.every(n=>n.total!=null)?forwards.reduce((sum,n)=>sum+n.total,0):null;
+        updateMeter(strip,forwards.reduce((sum,n)=>sum+n.value,0),total);
+      }
+    }
     const issues=activitySnapshot?.scope===undoScope()?activitySnapshot.issues:[];
     const trigger=field("activity");
     trigger.textContent="Activity"+(running?" · "+running:"")+(issues.length?" ! "+issues.length:"");
@@ -698,8 +738,8 @@ const desk=(()=>{
     return rect.top<innerHeight&&rect.bottom>0;
   }
   function latestUndo(){return document.querySelector("#undo-latest:enabled");}
-  const keys=[["c","Commands and search"],["/","Search this page"],["j / k","Next / previous item"],
-    ["Enter","Toggle fullscreen reader"],["Esc","Exit fullscreen or close"],["o","Open original in a new tab"],["x","Select item"],["s","Save to Library"],["f","Forward in Staging or Library"],
+  const keys=[["c","Commands and search"],["/","Search this page"],["Alt+J / Alt+K","Next / previous item"],
+    ["Space or Enter","Toggle fullscreen reader"],["Esc","Exit fullscreen or close"],["o","Open original in a new tab"],["x","Select item"],["s","Save to Library"],["f","Forward in Staging or Library"],
     ["d","Set aside in Staging or delete in Library"],["b","Toggle Library bookmark"],["u","Undo latest available action"],["?","Keyboard shortcuts"]];
   function shortcuts(){
     const body=dialog("Keyboard shortcuts");
@@ -772,7 +812,10 @@ const desk=(()=>{
     field("commands").onclick=()=>{input.value="";DardaUI.openDialog(modal);render();input.focus();};
   }
   function keydown(event){
-    if(event.defaultPrevented||event.isComposing||event.altKey||(event.repeat&&!["j","k"].includes(event.key))||!selectedCollection||
+    const altLetter=event.key.toLowerCase();
+    // Option can produce a printable character instead of J or K on macOS.
+    const step=event.altKey&&!event.shiftKey?(({j:1,k:-1})[altLetter]||({KeyJ:1,KeyK:-1})[event.code]):0;
+    if(event.defaultPrevented||event.isComposing||event.altKey&&!step||event.repeat&&!step||!selectedCollection||
         sessionSuspended||field("dashboard").hidden||document.querySelector("dialog[open]"))return;
     const key=event.key;
     if(key==="Escape"&&event.target.matches("#library-keyword,#stage-keyword,#find-setting,#connector-source-finder")){
@@ -781,6 +824,10 @@ const desk=(()=>{
     if(event.target.isContentEditable||event.target.closest("input,textarea,select,[contenteditable=true],[role=textbox]"))return;
     if(event.ctrlKey||event.metaKey||event.shiftKey&&key!=="?")return;
     const q=currentQueue(),item=active(q);
+    if(step){
+      if(q?.loaded&&item){event.preventDefault();void move(q,step);}
+      return;
+    }
     let run;
     if(key==="c")run=()=>field("commands").click();
     if(key==="?")run=shortcuts;
@@ -791,9 +838,12 @@ const desk=(()=>{
       run=()=>target?target.focus():field("commands").click();
     }
     if(q?.loaded&&item&&!q.panel.closest("[inert]")){
-      if(key==="j"||key==="k")run=()=>move(q,key==="j"?1:-1);
       if(key==="Escape"&&q.full)run=()=>toggleReader(q);
-      if(key==="Enter"&&(!event.target.closest("button,a,summary,[role=button]")||event.target.matches(".open-item")))run=()=>toggleReader(q);
+      if((key==="Enter"||key===" ")&&(!event.target.closest("button,a,summary,[role=button]")||event.target.matches(".open-item")))
+        run=()=>{
+          if(event.target.matches(".open-item"))choose(q,q.items.find(({row})=>row.contains(event.target)));
+          toggleReader(q);
+        };
       if(key==="x"&&item.check)run=()=>item.check.click();
       // Never perform a disposition on an item hidden behind the mobile list.
       if(readable(q,item.card)){
@@ -1161,6 +1211,6 @@ const desk=(()=>{
     const {state}=currentProvider();
     if(state&&state.mode!=="sources")params.set("section",state.mode);
   }
-  return {mount,leave,navigate,collection,stageSubject,advanceStage,libraryDeleteSubject,returnOnUndo,saved,parse,suggestions,route,settingsView,activity,overviewStatus,
+  return {mount,leave,navigate,collection,stageSubject,advanceStage,cancelStageAdvance,libraryDeleteSubject,returnOnUndo,saved,parse,suggestions,route,settingsView,activity,overviewStatus,
     inboxCount,restoreProvider,inspectedSource,restoreSource,rememberOrder,loading,loaded,queueChanged,ready,openItem,provider,providerState,showSource,sortTable,directory,setDirectory,preference};
 })();
