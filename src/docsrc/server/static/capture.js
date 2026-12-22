@@ -2377,7 +2377,7 @@ function connectorError(code){
     reconciliation_required:"Reconciliation required before retry.",
     operator_discarded_pending:"Pending inputs explicitly discarded."})[code]||humanLabel(code);
 }
-let connectorStatusStale=false,lastConnectorRefresh=0;
+let connectorStatusStale=false;
 let connectorViewportMovedAt=-Infinity;
 // Restoring an anchor after replacing cards calls scrollTo, which can
 // interrupt a swipe or momentum scrolling. Let background redraws wait until
@@ -2393,7 +2393,6 @@ function connectorViewportMoving(){
 function renderConnectorScheduler(status,stale=false){
   return preserveViewport(()=>{
     connectorStatusStale=stale;
-    if(!stale)lastConnectorRefresh=performance.now();
     renderConnectorSchedulerContent(status,stale);
     if(stale)syncLivePolls(connectorItems);
   });
@@ -2638,10 +2637,7 @@ async function refreshConnectors({background=false}={}){
     // New forms can use current source metadata while the visible list waits.
     connectorSourceChoices=data.source_choices||[];
     // The reader can start scrolling after the status request is sent.
-    if(background&&connectorViewportMoving()){
-      lastConnectorRefresh=performance.now();
-      return;
-    }
+    if(background&&connectorViewportMoving())return;
     const items=data.items.map(next=>newestConnectorSnapshot(connectorItems.find(item=>item.generation===next.generation),next));
     const configurationChanged=data.classifier?.revision!==connectorClassifier?.revision||
       items.some(next=>{
@@ -5222,17 +5218,18 @@ function renderConnectorsContent(items,force=false){
     panel.querySelector(`.connector-poll-tier[data-author=${JSON.stringify(focusedTier)}]`)?.focus({preventScroll:true});
 }
 const connectorRefreshMs=1500;
-let connectorRefreshBusy=false;
+let connectorRefreshStartedAt=null;
 setInterval(async()=>{
   if(activePage==="connectors-page"&&!document.hidden&&!sessionSuspended&&connectorKinds.length&&
-     !connectorViewportMoving()&&!connectorStatusStale&&lastConnectorRefresh&&performance.now()-lastConnectorRefresh>3*connectorRefreshMs)
+     !connectorViewportMoving()&&!connectorStatusStale&&connectorRefreshStartedAt!==null&&
+     performance.now()-connectorRefreshStartedAt>3*connectorRefreshMs)
     renderConnectorScheduler(null,true);
-  if(!selectedCollection||document.hidden||sessionSuspended||connectorRefreshBusy)return;
+  if(!selectedCollection||document.hidden||sessionSuspended||connectorRefreshStartedAt!==null)return;
   if(activePage==="connectors-page"? connectorViewScope!==undoScope()||!connectorKinds.length :
       !scheduledPollNotificationsEnabled()&&!progressIsActive("poll:")&&!progressIsActive("archive:")&&!progressIsActive("scheduled-poll"))return;
-  connectorRefreshBusy=true;
+  connectorRefreshStartedAt=performance.now();
   try{await refreshConnectors({background:true});}catch{/* retain confirmed status; explicit reload shows service errors */}
-  finally{connectorRefreshBusy=false;}
+  finally{connectorRefreshStartedAt=null;}
 },connectorRefreshMs);
 field("connector-new").onclick=report(()=>connectorEditor(null));
 const connectorMiB=1024*1024;
