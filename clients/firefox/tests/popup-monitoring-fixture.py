@@ -22,6 +22,15 @@ view={"schema":"AuthorMonitoring/v1","kind":"twitter","collection":"reference","
       "default_media":"images","min_interval_seconds":900,"max_interval_seconds":5400,"priority_count":0,
       "priority_author_limit":5,"initial_mode":"from_now","backfill_days":None}
 messages=[]
+drafts={}
+def draft_storage(method,value):
+    if method=="get":
+        return {value:drafts[value]} if value in drafts else {}
+    if method=="set":
+        drafts.update(value)
+    if method=="remove":
+        drafts.pop(value,None)
+
 def send(message):
     messages.append(message)
     kind=message["type"]
@@ -33,19 +42,23 @@ def send(message):
         if not view["monitored"]:
             assert message["revision"] is None and message["generation"] is None
             assert message["account"]["poll_tier"]=="low" and message["account"]["priority"] is False
-            assert message["account"]["source_identity"]=={"id":"1"*32,"revision":2}
+            assert message["account"]["source_identity"]=={"id":"1"*32,"revision":3}
+            assert message["account"]["monitoring_reason"]=="Updated shared reason"
             assert message["account"]["research_priority"]=="experimental"
             assert message["account"]["initial_mode"]=="backfill"
+            assert message["account"]["backfill_days"]==30
             return {"ok":True,"value":{**view,"monitored":True,"generation":"0"*32,"revision":1,"account":message["account"]}}
-        assert message["revision"]==3 and message["viewBinding"]=="binding"
+        assert message["revision"]==view["revision"] and message["viewBinding"]=="binding"
         assert message["account"]["monitoring_reason"]=="New reason"
         assert message["account"]["research_priority"]=="experimental"
         assert message["account"]["poll_tier"]=="standard"
         assert message["account"]["reply_criteria"]=="normal"
-        assert message["account"]["discovery_context"]==view["account"]["discovery_context"]
+        assert message["account"]["include_thread"] is False
+        assert message["account"]["discovery_context"]=={**view["account"]["discovery_context"],"note":"Draft discovery note"}
         assert message["account"]["policy"]["classifier"]["relevance_boundaries"]=="Ignore jokes"
         assert message["account"]["policy"]["classifier"]["negative_examples"][0]["excerpt"]=="Joke"
-        value={**view,"queued":True,"revision":4,"account":message["account"]}
+        assert message["account"]["policy"]["classifier"]["negative_examples"][0]["explanation"]=="Keep unfinished examples"
+        value={**view,"queued":True,"revision":view["revision"]+1,"account":message["account"]}
     else:
         value=state
     return {"ok":True,"value":value}
@@ -61,12 +74,14 @@ with sync_playwright() as pw:
     def open_popup(width=440):
         page=browser.new_page(viewport={"width":width,"height":600},color_scheme="dark")
         page.expose_function("fixtureMessage",send)
+        page.expose_function("draftStorage",draft_storage)
         html=re.sub(r'<script[^>]*src="js/popup.js"[^>]*></script>',"", (root/"popup.html").read_text())
         page.route("**/*",lambda route:route.abort())
         page.set_content(html)
         page.add_style_tag(content=(root/"ui.css").read_text()+"\n"+(root/"style.css").read_text())
         page.evaluate("""() => {
-            globalThis.browser={runtime:{sendMessage:message=>fixtureMessage(message)}};
+            globalThis.browser={runtime:{sendMessage:message=>fixtureMessage(message)},
+                storage:{session:Object.fromEntries(['get','set','remove'].map(name=>[name,value=>draftStorage(name,value)]))}};
             if (!crypto.randomUUID) {let i=0;Object.defineProperty(crypto,'randomUUID',{value:()=>String(++i)});}
         }""")
         page.evaluate("url => import(url)",module_url("popup.js"))
@@ -101,14 +116,38 @@ with sync_playwright() as pw:
     expect(page.locator(".monitor-criteria")).to_be_visible()
     expect(page.get_by_label("Relevance boundaries",exact=True)).to_have_value("Ignore jokes")
     page.get_by_label("Monitoring reason (used by classifier)").fill("New reason")
+    page.get_by_label("Discovery note",exact=True).fill("Draft discovery note")
     page.get_by_role("button",name="Add example",exact=True).nth(1).click()
+    page.get_by_label("Explanation (optional)").fill("Keep unfinished examples")
+    page.close()
+    assert [m["type"] for m in messages].count("saveAuthor")==0
+    assert len(drafts)==1
+    # Another collection cannot see this tab's draft for the first one.
+    state["viewBinding"]="other_binding"
+    other=open_popup()
+    expect(other.get_by_label("Monitoring reason (used by classifier)")).to_have_value("Original reason")
+    other.close()
+    state["viewBinding"]="binding"
+    # Changes from another editor to fields we did not touch should survive.
+    view["revision"]=4
+    view["account"]["include_thread"]=False
+    page=open_popup()
+    expect(page.locator("#monitorStatus")).to_contain_text("Server settings changed")
+    expect(page.get_by_label("Monitoring reason (used by classifier)")).to_have_value("New reason")
+    expect(page.get_by_label("Discovery note",exact=True)).to_have_value("Draft discovery note")
+    expect(page.get_by_role("radio",name="Experimental",exact=True)).to_be_checked()
+    expect(page.get_by_role("radio",name="Normal",exact=True)).to_be_checked()
+    expect(page.get_by_label("Include author thread")).not_to_be_checked()
+    expect(page.get_by_label("Explanation (optional)")).to_have_value("Keep unfinished examples")
+    expect(page.get_by_label("Post excerpt")).to_have_value("")
     page.get_by_label("Post excerpt").fill("Joke")
     page.get_by_role("button",name="Save changes",exact=True).click()
     expect(page.locator("#monitorStatus")).to_contain_text("Changes will apply after the current poll")
     expect(page.locator("#capturePanel")).to_be_hidden()
     expect(page.locator("#monitorForm")).to_be_visible()
-    expect(priority.get_by_role("radio",name="Experimental",exact=True)).to_be_checked()
+    expect(page.get_by_role("radio",name="Experimental",exact=True)).to_be_checked()
     assert [m["type"] for m in messages].count("saveAuthor")==1
+    assert not drafts
     # A newly discovered profile opens its setup form directly, even at narrow width.
     view.update(monitored=False,queued=False,generation=None,revision=None,
         source_choices=[{"id":"1"*32,"revision":2,"name":"Linked source","monitoring_reason":"Shared reason",
@@ -129,8 +168,16 @@ with sync_playwright() as pw:
     source.get_by_role("radio",name="Linked source",exact=True).check()
     fresh.get_by_role("radio",name="Backfill",exact=True).check()
     expect(fresh.get_by_label("Backfill days")).to_be_visible()
+    fresh.get_by_label("Backfill days").fill("30")
     expect(fresh.get_by_role("group",name="Polling tier",exact=True)).to_be_visible()
     fresh.get_by_role("radio",name="Low",exact=True).check()
+    fresh.close()
+    view["source_choices"][0].update(revision=3,monitoring_reason="Updated shared reason")
+    fresh=open_popup(315)
+    expect(fresh.get_by_role("radio",name="Linked source",exact=True)).to_be_checked()
+    expect(fresh.get_by_role("radio",name="Low",exact=True)).to_be_checked()
+    expect(fresh.get_by_label("Backfill days")).to_have_value("30")
+    expect(fresh.get_by_label("Monitoring reason (used by classifier)")).to_have_value("Updated shared reason")
     fresh.get_by_role("button",name="Monitor author",exact=True).click()
     expect(fresh.get_by_role("button",name="Save changes",exact=True)).to_be_visible()
     # Existing capture tokens must not fall back to capture on author pages.

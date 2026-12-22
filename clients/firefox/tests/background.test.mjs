@@ -38,11 +38,13 @@ const clean=()=>msg('disconnect',{discard:true,clear:true});
 const savedPending=id=>local.data['pending:'+id];
 
 test('Closing a tab removes only its unsubmitted capture drafts',async()=>{
- await session.set({'capture-draft:1:home':{note:'one'},'capture-draft:1:office':{note:'two'},'capture-draft:12:home':{note:'keep'}});
+ await session.set({'capture-draft:1:home':{note:'one'},'capture-draft:1:office':{note:'two'},
+  'capture-draft:1:home:author:example':{reason:'author edit'},'capture-draft:12:home':{note:'keep'}});
  tabRemoved(1);
  await new Promise(resolve=>setImmediate(resolve));
  assert.equal(session.data['capture-draft:1:home'],undefined);
  assert.equal(session.data['capture-draft:1:office'],undefined);
+ assert.equal(session.data['capture-draft:1:home:author:example'],undefined);
  assert.equal(session.data['capture-draft:12:home'].note,'keep');
 });
 
