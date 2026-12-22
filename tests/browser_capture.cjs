@@ -370,7 +370,10 @@ async function assertForwardReader(page){
     const mode=stage.getByLabel("Reading layout");
     await mode.selectOption("split");
     const row=id=>stage.locator('.stage-card[data-candidate="'+id+'"]');
-    await row(first).getByRole("button",{name:"Forward",exact:true}).waitFor();
+    const forward=row(first).getByRole("button",{name:"Forward",exact:true});
+    await forward.waitFor();
+    assert.equal(await forward.textContent(),"Forward");
+    assert.equal(await forward.locator("kbd").getAttribute("data-key"),"f");
     await stage.locator(".reader-heading h2").focus();
     await page.keyboard.press("Space");
     assert.equal(await stage.getAttribute("data-reading"),"focus","Space enters fullscreen from the normal reader");

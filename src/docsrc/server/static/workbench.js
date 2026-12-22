@@ -43,7 +43,10 @@ const desk=(()=>{
     else control.removeAttribute("aria-keyshortcuts");
     const hint=control.querySelector("kbd");
     if(hint){
-      hint.textContent=shortcutLabel(keys[0]);hint.hidden=!keys.length;
+      const label=shortcutLabel(keys[0]);
+      if(hint.hasAttribute("data-key"))hint.dataset.key=label;
+      else hint.textContent=label;
+      hint.hidden=!keys.length;
     }
     const title=control.dataset.shortcutTitle;
     if(title)control.title=keys.length?title+" ("+keys.map(shortcutLabel).join(" / ")+")":title;
