@@ -325,7 +325,7 @@ progress::-moz-progress-bar{background:var(--accent);border-radius:8px}
 .table-scroll{overflow-x:auto;margin:10px 0;max-width:100%}
 .table-scroll:focus-visible{outline:var(--focus-ring);outline-offset:var(--focus-offset)}
 .table-scroll table{width:100%;border-collapse:collapse;text-align:left;font-size:12px;font-variant-numeric:tabular-nums}
-.table-scroll th,.table-scroll td{padding:11px 12px;border-bottom:1px solid var(--border);vertical-align:top;overflow-wrap:anywhere;min-width:90px}
+.table-scroll th,.table-scroll td{padding:11px var(--table-inset,12px);border-bottom:1px solid var(--border);vertical-align:top;overflow-wrap:anywhere;min-width:90px}
 .table-scroll th{font-size:11px;letter-spacing:.02em;font-weight:650;color:var(--muted);background:var(--surface-2);overflow-wrap:normal}
 .table-scroll tbody tr:hover{background:var(--surface-2)}
 .table-scroll tr:last-child td{border-bottom:none}
@@ -353,6 +353,33 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:480px;overflow-y:auto
 .dashboard-tabs button{display:inline-flex;align-items:center;justify-content:center;gap:6px;background:transparent;border-color:transparent;color:var(--muted);min-height:35px;padding:6px 12px}
 .dashboard-tabs button:hover{color:var(--text);background:var(--surface-3);border-color:transparent}
 .dashboard-tabs button:is([aria-pressed=true],[aria-selected=true]){background:var(--accent-soft);color:var(--accent);font-weight:650}
+.section-navigation{container-type:inline-size;display:grid;grid-template-columns:minmax(0,1fr) auto auto;align-items:center;gap:10px;position:sticky;top:var(--dashboard-header-height,var(--top-height));z-index:8;background:var(--bg);border-bottom:1px solid var(--border);padding-block:8px;margin-block:-8px 14px;min-width:0}
+:root .section-navigation>.dashboard-tabs[role=tablist]{position:relative;flex-wrap:nowrap;overflow-x:auto;scrollbar-width:thin;min-width:0}
+.section-navigation>.dashboard-tabs>button{flex:none;white-space:nowrap}
+.section-navigation>.muted{font-size:12px;white-space:nowrap;margin:0}
+@container(max-width:920px){.section-navigation>.muted{display:none}}
+.section-navigation>.muted[data-stale=true]{display:block;grid-row:2;grid-column:1/-1;white-space:normal;color:var(--warn)}
+.section-navigation>button{grid-column:-2;min-height:32px;padding:5px 9px;font-size:12px}
+.section-tools{container-type:inline-size;min-width:0;margin-bottom:12px}
+.section-controls,.section-filter,.section-actions,.section-summary{display:flex;align-items:center;gap:8px;min-width:0}
+.section-controls,.section-actions,.section-summary{flex-wrap:wrap}
+.section-filter{flex:1 1 420px}
+.section-filter>:is(input,.clearable-search){flex:1;min-width:0}
+.section-filter input{width:100%}
+.section-actions{margin-inline-start:auto}
+.section-controls :is(input,select,button:not(.search-clear)){min-height:36px;font-size:13px}
+.section-summary{justify-content:space-between;gap:4px 12px;margin-top:8px;font-variant-numeric:tabular-nums}
+.section-summary .muted{margin:0;font-size:12px}
+@container (max-width:520px){
+  .section-filter{flex-wrap:wrap}
+  .section-filter>select{flex-basis:100%;width:100%}
+  .section-filter>:is(input,.clearable-search){flex-basis:55%}
+  .section-actions{margin-inline-start:0}
+}
+@media(max-width:780px){
+  .section-navigation{top:0}
+  .section-navigation>button,.section-controls :is(input,select,button:not(.search-clear)){min-height:44px}
+}
 
 .rendered-markdown{font-size:var(--dashboard-reading-size);line-height:1.65;color:var(--text);overflow-wrap:anywhere;min-width:0;max-width:100%;white-space:normal}
 .rendered-markdown :is(p,ul,ol,blockquote){max-inline-size:var(--markdown-measure,70ch);text-wrap:pretty}
@@ -544,15 +571,43 @@ kbd.shortcut-hint[data-key]::after{content:attr(data-key);text-transform:upperca
 }
 .desk-grid{overflow:auto;border-block:1px solid var(--border);scrollbar-width:thin}
 .desk-grid table{border-spacing:0;border-collapse:collapse;width:100%;font-size:13px}
-.desk-grid :is(td,th){text-align:left;padding:9px 12px;border-bottom:1px solid var(--border);white-space:nowrap}
+.desk-grid :is(td,th){text-align:left;padding:9px var(--table-inset,12px);border-bottom:1px solid var(--border);white-space:nowrap}
 .desk-grid tr:last-child td{border-bottom:0}
 .desk-grid th{background:var(--sidebar)}
 .desk-grid tbody tr:is(:hover,:focus-within){background:var(--surface-3)}
 .desk-grid col.table-compact-column{width:1%}
 .desk-grid .table-cell-actions>button{margin-block:2px;margin-inline-end:4px;vertical-align:middle}
-.desk-grid[data-align-labels]{--table-label-padding:5px}
-.desk-grid[data-align-labels] td:not(:has(>button:first-child)){text-indent:calc(var(--table-label-padding) + 1px)}
-.desk-grid[data-align-labels] :is(td>button:first-child,.table-cell-actions>button):not(.icon-label-button){margin-inline-start:0;padding-inline-start:var(--table-label-padding);text-align:start}
+/* Start plain values, labels and wrapped lines at the sort button's text. */
+.sortable-table{--table-label-padding:5px;--table-label-inset:calc(var(--table-label-padding) + 1px)}
+.sortable-table>tbody>tr>td:not(.tree-cell):not(:has(>:is(button,.state-pill,input):first-child)){
+  padding-inline-start:calc(var(--table-inset,12px) + var(--table-label-inset));
+}
+.sortable-table :is(td>:is(button,.state-pill):first-child,.table-cell-actions>button):not(.icon-label-button){
+  margin-inline-start:0;padding-inline:var(--table-label-padding);text-align:start;
+}
+.table-scroll .tree-table{--table-inset:8px;table-layout:fixed;min-width:640px}
+.table-scroll .tree-table th{white-space:nowrap;overflow-wrap:normal}
+.table-scroll .tree-table th:not(:first-child){width:106px}
+.table-scroll .tree-table :is(th,td){padding-block:7px;vertical-align:middle}
+.table-scroll .tree-table td.tree-cell{padding-block:0;min-width:0}
+.tree-table .state-pill{white-space:nowrap;margin:0}
+.tree-table td button{min-height:28px;padding:3px 5px;overflow-wrap:anywhere}
+.tree-entry{display:flex;min-height:44px;--tree-joint:22px}
+.tree-guide{position:relative;flex:0 1 22px}
+.tree-guide:not(.blank)::before,.tree-guide:is(.ends,.forks)::after{content:"";position:absolute;inset-inline-start:45%}
+.tree-guide:not(.blank)::before{top:-1px;bottom:-1px;border-inline-start:1px solid var(--border-strong)}
+.tree-guide.ends::before{bottom:auto;height:calc(var(--tree-joint) + 1px)}
+.tree-guide:is(.ends,.forks)::after{top:var(--tree-joint);inset-inline-end:0;border-top:1px solid var(--border-strong)}
+.tree-label{min-width:min(45%,9rem);flex:1 0 0;overflow-wrap:anywhere;padding-block:8px}
+.tree-label>button{max-width:100%;text-align:start;white-space:normal;color:var(--accent);font-weight:600}
+.tree-label:not(:has(>button)),.tree-label p{padding-inline-start:var(--table-label-inset)}
+.tree-label p,.tree-context{color:var(--muted)}
+.tree-label p{margin:4px 0 0;font-size:12px}
+.tree-context{align-self:center}
+@media(max-width:780px){
+  .tree-table td button{min-height:44px}
+  .tree-entry{min-height:60px;--tree-joint:30px}
+}
 :root th button.table-sort{display:inline-flex;gap:.45em;align-items:center;justify-content:inherit;text-align:inherit;font:inherit;text-transform:inherit;letter-spacing:inherit;color:inherit;background:transparent;padding:3px var(--table-label-padding,5px);min-height:28px}
 :root th .table-sort span{min-width:1ch;color:var(--accent)}
 :root th .table-sort span:empty::before{content:"↕";color:var(--muted);opacity:.7}
@@ -587,6 +642,7 @@ kbd.shortcut-hint[data-key]::after{content:attr(data-key);text-transform:upperca
   :root.workbench :is(input[type=search],textarea){font-size:16px}
   .workbench .desk-rail-toggle{display:none}
   :root th button.table-sort{min-height:44px}
-  .desk-grid :is(td,th){padding:6px}
+  .desk-grid{--table-inset:6px}
+  .desk-grid :is(td,th){padding-block:6px}
   .desk-command [role=option]{min-height:44px}
 }

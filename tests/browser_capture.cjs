@@ -3430,7 +3430,7 @@ async function assertArchiveHttpInspector(page,publication){
     assert.equal(cli("index","complete",batch.batch.id,"--expect-installation",batch.installation_id,
       "--response",responseFile).state,"succeeded");
     cli("index","publish");
-    await page.getByRole("button",{name:"Refresh review queue",exact:true}).click();
+    await page.getByRole("button",{name:"Search review queue",exact:true}).click();
     const reviewRow=page.locator("#semantic-review-documents > section").first();
     await reviewRow.filter({hasText:"Synthetic funding summary."}).waitFor();
     await assertDocumentCopy(page,reviewRow,/^A staged browser input\s*$/);
@@ -3476,7 +3476,7 @@ async function assertArchiveHttpInspector(page,publication){
     try{
       await page.context().clearCookies();
       const refreshRequested=page.waitForRequest(refreshPattern);
-      await page.getByRole("button",{name:"Refresh review queue",exact:true}).click();
+      await page.getByRole("button",{name:"Search review queue",exact:true}).click();
       await refreshRequested;
       assert.equal(await previousReviewRow.evaluate(row=>row.isConnected&&!!row.closest("[inert]")),true);
     }finally{releaseRefresh();}
@@ -3485,7 +3485,7 @@ async function assertArchiveHttpInspector(page,publication){
       await page.getByLabel("Access token").fill(owner.token);
       await page.getByRole("button",{name:"Connect",exact:true}).click();
       await page.locator("#status").filter({hasText:"Signed in."}).waitFor();
-      await page.getByRole("button",{name:"Refresh review queue",exact:true}).click();
+      await page.getByRole("button",{name:"Search review queue",exact:true}).click();
     }
     // The old preview stays visible while the queue refresh is in flight.
     // Wait for the replacement before opening its inline editor.
@@ -3544,7 +3544,7 @@ async function assertArchiveHttpInspector(page,publication){
       currentProposal={...fixtureProposal,approved:[],reindex:{...fixtureProposal.reindex,
         before_model:null,before_summary:null,before_tags:[]}};
       await page.locator("#semantic-review-scope").selectOption("reindex");
-      await page.getByRole("button",{name:"Refresh review queue",exact:true}).click();
+      await page.getByRole("button",{name:"Search review queue",exact:true}).click();
       const fullSummary=reviewRow.locator(".review-split > .review-summary-full");
       await fullSummary.waitFor();
       assert.equal(await reviewRow.locator(".review-split > .review-ai-summary").count(),1);
@@ -3558,7 +3558,7 @@ async function assertArchiveHttpInspector(page,publication){
           close(source.top,tags.top)&&source.top>=summary.bottom&&tags.left>source.left&&close(source.width,tags.width);
       }),"New proposals span both summary columns while source and tags stay side by side");
       currentProposal=fixtureProposal;
-      await page.getByRole("button",{name:"Refresh review queue",exact:true}).click();
+      await page.getByRole("button",{name:"Search review queue",exact:true}).click();
       await reviewRow.locator('[data-kind=added]').filter({hasText:"new-topic"}).waitFor();
       await reviewRow.locator('[data-kind=removed]').filter({hasText:"dollar-funding"}).waitFor();
       await reviewRow.locator('section.review-tag-group[data-kind=assigned]').getByRole("button",{name:"Edit tag finance/research",exact:true}).waitFor({state:"visible"});
@@ -3719,7 +3719,7 @@ async function assertArchiveHttpInspector(page,publication){
       await page.unroute(reviewPattern);await page.unroute(approvalPattern);
     }
     await page.locator("#semantic-review-scope").selectOption("1");
-    await page.getByRole("button",{name:"Refresh review queue",exact:true}).click();
+    await page.getByRole("button",{name:"Search review queue",exact:true}).click();
     await page.locator("#semantic-review-documents").filter({hasText:"No documents in this review view."}).waitFor();
     // Removing a proposal from one source does not implicitly delete it globally.
     await page.locator('[data-index-tab="index-taxonomy-view"]').click();
@@ -3740,6 +3740,10 @@ async function assertArchiveHttpInspector(page,publication){
     const seededTopics=cli("index","topics").items;
     assert.equal(seededTopics.find(t=>t.path==="geopolitics/energy").direct_sources,0);
     assert.equal(seededTopics.filter(t=>t.path.startsWith("zz-fixture/")).length,140);
+    assert.equal(await page.locator("#index-topics tbody tr").count(),seededTopics.length);
+    const seededLeaf=page.getByRole("button",{name:"Edit topic zz-fixture/topic-139",exact:true});
+    assert.equal(await seededLeaf.textContent(),"topic-139");
+    assert.equal(await seededLeaf.locator("..").locator("p").count(),0);
     // Deep, long unbroken taxonomy paths must wrap instead of widening the page.
     const longTopic="zz-wrap/"+ "longcomponent".repeat(6)+"/"+ "deepcomponent".repeat(5);
     await page.getByRole("button",{name:"Add topics",exact:true}).click();

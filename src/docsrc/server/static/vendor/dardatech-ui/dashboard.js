@@ -93,6 +93,20 @@
     });
   }
 
+  // Only move the tab strip. scrollIntoView would also move the document.
+  function bindTabVisibility(tabs) {
+    function revealSelected() {
+      if (tabs.scrollWidth <= tabs.clientWidth) return;
+      const selected = tabs.querySelector('[role="tab"][aria-selected="true"]');
+      if (!selected) return;
+      const strip = tabs.getBoundingClientRect(), tab = selected.getBoundingClientRect();
+      if (tab.left < strip.left || tab.right > strip.right)
+        tabs.scrollLeft += (tab.left + tab.right - strip.left - strip.right) / 2;
+    }
+    new ResizeObserver(revealSelected).observe(tabs);
+    return revealSelected;
+  }
+
   function bindDisclosure(button, panel) {
     function setExpanded(expanded) {
       if (!expanded && panel.contains(panel.ownerDocument.activeElement)) button.focus({preventScroll:true});
@@ -258,6 +272,7 @@
     order = [], multiple = false, onChange, value = cellValue,
     rows = [...table.tBodies[0].rows], render,
   } = {}) {
+    table.classList.add("sortable-table");
     const show = render ?? (sorted => table.tBodies[0].replaceChildren(...sorted));
     const columns = new Map();
     for (const th of table.tHead.rows[0].cells) {
@@ -312,6 +327,61 @@
     }
     apply(order, true);
     return () => apply([]);
+  }
+
+  // Input order determines sibling order. Keep each subtree together even
+  // when a sort puts the children before their parent.
+  function renderTableTree(body, rows, {path, matches, render}) {
+    const children = new Map();
+    const visible = new Set();
+    const parentPath = key => key.substring(0, key.lastIndexOf("/"));
+    for (const row of rows) {
+      const key = path(row);
+      const parent = parentPath(key);
+      if (!children.has(parent)) children.set(parent, []);
+      children.get(parent).push(row);
+      if (!matches || matches.has(row)) {
+        let current = key;
+        while (current && !visible.has(current)) {
+          visible.add(current);
+          current = parentPath(current);
+        }
+      }
+    }
+    const fragment = body.ownerDocument.createDocumentFragment();
+    const columns = body.closest("table").tHead.rows[0].cells.length;
+    function addGuide(entry, kind) {
+      const line = append(entry, "span");
+      line.className = "tree-guide " + kind;
+      line.setAttribute("aria-hidden", "true");
+    }
+    function branch(parent, guides) {
+      const siblings = children.get(parent)?.filter(row => visible.has(path(row))) || [];
+      siblings.forEach((item, index) => {
+        const key = path(item);
+        const leaf = key.slice(key.lastIndexOf("/") + 1);
+        const last = index === siblings.length - 1;
+        const row = append(fragment, "tr");
+        const cell = append(row, "td");
+        cell.className = "tree-cell";
+        const entry = append(cell, "div");
+        entry.className = "tree-entry";
+        for (const guide of guides) addGuide(entry, guide);
+        if (parent) addGuide(entry, last ? "ends" : "forks");
+        const label = append(entry, "div");
+        label.className = "tree-label";
+        label.title = key;
+        if (!matches || matches.has(item)) render(row, label, item, leaf);
+        else {
+          cell.colSpan = columns;
+          label.classList.add("tree-context");
+          label.textContent = leaf;
+        }
+        if (children.has(key)) branch(key, parent ? [...guides, last ? "blank" : "continues"] : []);
+      });
+    }
+    branch("", []);
+    body.replaceChildren(fragment);
   }
 
   // Keep a single focusable control at the end of the reader toolbar.
@@ -413,5 +483,5 @@
     window.scrollTo({top, behavior:"instant"});
   }
 
-  window.DardaUI = Object.freeze({bindTableSort, bindSplitPane, setReaderFullscreen, mountAppearance, bindSectionPicker, bindDisclosure, bindSearchSuggestions, openDialog, closeDialogs, createMeter, updateMeter, fitTextarea, shortcutFromEvent, captureViewScroll, restoreViewScroll});
+  window.DardaUI = Object.freeze({bindTableSort, renderTableTree, bindSplitPane, setReaderFullscreen, mountAppearance, bindSectionPicker, bindTabVisibility, bindDisclosure, bindSearchSuggestions, openDialog, closeDialogs, createMeter, updateMeter, fitTextarea, shortcutFromEvent, captureViewScroll, restoreViewScroll});
 })();

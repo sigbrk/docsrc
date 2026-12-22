@@ -153,6 +153,14 @@ available through taxonomy consolidation when review decisions are settled;
 direct merge/reject is restricted to provisional leaves. Save document tags
 to commit local additions and removals. Global edits reload the review queue
 and require confirmation before discarding unsaved document edits.
+
+Taxonomy shows all topics in a tree. Child rows show only the last part of
+the path. Hover over a name or open its editor to see the full path.
+Sorting reorders siblings and keeps each branch together. Filtering by
+status or text keeps the ancestors of matching topics visible in muted text.
+Only matches count toward the result total. The tree hides generated
+descriptions that repeat the topic name without changing the stored definition.
+
 In Taxonomy, Add topics accepts one path per line, trims surrounding whitespace
 at the backend, ignores blanks and duplicates, and creates missing parents.
 There is no fixed count cap on a seed import, collection taxonomy or generated

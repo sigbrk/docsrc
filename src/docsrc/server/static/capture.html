@@ -213,10 +213,9 @@
 </form>
 </dialog>
 <section id="index-page" class="dashboard-page" hidden>
-<div class="page-heading"><div><h2>Indexing &amp; research</h2><p id="index-updated" class="muted" role="status">Loading status…</p></div><button id="index-refresh" type="button" class="quiet">Refresh indexing</button></div>
-<div id="index-run-status" data-scroll-key="index-run-status" class="card manual-run-status" hidden></div>
-<section id="index-confirmation" class="inline-confirmation" aria-live="polite" hidden></section>
-<div id="index-navigation" class="dashboard-tabs" role="tablist" aria-label="Indexing sections">
+<h2 class="screen-reader-status">Indexing &amp; research</h2>
+<div id="index-navigation" class="section-navigation">
+<div class="dashboard-tabs" role="tablist" aria-label="Indexing sections">
 <button type="button" id="index-tab-build" data-index-tab="index-build-view" role="tab" aria-controls="index-build-view" aria-selected="true" tabindex="0">Indexing</button>
 <button type="button" id="index-tab-review" data-index-tab="index-review-view" role="tab" aria-controls="index-review-view" aria-selected="false" tabindex="-1">Semantic review<span id="review-nav-count" class="nav-count" aria-hidden="true" hidden></span></button>
 <button type="button" id="index-tab-search" data-index-tab="index-search-view" role="tab" aria-controls="index-search-view" aria-selected="false" tabindex="-1">Research</button>
@@ -225,6 +224,11 @@
 <button type="button" id="index-tab-dossiers" data-index-tab="index-dossiers-view" role="tab" aria-controls="index-dossiers-view" aria-selected="false" tabindex="-1">Dossiers</button>
 <button type="button" id="index-tab-history" data-index-tab="index-history-view" role="tab" aria-controls="index-history-view" aria-selected="false" tabindex="-1">Job history</button>
 </div>
+<span id="index-updated" class="muted" role="status">Loading status…</span>
+<button id="index-refresh" type="button" class="quiet" aria-label="Refresh indexing" title="Refresh indexing">Refresh</button>
+</div>
+<div id="index-run-status" data-scroll-key="index-run-status" class="card manual-run-status" hidden></div>
+<section id="index-confirmation" class="inline-confirmation" aria-live="polite" hidden></section>
 <section id="index-build-view" data-index-view role="tabpanel" aria-labelledby="index-tab-build">
 <section class="card index-panel" data-scroll-key="index-coverage">
 <div id="index-progress"></div>
@@ -295,14 +299,16 @@
 <section id="research-coverage" class="card index-panel" data-scroll-key="research-coverage" hidden></section><div id="research-results" class="rows"></div><button id="research-next" type="button" hidden>Next research results</button>
 </section>
 <section id="index-review-view" data-index-view role="tabpanel" aria-labelledby="index-tab-review" hidden>
-<div class="review-queue-header">
-<div class="section-heading"><div><h3>Document review</h3><p id="semantic-review-status" class="muted"></p></div></div>
-<form id="semantic-review-filter" class="toolbar">
+<div class="section-tools">
+<div class="section-controls">
+<form id="semantic-review-filter" class="section-filter">
 <select id="semantic-review-scope" aria-label="Review filter"><option value="1">Pending review</option><option value="reindex">Reindex proposals</option><option value="0">All indexed documents</option></select>
-<button type="button" id="semantic-review-approve-reindex" hidden>Approve all reindex proposals</button>
-<input id="semantic-review-query" aria-label="Filter documents" placeholder="Filter documents…" maxlength="512">
-<button type="submit">Refresh review queue</button><span id="semantic-review-match-count" class="muted search-result-count" role="status"></span>
+<input type="search" id="semantic-review-query" aria-label="Filter documents" placeholder="Filter documents…" maxlength="512">
+<button type="submit" aria-label="Search review queue">Search</button>
 </form>
+<button type="button" id="semantic-review-approve-reindex" hidden>Approve all reindex proposals</button>
+</div>
+<div class="section-summary"><span id="semantic-review-status" class="muted"></span><span id="semantic-review-match-count" class="muted" role="status"></span></div>
 <div id="semantic-review-bulk" class="toolbar" hidden></div></div>
 <div id="semantic-review-documents" class="rows review-list"></div>
 <div class="toolbar"><button id="semantic-review-prev" type="button" hidden>Previous documents</button><button id="semantic-review-next" type="button" hidden>Next documents</button></div>
@@ -320,12 +326,19 @@
 <div class="toolbar"><button id="author-review-prev" type="button" hidden>Previous authors</button><button id="author-review-next" type="button" hidden>Next authors</button></div>
 </section>
 <section id="index-taxonomy-view" data-index-view role="tabpanel" aria-labelledby="index-tab-taxonomy" hidden>
-<div class="card taxonomy-card">
-<div class="section-heading"><div><h3>Taxonomy</h3><p id="taxonomy-count" class="muted"></p></div><div class="toolbar"><button id="taxonomy-add" type="button" class="primary">Add topics</button><button id="index-consolidate" type="button" class="quiet">Suggest merges</button></div></div>
-<div class="toolbar taxonomy-filters"><input id="index-topic-filter" aria-label="Filter topics" placeholder="Search paths, labels or aliases…" maxlength="200"><select id="taxonomy-filter" aria-label="Topic status"><option value="all">All topics</option><option value="provisional">Proposed</option><option value="approved">Approved</option></select></div>
+<div class="section-tools">
+<div class="section-controls">
+<div class="section-filter">
+<select id="taxonomy-filter" aria-label="Topic status"><option value="all">All topics</option><option value="provisional">Proposed</option><option value="approved">Approved</option></select>
+<input type="search" id="index-topic-filter" aria-label="Filter topics" placeholder="Filter topics…" maxlength="200">
+</div>
+<div class="section-actions"><button id="taxonomy-add" type="button" class="primary">Add topics</button><button id="index-consolidate" type="button" class="quiet">Suggest merges</button></div>
+</div>
+<div class="section-summary"><span id="taxonomy-count" class="muted" role="status"></span><span class="muted">Suggest merges sends only the taxonomy to the configured model.</span></div>
+</div>
 <div id="taxonomy-editor" class="topic-inline-editor" hidden></div>
-<p class="muted hosted-action-note">Suggest merges sends the taxonomy, not the document text, to the configured model.</p>
-<div id="index-topics" class="table-scroll topic-list"></div></div><div id="index-proposals" class="rows"></div>
+<div id="index-topics" class="table-scroll" tabindex="0" role="region" aria-label="Topic hierarchy"></div>
+<div id="index-proposals" class="rows"></div>
 </section>
 <section id="index-dossiers-view" data-index-view role="tabpanel" aria-labelledby="index-tab-dossiers" hidden>
 <form id="dossier-form" class="card form-grid index-panel"><div class="panel-heading index-wide"><div class="status-title"><h3>Thematic dossiers</h3></div></div>

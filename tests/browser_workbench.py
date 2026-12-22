@@ -48,6 +48,23 @@ def check_original(page, path):
     expect(page).to_have_url(before)
 
 
+def check_column_alignment(table):
+    # Compare the actual label starts, including button and badge padding.
+    offsets = table.evaluate("""grid => {
+      const left = node => {
+        const range = document.createRange();
+        range.selectNodeContents(node.firstChild);
+        return range.getBoundingClientRect().left;
+      };
+      const values = grid.tBodies[0].rows[0].cells;
+      return [...grid.querySelectorAll("th .table-sort")].map(button => {
+        const cell = values[button.closest("th").cellIndex];
+        return left(cell.querySelector("button,.state-pill") || cell) - left(button);
+      });
+    }""")
+    assert offsets and all(abs(offset) <= 1 for offset in offsets), offsets
+
+
 def check(page):
     errors = []
     page.on("pageerror", lambda error: errors.append(str(error)))
@@ -329,6 +346,7 @@ def check(page):
     page.get_by_role("tab",name="X / Twitter").click()
     group = find(".connector-group:visible")
     expect(group.locator(".monitor-table tbody tr")).to_have_count(3)
+    check_column_alignment(group.locator(".monitor-table table"))
     group.get_by_role("button",name="Columns",exact=True).click()
     check_dialog_rows(page)
     press("Escape")
@@ -408,25 +426,71 @@ def check(page):
     expect(group.locator(".resume-source")).to_have_count(0)
     page.reload()
     expect(group.locator(".monitor-table")).to_be_visible()
-    # The taxonomy view limits rendering to 100 topics. Sort before that limit.
     nav("index")
+    find("#index-tab-review").click()
+    expect(find("#semantic-review-documents")).to_contain_text("No documents")
+    for width in (320,390,835,1120,1280):
+        page.set_viewport_size({"width":width,"height":850})
+        layout = page.evaluate("""() => {
+          const approve = field("semantic-review-approve-reindex");
+          approve.hidden = false;
+          const result = {
+            tabs: new Set([...document.querySelectorAll("[data-index-tab]")].map(b=>b.offsetTop)).size,
+            search: field("semantic-review-query").offsetWidth,
+            overflow: document.documentElement.scrollWidth - window.innerWidth,
+          };
+          approve.hidden = true;
+          return result;
+        }""")
+        assert layout["tabs"] == 1 and layout["search"] >= 150 and layout["overflow"] <= 1, (width,layout)
     find("#index-tab-taxonomy").click()
     expect(find("#index-topics")).to_contain_text("No matching topics")
     page.evaluate("""() => {
-        indexTopics=Array.from({length:105},(_,i)=>({id:String(i),path:"topic "+i,
+        indexTopics=Array.from({length:105},(_,i)=>({id:String(i),path:"topic-"+i,
           label:"Topic "+i,description:"Example",aliases:[],provisional:false,
           direct_sources:i,pending_sources:105-i}));
+        const root=indexTopics[0];
+        indexTopics.push(
+          {...root,id:"a",path:"topic-0/bonds",description:"Operator-defined topic: topic-0/bonds"},
+          {...root,id:"b",path:"topic-0/bonds/treasuries",aliases:["UST"],provisional:true,direct_sources:111},
+          {...root,id:"c",path:"topic-0/stocks",description:"Company shares"},
+          {...root,id:"d",path:"topic-1/bonds",description:"Operator-defined topic: sovereign debt"});
         renderIndexTopics();
     }""")
     topics = find("#index-topics")
-    expect(topics.locator("tbody tr")).to_have_count(100)
+    expect(topics.locator("tbody tr")).to_have_count(109)
+    expect(find("#taxonomy-count")).to_have_text("109 topics")
+    expect(topics.locator(".tree-label").nth(1)).to_have_text("bonds")
+    expect(topics.locator(".tree-guide.forks")).to_have_count(1)
+    expect(topics.locator(".tree-guide.continues")).to_have_count(1)
+    expect(topics).to_contain_text("Company shares")
+    expect(topics).to_contain_text("Operator-defined topic: sovereign debt")
+    for width in (390,1280):
+        page.set_viewport_size({"width":width,"height":850})
+        expect(find("#index-tab-taxonomy")).to_be_in_viewport(ratio=0.99)
+        check_column_alignment(topics.locator("table"))
+    topics.get_by_role("button",name="Edit topic topic-0/bonds",exact=True).click()
+    editor = find("#taxonomy-editor")
+    expect(editor.get_by_label("Tag path",exact=True)).to_have_value("topic-0/bonds")
+    editor.get_by_role("button",name="Cancel").click()
     assigned = topics.get_by_role("button",name="Assigned",exact=True)
     assigned.click()
     expect(topics.locator("tbody tr").first).to_have_attribute("data-topic-id","104")
+    # The highest count belongs to a grandchild. It stays with its parent.
+    expect(topics.locator('[data-topic-id="a"] + tr')).to_have_attribute("data-topic-id","b")
     assert topics.locator("th").evaluate_all("cells=>cells.every(th=>th.scrollWidth<=th.clientWidth)")
     assigned.click()
     assigned.click()
     expect(topics.locator("tbody tr").first).to_have_attribute("data-topic-id","0")
+    find("#index-topic-filter").fill("UST")
+    expect(find("#taxonomy-count")).to_have_text("1 of 109 topics")
+    expect(topics.locator(".tree-context")).to_have_text(["topic-0","bonds"])
+    expect(topics.locator(".tag-edit-link")).to_have_text(["treasuries"])
+    find("#index-topic-filter").fill("")
+    find("#taxonomy-filter").select_option("provisional")
+    expect(topics.locator(".tag-edit-link")).to_have_text(["treasuries"])
+    find("#taxonomy-filter").select_option("all")
+    expect(topics.locator("tbody tr")).to_have_count(109)
     nav("staging")
     page.set_viewport_size({"width":390,"height":844})
     expect(find("#staging-page")).to_have_attribute("data-reading","list")

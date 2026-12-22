@@ -10039,9 +10039,16 @@ async function refreshIndexActivity(force=false,{selection=false}={}){
 
 async function indexStatus() {
   const scope=undoScope();
+  const updated=field("index-updated");
   let s;
   try{s=await call(indexEndpoint("status"));}
-  catch(error){if(scope===undoScope())field("index-updated").textContent="Status unavailable · showing last confirmed information";throw error;}
+  catch(error){
+    if(scope===undoScope()){
+      updated.dataset.stale="true";
+      updated.textContent="Status unavailable · showing last confirmed information";
+    }
+    throw error;
+  }
   if(scope!==undoScope())return s;
   const prior=indexState?.manual_run,run=s.manual_run;
   indexState=s;
@@ -10051,7 +10058,8 @@ async function indexStatus() {
       ["completed","stopped"].includes(run.state)&&activePage==="index-page"&&activeIndexTab==="index-build-view")
     field("status").textContent=(run.refresh?"Reindexing ":"Indexing ")+run.state+" · "+formatNumber(run.indexed)+(run.refresh?" proposals prepared.":" documents indexed.");
   withIndexFocus(()=>{
-    field("index-updated").replaceChildren(dateStamp(new Date(),"Updated "));
+    delete updated.dataset.stale;
+    updated.textContent="Updated "+pollTime(new Date());
     renderIndexCoverage(s);
     const count=field("review-nav-count");const reviewCount=s.pending_review_documents+s.pending_reindex_documents;
     count.hidden=!reviewCount;count.textContent=formatNumber(reviewCount);
@@ -10163,32 +10171,38 @@ field("author-review-view").onchange=report(()=>authorIdentityReview(0));
 field("author-review-prev").onclick=report(()=>authorIdentityReview(Math.max(0,authorReviewOffset-25)));
 field("author-review-next").onclick=report(()=>authorIdentityReview(authorReviewNext));
 field("open-author-review").onclick=report(()=>showIndexTab("index-author-view"));
+function topicDescription(topic){
+  const description=topic.description.trim();
+  const prefix="Operator-defined topic: ";
+  if(!description.startsWith(prefix))return description;
+  const value=description.slice(prefix.length).trim().toLowerCase();
+  const leaf=topic.path.split("/").pop();
+  return [topic.path,leaf,topic.label.toLowerCase()].includes(value)?"":description;
+}
 function renderIndexTopics() {
   const panel=field("index-topics");panel.replaceChildren();
   const q=field("index-topic-filter").value.trim().toLowerCase(),scope=field("taxonomy-filter").value;
-  const topics=indexTopics.filter(t=>(scope==="all"||t.provisional===(scope==="provisional"))&&
-    (!q||[t.path,t.label,t.description,...t.aliases].some(x=>x.toLowerCase().includes(q))));
-  field("taxonomy-count").textContent=topics.length+" matching · "+indexTopics.length+" total"+
-    (topics.length>100?" · first 100 shown":"");
-  if(!topics.length){emptyState(panel,"No matching topics.");return;}
+  const matches=new Set(indexTopics.filter(t=>(scope==="all"||t.provisional===(scope==="provisional"))&&
+    (!q||[t.path,t.label,topicDescription(t),...t.aliases].some(x=>x.toLowerCase().includes(q)))));
+  field("taxonomy-count").textContent=(q||scope!=="all"?formatNumber(matches.size)+" of ":"")+plural(indexTopics.length,"topic");
+  if(!matches.size){emptyState(panel,"No matching topics.");return;}
   const table=append(panel,"table",""),head=append(append(table,"thead",""),"tr","");
+  table.className="tree-table";
   for(const name of ["Topic","Status","Assigned","Pending","Actions"])append(head,"th",name).scope="col";
   const body=append(table,"tbody","");
   const keys={Topic:t=>t.path,Status:t=>t.provisional?"proposed":"approved",Assigned:t=>t.direct_sources,
     Pending:t=>t.pending_sources,Actions:t=>t.provisional?"Approve":"Research"};
-  desk.sortTable(table,panel.id,{rows:topics,value:(topic,name)=>keys[name](topic),render:ordered=>{
-    body.replaceChildren();
-    for(const topic of ordered.slice(0,100))renderTopic(topic);
-  }});
-  function renderTopic(topic){
-    const row=append(body,"tr","");row.dataset.topicId=topic.id;
-    const pathCell=append(row,"td","");pathCell.className="taxonomy-topic-cell";
-    button(pathCell,topic.path,()=>openTaxonomyEditor(topic),"tag-edit-link").setAttribute("aria-label","Edit topic "+topic.path);
-    quietText(pathCell,topic.description);
+  desk.sortTable(table,panel.id,{rows:indexTopics,value:(topic,name)=>keys[name](topic),
+    render:ordered=>DardaUI.renderTableTree(body,ordered,{path:topic=>topic.path,matches,render:renderTopic})});
+  function renderTopic(row,label,topic,leaf){
+    row.dataset.topicId=topic.id;
+    button(label,leaf,()=>openTaxonomyEditor(topic),"tag-edit-link").setAttribute("aria-label","Edit topic "+topic.path);
+    const description=topicDescription(topic);
+    if(description)quietText(label,description);
     const statusCell=append(row,"td","");badge(statusCell,topic.provisional?"proposed":"approved",topic.provisional?"warn":"good");
     append(row,"td",String(topic.direct_sources));
     append(row,"td",String(topic.pending_sources));
-    const actions=append(row,"td","");actions.className="taxonomy-actions";
+    const actions=append(row,"td","");
     if(topic.provisional)button(actions,"Approve",async()=>{
       await topicMutation(indexTopicRevision,{topic_id:topic.id,action:"approve"});
     },"quiet");
@@ -10202,10 +10216,15 @@ function renderIndexTopics() {
   }
 }
 async function taxonomyPanel() {
-  const scope=undoScope(),data=await call(indexEndpoint("topics"));if(scope!==undoScope())return;indexTopics=data.items;indexTopicRevision=data.revision;renderIndexTopics();
+  const scope=undoScope(),data=await call(indexEndpoint("topics"));
+  if(scope!==undoScope())return;
+  indexTopics=data.items;indexTopicRevision=data.revision;
+  if(activeIndexTab==="index-taxonomy-view")renderIndexTopics();
+  else field("index-topics").replaceChildren();
   field("research-topic-options").replaceChildren(...indexTopics.map(t=>new Option(
     [t.label,...(t.aliases||[])].filter(Boolean).join(" · "),t.path)));
   const proposals=await call(indexEndpoint("proposals"));
+  if(scope!==undoScope())return;
   const panel=field("index-proposals");panel.replaceChildren();
   const names=new Map(indexTopics.map(t=>[t.id,t.path]));
   for(const item of proposals.items) {
@@ -10263,10 +10282,10 @@ async function dossierDetail(job) {
 function updateReviewStatus(s) {
   const approveAll=field("semantic-review-approve-reindex");
   approveAll.hidden=!s.pending_reindex_documents;
-  field("semantic-review-status").textContent=s.pending_review_documents+" documents awaiting review"+
-    (s.pending_reindex_documents?" · "+s.pending_reindex_documents+" reindex proposals":"")+" · "+
-    s.provisional_topics+" provisional topics"+(reviewRevision!==null&&reviewRevision!==s.taxonomy_revision?
-      " · Review queue changed; refresh before saving.":"");
+  field("semantic-review-status").textContent=plural(s.pending_review_documents,"document")+" awaiting review"+
+    (s.pending_reindex_documents?" · "+plural(s.pending_reindex_documents,"reindex proposal"):"")+" · "+
+    plural(s.provisional_topics,"provisional topic")+(reviewRevision!==null&&reviewRevision!==s.taxonomy_revision?
+      " · Review queue changed. Refresh before saving.":"");
   // Preserve an unsaved mode choice during polling, but never use a stale revision.
   const mode=field("semantic-review-mode");
   if(reviewSavedMode===null||mode.value===reviewSavedMode){
@@ -10853,6 +10872,7 @@ field("semantic-review-filter").onsubmit=report(async()=>{if(await canReloadRevi
 field("semantic-review-prev").onclick=report(async()=>{if(await canReloadReview())await reviewPanel(Math.max(0,reviewOffset-20));});
 field("semantic-review-next").onclick=report(async()=>{if(await canReloadReview())await reviewPanel(reviewNext);});
 
+const revealIndexTab=DardaUI.bindTabVisibility(field("index-navigation").querySelector('[role="tablist"]'));
 async function showIndexTab(id) {
   const changed=id!==activeIndexTab;
   cancelIndexConfirmation();activeIndexTab=id;rememberNavigation();
@@ -10861,9 +10881,11 @@ async function showIndexTab(id) {
   for(const b of document.querySelectorAll("[data-index-tab]")){
     const selected=b.dataset.indexTab===id;b.setAttribute("aria-selected",String(selected));b.tabIndex=selected?0:-1;
   }
+  revealIndexTab();
   if(changed&&activePage==="index-page")window.scrollTo({top:0,behavior:"auto"});
   if(id==="index-build-view")void refreshIndexActivity(changed);
   if(id==="index-build-view"||id==="index-dossiers-view")void loadCodexCatalog();
+  if(id==="index-taxonomy-view"&&!field("index-topics").childElementCount)renderIndexTopics();
   if(id==="index-review-view"){
     if(!reviewDirty)await reviewPanel(reviewLoaded?reviewOffset:0);
     void pumpReviewPreviews();

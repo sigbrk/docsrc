@@ -1235,7 +1235,6 @@ const desk=(()=>{
   }
   function directory(parent,items,visibleEndpoints){
     const root=el(parent,"div","desk-grid directory-table");
-    root.dataset.alignLabels="";
     const table=append(root,"table",""),columns=append(table,"colgroup","");
     const head=append(append(table,"thead",""),"tr","");
     for(const title of ["Source","Priority","Platforms","Endpoints","Category"]){
