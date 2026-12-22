@@ -214,8 +214,16 @@ def connect_public(host: str, *, port: int, timeout: float, tls: bool) -> socket
 def _read_body(response: HTTPResponse, connection: socket.socket, host: str, limit: int,
                timeout: float, read_seconds: float) -> bytes:
     declared = response.getheader("Content-Length")
-    if declared is not None and (not declared.isdecimal() or int(declared) > limit):
-        raise ProviderResponseError(f"{host}: invalid or excessive provider response length (limit {limit} bytes)")
+    declared_bytes = None
+    if declared is not None:
+        if not declared.isdecimal():
+            raise ProviderResponseError(f"{host}: invalid provider Content-Length")
+        try:
+            declared_bytes = int(declared)
+        except ValueError as exc:
+            raise ProviderResponseError(f"{host}: invalid provider Content-Length") from exc
+        if declared_bytes > limit:
+            raise ProviderResponseError(f"{host}: declared response size of {declared_bytes:,} bytes exceeds the {limit:,}-byte limit")
     result = bytearray()
     until = time.monotonic() + read_seconds
     while len(result) <= limit:
@@ -229,7 +237,7 @@ def _read_body(response: HTTPResponse, connection: socket.socket, host: str, lim
             connection.settimeout(min(timeout, remaining))
             part = response.read1(min(16384, limit + 1 - len(result)))
         if not part:
-            if declared is not None and len(result) != int(declared):
+            if declared_bytes is not None and len(result) != declared_bytes:
                 raise ProviderResponseError(f"{host}: incomplete provider response")
             return bytes(result)
         result.extend(part)

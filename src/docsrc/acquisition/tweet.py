@@ -231,13 +231,17 @@ def tweet(locator: str, *, record: Artifact | None = None, include_thread: bool 
     if caption_language is not None and not preview and fetcher.focal is not None:
         from .tweet_captions import retrieve
         downloaded = {}
+        download_errors = {}
         if large_media_override and "video" in kinds:
             for attachment in capture["media"]:
                 key = attachment.get("local_path", "").removeprefix("docsrc-asset:")
                 if key in media and media[key].media_type.startswith("video/"):
                     downloaded[attachment["url"]] = media[key]
+                elif error := attachment.get("error"):
+                    download_errors.setdefault(attachment["url"], error)
         caption_body,caption_assets=retrieve(fetcher.focal,url,caption_language,
-            **({"downloaded_videos": downloaded} if large_media_override and "video" in kinds else {}))
+            **({"downloaded_videos": downloaded, "download_errors": download_errors}
+               if large_media_override and "video" in kinds else {}))
         if caption_body:
             body+="\n\n## Video transcripts\n\n"+caption_body
     body += f"\n\n[View source]({url})\n"

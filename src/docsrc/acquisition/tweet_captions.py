@@ -51,7 +51,8 @@ def focal_video_targets(focal: dict) -> list[tuple[int, str | None, str | None]]
 
 def retrieve(focal: dict, locator: str, language: str,
              *, runner: Callable = bounded_stdout,
-             downloaded_videos: dict[str, Artifact] | None = None) -> tuple[str, tuple[Artifact, ...]]:
+             downloaded_videos: dict[str, Artifact] | None = None,
+             download_errors: dict[str, str] | None = None) -> tuple[str, tuple[Artifact, ...]]:
     """Transcribe only an exact focal attachment after confirming no matching captions."""
     sid = live_status_id(locator)
     if str(focal.get("id")) != sid or not CAPTION_LANGUAGE.fullmatch(language):
@@ -66,8 +67,12 @@ def retrieve(focal: dict, locator: str, language: str,
         scratch = Path(folder)
         for index, expected_id, media_url in targets:
             outcome = {"media_index": index, "media_id": expected_id, "requested_language": language}
+            download_error = download_errors.get(media_url) if download_errors and isinstance(media_url, str) else None
+            download_detail = f" Download error ({markdown_text(download_error)})." if download_error else ""
             if expected_id is None or expected_id in processed:
                 outcomes.append({**outcome, "status": "unverified_media_identity"})
+                if downloaded_videos is not None:
+                    body.append(f"> Video {index} could not be verified for caption lookup.{download_detail}")
                 continue
             processed.add(expected_id)
             # Explicit numeric video index, plus verified provider media ID;
@@ -94,6 +99,8 @@ def retrieve(focal: dict, locator: str, language: str,
                     video = downloaded_videos.get(media_url) if downloaded_videos is not None and isinstance(media_url,str) else None
                     if video is None:
                         outcomes.append({**outcome, "status": "no_matching_caption" if downloaded_videos is None else "video_not_downloaded"})
+                        if downloaded_videos is not None:
+                            body.append(f"> Video {index} has no matching captions. Whisper needs a downloaded copy of the video.{download_detail}")
                     else:
                         fallbacks.append((outcome, video))
                     continue
@@ -119,6 +126,8 @@ def retrieve(focal: dict, locator: str, language: str,
             except (CoreError, OSError, ValueError):
                 # A missing or inaccessible track never poisons the tweet.
                 outcomes.append({**outcome, "status": "caption_retrieval_failed"})
+                if downloaded_videos is not None:
+                    body.append(f"> Video {index} caption lookup failed.{download_detail}")
             finally:
                 # Preserve only the exact validated caption bytes in memory;
                 # prevent another attachment from inheriting stale output.
@@ -140,6 +149,7 @@ def retrieve(focal: dict, locator: str, language: str,
     assets.append(Artifact("provenance", "x-caption-info.json", "application/json",
                            json.dumps({"status_id": sid, "outcomes": sorted(outcomes,key=lambda o:o["media_index"])},
                                       sort_keys=True, separators=(",", ":")).encode()))
-    if any(outcome["status"] not in {"retrieved", "transcribed", "transcription_failed"} for outcome in outcomes):
+    unavailable = {"no_matching_caption", "unverified_media_identity", "caption_retrieval_failed"}
+    if downloaded_videos is None and any(outcome["status"] in unavailable for outcome in outcomes):
         body.append("> Some focal video captions were unavailable or could not be verified.")
     return "\n\n".join(body), tuple(assets)

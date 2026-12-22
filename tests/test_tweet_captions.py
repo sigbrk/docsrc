@@ -8,7 +8,8 @@ import unittest
 from unittest.mock import patch
 from uuid import uuid4
 
-from docsrc.acquisition.network import ProviderResponseError
+from docsrc.acquisition.network import ProviderResponseError, _read_body
+from docsrc.acquisition.tweet import tweet
 from docsrc.acquisition.tweet_captions import retrieve
 from docsrc.acquisition.dispatch import request_fingerprint, validate_request
 from docsrc.core.commands import LOCAL_OWNER
@@ -135,6 +136,37 @@ class XCaptionTest(unittest.TestCase):
                 self.assertEqual(next(len(a.data) for a in packet.assets if a.role=="media"),len(video_bytes))
                 packet_fingerprint(packet)
                 self.assertTrue(encode_packets((packet,))[0][0]["large_media_override"])
+
+    def test_oversized_video_explains_why_whisper_did_not_start(self):
+        focal = {**self.fixture(), "url": URL, "text": "Fixture post", "author": {"screen_name": "fixture"}, "lang": "en"}
+        focal.pop("quote")
+        response = json.dumps({"code": 200, "status": focal, "thread": [focal]}).encode()
+
+        def transport(url, *, media, limit, **kwargs):
+            if not media:
+                return response
+            self.assertEqual(url, VIDEO_URL)
+            declared = SimpleNamespace(getheader=lambda name: str(393 * 1024**2))
+            return _read_body(declared, None, "video.twimg.com", limit, 60, 180)
+
+        def captions(argv, **kwargs):
+            self.assertIn("--dump-single-json", argv)
+            return json.dumps({"id": MEDIA, "display_id": STATUS, "extractor_key": "Twitter", "subtitles": {}}).encode()
+
+        with (patch.dict(os.environ, {"DOCSRC_MAX_MANUAL_MEDIA_MIB": "256"}),
+              patch("docsrc.acquisition.tweet_captions.require"),
+              patch("docsrc.acquisition.tweet_captions.retrieve",
+                    side_effect=lambda *args, **opts: retrieve(*args, runner=captions, **opts)),
+              patch("docsrc.acquisition.tweet_captions.transcribe") as whisper):
+            os.environ.pop("DOCSRC_MAX_ARTIFACT_MIB", None)
+            os.environ.pop("DOCSRC_MAX_PACKET_MIB", None)
+            packet = tweet(URL, request_transport=transport, caption_language="en", large_media_override=True)
+            whisper.assert_not_called()
+
+        self.assertIn(b"Video 2 has no matching captions. Whisper needs a downloaded copy of the video.", packet.markdown)
+        self.assertIn(b"declared response size of 412,090,368 bytes exceeds", packet.markdown)
+        self.assertIn(b"byte limit", packet.markdown)
+        self.assertNotIn(b"Some focal video captions were unavailable", packet.markdown)
 
     def test_firefox_capture_saves_focal_video_captions(self):
         item={"item_id":"1","kind":"web_capture","locator":URL,"profile_hint":"tweet",
