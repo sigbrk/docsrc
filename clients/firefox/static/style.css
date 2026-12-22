@@ -48,7 +48,8 @@ label.check input{margin:0}
 #sourceLabel{margin:5px 0 12px}
 .form-section{margin-top:14px;border-top:1px solid var(--border);padding-top:12px}
 .submit-action{width:100%;margin-top:14px;min-height:40px}
-.capture-actions{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px}
+:root:has(#captureActions:not([hidden])){scroll-padding-top:var(--capture-actions-clearance,110px)}
+.capture-actions{position:sticky;top:0;z-index:30;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px;padding-block:8px}
 .capture-actions #submit{grid-column:1/-1}
 .capture-actions button{min-height:40px;padding-inline:8px;text-wrap:balance}
 #monitorStatus:empty,#receiptFeedback:empty{display:none}
@@ -76,5 +77,8 @@ label.check input{margin:0}
   .two{grid-template-columns:minmax(0,1fr)}
   .capture-actions{grid-template-columns:minmax(0,2fr) minmax(0,3fr)}
 }
-@media(max-width:260px){.capture-actions{grid-template-columns:minmax(0,1fr)}}
+@media(max-width:260px){
+  :root{--capture-actions-clearance:156px}
+  .capture-actions{grid-template-columns:minmax(0,1fr)}
+}
 #tagSuggestions{position:static;max-height:none;overflow:visible;box-shadow:none;margin-top:4px}

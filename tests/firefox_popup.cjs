@@ -212,10 +212,19 @@ serve(state, 0)
    .map(id=>document.getElementById(id).getBoundingClientRect().top));
   assert.equal(positions[0]<60,true);
   assert.deepEqual(positions,[...positions].sort((a,b)=>a-b));
-  assert.equal(await page.locator("select, details, #bookmarkOnSave").count(),0);
+  assert.equal(await page.locator("select, details, #captureActions input").count(),0);
+  const bookmarkOnSave=page.getByRole("checkbox",{name:"Bookmark when saved",exact:true});
+  assert.equal(await page.locator("#captureOptions").getByRole("checkbox",{name:"Bookmark when saved",exact:true}).count(),1);
   await page.setViewportSize({width:300,height:300});
-  const controls=await page.locator("#capturePanel button").evaluateAll(items=>items.map(item=>Math.round(item.getBoundingClientRect().height)));
+  const controls=await page.locator("#captureActions button").evaluateAll(items=>items.map(item=>Math.round(item.getBoundingClientRect().height)));
+  assert.equal(controls.length,3);
   assert.ok(controls.every(height=>height>=35&&height<=55),String(controls));
+  await page.evaluate(()=>window.scrollTo(0,document.body.scrollHeight));
+  await page.waitForFunction(()=>{
+   const toolbar=document.getElementById("captureActions").getBoundingClientRect();
+   return window.scrollY>0&&toolbar.top===0&&toolbar.bottom<innerHeight;
+  });
+  await page.evaluate(()=>window.scrollTo(0,0));
   await page.setViewportSize({width:360,height:300});
   assert.equal(await page.locator("#note").isVisible(),true);
   await page.locator("#note").fill("Draft while the server is slow");
@@ -234,11 +243,13 @@ serve(state, 0)
   await page.locator("#url").fill("https://example.org/draft-bookmark");
   await page.locator("#tags").fill("reading");
   await page.locator("#note").fill("Finish this bookmark later.");
+  await bookmarkOnSave.check();
   await page.reload();
   await page.waitForFunction(()=>!document.getElementById("submit").disabled&&document.querySelector("#mode input:checked")?.value==="bookmark");
   assert.equal(await page.locator("#url").inputValue(),"https://example.org/draft-bookmark");
   assert.equal(await page.locator("#tags").inputValue(),"reading");
   assert.equal(await page.locator("#note").inputValue(),"Finish this bookmark later.");
+  assert.equal(await bookmarkOnSave.isChecked(),true);
   assert.equal(biologyCaptures.length,0);
   tabUrl="https://example.org/other-page";
   await page.reload();
@@ -260,6 +271,7 @@ serve(state, 0)
   await page.reload();
   await page.locator("#pendingPanel").waitFor();
   assert.equal(await page.locator("#content").inputValue(),"");
+  assert.equal(await bookmarkOnSave.isChecked(),false);
   assert.equal(home.cli("--collection","biology","library","list").length,1);
   assert.equal(home.cli("--collection","finance","library","list").length,0);
   assert.equal(office.cli("--collection","history","library","list").length,0);
@@ -267,9 +279,10 @@ serve(state, 0)
   await pick(mode,"content");
   await page.locator("#content").fill("Forward only from the browser popup.");
   await page.locator("#note").fill("Please analyze this company.");
+  await bookmarkOnSave.check();
   await page.getByRole("button",{name:"Forward",exact:true}).click();
   await page.locator(".receipt-label").filter({hasText:/^Forward queued$/}).waitFor();
-  assert.deepEqual(biologyCaptures.map(capture=>capture.items[0].bookmark_on_save),[undefined,undefined]);
+  assert.deepEqual(biologyCaptures.map(capture=>capture.items[0].bookmark_on_save),[true,undefined]);
   assert.deepEqual(biologyCaptures.map(capture=>capture.context),[
    {tags:[],user_note:"Private note from Save"},{tags:[],user_context:"Please analyze this company."},
   ]);

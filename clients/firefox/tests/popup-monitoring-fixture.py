@@ -93,6 +93,7 @@ with sync_playwright() as pw:
     expect(page.locator("#sourceLabel")).to_have_text("https://x.com/Example")
     expect(page.locator("#monitorBadge")).to_have_text("Monitoring")
     expect(page.locator("#capturePanel")).to_be_hidden()
+    expect(page.locator("#captureActions")).to_be_hidden()
     expect(page.locator("#receiptPanel")).to_be_hidden()
     priority=page.get_by_role("group",name="Research priority",exact=True)
     expect(priority).to_be_visible()

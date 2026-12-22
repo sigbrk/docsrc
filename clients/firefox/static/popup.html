@@ -1,12 +1,12 @@
 <!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>docsrc Capture</title><link rel="stylesheet" href="ui.css"><link rel="stylesheet" href="style.css"></head>
 <body class="popup"><main>
-<section id="capturePanel" aria-label="Capture">
-  <div class="capture-actions">
+<section id="captureActions" class="capture-actions" aria-label="Capture actions">
     <button id="submit" class="primary" type="button" disabled>Save to library</button>
     <button id="forwardSubmit" type="button" disabled>Forward</button>
     <button id="stageSubmit" type="button" disabled>Send to staging</button>
-  </div>
+</section>
+<section id="capturePanel" aria-label="Capture notes">
   <p id="captureLookup" class="hint" role="status" hidden></p>
   <div id="annotations">
     <label for="tags">Tags</label><input id="tags" placeholder="Comma-separated tags" role="combobox" aria-autocomplete="list" aria-controls="tagSuggestions" aria-expanded="false" autocomplete="off" spellcheck="false">
@@ -34,6 +34,7 @@
     </div>
     <div id="captureOptions" class="form-section">
       <h2>Capture options</h2>
+      <label class="check" id="bookmarkOnSaveOption" hidden><input id="bookmarkOnSave" type="checkbox" disabled> Bookmark when saved</label>
       <fieldset id="mode" class="choices"><legend>Input mode</legend></fieldset>
       <div id="urlPanel"><label for="url">URL</label><input id="url" type="url" spellcheck="false"></div>
       <div id="contentPanel" hidden><label for="content">Text to save</label><textarea id="content" class="fit-textarea" placeholder="Paste the text to capture" rows="4"></textarea></div>

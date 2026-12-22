@@ -23,7 +23,7 @@ const field = (id: string) => $<HTMLInputElement>(id);
 const group = (id: string) => $<HTMLFieldSetElement>(id);
 const choice = (id: string) => choiceValue(group(id));
 const draftText=['url','content','tags','note','tweetCaptionLanguage'] as const;
-const draftChecks=['tweetMedia','largeMediaOverride'] as const;
+const draftChecks=['tweetMedia','largeMediaOverride','bookmarkOnSave'] as const;
 let draftKey='', draftRevision=0, restoringDraft=false;
 function syncDraft() {
     const key=targetReady&&target.tabId!==undefined&&target.url&&state.viewBinding&&!location.hash&&!monitorProfile(target.url)
@@ -44,7 +44,10 @@ function syncDraft() {
             const value=draft.values[id];
             if(typeof value==='string')field(id).value=value;
         }
-        for(const id of draftChecks)field(id).checked=draft.values[id]===true;
+        for(const id of draftChecks){
+            const value=draft.values[id];
+            if(typeof value==='boolean')field(id).checked=value;
+        }
     }).catch(()=>{}).finally(()=>{
         if(key!==draftKey||revision!==draftRevision)return;
         restoringDraft=false;
@@ -196,6 +199,7 @@ function show(s: ViewState, showReceipt = false) {
     activeDestination.title=dest?'Collection ID: '+dest:'';
     hide('activeDestination',!s.options?.base);
     const monitor=!!monitorProfile(target.url),draft=!showReceipt;
+    hide('captureActions',!draft||monitor);
     hide('capturePanel',!draft||monitor);
     hide('sourcePanel',!draft||!targetReady);
     hide('captureDetails',monitor);
@@ -244,6 +248,7 @@ group('profileSelect').addEventListener('change',async()=>{
         const s=await call<ViewState>('switchProfile',{id:profileId,deferDiscovery:true});
         clientKey=crypto.randomUUID();
         field('largeMediaOverride').checked=false;
+        field('bookmarkOnSave').checked=false;
         show(s,false);
         notice('');
     } catch(e) { show(state,receiptOnly); notice((e as Error).message,true); }
@@ -261,6 +266,7 @@ group('destination').addEventListener('change',async()=>{
         const s=await call<ViewState>('remember',{profileId:state.activeProfile,destination:choice('destination')});
         clientKey=crypto.randomUUID();
         field('largeMediaOverride').checked=false;
+        field('bookmarkOnSave').checked=false;
         show(s,false);
         notice('Collection selected.');
     } catch(e) {show(previous,receiptOnly);notice((e as Error).message,true);}
@@ -269,6 +275,10 @@ group('destination').addEventListener('change',async()=>{
 function updateConstraints() {
     const mode = choice('mode') as Mode;
     const cap = state.capabilities?.destinations.find(d => d.id === choice('destination'));
+    const canBookmark=!!state.capabilities?.captureBookmarkOnSave &&
+        !!(cap?.handling.includes('retain')||cap?.handling.includes('stage'));
+    hide('bookmarkOnSaveOption',!canBookmark);
+    field('bookmarkOnSave').disabled=!canBookmark;
     hide('contentPanel', mode !== 'content' && mode !== 'paired');
     field('url').readOnly = ['auto', 'page', 'selection'].includes(mode) || !!target.linkTarget;
     hide('urlPanel', mode === 'content' || field('url').readOnly);
@@ -373,6 +383,7 @@ async function submitCapture(handling:Handling) {
     if (!caps || !state.connected || !state.viewBinding) throw Error('Select a server and collection first.');
     stopConnectionCheck();
     busy = true;
+    $('captureActions').inert = true;
     $('capturePanel').inert = true;
     $('sourcePanel').inert = true;
     group('profileSelect').disabled=true;
@@ -423,6 +434,8 @@ async function submitCapture(handling:Handling) {
             note: val('note'), tags: val('tags').split(/[\s,]+/).filter(Boolean),
             confidence: 'unassessed', rationale: '', handling,
             observation: obs, confirmed: true, ...(!article && tweetMedia ? {tweetMedia} : {}),
+            ...(handling!=='forward' && !field('bookmarkOnSave').disabled && field('bookmarkOnSave').checked
+                ? {bookmarkOnSave:true} : {}),
             ...(!article && captionLanguage ? {tweetCaptionLanguage: captionLanguage} : {}),
             ...(tweetSnapshotFallback ? {tweetSnapshotFallback} : {}),
             ...(youtubeAudioFallback ? {youtubeAudioFallback} : {}),
@@ -437,7 +450,10 @@ async function submitCapture(handling:Handling) {
         const result = await call<ViewState>('submit', { draft: { ...draft, clientKey },profileId,viewBinding:binding });
         const completed=result.completedCapture===clientKey;
         const receipt=completed&&result.last?.id===clientKey?result.last:undefined;
-        if(completed||result.pendingCaptures?.some(p=>p.id===clientKey))await forgetDraft();
+        if(completed||result.pendingCaptures?.some(p=>p.id===clientKey)){
+            await forgetDraft();
+            field('bookmarkOnSave').checked=false;
+        }
         clientKey=crypto.randomUUID();
         field('largeMediaOverride').checked=false;
         lookup=undefined;
@@ -450,6 +466,7 @@ async function submitCapture(handling:Handling) {
             (result.statusMessage?result.statusMessage+' ':'')+'Check this capture under Pending submissions.';
         notice(result.submissionError??feedback,!completed);
     } finally {
+        $('captureActions').inert = false;
         $('capturePanel').inert = false;
         $('sourcePanel').inert = false;
         busy = false;
@@ -496,6 +513,7 @@ action('newCapture', async () => {
     await forgetDraft();
     clientKey = crypto.randomUUID();
     field('largeMediaOverride').checked=false;
+    field('bookmarkOnSave').checked=false;
     for (const id of ['content', 'note', 'tags', 'tweetCaptionLanguage']) {
         const input=field(id);
         input.value=input.defaultValue;
