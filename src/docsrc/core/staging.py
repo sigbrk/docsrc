@@ -1723,7 +1723,8 @@ class Staging:
                 if preview and preview["is_reply"]:
                     request=replace(request,tweet_thread=False,tweet_media="none",tweet_caption_language=None)
             if timeline_media is not None:
-                request=replace(request,tweet_media=timeline_media)
+                request=replace(request,tweet_media=timeline_media,
+                                large_media_override=request.large_media_override and timeline_media!="none")
             profile = validate_request(request)
             media_cache=self._tweet_media_cache(row) if profile=="tweet" else {}
             if request.vision_model and not (actor.can_use_hosted_vision and command.allow_hosted_vision):
@@ -1784,6 +1785,7 @@ class Staging:
                         from docsrc.acquisition.tweet import complete_tweet_media
                         result=yield IO(lambda:tuple(complete_tweet_media(p,image_max_bytes=request.tweet_image_max_bytes,
                             video_max_bytes=request.tweet_video_max_bytes,
+                            **({"large_media_override":True} if request.large_media_override else {}),
                             **({"media_cache":media_cache} if media_cache else {})) for p in frozen))
                     else:
                         result = yield IO(lambda: produce(request, installation_state=self.library.installation.state,

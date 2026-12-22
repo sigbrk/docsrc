@@ -101,6 +101,7 @@ export type Capabilities = {
     tweetSnapshotFallback?: boolean;
     captureUserContext?: boolean;
     captureBookmarkOnSave?: boolean;
+    captureLargeMedia?: boolean;
     youtubeAudioFallback?: boolean;
 };
 export type CaptureMatch = { saved: boolean; forwarding: 'none' | 'waiting' | 'queued' | 'forwarded' };
@@ -115,6 +116,7 @@ export type Draft = {
     rationale: string;
     handling: Handling;
     bookmarkOnSave?: boolean;
+    largeMediaOverride?: boolean;
     observation: Observation;
     tweetMedia?: 'all' | 'none';
     tweetCaptionLanguage?: string;
@@ -372,6 +374,7 @@ export function richCapabilities(v: unknown): Capabilities {
         xArticleCapture: o.x_article_capture === true, xArticleImages: o.x_article_images === true,
         captureUserContext: o.capture_user_context === true, captureBookmarkOnSave: o.capture_bookmark_on_save === true,
         youtubeAudioFallback: o.youtube_audio_fallback === true,
+        captureLargeMedia: o.capture_large_media === true,
         tweetSnapshotFallback: o.tweet_snapshot_fallback === true };
 }
 export function retrievalAvailable(target: Destination, raw?: string): boolean {
@@ -524,6 +527,14 @@ export function envelope(input: unknown, caps: Capabilities, captureId: string, 
             mode !== 'url' || sensitivity !== 'public' || acquisition !== 'server_if_allowed')
             fail('Audio fallback requires a supported public YouTube URL capture.');
         item.youtube_audio_fallback = true;
+    }
+    if (d.largeMediaOverride !== undefined) {
+        const mediaCapture = obs.profile_hint === 'tweet' && d.tweetMedia !== 'none' && ['auto','url'].includes(mode) ||
+            obs.profile_hint === 'youtube' && mode === 'url';
+        if (d.largeMediaOverride !== true || !caps.captureLargeMedia || !mediaCapture ||
+            sensitivity !== 'public' || acquisition !== 'server_if_allowed')
+            fail('The media size override requires retrieval of public X media or a public YouTube video.');
+        item.large_media_override = true;
     }
     if (!target.assessment || (confidence === 'unassessed' && !rationale))
         delete item.user_assessment;

@@ -117,6 +117,7 @@ class Item(Strict):
     tweet_snapshot_fallback: bool=False
     tweet_caption_language: str | None=Field(default=None,max_length=32)
     youtube_audio_fallback: bool=False
+    large_media_override: bool=False
     metadata: dict[str,str]=Field(default_factory=dict,max_length=20)
     handling_intent: Literal["retain","stage","forward"]="retain"
     bookmark_on_save: bool=False
@@ -277,6 +278,7 @@ def capabilities(actor: Actor, *, capture_only: bool) -> dict:
             "processing_states":["queued","leased","registered","needs_review","needs_reconciliation","failed","dismissed","blocked_clinical"],
             "stage":True,"forward":actor.can_save,"capture_user_context":actor.can_save,
             "capture_bookmark_on_save":True,
+            "capture_large_media":actor.can_save,
             "capture_lookup":True,"tweet_preview":True,"tweet_captions":caption_tool_available,
             "x_article_capture":True,"x_article_images":True,
             "youtube_audio_fallback":True,"tweet_snapshot_fallback":True,
@@ -373,6 +375,10 @@ def _prepare(capture: Capture,actor: Actor, *, received_at: str) -> tuple[Intake
     if item.youtube_audio_fallback and (not retrieval or item.profile_hint!="youtube" or has_content
             or intent not in {"link_only","url_only"} or capture.sensitivity!="public"):
         raise ValueError("audio fallback requires retrieval of an individual public YouTube video")
+    if item.large_media_override and (not actor.can_save or capture.sensitivity!="public" or not retrieval or x_article
+            or item.profile_hint not in {"tweet","youtube"} or intent not in {"auto","link_only","url_only"}
+            or item.profile_hint=="youtube" and has_content or item.metadata.get("tweet_media")=="none"):
+        raise ValueError("the media size override requires retrieval of public X media or a public YouTube video")
     if item.tweet_snapshot_fallback and (intent!="auto" or not retrieval or capture.sensitivity!="public"
             or item.profile_hint!="tweet" or not locator or item.metadata.get("status_id")!=live_status_id(locator)
             or not item.metadata.get("status_id") or item.snapshot is None or item.snapshot.scope!="visible_post"
@@ -407,9 +413,12 @@ def _prepare(capture: Capture,actor: Actor, *, received_at: str) -> tuple[Intake
         # skipped or unavailable in a previously cached rendition.
         media_save=item.handling_intent=="retain" and item.metadata.get("tweet_media")=="all"
         value=AcquisitionRequest(locator,profile="auto",tags=tags,observation_assets=tuple(extras),
-                                 reprocess=media_save,tweet_media=tweet_media,
-                                 tweet_caption_language=item.tweet_caption_language,
-                                 youtube_audio_fallback=item.youtube_audio_fallback)
+                                 reprocess=media_save or item.large_media_override,tweet_media=tweet_media,
+                                 tweet_caption_language=item.tweet_caption_language or (
+                                     "en" if item.large_media_override and item.profile_hint=="tweet" else None),
+                                 youtube_audio_fallback=item.youtube_audio_fallback or (
+                                     item.large_media_override and item.profile_hint=="youtube"),
+                                 large_media_override=item.large_media_override)
         # Do not grant hosted model access or arbitrary provider profiles
         # through a browser capture. Shared URL dispatch owns retrieval.
         if resolve_profile(value) not in {"website","tweet","youtube"}:

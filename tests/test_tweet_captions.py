@@ -1,29 +1,35 @@
 """Caption-only X media acquisition; synthetic exact provider identities."""
 import json
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 from uuid import uuid4
 
+from docsrc.acquisition.network import ProviderResponseError
 from docsrc.acquisition.tweet_captions import retrieve
 from docsrc.acquisition.dispatch import request_fingerprint, validate_request
 from docsrc.core.commands import LOCAL_OWNER
+from docsrc.core.filesystem import MAX_ARTIFACT_BYTES
 from docsrc.core.installation import initialize, open_installation
-from docsrc.core.library import Library
-from docsrc.core.models import AcquisitionRequest, sha256
-from docsrc.core.prepared import encode_request
+from docsrc.core.library import Library, packet_fingerprint
+from docsrc.core.models import AcquisitionRequest, Artifact, sha256
+from docsrc.core.prepared import encode_packets, encode_request
+from docsrc.core.representation import read_packet
 from docsrc.server.capture import capabilities, submit
 from test_transcript_acquisition import VTT
 
 STATUS="1234567890123456789"
 MEDIA="1234567890123456788"
 URL="https://x.com/fixture/status/"+STATUS
+VIDEO_URL="https://video.twimg.com/ext_tw_video/123/pu/vid/fixture.mp4"
 
 
 class XCaptionTest(unittest.TestCase):
     def fixture(self):
-        return {"id":STATUS,"media":{"all":[{"type":"photo"},{"type":"video","id":"7_"+MEDIA}]},
+        return {"id":STATUS,"media":{"all":[{"type":"photo"},{"type":"video","id":"7_"+MEDIA,"url":VIDEO_URL}]},
                 "quote":{"id":"9876","media":{"all":[{"type":"video","id":"8765"}]}}}
 
     def test_verified_focal_caption_only(self):
@@ -38,8 +44,11 @@ class XCaptionTest(unittest.TestCase):
             self.assertIn("--write-subs",argv)
             Path(kwargs["cwd"],MEDIA+".en.vtt").write_bytes(VTT)
             return b""
-        with patch("docsrc.acquisition.tweet_captions.require"):
-            text,assets=retrieve(self.fixture(),URL,"en",runner=run)
+        with (patch("docsrc.acquisition.tweet_captions.require"),
+              patch("docsrc.acquisition.tweet_captions.transcribe") as whisper):
+            video=Artifact("media","fixture.mp4","video/mp4",b"fixture")
+            text,assets=retrieve(self.fixture(),URL,"en",runner=run,downloaded_videos={VIDEO_URL:video})
+            whisper.assert_not_called()
         self.assertIn("We will begin",text)
         self.assertEqual(assets[0].data,VTT)
         self.assertEqual(json.loads(assets[-1].data)["outcomes"][0]["status"],"retrieved")
@@ -65,6 +74,67 @@ class XCaptionTest(unittest.TestCase):
         self.assertNotIn("tweet_caption_language",encode_request(old)[0])
         self.assertEqual(encode_request(new)[0]["tweet_caption_language"],"en")
         self.assertNotEqual(request_fingerprint(old,validate_request(old)),request_fingerprint(new,validate_request(new)))
+
+    def test_firefox_override_archives_large_focal_video_then_uses_whisper_if_captions_are_absent(self):
+        video_bytes = b"\x00\x00\x00\x18ftypmp42" + bytes(MAX_ARTIFACT_BYTES)
+        focal = {**self.fixture(),"url":URL,"text":"Fixture post","author":{"screen_name":"fixture"},"lang":"en"}
+        focal.pop("quote")
+        post = json.dumps({"code":200,"status":focal,"thread":[focal]}).encode()
+        events = []
+
+        def transport(url, *, media: bool, limit, **kwargs):
+            if not media:
+                return post
+            self.assertEqual(url,VIDEO_URL)
+            if limit<len(video_bytes):
+                raise ProviderResponseError("fixture: media exceeds budget")
+            events.append("video")
+            return video_bytes
+
+        def captions(argv, **kwargs):
+            self.assertIn("--dump-single-json", argv)
+            events.append("captions")
+            return json.dumps({"id":MEDIA,"display_id":STATUS,"extractor_key":"Twitter","subtitles":{}}).encode()
+
+        def whisper(request, profile, *, max_seconds):
+            events.append("whisper")
+            self.assertEqual(profile,"video")
+            self.assertIs(request.file.data,video_bytes)
+            self.assertEqual(max_seconds,120*60)
+            transcript = Artifact("transcript","transcript.json","application/json",b'{"text":"Fixture transcript"}')
+            return SimpleNamespace(markdown=b"Fixture transcript",assets=(request.file,transcript))
+
+        item = {"item_id":"1","locator":URL,"profile_hint":"tweet","capture_intent":"link_only",
+                "acquisition_policy":"server_if_allowed","metadata":{"tweet_media":"all"}}
+        body = {"schema_version":2,"source_channel":"firefox","sensitivity":"public"}
+        with TemporaryDirectory() as folder:
+            state = Path(folder)/"state"
+            initialize(state,Path(folder)/"notes")
+            with (open_installation(state) as (i,db),
+                  patch.dict(os.environ, {"DOCSRC_MAX_MANUAL_MEDIA_MIB":"64","DOCSRC_MAX_MANUAL_AUDIO_MINUTES":"120"}),
+                  patch("docsrc.acquisition.tweet.live_http",side_effect=transport),
+                  patch("docsrc.acquisition.tweet_captions.require"),
+                  patch("docsrc.acquisition.tweet_captions.retrieve",
+                        side_effect=lambda *args,**opts:retrieve(*args,runner=captions,**opts)),
+                  patch("docsrc.acquisition.tweet_captions.transcribe",side_effect=whisper)):
+                os.environ.pop("DOCSRC_MAX_ARTIFACT_MIB",None)
+                os.environ.pop("DOCSRC_MAX_PACKET_MIB",None)
+                lib = Library(i,db)
+                normal = submit(lib,LOCAL_OWNER,json.dumps({**body,"capture_id":str(uuid4()),"items":[item]}).encode())
+                self.assertEqual(normal["items"][0]["processing_state"],"registered")
+                self.assertEqual(events,[])
+                large = {**body,"capture_id":str(uuid4()),"items":[{**item,"large_media_override":True}]}
+                response = submit(lib,LOCAL_OWNER,json.dumps(large).encode())
+                self.assertEqual(response["items"][0]["processing_state"],"registered")
+                self.assertEqual(events,["video","captions","whisper"])
+                self.assertEqual(submit(lib,LOCAL_OWNER,json.dumps(large).encode()),response)
+                saved = lib.list(LOCAL_OWNER)[0]
+                packet = read_packet(lib,saved["document_id"],saved["version_id"])
+                self.assertTrue(packet.large_media_override)
+                self.assertIn(b"Fixture transcript",packet.markdown)
+                self.assertEqual(next(len(a.data) for a in packet.assets if a.role=="media"),len(video_bytes))
+                packet_fingerprint(packet)
+                self.assertTrue(encode_packets((packet,))[0][0]["large_media_override"])
 
     def test_firefox_capture_saves_focal_video_captions(self):
         item={"item_id":"1","kind":"web_capture","locator":URL,"profile_hint":"tweet",

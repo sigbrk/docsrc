@@ -223,6 +223,7 @@ def combine(library: Library, source, packet: DocumentPacket, incoming: dict) ->
     if existing.get("status_id"):
         assets = _union(current.assets, screenshot_evidence(packet.assets))
         return replace(packet, metadata=replace(current.metadata, tags=tags, automated_tags=automated_tags), assets=assets,
+                       large_media_override=current.large_media_override,
                        markdown=with_screenshot_links(current.markdown.decode(), assets).encode()), _match_fields(existing)
     # An old screenshot without a usable structured projection cannot be
     # reparsed into a different source by guessing. Preserve the existing

@@ -158,6 +158,7 @@ class DocumentPacket:
     coverage: Coverage
     provenance: Provenance
     observation_assets: tuple[Artifact, ...] = ()
+    large_media_override: bool = False
 
     def __post_init__(self) -> None:
         if not isinstance(self.markdown, bytes) or not self.markdown.decode("utf-8").strip():
@@ -197,6 +198,7 @@ class AcquisitionRequest:
     youtube_completed_only: bool = False
     tweet_caption_language: str | None = None
     automated_tags: tuple[str, ...] = ()
+    large_media_override: bool = False
 
     def __post_init__(self) -> None:
         if (self.locator is None) == (self.file is None):
@@ -237,5 +239,5 @@ class AcquisitionRequest:
             raise ValueError("invalid tweet media policy or per-file byte limit")
         if self.tweet_caption_language is not None and not re.fullmatch(r"[a-z]{2,3}(?:-[A-Za-z0-9]{2,8})*", self.tweet_caption_language):
             raise ValueError("invalid tweet caption language")
-        if not all(isinstance(flag, bool) for flag in (self.reprocess, self.preserve_layout, self.page_markers, self.sections, self.continuous_context, self.podcast_transcript,self.tweet_thread,self.youtube_audio_fallback,self.youtube_completed_only)):
+        if not all(isinstance(flag, bool) for flag in (self.reprocess, self.preserve_layout, self.page_markers, self.sections, self.continuous_context, self.podcast_transcript,self.tweet_thread,self.youtube_audio_fallback,self.youtube_completed_only,self.large_media_override)):
             raise ValueError("invalid acquisition option")

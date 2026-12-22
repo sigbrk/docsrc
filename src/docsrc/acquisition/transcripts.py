@@ -15,7 +15,7 @@ import tempfile
 import wave
 
 from docsrc.core.commands import CoreError
-from docsrc.core.filesystem import MAX_ARTIFACT_BYTES, read_regular
+from docsrc.core.filesystem import MAX_ARTIFACT_BYTES, manual_media_limits, read_regular
 from docsrc.core.models import AcquisitionRequest, Artifact, DocumentMetadata, DocumentPacket, Provenance, DocumentIdentity, fingerprint
 from .cookies import CookieAccessError, CookieMissingError, cookie_directory, read_private_cookie
 from .documents import subtitles, _timestamp
@@ -51,7 +51,13 @@ MAX_YOUTUBE_COOKIE_BYTES = 1024 * 1024
 YOUTUBE_COOKIES_ENV = "DOCSRC_YOUTUBE_COOKIES_FILE"
 MAX_AUDIO_SECONDS = 3600
 SAMPLE_RATE = 16000
-MAX_WAV_BYTES = (MAX_AUDIO_SECONDS + 1) * SAMPLE_RATE * 2 + 65536
+
+
+def manual_audio_seconds() -> int:
+    value = os.environ.get("DOCSRC_MAX_MANUAL_AUDIO_MINUTES", "120")
+    if not value.isascii() or not value.isdecimal() or len(value)>6 or int(value)<1:
+        raise CoreError("DOCSRC_MAX_MANUAL_AUDIO_MINUTES must be a positive whole number of minutes")
+    return int(value)*60
 
 
 def caption_language(request: AcquisitionRequest) -> str:
@@ -319,8 +325,9 @@ def _youtube_audio(request: AcquisitionRequest, metadata: dict) -> DocumentPacke
     origin = canonical_video_url(request.locator)
     sid = video_id(origin)
     duration = metadata.get("duration")
-    if isinstance(duration, (int, float)) and duration > MAX_AUDIO_SECONDS:
-        raise CoreError("YouTube audio exceeds the decoded duration budget")
+    max_seconds = manual_audio_seconds() if request.large_media_override else MAX_AUDIO_SECONDS
+    if isinstance(duration, (int, float)) and duration > max_seconds:
+        raise CoreError(f"YouTube audio exceeds the {max_seconds // 60}-minute transcription limit")
     try:
         require("mlx_whisper", "Install mlx-whisper for local YouTube audio fallback.")
         require("ffmpeg", "Install FFmpeg for local YouTube audio fallback.")
@@ -329,21 +336,33 @@ def _youtube_audio(request: AcquisitionRequest, metadata: dict) -> DocumentPacke
         raise YouTubeAcquisitionError(str(exc)) from exc
     # Provision only after the absence of a matching track is established.
     local_model(request.transcription_model)
+    max_bytes = MAX_ARTIFACT_BYTES
+    if request.large_media_override:
+        artifact_cap, packet_cap = manual_media_limits()
+        max_bytes = min(artifact_cap, packet_cap-min(MAX_CAPTION_BYTES,packet_cap//4))
     with tempfile.TemporaryDirectory(prefix="docsrc-youtube-audio-") as folder, conversion_budget(900):
         scratch = Path(folder)
         def runner(argv: list[str], *, capture: bool = False):
             data = bounded_stdout(argv, timeout=900, limit=MAX_CAPTION_BYTES,
                                   env=dict(os.environ, YTDLP_NO_PLUGINS="1"),
-                                  cwd=scratch, watch_directory=scratch, file_budget=MAX_ARTIFACT_BYTES)
+                                  cwd=scratch, watch_directory=scratch, file_budget=max_bytes)
             return subprocess.CompletedProcess(argv, 0, data.decode("utf-8", "replace") if capture else None, "")
-        path = download_audio(origin, scratch, MAX_ARTIFACT_BYTES, runner=runner)
+        try:
+            path = download_audio(origin, scratch, max_bytes, runner=runner)
+        except NativeOutputLimit as exc:
+            if exc.output != "scratch" or not request.large_media_override:
+                raise
+            raise YouTubeAcquisitionError(
+                f"YouTube audio exceeded the {max_bytes // 1024**2} MiB download budget. "
+                "Check DOCSRC_MAX_MANUAL_MEDIA_MIB and the server storage limits."
+            ) from exc
         media = "audio/mp4" if path.suffix == ".m4a" else "audio/webm"
-        audio = Artifact("original", path.name, media, read_regular(path, MAX_ARTIFACT_BYTES))
+        audio = Artifact("original", path.name, media, read_regular(path, max_bytes))
     local = AcquisitionRequest(profile="audio", file=audio,
                                language=caption_language(request).split("-")[0],
                                transcription_model=request.transcription_model,
                                continuous_context=request.continuous_context)
-    packet = transcribe(local, "audio")
+    packet = transcribe(local, "audio", **({"max_seconds": max_seconds} if request.large_media_override else {}))
     title = _safe_metadata(metadata.get("title"), 4096) or f"YouTube video {sid}"
     channel = _safe_metadata(metadata.get("channel") or metadata.get("uploader"), 512)
     upload_date = metadata.get("upload_date")
@@ -438,7 +457,7 @@ def transcription_language(request: AcquisitionRequest) -> str:
     raise ValueError("Whisper language must be auto, a language code or a language name")
 
 
-def _decode_audio(source: Path, target: Path, profile: str) -> float:
+def _decode_audio(source: Path, target: Path, profile: str, *, max_seconds: int = MAX_AUDIO_SECONDS) -> float:
     """Validate the original container and decode only its first audio track."""
     require("ffprobe", "Install FFmpeg for local media validation.")
     require("ffmpeg", "Install FFmpeg for local audio extraction.")
@@ -472,15 +491,16 @@ def _decode_audio(source: Path, target: Path, profile: str) -> float:
             break
     if duration is None:
         raise CoreError("media duration is unavailable")
-    if not math.isfinite(duration) or not 0 < duration <= MAX_AUDIO_SECONDS:
-        raise CoreError("media duration exceeds local transcription budget or is invalid")
+    if not math.isfinite(duration) or not 0 < duration <= max_seconds:
+        raise CoreError(f"media duration is invalid or exceeds the {max_seconds // 60}-minute transcription limit")
+    wav_bytes = (max_seconds + 1) * SAMPLE_RATE * 2 + 65536
     bounded_stdout([
         "ffmpeg", "-nostdin", "-v", "error", "-xerror", *options, "-i", str(source),
         "-map", "0:a:0", "-vn", "-sn", "-dn", "-ac", "1", "-ar", str(SAMPLE_RATE),
-        "-c:a", "pcm_s16le", "-f", "wav", "-t", str(MAX_AUDIO_SECONDS + 1),
-        "-fs", str(MAX_WAV_BYTES), "-y", str(target),
+        "-c:a", "pcm_s16le", "-f", "wav", "-t", str(max_seconds + 1),
+        "-fs", str(wav_bytes), "-y", str(target),
     ], timeout=180, limit=1024*1024, watch_directory=source.parent,
-       file_budget=source.stat().st_size + MAX_WAV_BYTES)
+       file_budget=source.stat().st_size + wav_bytes)
     try:
         with wave.open(str(target), "rb") as wav:
             if wav.getnchannels() != 1 or wav.getsampwidth() != 2 or wav.getframerate() != SAMPLE_RATE:
@@ -489,7 +509,7 @@ def _decode_audio(source: Path, target: Path, profile: str) -> float:
     except (wave.Error, EOFError) as exc:
         raise CoreError("invalid decoded audio") from exc
     decoded = frames / SAMPLE_RATE
-    if not 0 < decoded <= MAX_AUDIO_SECONDS or target.stat().st_size > MAX_WAV_BYTES:
+    if not 0 < decoded <= max_seconds or target.stat().st_size > wav_bytes:
         raise CoreError("decoded audio exceeds local transcription budget or is empty")
     return decoded
 
@@ -520,7 +540,7 @@ def _transcript_result(raw: bytes, duration: float) -> tuple[str, str | None, in
     return text, language, len(segments)
 
 
-def transcribe(request: AcquisitionRequest, profile: str) -> DocumentPacket:
+def transcribe(request: AcquisitionRequest, profile: str, *, max_seconds: int = MAX_AUDIO_SECONDS) -> DocumentPacket:
     assert request.file is not None
     original = request.file
     model = local_model(request.transcription_model)
@@ -531,13 +551,13 @@ def transcribe(request: AcquisitionRequest, profile: str) -> DocumentPacket:
         source = scratch / ("input" + PurePath(original.name).suffix.lower())
         source.write_bytes(original.data)
         audio = scratch / "audio.wav"
-        duration = _decode_audio(source, audio, profile)
+        duration = _decode_audio(source, audio, profile, max_seconds=max_seconds)
         env = dict(os.environ, HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1", HF_DATASETS_OFFLINE="1")
 
         def runner(argv: list[str], *, capture: bool = False):
             output = bounded_stdout(argv, timeout=1800, limit=MAX_ARTIFACT_BYTES,
                                     env=env, cwd=scratch, watch_directory=scratch,
-                                    file_budget=len(original.data) + MAX_ARTIFACT_BYTES + MAX_WAV_BYTES)
+                                    file_budget=len(original.data) + MAX_ARTIFACT_BYTES + audio.stat().st_size)
             return subprocess.CompletedProcess(argv, 0, output.decode("utf-8", "replace") if capture else None, "")
 
         path = transcribe_file(audio, scratch, model=str(model.path), language=language,

@@ -71,7 +71,13 @@ def packet_fingerprint(packet: DocumentPacket) -> str:
     legacy=packet.provenance.producer.startswith("legacy-ingest-") or any(a.role=="legacy_representation" for a in packet.assets)
     if len(packet.markdown) > MAX_ARTIFACT_BYTES or len(all_assets) > (4096 if legacy else 64):
         raise CoreError("packet exceeds size or artifact count limit")
-    check_storage_budget([len(a.data) for a in all_assets], extra=len(packet.markdown))
+    sizes = [len(a.data) for a in packet.observation_assets]
+    media = []
+    for asset in packet.assets:
+        eligible = (asset.role == "media" and asset.media_type.startswith(("image/", "video/"))
+                    or asset.role == "original" and asset.media_type.startswith("audio/"))
+        (media if packet.large_media_override and eligible else sizes).append(len(asset.data))
+    check_storage_budget(sizes, extra=len(packet.markdown), manual_media=tuple(media))
     if any(a.role in (MARKDOWN_ROLE,"user_context") for a in all_assets):
         raise ValueError("markdown and delivery user context artifact roles are reserved")
     if len(packet.provenance.producer) > 128 or len(packet.provenance.detail.encode()) > 4096:

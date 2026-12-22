@@ -11,7 +11,7 @@ from urllib.error import HTTPError
 from urllib.parse import urlsplit
 
 from docsrc.core.commands import CoreError
-from docsrc.core.filesystem import MAX_ARTIFACT_BYTES, MAX_PACKET_BYTES
+from docsrc.core.filesystem import MAX_ARTIFACT_BYTES, MAX_PACKET_BYTES, manual_media_limits
 from docsrc.core.models import Artifact, DocumentMetadata, DocumentPacket, Provenance, DocumentIdentity, sha256
 from .network import clean_url
 from .render import markdown_text
@@ -74,7 +74,8 @@ def remote_media_link(url: str, *, preview: bool = False) -> str:
     return f"[Media not archived](<{url}>)"
 
 
-def _bounded_transport(remaining_bytes: int = MAX_PACKET_BYTES - 8 * 1024 * 1024, *, request_transport=None,
+def _bounded_transport(remaining_bytes: int = MAX_PACKET_BYTES - 8 * 1024 * 1024, *,
+                       media_limit: int = MAX_ARTIFACT_BYTES, request_transport=None,
                        media_cache: TweetMediaCache | None = None):
     started = time.monotonic()
     remaining = remaining_bytes
@@ -86,7 +87,7 @@ def _bounded_transport(remaining_bytes: int = MAX_PACKET_BYTES - 8 * 1024 * 1024
         nonlocal remaining, requests, rate_limit
         if remaining <= 0:
             raise CoreError("tweet acquisition budget exhausted")
-        cap=min(remaining,MAX_ARTIFACT_BYTES,limit if limit is not None else MAX_ARTIFACT_BYTES)
+        cap=min(remaining, media_limit if media else MAX_ARTIFACT_BYTES, limit if limit is not None else MAX_ARTIFACT_BYTES)
         if media and url in cached:
             data=cached[url]()
         else:
@@ -120,9 +121,15 @@ def tweet(locator: str, *, record: Artifact | None = None, include_thread: bool 
           preview: bool = False, caption_language: str | None = None,
           request_transport=None, paced_replay: bool = False,
           media_cache: TweetMediaCache | None = None, article_observations: tuple[Artifact, ...] = (),
-          reply_observations: dict[str, bytes] | None = None) -> DocumentPacket:
+          reply_observations: dict[str, bytes] | None = None, large_media_override: bool = False) -> DocumentPacket:
     status_id = live_status_id(locator)
-    transport=_bounded_transport(request_transport=request_transport,media_cache=media_cache)
+    if large_media_override:
+        image_max_bytes, packet_cap = manual_media_limits()
+        video_max_bytes = image_max_bytes
+        transport = _bounded_transport(packet_cap-min(8*1024**2,packet_cap//4), media_limit=video_max_bytes,
+                                       request_transport=request_transport,media_cache=media_cache)
+    else:
+        transport = _bounded_transport(request_transport=request_transport,media_cache=media_cache)
     media: dict[str,Artifact]={}
 
     def archive(data: bytes, extension: str) -> str:
@@ -221,7 +228,14 @@ def tweet(locator: str, *, record: Artifact | None = None, include_thread: bool 
     caption_assets=()
     if caption_language is not None and not preview and fetcher.focal is not None:
         from .tweet_captions import retrieve
-        caption_body,caption_assets=retrieve(fetcher.focal,url,caption_language)
+        downloaded = {}
+        if large_media_override and "video" in kinds:
+            for attachment in capture["media"]:
+                key = attachment.get("local_path", "").removeprefix("docsrc-asset:")
+                if key in media and media[key].media_type.startswith("video/"):
+                    downloaded[attachment["url"]] = media[key]
+        caption_body,caption_assets=retrieve(fetcher.focal,url,caption_language,
+            **({"downloaded_videos": downloaded} if large_media_override and "video" in kinds else {}))
         if caption_body:
             body+="\n\n## Video transcripts\n\n"+caption_body
     body += f"\n\n[View source]({url})\n"
@@ -286,21 +300,29 @@ def without_tweet_media(packet: DocumentPacket) -> DocumentPacket:
         raise CoreError("tweet attachment embeds do not match their evidence")
     assets=tuple(replace(a,data=json.dumps(evidence,ensure_ascii=False,sort_keys=True,separators=(",",":")).encode())
                  if a is record else a for a in packet.assets if a.role!="media")
-    return replace(packet,markdown=body.encode("utf-8"),assets=assets)
+    return replace(packet,markdown=body.encode("utf-8"),assets=assets,large_media_override=False)
 
 
 def complete_tweet_media(packet: DocumentPacket, *, image_max_bytes: int, video_max_bytes: int,
-                         media_cache: TweetMediaCache | None = None) -> DocumentPacket:
+                         media_cache: TweetMediaCache | None = None, large_media_override: bool = False) -> DocumentPacket:
     """Download only missing attachments recorded in an already reviewed tweet."""
     if packet.provenance.producer!="native-tweet-fetch":
         raise CoreError("media acquisition requires a native tweet")
     record=next(a for a in packet.assets if (a.role,a.name)==("provenance","observation.json"))
     evidence=json.loads(record.data)
     media={a.digest:a for a in packet.assets if a.role=="media"}
-    remaining=MAX_PACKET_BYTES-8*1024*1024-len(packet.markdown)-sum(len(a.data) for a in (*packet.assets,*packet.observation_assets))
+    if large_media_override:
+        image_max_bytes, packet_cap = manual_media_limits()
+        video_max_bytes = image_max_bytes
+        transport_cap = video_max_bytes
+    else:
+        packet_cap, transport_cap = MAX_PACKET_BYTES, MAX_ARTIFACT_BYTES
+    remaining=packet_cap-min(8*1024**2,packet_cap//4)-len(packet.markdown)-sum(
+        len(a.data) for a in (*packet.assets,*packet.observation_assets))
     fetcher=LiveTweetFetcher(dict(LIVE_TWEET_SETTINGS,downloadMediaKinds=("image","video"),
         imageMaxBytes=image_max_bytes,videoMaxBytes=video_max_bytes),
-        transport=_bounded_transport(remaining,media_cache=media_cache),archive_media=lambda data,ext:_archive_media(media,data,ext),
+        transport=_bounded_transport(remaining,media_limit=transport_cap,media_cache=media_cache),
+        archive_media=lambda data,ext:_archive_media(media,data,ext),
         embed_local=lambda ref,suffix:f"![[{ref}{suffix}]]",clock=lambda:"",warn=lambda _:None,
         escape_text=markdown_text,remote_embed=lambda url,_suffix:remote_media_link(url),
         preferred_media_urls={url:attempt for url,(attempt,_) in (media_cache or {}).items()})
@@ -324,4 +346,5 @@ def complete_tweet_media(packet: DocumentPacket, *, image_max_bytes: int, video_
     assets=tuple(replace(a,data=json.dumps(evidence,ensure_ascii=False,sort_keys=True,separators=(",",":")).encode())
                  if a is record else a for a in packet.assets if a.role!="media")+tuple(media.values())
     if len(assets)>64:raise CoreError("tweet artifact count exceeds budget")
-    return replace(packet,markdown=body.encode("utf-8"),assets=assets)
+    return replace(packet,markdown=body.encode("utf-8"),assets=assets,
+                   large_media_override=packet.large_media_override or large_media_override)

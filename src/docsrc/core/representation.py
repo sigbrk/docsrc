@@ -15,7 +15,7 @@ import sqlite3
 from typing import TYPE_CHECKING
 
 from .commands import CoreError, IntegrityError
-from .filesystem import verify
+from .filesystem import MAX_ARTIFACT_BYTES, MAX_PACKET_BYTES, verify
 from .models import Artifact, DocumentMetadata, DocumentPacket, Provenance, DocumentIdentity, sha256
 
 if TYPE_CHECKING:
@@ -110,5 +110,10 @@ def read_packet(library: Library, document_id: str, version_id: str) -> Document
     assets = tuple(Artifact(a["role"], a["name"], a["media_type"],
                             verify(library._path(a["path"]), a["sha256"], a["size"]))
                    for a in artifacts if a["role"] != "markdown")
+    # These bytes were already verified against the registered manifest. A
+    # metadata revision must be able to carry forward an admitted large capture.
+    large_media = identity.namespace in {"tweet_status","youtube_video"} and (
+        any(len(a.data)>MAX_ARTIFACT_BYTES for a in assets)
+        or len(body)+sum(len(a.data) for a in assets)>MAX_PACKET_BYTES)
     return DocumentPacket(identity,metadata,body,assets,row["coverage"],
-                          Provenance("registered-version",datetime.now(timezone.utc)))
+                          Provenance("registered-version",datetime.now(timezone.utc)), large_media_override=large_media)

@@ -1033,6 +1033,15 @@ serve(state,0,authentication="required")
         with self.assertRaisesRegex(ValueError,"public YouTube video"):
             prepare({**item,"capture_intent":"bookmark","acquisition_policy":"none"})
 
+        large={k:v for k,v in item.items() if k!="youtube_audio_fallback"} | {"large_media_override":True}
+        request=prepare(large)
+        self.assertTrue(request.large_media_override)
+        self.assertTrue(request.youtube_audio_fallback)
+        with self.assertRaisesRegex(ValueError,"media size override"):
+            prepare(large,"restricted")
+        with self.assertRaisesRegex(ValueError,"media size override"):
+            prepare({**large,"locator":"https://example.org/article","profile_hint":"article"})
+
     def test_x_article_capture_saves_visible_body_and_images_instead_of_native_teaser(self):
         from docsrc.core.models import DocumentIdentity, DocumentMetadata, DocumentPacket, Provenance
         url="https://x.com/fixture/status/42"

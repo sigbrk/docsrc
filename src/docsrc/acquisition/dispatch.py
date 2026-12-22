@@ -112,6 +112,10 @@ def validate_request(request: AcquisitionRequest) -> str:
            for group in ((*request.evidence, *((request.file,) if request.file else ())), request.observation_assets)):
         raise ValueError("duplicate acquisition evidence role/name")
     profile = resolve_profile(request)
+    if request.large_media_override and (profile not in {"tweet", "youtube"}
+            or profile == "tweet" and request.tweet_media == "none"
+            or profile == "youtube" and not request.youtube_audio_fallback):
+        raise ValueError("large media requires public X media or YouTube audio fallback")
     if profile=="tweet-author":
         raise UnsupportedProfile("author timelines are discovery batches; use doc add with an author profile URL on the server")
     if profile not in IMPLEMENTED:
@@ -211,6 +215,7 @@ def request_fingerprint(request: AcquisitionRequest, profile: str) -> str:
         **({"youtube_audio_fallback": True} if request.youtube_audio_fallback else {}),
         **({"youtube_completed_only": True} if request.youtube_completed_only else {}),
         **({"tweet_caption_language": request.tweet_caption_language} if request.tweet_caption_language is not None else {}),
+        **({"large_media_override": True} if request.large_media_override else {}),
     })
 
 
@@ -298,6 +303,7 @@ def produce(request: AcquisitionRequest, *, installation_state: Path | None = No
             packet = tweet(request.locator,record=record,include_thread=request.tweet_thread,media_mode=request.tweet_media,
                            image_max_bytes=request.tweet_image_max_bytes,video_max_bytes=request.tweet_video_max_bytes,
                            caption_language=request.tweet_caption_language,article_observations=request.observation_assets,
+                           **({"large_media_override": True} if request.large_media_override else {}),
                            **reply_context,
                            **({"media_cache":tweet_media_cache} if tweet_media_cache else {}),
                            **({"request_transport":tweet_transport,"paced_replay":tweet_replay} if tweet_transport is not None else {}))
@@ -336,7 +342,7 @@ def produce(request: AcquisitionRequest, *, installation_state: Path | None = No
                               page_markers=request.page_markers, sections=request.sections)
     consumed = {"youtube": {"caption"}, "publication": {"provider_record"}, "reddit": {"provider_record"}, "tweet": {"tweet_record"}}.get(profile, set())
     evidence = tuple(a for a in request.evidence if a.role not in consumed)
-    return replace(packet, metadata=tagged(packet),
+    return replace(packet, metadata=tagged(packet), large_media_override=request.large_media_override,
                    assets=(*packet.assets, *evidence),
                    observation_assets=(*packet.observation_assets, *request.observation_assets,
                        *(a for a in request.evidence if profile=="tweet" and a.role=="tweet_record")))

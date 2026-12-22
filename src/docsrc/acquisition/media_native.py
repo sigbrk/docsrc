@@ -213,7 +213,7 @@ def download_audio(url: str, directory: Path, max_bytes: int, *, runner: Callabl
     sid = video_id(url)
     files = [p for p in directory.iterdir() if p.name in {sid + ".m4a", sid + ".webm"}]
     if len(files) != 1 or files[0].is_symlink() or not files[0].is_file():
-        raise CoreError("no unique bounded YouTube audio stream downloaded")
+        raise CoreError(f"no unique YouTube audio stream downloaded within the {max_bytes / 1024**2:g} MiB limit")
     return files[0]
 
 

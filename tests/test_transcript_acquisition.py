@@ -94,7 +94,8 @@ class TranscriptIntakeTest(unittest.TestCase):
             if "--dump-single-json" in argv:
                 return json.dumps({"id": VIDEO, "title":"Fixture lecture", "channel":"Fixture Channel",
                                    "upload_date":"20240102", "subtitles":{"en-US":[]},
-                                   "automatic_captions":{"en":[]}, "formats":[{"url":"https://example.org/?token=volatile"}]}).encode()
+                                   "automatic_captions":{"en":[]}, "duration":7201,
+                                   "formats":[{"url":"https://example.org/?token=volatile"}]}).encode()
             self.assertIn("--write-subs", argv)
             self.assertEqual(argv[argv.index("--sub-langs")+1], "en-US")
             directory = Path(argv[argv.index("--output")+1]).parent
@@ -112,6 +113,10 @@ class TranscriptIntakeTest(unittest.TestCase):
                 refreshed = acquire(lib, LOCAL_OWNER, self.command("refresh", locator=URL, reprocess=True))
                 self.assertEqual(refreshed.version_id, first.version_id)
                 self.assertEqual(len(calls), 4)
+                override = acquire(lib, LOCAL_OWNER, self.command("large-caption-first", locator=URL,
+                    youtube_audio_fallback=True, large_media_override=True))
+                self.assertEqual(override.version_id, first.version_id)
+                self.assertEqual(len(calls), 6)
             row = lib.list(LOCAL_OWNER)[0]
             self.assertEqual((row["namespace"], row["external_id"], row["coverage"]), ("youtube_video", VIDEO, "transcript"))
             self.assertEqual(row["metadata"]["title"], "Fixture lecture")
@@ -279,21 +284,26 @@ class TranscriptIntakeTest(unittest.TestCase):
                 return transcribe(argv, **kwargs)
             native_calls.append(argv)
             if "--dump-single-json" in argv:
-                return json.dumps({"id": VIDEO, "title": "Fixture video", "channel": "Fixture Channel"}).encode()
+                return json.dumps({"id": VIDEO, "title": "Fixture video", "channel": "Fixture Channel",
+                                   "duration": 90*60}).encode()
             self.assertNotIn("--skip-download", argv)
             self.assertIn("bestaudio", argv[argv.index("--format")+1])
+            self.assertGreater(int(argv[argv.index("--max-filesize")+1]), 25*1024**2)
             self.assertEqual(argv[-1], URL)
             directory = Path(argv[argv.index("--output")+1]).parent
             (directory / (VIDEO + ".m4a")).write_bytes(raw)
             return b""
-        with open_installation(self.state) as (i, db), patch("docsrc.acquisition.transcripts.require"), \
-             patch("docsrc.acquisition.transcripts.bounded_stdout", side_effect=command):
+        with (open_installation(self.state) as (i, db), patch("docsrc.acquisition.transcripts.require"),
+              patch("docsrc.acquisition.transcripts.bounded_stdout", side_effect=command),
+              patch.dict(os.environ, {"DOCSRC_MAX_MANUAL_MEDIA_MIB":"64","DOCSRC_MAX_MANUAL_AUDIO_MINUTES":"120"})):
+            os.environ.pop("DOCSRC_MAX_ARTIFACT_MIB",None)
+            os.environ.pop("DOCSRC_MAX_PACKET_MIB",None)
             lib = Library(i, db)
-            request = self.command("audio-fallback", locator=URL, youtube_audio_fallback=True)
+            request = self.command("audio-fallback", locator=URL, youtube_audio_fallback=True, large_media_override=True)
             result = acquire(lib, LOCAL_OWNER, request)
             self.assertEqual(acquire(lib, LOCAL_OWNER, request), result)
             duplicate = acquire(lib, LOCAL_OWNER, self.command("audio-fallback-again", locator=URL,
-                                                               youtube_audio_fallback=True))
+                                                               youtube_audio_fallback=True, large_media_override=True))
             self.assertEqual(result.version_id, duplicate.version_id)
             self.assertEqual(len(native_calls), 2)
             self.assertEqual(len(whisper_calls), 1)

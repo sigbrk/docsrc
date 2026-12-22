@@ -166,7 +166,10 @@ serve(state, 0)
     biologyCaptures.push(JSON.parse(init.body));
    const response=await originalFetch(input,init);
    if(String(input)===home.origin+"/api/v2/capabilities"&&response.ok){
-    return Response.json({...await response.json(),tweet_captions:true});
+    const caps=await response.json();
+    for (const profiles of [caps.retrieval_profiles,...caps.destination_profiles.map(d=>d.profiles)])
+     if(!profiles.includes("public_caption_track"))profiles.push("public_caption_track");
+    return Response.json({...caps,tweet_captions:true});
    }
    if(dropReceipt&&init?.method==="POST"&&String(input)===home.origin+"/api/v2/collections/biology/captures"&&response.status===202){
     dropReceipt=false;
@@ -277,19 +280,26 @@ serve(state, 0)
   assert.equal(await media.isChecked(),true);
   await page.locator("#mode").selectOption("url");
   const language=page.getByLabel("Video caption language",{exact:true});
+  const largeMedia=page.getByLabel("Allow larger media for this capture",{exact:true});
   assert.equal(await language.inputValue(),"en");
+  assert.equal(await largeMedia.isChecked(),false);
   recordTweetDrafts=true;
   const saveTweet=page.getByRole("button",{name:"Save to library",exact:true});
   await saveTweet.click();
   await page.locator("#notice").filter({hasText:"Fixture recorded the tweet draft"}).waitFor();
   assert.equal(tweetDrafts[0].tweetCaptionLanguage,"en");
+  assert.equal(tweetDrafts[0].largeMediaOverride,undefined);
   await language.fill("");
+  await largeMedia.check();
   await saveTweet.click();
   await page.locator("#notice").filter({hasText:"Fixture recorded the tweet draft"}).waitFor();
   assert.equal(tweetDrafts.length,2);
   assert.equal(tweetDrafts[1].tweetCaptionLanguage,undefined);
+  assert.equal(tweetDrafts[1].largeMediaOverride,true);
   recordTweetDrafts=false;
   await media.uncheck();
+  assert.equal(await largeMedia.isVisible(),false);
+  assert.equal(await largeMedia.isChecked(),false);
   await collection.selectOption("biology");
   await page.locator("#captureLookup").filter({hasText:/^No forward recorded$/}).waitFor();
   tabUrl="https://example.org/article";
@@ -405,12 +415,18 @@ serve(state, 0)
   assert.match(copied,/Last visible article paragraph/);
   assert.doesNotMatch(copied,/!\[|\/media\/|raw\//);
   await libraryPage.close();
-  async function captureAutomatic(url,html,{select=false,notice="Capture submitted."}={}){
+  async function captureAutomatic(url,html,{select=false,notice="Capture submitted.",overrideMedia=false}={}){
    tabUrl=url;
    fixture=html;
    await article.goto(url);
    if(select)await article.locator("p").evaluate(element=>getSelection().selectAllChildren(element));
    await page.reload();
+   const override=page.getByLabel("Allow larger media for this capture",{exact:true});
+   if(overrideMedia){
+    await page.locator("#captureOptions summary").click();
+    await page.getByLabel("Input mode",{exact:true}).selectOption("url");
+    await override.check();
+   }
    const count=biologyCaptures.length;
    await page.locator("#submit").click();
    await page.locator("#notice").filter({hasText:notice}).waitFor()
@@ -418,6 +434,7 @@ serve(state, 0)
    assert.equal(biologyCaptures.length,count+1);
    const [item]=biologyCaptures.at(-1).items;
    assert.equal(item.locator,url);
+   if(overrideMedia)assert.equal(await override.isChecked(),false);
    return item;
   }
   const newsletterUrl="https://newsletter-fixture.substack.com/p/browser-first";
@@ -449,6 +466,10 @@ serve(state, 0)
   assert.equal(video.acquisition_policy,"server_if_allowed");
   assert.equal(video.youtube_audio_fallback,true);
   assert.equal(video.snapshot,undefined);
+  assert.equal(video.large_media_override,undefined);
+  const largeVideo=await captureAutomatic("https://youtu.be/abcdefghijk","<main><h1>Video fixture</h1></main>",{overrideMedia:true});
+  assert.equal(largeVideo.large_media_override,true);
+  assert.equal(largeVideo.youtube_audio_fallback,true);
   const fallback=await captureAutomatic("https://example.org/browser-fallback","<main></main>");
   assert.equal(fallback.acquisition_policy,"server_if_allowed");
   assert.equal(fallback.snapshot,undefined);

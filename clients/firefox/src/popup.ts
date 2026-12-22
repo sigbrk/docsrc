@@ -203,6 +203,7 @@ select('profileSelect').addEventListener('change',async()=>{
     try {
         const s=await call<ViewState>('switchProfile',{id:profileId,deferDiscovery:true});
         clientKey=crypto.randomUUID();
+        field('largeMediaOverride').checked=false;
         show(s,false);
         notice('');
     } catch(e) { show(state,receiptOnly); notice((e as Error).message,true); }
@@ -219,6 +220,7 @@ select('destination').addEventListener('change',async()=>{
     try {
         const s=await call<ViewState>('remember',{profileId:state.activeProfile,destination:val('destination')});
         clientKey=crypto.randomUUID();
+        field('largeMediaOverride').checked=false;
         show(s,false);
         notice('Collection selected.');
     } catch(e) {show(previous,receiptOnly);notice((e as Error).message,true);}
@@ -241,11 +243,21 @@ function updateConstraints() {
     const url=val('url');
     const articlePage=!!target.xArticle && (mode==='page' || mode==='auto' && !target.selectionAvailable);
     const automaticProfile=mode==='auto'&&!target.selectionAvailable&&val('sensitivity')==='public'?target.observation?.profile_hint:undefined;
-    const canRetrieveTweet=!!(cap?.mechanisms?.includes('public_focal_post') &&
-        !articlePage && (mode==='url'||mode==='auto'&&!target.selectionAvailable) && val('sensitivity')==='public' &&
-        retrievalAvailable(cap,url) && recognize(locator(url)).profile==='tweet');
+    const retrievalProfile=cap && !articlePage && val('sensitivity')==='public' &&
+        (mode==='url'||mode==='auto'&&!target.selectionAvailable) && retrievalAvailable(cap,url)
+        ? recognize(locator(url)).profile : undefined;
+    const canRetrieveTweet=retrievalProfile==='tweet'&&!!cap?.mechanisms?.includes('public_focal_post');
     hide('tweetMediaOption',!canRetrieveTweet);
     field('tweetMedia').disabled=!canRetrieveTweet;
+    const canRetrieveYoutube=retrievalProfile==='youtube'&&!!cap?.mechanisms?.includes('public_caption_track');
+    const largeMedia = field('largeMediaOverride');
+    const canOverride=!!state.capabilities?.captureLargeMedia &&
+        (canRetrieveYoutube || canRetrieveTweet && field('tweetMedia').checked);
+    largeMedia.disabled=!canOverride;
+    if(!canOverride) largeMedia.checked=false;
+    hide('largeMediaOption',!canOverride);
+    hide('largeMediaHint',!largeMedia.checked);
+    text('tweetCaptionHint',largeMedia.checked?'Leave blank to look for English captions.':'Leave blank to skip captions.');
     const canRequestCaptions=canRetrieveTweet&&!!state.capabilities?.tweetCaptions;
     hide('tweetCaptions', !canRequestCaptions);
     field('tweetCaptionLanguage').disabled = !canRequestCaptions;
@@ -264,8 +276,9 @@ function updateConstraints() {
 field('url').addEventListener('input',()=>{
     const language=field('tweetCaptionLanguage');
     language.value=language.defaultValue;
+    field('largeMediaOverride').checked=false;
 });
-for (const id of ['mode', 'url', 'sensitivity'])
+for (const id of ['mode', 'url', 'sensitivity', 'tweetMedia', 'largeMediaOverride'])
     $(id).addEventListener('input', updateConstraints);
 
 function renderCaptureLookup() {
@@ -329,6 +342,7 @@ async function submitCapture(handling:Handling) {
     const binding=state.viewBinding,profileId=state.activeProfile,destination=val('destination');
     const captionLanguage = field('tweetCaptionLanguage').disabled ? '' : val('tweetCaptionLanguage').trim();
     const tweetMedia = field('tweetMedia').disabled ? undefined : field('tweetMedia').checked ? 'all' : 'none';
+    const largeMediaOverride = !field('largeMediaOverride').disabled && field('largeMediaOverride').checked;
     const chosen=captureActions[handling];
     const progress=handling==='forward'?'Forwarding…':'Capturing…';
     text(chosen, progress);
@@ -362,7 +376,7 @@ async function submitCapture(handling:Handling) {
             mode=obs.snapshot?'page':'url';
         }
         const fetch = !!obs.locator && sensitivity === 'public' && (mode==='url' || mode==='paired' || article || tweetSnapshotFallback);
-        const youtubeAudioFallback=requestedMode==='auto' && mode==='url' && fetch &&
+        const youtubeAudioFallback=(requestedMode==='auto'||largeMediaOverride) && mode==='url' && fetch &&
             obs.profile_hint==='youtube' && caps.youtubeAudioFallback;
         if(article&&fetch) notice(handling==='retain'?'Saving X Article and its images…':'Archiving X Article images…');
         if(youtubeAudioFallback) notice('Retrieving YouTube captions or transcribing audio…');
@@ -376,6 +390,7 @@ async function submitCapture(handling:Handling) {
             ...(!article && captionLanguage ? {tweetCaptionLanguage: captionLanguage} : {}),
             ...(tweetSnapshotFallback ? {tweetSnapshotFallback} : {}),
             ...(youtubeAudioFallback ? {youtubeAudioFallback} : {}),
+            ...(largeMediaOverride && fetch && !article && ['tweet','youtube'].includes(obs.profile_hint) ? {largeMediaOverride} : {}),
         };
         if (article && fetch && caps.xArticleImages && obs.snapshot) {
             const base = envelope(draft, caps, clientKey, new Date().toISOString());
@@ -388,6 +403,7 @@ async function submitCapture(handling:Handling) {
         const receipt=completed&&result.last?.id===clientKey?result.last:undefined;
         clientKey=crypto.randomUUID();
         setBookmarkOnSave(false);
+        field('largeMediaOverride').checked=false;
         lookup=undefined;
         show(result,!!receipt);
         const item=receipt?.items[0];
@@ -444,6 +460,7 @@ action('refresh', refreshRecent);
 action('newCapture', () => {
     clientKey = crypto.randomUUID();
     setBookmarkOnSave(false);
+    field('largeMediaOverride').checked=false;
     for (const id of ['content', 'note', 'tags', 'tweetCaptionLanguage']) {
         const input=field(id);
         input.value=input.defaultValue;

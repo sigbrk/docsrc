@@ -1,6 +1,7 @@
-"""Optional caption-only acquisition of verified focal X video attachments."""
+"""Captions and optional local fallback for verified focal X videos."""
 from __future__ import annotations
 
+from dataclasses import replace
 import json
 import os
 from pathlib import Path
@@ -10,11 +11,11 @@ from typing import Callable
 
 from docsrc.core.commands import CoreError
 from docsrc.core.filesystem import read_regular
-from docsrc.core.models import Artifact
+from docsrc.core.models import AcquisitionRequest, Artifact
 from .media_native import YTDLP, CAPTION_LANGUAGE, choose_caption
 from .native_io import bounded_stdout, conversion_budget, require
 from .render import markdown_text
-from .transcripts import MAX_CAPTION_BYTES, _caption_text
+from .transcripts import MAX_CAPTION_BYTES, _caption_text, manual_audio_seconds, transcribe
 from .tweet_identity import live_status_id
 
 MAX_VIDEOS = 4
@@ -30,26 +31,27 @@ def _media_id(value: object) -> str | None:
     return None
 
 
-def focal_video_targets(focal: dict) -> list[tuple[int, str | None]]:
+def focal_video_targets(focal: dict) -> list[tuple[int, str | None, str | None]]:
     media = focal.get("media")
     if not isinstance(media, dict):
         return []
     inventory = media.get("all")
     if isinstance(inventory, list) and inventory:
-        return [(i, _media_id(item.get("id"))) for i, item in enumerate(inventory, 1)
+        return [(i, _media_id(item.get("id")), item.get("url")) for i, item in enumerate(inventory, 1)
                 if isinstance(item, dict) and item.get("type") == "video"][:MAX_VIDEOS]
     videos = [item for item in media.get("videos", []) or []
               if isinstance(item, dict) and item.get("type", "video") == "video"]
     # Without an ordered inventory, only a single video and no other media
     # establishes the URL index. Never guess mixed-attachment positions.
     if len(videos) == 1 and not media.get("photos"):
-        return [(1, _media_id(videos[0].get("id")))]
-    return [(i, None) for i in range(1, min(len(videos), MAX_VIDEOS)+1)]
+        return [(1, _media_id(videos[0].get("id")), videos[0].get("url"))]
+    return [(i, None, None) for i in range(1, min(len(videos), MAX_VIDEOS)+1)]
 
 
 def retrieve(focal: dict, locator: str, language: str,
-             *, runner: Callable = bounded_stdout) -> tuple[str, tuple[Artifact, ...]]:
-    """No video/audio download or implicit transcription. Failure is visible and local."""
+             *, runner: Callable = bounded_stdout,
+             downloaded_videos: dict[str, Artifact] | None = None) -> tuple[str, tuple[Artifact, ...]]:
+    """Transcribe only an exact focal attachment after confirming no matching captions."""
     sid = live_status_id(locator)
     if str(focal.get("id")) != sid or not CAPTION_LANGUAGE.fullmatch(language):
         raise ValueError("invalid focal caption request")
@@ -58,9 +60,10 @@ def retrieve(focal: dict, locator: str, language: str,
         return "", ()
     body, assets, outcomes = [], [], []
     total_bytes, processed = 0, set()
+    fallbacks = []
     with tempfile.TemporaryDirectory(prefix="docsrc-x-captions-") as folder, conversion_budget(180):
         scratch = Path(folder)
-        for index, expected_id in targets:
+        for index, expected_id, media_url in targets:
             outcome = {"media_index": index, "media_id": expected_id, "requested_language": language}
             if expected_id is None or expected_id in processed:
                 outcomes.append({**outcome, "status": "unverified_media_identity"})
@@ -86,7 +89,11 @@ def retrieve(focal: dict, locator: str, language: str,
                     raise ValueError("X caption metadata identity mismatch")
                 selected = choose_caption(info, language)
                 if selected is None:
-                    outcomes.append({**outcome, "status": "no_matching_caption"})
+                    video = downloaded_videos.get(media_url) if downloaded_videos is not None and isinstance(media_url,str) else None
+                    if video is None:
+                        outcomes.append({**outcome, "status": "no_matching_caption" if downloaded_videos is None else "video_not_downloaded"})
+                    else:
+                        fallbacks.append((outcome, video))
                     continue
                 kind, actual = selected
                 path = scratch / f"{expected_id}.{actual}.vtt"
@@ -116,10 +123,21 @@ def retrieve(focal: dict, locator: str, language: str,
                 for child in scratch.iterdir():
                     if child.is_file() and not child.is_symlink():
                         child.unlink()
-        info_asset = Artifact("provenance", "x-caption-info.json", "application/json",
-                              json.dumps({"status_id": sid, "outcomes": outcomes},
-                                         sort_keys=True, separators=(",", ":")).encode())
-        assets.append(info_asset)
-    if len(body) != len(targets):
+    for outcome, video in fallbacks:
+        index = outcome["media_index"]
+        try:
+            request = AcquisitionRequest(file=replace(video, role="original"), profile="video", language=language.split("-")[0])
+            packet = transcribe(request, "video", max_seconds=manual_audio_seconds())
+        except (CoreError, OSError, TimeoutError, ValueError):
+            outcomes.append({**outcome, "status": "transcription_failed"})
+            body.append(f"> Video {index}: No matching captions. Local transcription failed. Check Whisper and FFmpeg on the server.")
+        else:
+            body.append(f"### Video {index} — local transcription\n\n{packet.markdown.decode().strip()}")
+            assets.extend(replace(asset,name=f"x-video-{index}-{asset.name}") for asset in packet.assets if asset.role!="original")
+            outcomes.append({**outcome, "status": "transcribed", "video_sha256": video.digest})
+    assets.append(Artifact("provenance", "x-caption-info.json", "application/json",
+                           json.dumps({"status_id": sid, "outcomes": sorted(outcomes,key=lambda o:o["media_index"])},
+                                      sort_keys=True, separators=(",", ":")).encode()))
+    if any(outcome["status"] not in {"retrieved", "transcribed", "transcription_failed"} for outcome in outcomes):
         body.append("> Some focal video captions were unavailable or could not be verified.")
     return "\n\n".join(body), tuple(assets)

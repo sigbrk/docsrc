@@ -11,19 +11,21 @@ from .commands import CoreError, IntegrityError
 
 MAX_ARTIFACT_BYTES = 25 * 1024 * 1024
 MAX_PACKET_BYTES = 100 * 1024 * 1024
+DEFAULT_MANUAL_MEDIA_BYTES = 256 * 1024 * 1024
 # Managed Markdown includes a bounded metadata header in addition to the body.
 MAX_MANAGED_BYTES = MAX_ARTIFACT_BYTES + 1024 * 1024
 
 
-def _configured_limit(variable: str, default: int) -> int | None:
+def _configured_limit(variable: str, default: int | None, *, allow_unlimited: bool = True) -> int | None:
     """Trusted process configuration: 0/none disables the admission policy."""
     value = os.environ.get(variable)
     if value is None:
         return default
-    if value.strip().lower() in {"0", "none", "unlimited"}:
+    if allow_unlimited and value.strip().lower() in {"0", "none", "unlimited"}:
         return None
     if not value.isascii() or not value.isdecimal() or len(value) > 10 or int(value) <= 0:
-        raise CoreError(f"{variable} must be a positive MiB integer or 0 (no policy limit)")
+        unlimited = " or 0 (no policy limit)" if allow_unlimited else ""
+        raise CoreError(f"{variable} must be a positive MiB integer{unlimited}")
     return int(value) * 1024**2
 
 
@@ -35,14 +37,27 @@ def packet_limit() -> int | None:
     return _configured_limit("DOCSRC_MAX_PACKET_MIB", MAX_PACKET_BYTES)
 
 
+def manual_media_limits() -> tuple[int,int]:
+    """Honor explicit installation caps while lifting the ordinary defaults."""
+    budget = _configured_limit("DOCSRC_MAX_MANUAL_MEDIA_MIB", DEFAULT_MANUAL_MEDIA_BYTES, allow_unlimited=False)
+    assert budget is not None
+    packet = min(budget, _configured_limit("DOCSRC_MAX_PACKET_MIB", None) or budget)
+    artifact = min(packet, _configured_limit("DOCSRC_MAX_ARTIFACT_MIB", None) or budget)
+    return artifact, packet
+
+
 def exceeds(size: int, limit: int | None) -> bool:
     return limit is not None and size > limit
 
 
-def check_storage_budget(sizes: list[int], *, extra: int = 0) -> None:
+def check_storage_budget(sizes: list[int], *, extra: int = 0, manual_media: tuple[int,...] = ()) -> None:
     if any(exceeds(size, artifact_limit()) for size in sizes):
         raise CoreError("artifact exceeds configured storage limit (DOCSRC_MAX_ARTIFACT_MIB)")
-    if exceeds(sum(sizes) + extra, packet_limit()):
+    if manual_media:
+        artifact, packet = manual_media_limits()
+        if max(manual_media) > artifact or sum(sizes) + sum(manual_media) + extra > packet:
+            raise CoreError("capture exceeds the manual media budget (DOCSRC_MAX_MANUAL_MEDIA_MIB or installation storage limits)")
+    elif exceeds(sum(sizes) + extra, packet_limit()):
         raise CoreError("packet exceeds configured storage limit (DOCSRC_MAX_PACKET_MIB)")
 
 
