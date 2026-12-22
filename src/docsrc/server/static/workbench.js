@@ -15,7 +15,7 @@ const desk=(()=>{
   const shortcutStorage="docsrc-shortcuts";
   const shortcutActions={
     commands:["Commands and search","c"],search:["Search this page","/"],
-    next:["Next item","Shift+ArrowDown"],previous:["Previous item","Shift+ArrowUp"],
+    next:["Next item","ArrowDown"],previous:["Previous item","ArrowUp"],
     fullscreen:["Toggle fullscreen reader","Space","Enter"],exit:["Exit fullscreen or close navigation","Escape"],
     original:["Open original in a new tab","o"],select:["Select item","x"],save:["Save to Library","s"],
     forward:["Forward item","f"],setAside:["Set aside in Staging or delete in Library","d"],
@@ -1219,7 +1219,7 @@ const desk=(()=>{
   function directory(parent,items,visibleEndpoints){
     const root=el(parent,"div","desk-grid directory-table");
     const table=append(root,"table",""),head=append(append(table,"thead",""),"tr","");
-    for(const title of ["Source","Priority","Platforms","Monitoring","Category"])append(head,"th",title).scope="col";
+    for(const title of ["Source","Priority","Platforms","Active endpoints","Category"])append(head,"th",title).scope="col";
     const body=append(table,"tbody",""),priorities=Object.keys(sourcePriorities);
     for(const item of items){
       const row=append(body,"tr",""),endpoints=visibleEndpoints(item);
@@ -1232,7 +1232,7 @@ const desk=(()=>{
       append(row,"td",sourcePriorities[priority]).dataset.sortValue=priorities.length-priorities.indexOf(priority);
       append(row,"td",[...new Set(endpoints.map(e=>sourcePlatforms[e.platform]))].join(", "));
       const count=endpoints.filter(e=>e.status==="monitoring").length;
-      append(row,"td",plural(count,"active endpoint")).dataset.sortValue=count;
+      append(row,"td",formatNumber(count)).dataset.sortValue=count;
       const cell=append(row,"td",item.categories.length?"":"—");
       cell.className="source-categories";
       cell.dataset.sortValue=item.categories.join(", ");

@@ -11,7 +11,7 @@ from docsrc.core.commands import LOCAL_OWNER
 from docsrc.core.installation import initialize, open_installation, open_read_snapshot
 from docsrc.core.io_steps import run_inline
 from docsrc.core.library import Library
-from docsrc.core.overview import activity
+from docsrc.core.overview import activity, activity_periods, connector_activity, connector_activity_periods
 from docsrc.server.http import Handler, snapshot_route
 from docsrc.server.runtime import SchedulerHeartbeat
 from test_delivery import command
@@ -83,6 +83,22 @@ class OverviewTest(unittest.TestCase):
                 self.assertEqual(sum(b["indexed"] for b in pulse["buckets"]),0)
                 self.assertIsNone(pulse["last_indexed_batch"])
                 self.assertNotIn("connectors",pulse)
+            for path,has_lifetime in (("/api/v2/overview",False),("/api/v2/connectors/activity",True),
+                                      ("/api/v2/index/activity",False)):
+                handler.path=path+"?days=all"
+                self.assertTrue(snapshot_route("GET",handler.path))
+                run_inline(handler._route())
+                code,bundle=result.pop()
+                self.assertEqual(code,200)
+                periods=bundle["periods"]
+                expected={1,7,30,"lifetime"} if has_lifetime else {1,7,30}
+                self.assertEqual(set(periods),expected)
+                self.assertEqual(len({period["as_of"] for period in periods.values()}),1)
+                self.assertEqual(periods[7]["buckets"],periods[30]["buckets"][-7:])
+                self.assertEqual(len(periods[1]["buckets"]),24)
+            handler.path="/api/v2/overview?days=all&intake=lifetime"
+            with self.assertRaises(ValueError):
+                run_inline(handler._route())
             for path in ("/api/v2/overview","/api/v2/connectors/activity","/api/v2/index/activity"):
                 for query in ("days=2","days=1&days=7","other=1","days=bad"):
                     handler.path=path+"?"+query
@@ -103,4 +119,12 @@ class OverviewTest(unittest.TestCase):
             aged=by_name(now+timedelta(hours=2))
             self.assertIsNotNone(aged["consumer"]["oldest_due_at"])
             self.assertIsNone(aged["expiring"]["oldest_due_at"])
+            bundle=activity_periods(lib,LOCAL_OWNER,"reference",now=now)
+            for days,pulse in bundle["periods"].items():
+                self.assertEqual(pulse,activity(lib,LOCAL_OWNER,"reference",days=days,now=now))
+            intake=connector_activity_periods(lib,LOCAL_OWNER,"reference",now=now)
+            for days,pulse in intake.items():
+                self.assertEqual(pulse,connector_activity(lib,LOCAL_OWNER,"reference",days=days,now=now))
+            lifetime=activity(lib,LOCAL_OWNER,"reference",days=7,lifetime_intake=True,now=now)
+            self.assertEqual(lifetime["lifetime"],bundle["lifetime_intake"]["lifetime"])
             self.assertEqual(aged["consumer"]["counts"]["leased"],1)

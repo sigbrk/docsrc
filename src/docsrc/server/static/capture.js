@@ -51,6 +51,7 @@ function sessionDetails(session) {
 }
 function requireSignIn(message="Your session is no longer valid. Sign in again to continue.") {
   closeDashboardDialogs();closeSourceMenu();sessionSuspended=true;cancelPendingUndo();
+  activitySnapshots.clear();
   clearProgressNotices();
   field("dashboard").hidden=true;field("login-brand").hidden=false;
   field("reconnect-card").hidden=true;field("connect").hidden=false;
@@ -59,6 +60,7 @@ function requireSignIn(message="Your session is no longer valid. Sign in again t
 }
 function requireReconnect(message,reload=false) {
   closeDashboardDialogs();closeSourceMenu();sessionSuspended=true;cancelPendingUndo();
+  activitySnapshots.clear();
   clearProgressNotices();
   field("dashboard").hidden=true;field("login-brand").hidden=false;field("connect").hidden=true;
   field("reconnect-card").hidden=false;field("reconnect-message").textContent=message;
@@ -889,7 +891,33 @@ function retainedCapacityBreakdown(capacity){
     [capacity.transient_items,"delivery copies"],[capacity.other_candidate_items,"in progress"]]
     .filter(([count])=>count>0).map(([count,label])=>formatNumber(count)+" "+label).join(" · ");
 }
-let overviewDays=1,overviewLifetime=false,overviewRequest=0,overviewLoading=false;
+let overviewDays=1,overviewLifetime=false;
+const ACTIVITY_REFRESH_MS=15000;
+const activitySnapshots=new Map();
+function activitySnapshot(path){
+  const scope=undoScope();
+  if(activitySnapshots.get(path)?.scope!==scope)
+    activitySnapshots.set(path,{path,scope,data:null,loading:false,at:0,error:null});
+  return activitySnapshots.get(path);
+}
+function currentActivitySnapshot(snapshot){
+  return activitySnapshots.get(snapshot.path)===snapshot&&snapshot.scope===undoScope()&&!sessionSuspended;
+}
+function loadActivitySnapshot(snapshot,force){
+  if(snapshot.loading||!force&&Date.now()-snapshot.at<ACTIVITY_REFRESH_MS)return null;
+  snapshot.loading=true;snapshot.at=Date.now();
+  return (async()=>{
+    try{
+      const data=await call(snapshot.path+"?days=all");
+      if(!currentActivitySnapshot(snapshot))return false;
+      snapshot.data=data;snapshot.error=null;
+    }catch(error){
+      if(!currentActivitySnapshot(snapshot))return false;
+      snapshot.error=error;
+    }finally{snapshot.loading=false;}
+    return true;
+  })();
+}
 const overviewChartSelections=new Map();
 const overviewPeriod=days=>days==="lifetime"?"Lifetime":days===1?"Last 24 hours":`Last ${days} days`;
 const overviewSum=(buckets,key)=>buckets.reduce((sum,b)=>sum+(b[key]||0),0);
@@ -1187,11 +1215,7 @@ function renderCollectionReliability(panel,pulse,chartKey,options){
 function renderOverviewIntake(parent,pulse,breakdownOpen){
   const {panel,header}=overviewPanel(parent,"intake","Collection reliability");
   panel.classList.add("overview-reliability");
-  activityPeriods(header,pulse.lifetime?"lifetime":pulse.days,async days=>{
-    overviewLifetime=days==="lifetime";
-    if(!overviewLifetime)overviewDays=days;
-    await overview();
-  },true);
+  activityPeriods(header,pulse.lifetime?"lifetime":pulse.days,selectOverviewActivityPeriod,true);
   renderCollectionReliability(panel,pulse,"intake",{breakdownOpen});
   const classifier=pulse.classifier,footer=append(panel,"div","");footer.className="overview-classifier";
   const {header:classifierHeader,identity}=panelHeading(footer,"Admission classifier","h4");badge(identity,classifier.enabled?"Enabled":"Disabled",classifier.enabled?"good":"neutral");
@@ -1281,6 +1305,26 @@ function renderOverviewIndex(parent,index,pulse,now){
   if(index.pending_reindex_documents)quietText(panel,formatNumber(index.pending_reindex_documents)+" reindex proposals awaiting review");
   overviewAction(panel,"Open research","index-page","index-search-view");
 }
+function restoreOverviewFocus(root,key){
+  if(key)[...root.querySelectorAll("[data-overview-focus]")]
+    .find(control=>control.dataset.overviewFocus===key)?.focus({preventScroll:true});
+}
+function renderOverviewPeriod(root,data){
+  const {activity:pulse,index,scheduler_status:heartbeat}=data,now=Date.parse(pulse.as_of);
+  const focus=root.contains(document.activeElement)?document.activeElement.dataset.overviewFocus:null;
+  const breakdownOpen=root.querySelector('[data-scroll-key="overview-activity-breakdown"]')?.open||false;
+  const replacement=document.createDocumentFragment();
+  renderOverviewIntake(replacement,pulse,breakdownOpen);
+  renderOverviewConnectors(replacement,pulse,heartbeat,now);
+  renderOverviewConsumers(replacement,pulse,now);
+  renderOverviewIndex(replacement,index,pulse,now);
+  preserveViewport(()=>{
+    for(const panel of [...replacement.children]){
+      root.querySelector('[data-scroll-key="'+panel.dataset.scrollKey+'"]').replaceWith(panel);
+    }
+    restoreOverviewFocus(root,focus);
+  });
+}
 function renderOverview(data){
   const root=field("overview"),pulse=data.activity,index=data.index,now=Date.parse(pulse.as_of);
   const focused=root.contains(document.activeElement)?document.activeElement.dataset.overviewFocus:null;
@@ -1327,33 +1371,48 @@ function renderOverview(data){
       ["Frozen connector batches",data.pending_connector_batches],["Semantic note intents",data.pending_semantic_note_intents]]);
     quietText(technical,"Open operations can be normal in-flight work. Activity reflects retained receipts; deleted connector history and purged evidence are not reconstructed.");
     overviewAction(technical,"Inspect operations","operations-page");
-    if(focused){const control=[...root.querySelectorAll("[data-overview-focus]")].find(c=>c.dataset.overviewFocus===focused);control?.focus({preventScroll:true});}
+    restoreOverviewFocus(root,focused);
   });
 }
-async function overview(){
-  const root=field("overview"),scope=undoScope(),request=++overviewRequest,days=overviewDays;
-  if(root.dataset.scope!==scope){root.dataset.scope=scope;delete root.dataset.stale;root.replaceChildren();quietText(root,"Loading overview…");field("overview-updated").textContent="Loading status…";overviewChartSelections.clear();}
-  overviewLoading=true;
-  const stillHere=()=>request===overviewRequest&&scope===undoScope()&&activePage==="overview-page"&&!sessionSuspended;
-  try{
-    const params=new URLSearchParams();
-    if(days!==1)params.set("days",days);
-    if(overviewLifetime)params.set("intake","lifetime");
-    const data=await call("/api/v2/overview"+(params.size?"?"+params:""));
-    if(!stillHere())return;
-    renderOverview(data);field("overview-updated").replaceChildren(dateStamp(data.activity.as_of,"Updated "));
-  }catch(error){
-    if(!stillHere())return;
+function selectOverviewActivityPeriod(days){
+  if(days===(overviewLifetime?"lifetime":overviewDays))return;
+  overviewLifetime=days==="lifetime";
+  if(!overviewLifetime)overviewDays=days;
+  const snapshot=activitySnapshot("/api/v2/overview");
+  if(snapshot.data)renderOverviewSnapshot(snapshot,{periodOnly:true});
+  else return overview();
+}
+function renderOverviewSnapshot(snapshot,{periodOnly=false}={}){
+  const root=field("overview"),data=snapshot.data;
+  if(data){
+    const period=data.periods[overviewDays],lifetime=data.lifetime_intake;
+    const activity=overviewLifetime?{...period,lifetime:lifetime.lifetime,connectors:lifetime.connectors}:period;
+    if(periodOnly)renderOverviewPeriod(root,{...data,activity});
+    else{
+      renderOverview({...data,activity});field("overview-updated").replaceChildren(dateStamp(activity.as_of,"Updated "));
+    }
+  }
+  if(snapshot.error){
     root.dataset.stale="true";
     const health=root.querySelector(".overview-health");
     if(health){health.hidden=false;health.querySelector(".status-title h3").textContent="Status unavailable";}
     field("overview-updated").textContent="Status unavailable · showing last confirmed information";
-    if(!root.querySelector(".overview-health")){root.replaceChildren();emptyState(root,"Could not load overview: "+error.message);button(root,"Retry",()=>overview());}
-  }finally{if(request===overviewRequest)overviewLoading=false;}
+    if(!health){root.replaceChildren();emptyState(root,"Could not load overview: "+snapshot.error.message);button(root,"Retry",()=>overview());}
+  }
+}
+async function overview(force=true){
+  const root=field("overview"),snapshot=activitySnapshot("/api/v2/overview");
+  if(root.dataset.scope!==snapshot.scope){
+    root.dataset.scope=snapshot.scope;delete root.dataset.stale;root.replaceChildren();
+    quietText(root,"Loading overview…");field("overview-updated").textContent="Loading status…";overviewChartSelections.clear();
+  }
+  const load=loadActivitySnapshot(snapshot,force);
+  if(load&&await load&&activePage==="overview-page"&&currentActivitySnapshot(snapshot))
+    renderOverviewSnapshot(snapshot);
 }
 setInterval(()=>{
-  if(activePage==="overview-page"&&selectedCollection&&!overviewLoading&&!document.hidden&&!sessionSuspended)void overview();
-},15000);
+  if(activePage==="overview-page"&&selectedCollection&&!document.hidden&&!sessionSuspended)void overview(false);
+},ACTIVITY_REFRESH_MS);
 function connectorErrorSource(error){
   const source=error?.author_url||error?.author_key;
   if(!source)return null;
@@ -4762,15 +4821,15 @@ function orderWatchMembers(authors,order){
     return order==="acceptance-desc"?y-x:x-y;
   });
 }
-let connectorActivityDays="lifetime",connectorActivityRequest=0,connectorActivityLoading=false,connectorActivityAt=0;
-let connectorActivityScope=null,connectorActivityPendingPulse=null;
-const CONNECTOR_ACTIVITY_REFRESH_MS=15000;
+let connectorActivityDays="lifetime",connectorActivityRendered=null;
 function connectorActivityVisible(){
   return activePage==="connectors-page"&&activeConnectorTab==="overview"&&selectedCollection&&
     !sessionSuspended&&!field("connector-overview").hidden;
 }
-async function selectConnectorActivityPeriod(days){
-  connectorActivityDays=days;await refreshConnectorActivity(true);
+function selectConnectorActivityPeriod(days){
+  if(days===connectorActivityDays&&connectorActivityRendered)return;
+  connectorActivityDays=days;
+  return refreshConnectorActivity(false,{selection:true});
 }
 function renderConnectorActivity(pulse){
   const panel=field("connector-collection-status"),health=field("connector-health-summary"),now=Date.parse(pulse.as_of);
@@ -4793,60 +4852,46 @@ function renderConnectorActivity(pulse){
     }
   });
 }
-async function refreshConnectorActivity(force=false,{preload=false}={}){
+async function refreshConnectorActivity(force=false,{preload=false,selection=false}={}){
   if(sessionSuspended||!selectedCollection||!preload&&!connectorActivityVisible())return;
-  const panel=field("connector-collection-status"),scope=undoScope();
-  if(connectorActivityScope!==scope){
-    connectorActivityScope=scope;++connectorActivityRequest;
-    connectorActivityLoading=false;connectorActivityAt=0;connectorActivityPendingPulse=null;
-  }
-  const initial=!preload&&(panel.dataset.scope!==scope||panel.hidden);
-  const background=!force&&!initial&&!preload;
-  if(background&&connectorViewportMoving())return;
+  const panel=field("connector-collection-status"),snapshot=activitySnapshot("/api/v2/connectors/activity");
+  const initial=!preload&&(panel.dataset.scope!==snapshot.scope||panel.hidden);
+  if(!force&&!initial&&!preload&&!selection&&connectorViewportMoving())return;
   if(initial){
-    panel.dataset.scope=scope;delete panel.dataset.stale;panel.removeAttribute("aria-busy");panel.hidden=false;panel.replaceChildren();
+    connectorActivityRendered=null;
+    panel.dataset.scope=snapshot.scope;delete panel.dataset.stale;panel.hidden=false;panel.replaceChildren();
     panelHeading(panel,"Collection reliability");quietText(panel,"Loading activity…");
     field("connector-health-summary").hidden=true;
   }
-  if(!preload&&connectorActivityPendingPulse?.days===connectorActivityDays){
-    renderConnectorActivity(connectorActivityPendingPulse.pulse);
-    connectorActivityPendingPulse=null;
+  function show(){
+    const pulse=snapshot.data?.periods[connectorActivityDays];
+    if(pulse&&pulse!==connectorActivityRendered){
+      renderConnectorActivity(pulse);connectorActivityRendered=pulse;
+    }
+    if(snapshot.error){
+      panel.dataset.stale="true";
+      const updated=panel.querySelector(".connector-activity-updated");
+      if(updated)updated.textContent="Activity unavailable · showing last confirmed information";
+      else if(!panel.querySelector(".overview-periods"))preserveViewport(()=>{
+        panel.replaceChildren();const {header}=panelHeading(panel,"Collection reliability");
+        activityPeriods(header,connectorActivityDays,selectConnectorActivityPeriod,true);
+        emptyState(panel,"Could not load connector activity.");
+        button(panel,"Retry",()=>refreshConnectorActivity(true));
+      });
+    }
   }
-  if(!preload&&connectorActivityLoading)panel.setAttribute("aria-busy","true");
-  if(!force&&(connectorActivityLoading||Date.now()-connectorActivityAt<CONNECTOR_ACTIVITY_REFRESH_MS))return;
-  const request=++connectorActivityRequest,days=connectorActivityDays;
-  connectorActivityLoading=true;connectorActivityAt=Date.now();
-  if(!preload)panel.setAttribute("aria-busy","true");
-  const current=()=>request===connectorActivityRequest&&scope===undoScope()&&!sessionSuspended;
-  const canRender=()=>connectorActivityVisible()&&(!background||!connectorViewportMoving());
-  try{
-    const pulse=await call("/api/v2/connectors/activity?days="+days);
-    if(!current())return;
-    if(canRender()){
-      renderConnectorActivity(pulse);connectorActivityPendingPulse=null;
-    }else connectorActivityPendingPulse={days,pulse};
-  }catch(error){
-    if(!current())return;
-    if(!canRender()){
-      if(preload)connectorActivityAt=0;
-      return;
-    }
-    panel.dataset.stale="true";
-    const updated=panel.querySelector(".connector-activity-updated");
-    if(updated)updated.textContent="Activity unavailable · showing last confirmed information";
-    else preserveViewport(()=>{
-      panel.replaceChildren();const {header}=panelHeading(panel,"Collection reliability");
-      activityPeriods(header,days,selectConnectorActivityPeriod,true);
-      emptyState(panel,"Could not load connector activity.");
-      button(panel,"Retry",()=>refreshConnectorActivity(true));
-    });
-  }finally{
-    if(request===connectorActivityRequest){
-      connectorActivityLoading=false;panel.removeAttribute("aria-busy");
-      if(background&&connectorViewportMoving())connectorActivityAt=0;
-    }
+  if(!preload)show();
+  if(selection&&snapshot.data)return;
+  const load=loadActivitySnapshot(snapshot,force||selection);
+  if(!preload&&snapshot.loading)panel.setAttribute("aria-busy","true");
+  if(!load)return;
+  if(await load&&currentActivitySnapshot(snapshot)){
+    panel.removeAttribute("aria-busy");
+    if(connectorActivityVisible()&&(force||initial||!connectorViewportMoving()))show();
+    else if(preload&&snapshot.error)snapshot.at=0;
   }
 }
+
 function renderConnectorsContent(items,force=false){
   connectorItems=items;renderConnectorNavigation();
   // Never destroy a live inline form during the 1.5-second status refresh.
@@ -9823,7 +9868,7 @@ function renderIndexSchedule(s){
   if(failedJob)renderJobFailure(config,failedJob);
   if(!q.enabled)quietText(config,"Resuming authorizes recurring requests to "+q.model+"; provider charges may apply.");
 }
-let indexActivityDays=1,indexActivityRequest=0,indexActivityLoading=false,indexActivityAt=0;
+let indexActivityDays=1,indexActivityRendered=null;
 function indexActivityVisible(){
   return activePage==="index-page"&&activeIndexTab==="index-build-view"&&selectedCollection&&!sessionSuspended&&!document.hidden;
 }
@@ -9833,7 +9878,7 @@ function renderIndexActivity(pulse){
   preserveViewport(()=>{
     panel.replaceChildren();delete panel.dataset.stale;
     const {header}=panelHeading(panel,"Indexing activity");
-    activityPeriods(header,pulse.days,async days=>{indexActivityDays=days;await refreshIndexActivity(true);});
+    activityPeriods(header,pulse.days,selectIndexActivityPeriod);
     quietText(panel,dateStamp(pulse.as_of,"Updated ")).classList.add("index-activity-updated");
     runMetrics(panel,[["Whole-document passes · "+overviewPeriod(pulse.days),formatNumber(overviewSum(pulse.buckets,"indexed")),true],
       ["Last successful classification job",overviewAge(pulse.last_indexed_batch,now)]]);
@@ -9841,34 +9886,47 @@ function renderIndexActivity(pulse){
   });
   if(focus)[...panel.querySelectorAll("[data-overview-focus]")].find(el=>el.dataset.overviewFocus===focus)?.focus({preventScroll:true});
 }
-async function refreshIndexActivity(force=false){
+function selectIndexActivityPeriod(days){
+  if(days===indexActivityDays&&indexActivityRendered)return;
+  indexActivityDays=days;
+  return refreshIndexActivity(false,{selection:true});
+}
+async function refreshIndexActivity(force=false,{selection=false}={}){
   if(!indexActivityVisible())return;
-  const panel=field("index-activity"),scope=undoScope();
-  if(panel.dataset.scope!==scope){
-    ++indexActivityRequest;indexActivityLoading=false;indexActivityAt=0;
-    panel.dataset.scope=scope;delete panel.dataset.stale;panel.replaceChildren();
+  const panel=field("index-activity"),snapshot=activitySnapshot(indexEndpoint("activity"));
+  if(panel.dataset.scope!==snapshot.scope){
+    indexActivityRendered=null;
+    panel.dataset.scope=snapshot.scope;delete panel.dataset.stale;panel.replaceChildren();
     panelHeading(panel,"Indexing activity");quietText(panel,"Loading activity…");
   }
-  if(!force&&(indexActivityLoading||Date.now()-indexActivityAt<15000))return;
-  const request=++indexActivityRequest,days=indexActivityDays;
-  indexActivityLoading=true;indexActivityAt=Date.now();panel.setAttribute("aria-busy","true");
-  const current=()=>request===indexActivityRequest&&scope===undoScope()&&indexActivityVisible();
-  try{
-    const pulse=await call(indexEndpoint("activity")+"?days="+days);
-    if(current())renderIndexActivity(pulse);
-  }catch(error){
-    if(!current())return;
-    panel.dataset.stale="true";
-    const status=panel.querySelector(".index-activity-updated");
-    if(status)status.textContent="Activity unavailable · showing last confirmed information";
-    else preserveViewport(()=>{
-      panel.replaceChildren();const {header}=panelHeading(panel,"Indexing activity");
-      activityPeriods(header,days,async value=>{indexActivityDays=value;await refreshIndexActivity(true);});
-      emptyState(panel,"Could not load indexing activity.");
-      button(panel,"Retry",()=>refreshIndexActivity(true));
-    });
-  }finally{if(request===indexActivityRequest){indexActivityLoading=false;panel.removeAttribute("aria-busy");}}
+  function show(){
+    const pulse=snapshot.data?.periods[indexActivityDays];
+    if(pulse&&pulse!==indexActivityRendered){
+      renderIndexActivity(pulse);indexActivityRendered=pulse;
+    }
+    if(snapshot.error){
+      panel.dataset.stale="true";
+      const status=panel.querySelector(".index-activity-updated");
+      if(status)status.textContent="Activity unavailable · showing last confirmed information";
+      else if(!panel.querySelector(".overview-periods"))preserveViewport(()=>{
+        panel.replaceChildren();const {header}=panelHeading(panel,"Indexing activity");
+        activityPeriods(header,indexActivityDays,selectIndexActivityPeriod);
+        emptyState(panel,"Could not load indexing activity.");
+        button(panel,"Retry",()=>refreshIndexActivity(true));
+      });
+    }
+  }
+  show();
+  if(selection&&snapshot.data)return;
+  const load=loadActivitySnapshot(snapshot,force||selection);
+  if(snapshot.loading)panel.setAttribute("aria-busy","true");
+  if(!load)return;
+  if(await load&&currentActivitySnapshot(snapshot)){
+    panel.removeAttribute("aria-busy");
+    if(indexActivityVisible())show();
+  }
 }
+
 async function indexStatus() {
   const scope=undoScope();
   let s;
