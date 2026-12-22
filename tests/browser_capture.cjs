@@ -798,7 +798,22 @@ async function checkAppearance(page){
   await layout.waitFor();
   assert.equal(await layout.inputValue(),"console");
   assert.equal(await theme.inputValue(),"terminal");
-  assert.match((await styles())[1][1],/JetBrainsMono/);
+  const consoleStyles=await styles();
+  assert.match(consoleStyles[0][1],/JetBrainsMono/);
+  for(const style of consoleStyles) assert.deepEqual(style,consoleStyles[0]);
+  await page.locator('#dashboard-nav [data-panel="staging-page"]').click();
+  const viewTab=page.locator("#staging-page .reader-heading .dashboard-tabs button").first();
+  for(const [width,height] of [[1280,900],[390,844]]){
+    await page.setViewportSize({width,height});
+    await viewTab.waitFor();
+    const cell=await viewTab.evaluate(el=>({
+      line:parseFloat(getComputedStyle(el).lineHeight),height:el.getBoundingClientRect().height
+    }));
+    assert.equal(cell.height,cell.line*(width===390?2:1));
+  }
+  await page.setViewportSize({width:1280,height:900});
+  await page.locator('#dashboard-nav [data-panel="settings-page"]').click();
+  await settingsTab(page,"Appearance");
   await theme.selectOption("tokyo-night");
   assert.equal(await root.getAttribute("data-dashboard-layout"),"console");
   await layout.selectOption("standard");

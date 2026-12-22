@@ -1206,32 +1206,78 @@ html:has(.source-inspector[open]){overflow:hidden}
 /* The shared Console layout supplies the shell, tables, meters and controls.
    These insets belong to Docsrc's overview, source inspector and queue reader. */
 :root[data-dashboard-layout="console"]{
-  & #overview, & #dashboard :is(.overview-grid,.overview-jumps), & #connector-list .connector-group{gap:1ch}
-  & #dashboard .overview-jumps button{padding:.4em 1ch;gap:0}
-  & #dashboard .overview-jumps strong{font-size:1.15rem}
-  & .overview-panel>.panel-heading{margin-bottom:.35em}
-  & .overview-chart{margin-block:.5em}
+  & #overview, & #dashboard .overview-grid, & #connector-list .connector-group{gap:var(--console-line) 1ch}
+  & #dashboard .overview-jumps{gap:0 1ch}
+  & #dashboard .overview-jumps button{padding:0 1ch;gap:0;align-content:start}
+  & #dashboard .nav-count{padding:0 1ch}
+  & #dashboard .page-heading>div>p.muted{margin-block:0}
+  & #dashboard .desk-grid{border-block:0;--table-inset:1ch}
+  & #dashboard-content .table-scroll table:not(.tree-table) :is(th,td){vertical-align:top}
+  & #connector-navigation{margin:var(--console-line) 0;padding:0;gap:0 1ch}
+  & #connector-navigation .connector-finder input{padding:0 1ch;min-height:var(--console-control);border:0}
+  & .overview-panel>.panel-heading, & .overview-panel>.panel-heading h3{margin:0}
+  & #dashboard #overview-page>.page-heading>div{gap:0 1ch}
+  & .overview-chart{margin-block:var(--console-line)}
+  & .overview-classifier{padding:0;margin-top:var(--console-line);border:0}
+  & .overview-classifier .panel-heading{margin-block:0}
+  & .overview-context, & .overview-history-note{margin-block:0}
+  & .overview-breakdown{margin-block:var(--console-line) 0}
+  & .overview-chart-heading{margin:0;gap:0 1ch}
+  & .overview-chart-legend{margin:0;gap:0 2ch}
+  & .overview-chart-legend>span{gap:1ch}
+  & .overview-chart-legend i{width:1ch;height:1ch}
+  & .overview-chart-detail{min-height:var(--console-line);margin:0}
+  & .overview-chart-grid{grid-template-columns:4ch minmax(0,1fr);gap:1ch;height:calc(5 * var(--console-line))}
+  & .overview-chart-axis{margin:0 0 0 5ch}
   & :is(.overview-chart-plot,.connector-activity-plot){gap:1px}
-  & :is(.overview-chart-plot,.connector-activity-plot)>button{padding:0;min-inline-size:0}
+  & #dashboard :is(.overview-chart-plot,.connector-activity-plot)>button{padding:0;min-inline-size:0;min-block-size:0;outline:none}
+  & #dashboard :is(.overview-chart-plot,.connector-activity-plot)>button:focus-visible{outline:var(--focus-ring);outline-offset:-2px}
   & :is(.connector-activity-column>span,.overview-chart-bar){
     mask-image:repeating-linear-gradient(to top,#000 0 3px,transparent 3px 4px);
   }
-  & .reader-heading{padding:.4em 1ch;gap:1ch}
-  & #dashboard .dashboard-page[data-reading] :is(.staging-toolbar,.queue-toolbar){padding:.35em 1ch}
-  & #dashboard .reading-queue:not([data-layout=feed]) .rows>.current-item{--reading-inset:1.5ch}
-  & #dashboard .reading-queue:not([data-layout=feed]) :is(.stage-card-header,.library-card-heading){padding-top:.65em}
-  & #dashboard .reading-queue:not([data-layout=feed]) .source-title>h3{font-size:1.1rem;letter-spacing:0}
-  & #dashboard .reading-queue .desk-bar{padding:.25em 1ch}
-  & #dashboard .reading-queue .source-card-footer{padding:.45em var(--reading-inset,1ch)}
-  & #dashboard .reading-queue .open-item{padding:2px 0;gap:1px}
-  & .reading-queue .desk-row{padding:0 1ch;min-height:44px}
+  & .reader-heading, & #dashboard .reading-queue .desk-bar{padding:0 1ch;gap:0 1ch;border-block:0}
+  & #dashboard .reading-queue .desk-bar, & #dashboard .reader-heading .desk-tools>*{min-height:var(--console-control)}
+  & #dashboard :is(.reading-queue .desk-bar,.reader-heading .desk-tools) :is(select,button),
+  & #dashboard .reader-heading .dashboard-tabs button{min-height:var(--console-control);padding-block:0;border-block:0}
+  & #dashboard .dashboard-page[data-reading] :is(.staging-toolbar,.queue-toolbar){padding:0 1ch;border:0;gap:0 1ch}
+  & #dashboard .queue-search{gap:0 1ch}
+  & #dashboard .queue-search :is(input[type=search],button:not(.search-clear)){
+    min-block-size:var(--console-control);height:var(--console-control);padding-block:0;border-block:0;
+  }
+  & #dashboard .reading-queue:not([data-layout=feed]) .rows>.current-item{--reading-inset:2ch}
+  & #dashboard .reading-queue:not([data-layout=feed]) :is(.stage-card-header,.library-card-heading){padding-top:var(--console-line)}
+  & #dashboard .reading-queue .source-card-footer{padding:0 var(--reading-inset,1ch)}
+  & #dashboard .reading-queue .open-item{padding:0;gap:0;outline-offset:-2px}
+  & #dashboard .reading-queue .open-item:not(:focus-visible){outline:0}
+  & .reading-queue .desk-row{padding:0 1ch;gap:1ch;border:0;min-height:calc(2 * var(--console-line))}
+  & .reading-queue .item-meta{gap:1ch}
   & #dashboard .reading-queue .desk-row[aria-current=true] :is(.open-item,strong,small,a){color:var(--accent-ink)}
-  & #dashboard .reading-queue :is(.rendered-markdown,.staged-tweet-text){line-height:1.45}
-  & :is(.connector-scheduler-status,.watched-author){padding:.65em 1ch}
-
+  & :is(.connector-scheduler-status,.watched-author){padding:0 1ch}
+  & #dashboard .desk-grid :is(td,th){padding-block:0}
+  & #dashboard .overview-connector-table td p{margin:0}
+  & #dashboard .side-tools{gap:0;margin:var(--console-line) 0}
+  & #dashboard .side-tools button, & #dashboard .reader-heading select{padding-block:0}
+  & .reading-queue .desk-row input[type=checkbox]{margin:0;width:2ch;height:2ch}
   @media(min-width:781px){
-    & #dashboard .overview-jumps button{min-height:0}
-    & #dashboard .reading-queue .desk-bar{min-height:34px}
-    & #dashboard .desk-grid :is(td,th){padding-block:2px}
+    & #dashboard .overview-jumps{
+      grid-template-columns:repeat(5,minmax(0,round(down,calc((100% - 4ch)/5),1ch)));
+    }
+  }
+  @container(min-width:741px){
+    & #dashboard .overview-key-metrics{grid-template-columns:repeat(4,minmax(0,round(down,calc((100% - 3ch)/4),1ch)))}
+    & #overview>.overview-grid{grid-template-columns:round(down,calc((100% - 1ch)/2),1ch) minmax(0,1fr)}
+  }
+  @media(max-width:780px){
+    & #dashboard .overview-jumps{grid-template-columns:repeat(3,minmax(0,round(down,calc((100% - 2ch)/3),1ch)))}
+    & #dashboard .queue-search{display:grid;grid-template-columns:minmax(0,1fr) auto auto}
+    & #dashboard .queue-search .queue-summary{grid-column:1/-1;justify-self:start;margin:0}
+    /* The title opens the whole two-line row. Metadata links keep their own hit area. */
+    & .reading-queue .desk-row .desk-fill{display:grid;grid-template-rows:repeat(2,var(--console-line))}
+    & #dashboard .reading-queue .desk-row .open-item{grid-area:1/1/3/2;align-content:start;width:100%}
+    & .reading-queue .desk-row .item-meta{grid-area:2/1;position:relative;pointer-events:none}
+    & .reading-queue .desk-row .item-meta a{pointer-events:auto}
+    & #dashboard .reader-heading .desk-tools{gap:0}
+    & #dashboard .reading-queue .desk-bar{gap:0}
+    & #dashboard .dashboard-shortcuts button{padding-inline:0}
   }
 }

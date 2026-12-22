@@ -679,10 +679,53 @@ kbd.shortcut-hint[data-key]::after{content:attr(data-key);text-transform:upperca
 :root[data-theme][data-dashboard-layout="console"]{
   --console-font:"JetBrainsMono Nerd Font Mono",ui-monospace,monospace;
   --desk-ui:var(--console-font); --desk-prose:var(--console-font); --terminal-font:var(--console-font);
-  --dashboard-title-size:1.35rem; --dashboard-section-size:1.05rem; --dashboard-card-title-size:1rem;
-  --dashboard-reading-size:1rem; --dashboard-meta-size:.9rem;
+  --console-line:1.5rem; --console-control:var(--console-line);
+  --dashboard-title-size:1rem; --dashboard-section-size:1rem; --dashboard-card-title-size:1rem;
+  --dashboard-reading-size:1rem; --dashboard-meta-size:1rem;
   --control-radius:0; --radius:0; --shadow:none;
-  font-family:var(--console-font); line-height:1.4; font-variant-numeric:tabular-nums;
+  font-family:var(--console-font); line-height:var(--console-line); font-variant-numeric:tabular-nums;
+  font-variant-ligatures:none;
+
+  /* A glyph always occupies the same cell, even in small labels, code or keycaps.
+     Consumers use ID-scoped font shorthands, so enforce the metrics at the text. */
+  & body, & body :where(*){
+    font-family:var(--console-font)!important; font-size:1rem!important; line-height:var(--console-line)!important;
+    letter-spacing:0!important; word-spacing:normal!important;
+  }
+  /* An inset rule occupies no grid space. Wrapped labels add whole lines. */
+  & :where(button,a.action-link,select,input:not([type=checkbox],[type=radio],[type=range],[type=file])), & .dashboard-nav a{
+    min-height:var(--console-control); padding:0 1ch; border-width:0;
+  }
+  & :where(button,a.action-link,select,input,summary):not(:focus-visible):where(:not([type=checkbox],[type=radio],[type=range],[type=file])){
+    outline:1px solid var(--border-strong);outline-offset:-1px;
+  }
+  & :is(.dashboard-nav,.dashboard-tabs,.desk-tabs,.dashboard-shortcuts,.desk-tools,.desk-bar,.page-heading) :is(a.action-link,button,select),
+  & .dashboard-nav a{min-height:var(--console-control);padding:0 1ch;border-width:0}
+  & .page-heading .muted{margin-block:0}
+  & :is(.dashboard-nav,.dashboard-shortcuts,.dashboard-tabs,.desk-tabs) [aria-current=page],
+  & :is(.dashboard-tabs,.desk-tabs) :is([aria-selected=true],[aria-pressed=true]){outline-offset:-2px}
+  & :is(.toolbar,.desk-tools,.desk-bar,.page-heading,.panel-heading,.status-title){gap:0 1ch}
+  & .desk-bar{padding:0 1ch;border-block:0}
+  & :is(.brand,.dashboard-nav){padding:0}
+  & .brand{min-height:calc(2 * var(--console-line));align-items:start}
+  & .brand>a{gap:1ch}
+  & :is(.brand .brand-icon,.dashboard-nav svg){width:2ch;height:var(--console-line)}
+  & .dashboard-nav :is(a,button){min-height:var(--console-control);gap:1ch}
+  & .nav-group{margin:var(--console-line) 0 0;padding:0 1ch}
+  & .desk-row{padding:0 1ch;gap:1ch;border-width:0}
+  & .desk-paper{padding:var(--console-line) 2ch}
+  & .rendered-markdown{--markdown-paragraph-gap:var(--console-line)}
+  & .rendered-markdown :is(h1,h2,h3,h4,h5,h6,pre,table){margin-block:var(--console-line) 0}
+  & .rendered-markdown :is(li,li>p){margin-block:0}
+  & .rendered-markdown :is(ul,ol){padding-inline-start:3ch}
+  & .rendered-markdown pre{padding:var(--console-line) 1ch}
+  & .rendered-markdown blockquote{padding:0 1ch;border:0;box-shadow:inset 2px 0 var(--border-strong)}
+  & :is(.desk-grid,.table-scroll){--table-inset:1ch}
+  & :is(.desk-grid,.table-scroll) :is(td,th){padding-block:0;border-block:0;vertical-align:middle}
+  & .sortable-table{--table-label-padding:1ch;--table-label-inset:1ch}
+  & .desk-grid td :is(button,.state-pill){vertical-align:top}
+  & .desk-grid .table-cell-actions>button{margin:0 1ch 0 0}
+  & th button.table-sort{min-height:var(--console-control);padding:0 1ch;border:0;gap:1ch}
 
   /* Some consumers have hard-coded radii on nested controls and status badges. */
   & :where(.dashboard-shell,.dashboard-dialog,dialog) :where(*), & dialog{border-radius:0!important}
@@ -691,29 +734,28 @@ kbd.shortcut-hint[data-key]::after{content:attr(data-key);text-transform:upperca
   & :is(.panel-heading,.panel-stat-section) :is(h2,h3,h4){color:var(--good)}
   & .card>.panel-heading{background:color-mix(in srgb,var(--good) 12%,var(--bg))}
   & .card>.panel-heading :is(h2,h3,h4){
-    background:var(--good);color:var(--bg);padding-inline:.65ch;
+    background:var(--good);color:var(--bg);padding-inline:1ch;
   }
   & :is(.nav-group,.metric-label,.desk-label,.meter-heading){color:var(--info)}
-  & .dashboard-shell{--workspace-gutter:1.5ch;--workspace-content-padding:1ch var(--workspace-gutter) 3ch}
+  & .dashboard-shell{--workspace-gutter:2ch;--workspace-content-padding:var(--console-line) var(--workspace-gutter) calc(2 * var(--console-line))}
   & :is(.sidebar,.desk-reader,.desk-bar,.topbar){background:var(--bg)}
   & :is(.card,.rows>section,.health-banner,.metric-card){
-    background:var(--bg);border-width:1px 0 0;padding:1ch 0;box-shadow:none;
+    background:var(--bg);border:0;padding:0;box-shadow:none;
   }
-  & :is(.card-grid,.metric-grid,.rows){gap:1ch}
-  & :is(.metric-grid,.rows,.meter,.disclosure,.table-scroll){margin-block:.65em}
-  & .card+.card{margin-block-start:.65em}
+  & :is(.card-grid,.metric-grid,.rows){gap:var(--console-line) 1ch}
+  & :is(.metric-grid,.rows,.meter,.disclosure,.table-scroll){margin-block:var(--console-line)}
+  & .card+.card{margin-block-start:var(--console-line)}
   & .card-grid>.card{margin-block:0}
   & .metric-card{min-height:0}
-  & .metric-value{font-size:1.25rem}
-  & :is(.page-heading,.panel-heading,.metric-label,.metric-value){margin-bottom:.35em}
-  & .count-strip{gap:.5em 1ch;padding-block:.5em}
-  & .count-strip>div>span:first-child{min-height:0}
-  & .count-strip strong{font-size:1.1rem;letter-spacing:0}
+  & :is(.page-heading,.panel-heading,.metric-label,.metric-value){margin-bottom:0}
+  & .count-strip{gap:0 1ch;padding-block:0;border-block:0;margin-block:var(--console-line)}
+  & .count-strip>div>span:first-child{min-height:0;margin:0}
   & :is(.desk-tabs,.dashboard-tabs,.dashboard-nav){gap:0}
   & :is(.desk-tabs,.dashboard-tabs){padding:0;border:0;background:transparent}
-  & .disclosure{padding:.4em 1ch;background:var(--bg)}
-  & .state-pill{padding:0 .5ch}
-  & kbd{background:var(--accent);color:var(--accent-ink);border:0;opacity:1;padding:0 .4ch}
+  & .disclosure{padding:0 1ch;background:var(--bg)}
+  & :is(details>summary,.disclosure-trigger){min-height:var(--console-control);padding:0 1ch;border:0;gap:1ch}
+  & .state-pill{padding:0 1ch;border:0;margin:0}
+  & kbd{background:var(--accent);color:var(--accent-ink);border:0;opacity:1;padding:0}
 
   & :is(.desk-grid,.table-scroll) thead th{
     background:var(--good);color:var(--bg);border-color:var(--good);letter-spacing:0;
@@ -744,18 +786,23 @@ kbd.shortcut-hint[data-key]::after{content:attr(data-key);text-transform:upperca
   }
   & .meter-fill{background:var(--good);box-shadow:none}
   & .meter-track[data-indeterminate] .meter-fill{background:var(--info)}
-  & .meter-heading{margin-bottom:2px}
+  & .meter-heading{margin:0}
+  & .meter:not(.meter-strip) .meter-track{height:var(--console-line);background-clip:content-box;padding-block:.25rem}
 
   @media(min-width:781px){
-    & .brand{min-height:44px}
-    & .nav-group{margin:.65em 0 .15em;padding:0 1ch}
-    & .dashboard-nav :is(a,button){padding:.2em 1ch;min-height:25px}
-    & :is(.dashboard-tabs,.desk-tabs) button, & th button.table-sort{min-height:25px;padding-block:2px}
-    & .desk-row{padding:.35em 1ch}
-    & :is(.desk-grid,.table-scroll) :is(td,th){padding-block:.2em}
+    & .dashboard-shell{--side-width:21ch}
+    & .dashboard-shell[data-rail=true]{--side-width:7ch}
+    & .sidebar{padding-inline:1ch calc(1ch - 1px)}
+    & .desk-split{grid-template-columns:minmax(28ch,round(down,var(--list-width,41%),1ch)) 0 minmax(0,1fr)}
+    & .card-grid{grid-template-columns:round(down,calc((100% - 1ch)/2),1ch) minmax(0,1fr)}
   }
   @media(max-width:780px){
-    & .workspace-content{padding-inline:1ch}
-    & :is(.dashboard-nav,.dashboard-tabs,.desk-tabs,.dashboard-shortcuts) :is(button,a){min-height:44px}
+    font-size:100%;
+    --console-control:calc(2 * var(--console-line));
+    & .workspace-content{padding:var(--console-line) 1ch calc(4 * var(--console-line))}
+    & .nav-group{margin:0}
+    & .sidebar{border-block:0;padding-inline:1ch}
+    & .dashboard-shortcuts{gap:0;padding:0 0 env(safe-area-inset-bottom,0px)}
+    & .table-scroll .icon-label-button{width:var(--console-control);height:var(--console-control)}
   }
 }
