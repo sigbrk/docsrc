@@ -93,6 +93,9 @@ def documents(library, actor: Actor, collection: str, *, pending: bool=True,
             or not 1<=limit<=128 or not 0<=offset<=1000000
             or not isinstance(query,str) or len(query.encode())>512):
         raise ValueError("invalid semantic review page")
+    author=query.removeprefix("author:").strip() if query.startswith("author:") else ""
+    if author:
+        query=""
     sql="""SELECT s.id AS document_id,v.id AS version_id,
         coalesce(p.job_id,c.job_id) AS job_id,coalesce(p.proposed_summary,c.summary) AS summary,
         j.model,v.metadata,lc.date_key,r.mode,p.job_id AS reindex_job_id,
@@ -111,8 +114,9 @@ def documents(library, actor: Actor, collection: str, *, pending: bool=True,
         WHERE s.collection=? AND s.visibility='active' AND (c.document_id IS NOT NULL OR p.document_id IS NOT NULL)
         AND (?=0 OR r.document_id IS NOT NULL) AND (?=0 OR p.document_id IS NOT NULL)
         AND (?='' OR instr(lower(v.metadata),lower(?))>0 OR instr(lower(coalesce(p.proposed_summary,c.summary)),lower(?))>0 OR s.id=?)
+        AND (?='' OR EXISTS (SELECT 1 FROM json_each(v.metadata,'$.authors') a WHERE a.value=? COLLATE NOCASE))
         """
-    args=(collection,int(pending),int(reindex_only),query,query,query,query)
+    args=(collection,int(pending),int(reindex_only),query,query,query,query,author,author)
     rows=library.db.execute(sql+" ORDER BY v.accepted_at DESC,s.id LIMIT ? OFFSET ?",(*args,limit+1,offset)).fetchall()
     total=len(rows) if not offset and len(rows)<=limit else library.db.execute("SELECT count(*) FROM ("+sql+")",args).fetchone()[0]
     from .source_directory import document_research_priorities

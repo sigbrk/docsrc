@@ -18,6 +18,7 @@ from docsrc.core.installation import initialize, open_installation
 from docsrc.core.library import Library
 from docsrc.core.models import AdmissionPolicy
 from docsrc.core.staging import Staging
+from test_service import envelope
 from test_staging import command, packet
 
 
@@ -81,7 +82,7 @@ def check(page):
     expect(toggle).to_have_accessible_name("Enter fullscreen")
     expect(row.first.locator("strong")).to_have_css("font-weight", "400")
     expect(row.nth(1).locator("strong")).to_have_css("font-weight", "600")
-    press("j")
+    press("ArrowDown")
     expect(heading).to_have_text("Entry 33")
     # Unlinked documents and invalid locators must not open embedded links.
     assert page.evaluate("""() => {
@@ -95,7 +96,7 @@ def check(page):
       } finally {item.input=input;}
     }""")
     expect(row.nth(1).locator("strong")).to_have_css("font-weight", "400")
-    press("k")
+    press("ArrowUp")
     expect(heading).to_have_text("Entry 34")
     press("x")
     expect(find("#bulk")).to_be_visible()
@@ -194,7 +195,7 @@ def check(page):
     # Save keeps the link available in Activity, out of the reading pane.
     # Restoration changes the server sort key. Save advances by position.
     selected = find('#staging-page .desk-row[aria-current="true"]')
-    next_title = selected.locator("xpath=following-sibling::*[1]/button/strong").inner_text()
+    next_title = selected.locator("xpath=following-sibling::*[1]").locator(".open-item strong").inner_text()
     press("s")
     expect(heading).to_have_text(next_title)
     expect(find("#routine-status")).to_contain_text("Saved")
@@ -262,7 +263,7 @@ def check(page):
     directory = find(".directory-table")
     expect(directory.locator("tbody tr")).to_have_count(3)
     original = directory.locator("tbody td:first-child").all_text_contents()
-    for title in ("Source","Priority","Platforms","Monitoring","Category"):
+    for title in ("Source","Priority","Platforms","Active endpoints","Category"):
         header = directory.get_by_role("columnheader",name=title,exact=True)
         control = header.get_by_role("button")
         control.click()
@@ -425,6 +426,39 @@ def check(page):
     assert not errors, errors
 
 
+def check_library_refresh(page, browser, origin):
+    page.goto(origin+"/#collection=reference&page=library-page&library=sources")
+    rows=page.locator("#library-page .desk-row")
+    read=rows.get_by_role("button",name="Read Entry 02")
+    read.click()
+    active=page.locator("#library-results .current-item")
+    expect(active.locator("h3").first).to_have_text("Entry 02")
+    card=active.element_handle()
+    before=rows.count()
+
+    writer=browser.new_page()
+    try:
+        writer.goto(origin)
+        expect(writer.locator("#dashboard-nav")).to_be_visible()
+        writer.evaluate("(capture) => call('/api/v2/captures',capture)",envelope("Live Library arrival"))
+    finally:
+        writer.close()
+    page.bring_to_front()
+    expect(rows).to_have_count(before+1)
+    assert active.evaluate("(el,previous) => el===previous",card)
+    expect(read).to_be_focused()
+
+    entry=rows.filter(has_text="Entry 04")
+    entry.get_by_role("link",name="Filter by author Fixture Author").click()
+    expect(rows).to_have_count(before)
+    expect(page).to_have_url(re.compile(r"library-author=Fixture\+Author"))
+    page.go_back(wait_until="commit")
+    expect(rows).to_have_count(before+1)
+    entry.get_by_role("link",name="Filter by date 2020-01-02").click()
+    expect(rows).to_have_count(1)
+    expect(rows.first).to_contain_text("Entry 04")
+
+
 with tempfile.TemporaryDirectory() as tmp:
     state = Path(tmp)/"state"
     initialize(state,Path(tmp)/"notes")
@@ -433,6 +467,8 @@ with tempfile.TemporaryDirectory() as tmp:
         stage = Staging(library)
         for i in range(35):
             doc = packet(f"item{i}", "Paragraph.\n\n"*100, title=f"Entry {i:02d}")
+            if i==4:
+                doc = replace(doc,metadata=replace(doc.metadata,published_at="2020-01-02T12:00:00Z"))
             if i in (0,34):
                 doc = replace(doc,metadata=replace(doc.metadata,source_url=f"https://reader.example.org/post/{i}"))
             if i < 5:
@@ -459,6 +495,7 @@ with tempfile.TemporaryDirectory() as tmp:
             page.context.route("https://reader.example.org/**",lambda route:route.fulfill(content_type="text/html",body="Post"))
             page.goto(origin)
             check(page)
+            check_library_refresh(browser.new_page(viewport={"width":1280,"height":850}),browser,origin)
             browser.close()
             print("Workbench browser checks passed")
     finally:

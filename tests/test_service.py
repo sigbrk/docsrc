@@ -2017,6 +2017,30 @@ serve(Path(sys.argv[1]),port=0,authentication="required")
         feeds=self.owner_call("GET","/api/v2/consumers")["items"]
         self.assertEqual(next(row for row in feeds if row["name"]=="archive-feed")["counts"].get("pending",0),0)
 
+    def test_library_dashboard_observes_updates_at_the_same_document_count(self):
+        self.start()
+        self.login()
+        def counts():
+            return self.owner_call("POST","/api/v2/navigation-counts",{"include_library_sequence":True})
+        def search():
+            return self.owner_call("POST","/api/v2/library/search",{"dashboard_previews":True})
+
+        self.assertEqual(counts()["library_sequence"],search()["library_sequence"])
+        self.capture_call(envelope())
+        first_counts,first_page=counts(),search()
+        self.assertEqual(first_counts["library"],1)
+        self.assertEqual(first_counts["library_sequence"],first_page["library_sequence"])
+
+        row=first_page["items"][0]
+        self.owner_call("POST","/api/v2/library/"+row["source_id"]+"/metadata",
+            {"version_id":row["version_id"],"request_id":"edit-live-document","title":"Revised document"})
+        next_counts,next_page=counts(),search()
+        self.assertEqual(next_counts["library"],1)
+        self.assertGreater(next_counts["library_sequence"],first_counts["library_sequence"])
+        self.assertEqual(next_counts["library_sequence"],next_page["library_sequence"])
+        self.assertEqual(first_page["items"][0]["source_id"],next_page["items"][0]["source_id"])
+        self.assertNotEqual(first_page["items"][0]["version_id"],next_page["items"][0]["version_id"])
+
     def test_library_website_filter_uses_existing_collection_evidence(self):
         from docsrc.core.collections import create_collection, local_collection_actor
         from docsrc.core.models import DocumentIdentity, DocumentMetadata, DocumentPacket, Provenance

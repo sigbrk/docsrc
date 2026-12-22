@@ -29,7 +29,7 @@ from docsrc.core.collections import (
 )
 from docsrc.core.deletion import plan_delete,delete,withdraw,withdrawn,plan_batch_delete,delete_batch,MAX_BATCH_SOURCES
 from docsrc.core.staging import AlreadySavedForStaging, Staging
-from docsrc.core.status import status,operations,recover_operations,navigation_counts,connector_http_failure
+from docsrc.core.status import status,operations,recover_operations,navigation_counts,library_sequence,connector_http_failure
 from docsrc.core import delivery
 from docsrc.core.metadata_edit import MetadataEdit,correct_metadata
 from docsrc.connectors.scheduler import Scheduler,MAX_CONFIG_BYTES,PollTierConflict
@@ -126,7 +126,8 @@ class EmptyInput(Strict):
 
 
 class NavigationCountsInput(Strict):
-    pending_discards: list[str]=Field(max_length=10000)
+    pending_discards: list[str] | None=Field(default=None,max_length=10000)
+    include_library_sequence: bool=False
 
 
 class LimitsInput(Strict):
@@ -1203,8 +1204,11 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200,result if m.action=="delete" else with_live_polls(result))
             return
         if path=="/api/v2/navigation-counts":
-            pending=self._model(NavigationCountsInput).pending_discards if post else None
-            self._json(200,navigation_counts(lib,actor,collection,pending_discards=pending))
+            options=self._model(NavigationCountsInput) if post else NavigationCountsInput()
+            counts=navigation_counts(lib,actor,collection,pending_discards=options.pending_discards)
+            if options.include_library_sequence:
+                counts["library_sequence"]=library_sequence(lib,collection)
+            self._json(200,counts)
             return
         if path=="/api/v2/overview" and not post:
             from docsrc.core.overview import activity, activity_periods
@@ -1327,6 +1331,8 @@ class Handler(BaseHTTPRequestHandler):
                                                query=m.query,limit=m.limit,offset=m.offset,dashboard_preview=preview,tag_origin=m.tag_origin,
                                                monitored_source=m.monitored_source,bookmarked=m.bookmarked,website=m.website,
                                                indexed=m.indexed,sort=m.sort)
+            if m.dashboard_previews:
+                result["library_sequence"]=library_sequence(lib,collection)
             self._json(200,result)
             return
         match=re.fullmatch(r"/api/v2/library/("+HEX+r")/bookmark",path)

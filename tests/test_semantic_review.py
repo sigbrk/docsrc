@@ -35,8 +35,8 @@ class SemanticReviewTest(unittest.TestCase):
         self.vault=root/"vault"
         initialize(self.state,self.vault)
 
-    def save(self,lib,key,body="Synthetic source text.",request=None,tags=("manual",)):
-        packet=DocumentPacket(DocumentIdentity("file",key),DocumentMetadata(key,authors=("HF",),tags=tags),
+    def save(self,lib,key,body="Synthetic source text.",request=None,tags=("manual",),authors=("HF",)):
+        packet=DocumentPacket(DocumentIdentity("file",key),DocumentMetadata(key,authors=authors,tags=tags),
             body.encode(),(Artifact("original",key+".txt","text/plain",body.encode()),),
             "full_text",Provenance("supplied-document",datetime.now(timezone.utc)))
         return lib.save(LOCAL_OWNER,IntakeRequest(request or key,C,AdmissionPolicy.AUTO_SAVE,packet))
@@ -61,6 +61,17 @@ class SemanticReviewTest(unittest.TestCase):
     def edit(self,lib,item,tags,revision=None):
         return review.save_documents(lib,LOCAL_OWNER,C,self.revision(lib) if revision is None else revision,[
             {**{key:item[key] for key in ("document_id","version_id","job_id")},"tags":tags}])
+
+    def test_document_author_filter_matches_author_instead_of_title(self):
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            self.save(lib,"Case study",request="case-study",authors=("Example Author",))
+            self.save(lib,"About Example Author","Another document about that author.",request="about-author")
+            self.classify(lib,[],limit=2)
+            matching=review.documents(lib,LOCAL_OWNER,C,pending=False,query="author:Example Author")
+            self.assertEqual([item["title"] for item in matching["items"]],["Case study"])
+            keyword=review.documents(lib,LOCAL_OWNER,C,pending=False,query="Example Author")
+            self.assertEqual(keyword["total"],2)
 
     def test_unrelated_tag_and_document_edits_leave_running_index_batch_valid(self):
         from docsrc.core.tag_edit import edit_branches

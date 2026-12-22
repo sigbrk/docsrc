@@ -689,7 +689,10 @@ async function refreshNavigationCounts(force=false){
   const pending=pendingNavigationDiscards();
   navigationCountBusy=true;
   try{
-    const counts=await call("/api/v2/navigation-counts",pending.length?{pending_discards:pending.map(entry=>entry.id)}:undefined);
+    const options={};
+    if(pending.length)options.pending_discards=pending.map(entry=>entry.id);
+    if(activePage==="library-page")options.include_library_sequence=true;
+    const counts=await call("/api/v2/navigation-counts",Object.keys(options).length?options:undefined);
     if(request!==navigationCountRequest||collection!==selectedCollection||sessionSuspended)return;
     if(Number.isSafeInteger(counts.staging)&&counts.staging>=0&&(!pending.length||Array.isArray(counts.pending_inbox))){
       navigationStagingConfirmed=counts.staging;
@@ -701,6 +704,7 @@ async function refreshNavigationCounts(force=false){
     if(Number.isSafeInteger(counts.library)&&counts.library>=0){
       setNavigationCount("library",compactCount(counts.library),counts.library,formatNumber(counts.library)+" active documents");
     }
+    if(Number.isSafeInteger(counts.library_sequence))void refreshOpenLibrary(counts.library_sequence);
     const displayed=renderNavigationStaging();
     if(displayed!==null)desk.inboxCount(displayed);
     return displayed===null?counts:{...counts,staging:displayed};
@@ -757,6 +761,48 @@ function badge(parent,value,tone) {
   return el;
 }
 function quietText(parent,text) { const p=append(parent,"p",text);p.className="muted";return p; }
+function documentDate(value){
+  const day=value?.slice(0,10);
+  return day&&/^\d{4}-\d{2}-\d{2}$/.test(day)?day:"";
+}
+function documentFacet(parent,view,facet,value,label=value){
+  if(!value){parent.append(label);return;}
+  const facetLink=append(parent,"a",label);
+  facetLink.setAttribute("aria-label","Filter by "+facet+" "+value);
+  if(view==="research"||view==="review"){
+    facetLink.href=view==="research"?"#research-form":"#semantic-review-filter";
+    facetLink.onclick=report(async()=>{
+      if(view==="review"){
+        if(!await canReloadReview())return;
+        field("semantic-review-query").value="author:"+value;
+        await reviewPanel();
+      }else{
+        if(facet==="author")field("research-author").value=value;
+        else field("research-since").value=field("research-until").value=value;
+        await researchSearch();
+      }
+    });
+    return;
+  }
+  const route=new URLSearchParams(location.hash.slice(1));
+  if(view==="library"&&activeLibraryTab==="tags"){
+    route.set("library","sources");
+    if(librarySelectedTag)route.set("library-tag",librarySelectedTag);
+    if(libraryTagOrigin()!=="all")route.set("library-origin",libraryTagOrigin());
+    route.delete("tag-path");route.delete("tag-origin");
+  }
+  if(facet==="author")route.set(view+"-author",value);
+  else{route.set("library-since",value);route.set("library-until",value);}
+  facetLink.href="#"+route;
+}
+function documentMetaLine(parent,view,authors,date){
+  const line=quietText(parent,"");
+  if(date)documentFacet(line,view,"date",view==="review"?null:documentDate(date),date);
+  for(const author of authors){
+    if(line.hasChildNodes())line.append(" · ");
+    documentFacet(line,view,"author",author);
+  }
+}
 function emptyState(parent,text) { const el=append(parent,"p",text);el.className="empty-state";return el; }
 function detailList(parent,entries) {
   const dl=append(parent,"dl","");dl.className="detail-list";
@@ -8215,7 +8261,7 @@ function contentDisclosure(parent,label,path,initial=null){
 const MAX_LIBRARY_SELECTION=100;
 const librarySelection=new Map();
 let libraryRows=[],libraryLoadEpoch=0,libraryLoading=false,libraryBatchBusy=false,libraryFilterSignature="";
-let libraryApplied=null,libraryPaginationFailed=false;
+let libraryApplied=null,libraryPaginationFailed=false,libraryRefreshInFlight=false;
 let librarySearch={query:"",author:"",tag:"",kind:"",website:"",since:"",until:"",origin:"all"};
 function closeLibraryAction(){
   const dialog=field("library-action-dialog");
@@ -8900,6 +8946,71 @@ async function refreshSearchSuggestions(prefix,collection){
     }else updateQueueSuggestions(prefix,data);
   }catch{/* Search remains usable if suggestions are unavailable. */}
 }
+const LIBRARY_PAGE_SIZE=25;
+async function libraryPage(filters,offset){
+  return call("/api/v2/library/search",{...filters,limit:LIBRARY_PAGE_SIZE,offset,dashboard_previews:true});
+}
+function libraryNextOffset(data,offset){
+  return Number.isSafeInteger(data.next_offset)&&data.next_offset>offset?data.next_offset:null;
+}
+
+async function refreshOpenLibrary(sequence){
+  const applied=libraryApplied,epoch=libraryLoadEpoch,scope=undoScope(),mode=activeLibraryTab;
+  const current=()=>activePage==="library-page"&&activeLibraryTab===mode&&
+    scope===undoScope()&&libraryApplied===applied&&epoch===libraryLoadEpoch&&
+    !document.hidden&&!sessionSuspended&&!librarySelectionLocked()&&!document.querySelector("dialog[open]");
+  if(!["sources","bookmarks"].includes(mode)||!applied||!Number.isSafeInteger(applied.sequence)||
+      sequence===applied.sequence||libraryRefreshInFlight||!current())return;
+  libraryRefreshInFlight=true;
+  try{
+    let data=await libraryPage(applied.filters,0);
+    if(!current()||!Number.isSafeInteger(data.library_sequence)||data.library_sequence===applied.sequence)return;
+    const first=data,items=[...data.items];
+    const growth=Math.max(0,data.total-Number(field("library-match-count").dataset.total||0));
+    const target=libraryRows.length+Math.min(LIBRARY_PAGE_SIZE,growth);
+    let next=libraryNextOffset(data,0);
+    while(next!==null&&items.length<target){
+      const offset=next;
+      data=await libraryPage(applied.filters,offset);
+      if(!current()||data.library_sequence!==first.library_sequence)return;
+      items.push(...data.items);
+      next=libraryNextOffset(data,offset);
+    }
+    const panel=field("library-results");
+    const previous=new Map([...panel.children].filter(card=>card.dataset.sourceId).map(card=>[card.dataset.sourceId,card]));
+    // Keep existing cards and their controls mounted when only other
+    // documents changed. Preserve the active reader and checkbox state.
+    preserveViewport(()=>{
+      const scroll=panel.scrollTop;
+      const cards=items.map(row=>{
+        if(librarySelection.has(row.source_id)&&librarySelection.get(row.source_id).version_id!==row.version_id)
+          librarySelection.delete(row.source_id);
+        const card=previous.get(row.source_id);
+        return card&&JSON.stringify(card.documentItem)===JSON.stringify(row)?card:renderLibraryCard(row,applied.origin);
+      });
+      const keep=new Set(cards);
+      for(const child of [...panel.children])if(!keep.has(child))child.remove();
+      cards.forEach((card,index)=>{
+        if(panel.children[index]!==card)panel.insertBefore(card,panel.children[index]||null);
+      });
+      if(!cards.length)emptyLibraryResults(panel,mode==="bookmarks");
+      if(first.unindexed)append(panel,"p",first.unindexed+" unindexed documents require reconciliation.");
+      panel.scrollTop=scroll;
+      libraryRows=items;
+      matchCount("library-match-count",first.total);
+      libraryNext=next;libraryPaginationFailed=false;applied.sequence=first.library_sequence;
+      desk.loaded("library");syncLibrarySelection();syncLibraryPagination();
+    });
+    void refreshSearchSuggestions("library",applied.collection);
+  }catch{/* Retry on the next count tick, keeping the current reader intact. */}
+  finally{libraryRefreshInFlight=false;}
+}
+
+function emptyLibraryResults(panel,bookmarkMode){
+  const filtered=Object.entries(librarySearch).some(([key,value])=>key==="origin"?value!=="all":value);
+  emptyState(panel,bookmarkMode?(filtered?"No matching bookmarks.":"No bookmarks yet."):"No matching saved documents.");
+}
+
 async function library(offset=0,keepSelection=false,refreshTags=true) {
   if(libraryBatchBusy)throw Error("Finish the library operation first.");
   if(activeLibraryTab==="withdrawn"){
@@ -8938,7 +9049,7 @@ async function library(offset=0,keepSelection=false,refreshTags=true) {
       libraryTagTree=buildLibraryTagTree(tags.items);libraryTagSourceCount=tags.source_count;
       libraryTagsLoaded=true;renderLibraryTags();
     }
-    const data=await call("/api/v2/library/search",{...filters,limit:25,offset,dashboard_previews:true});
+    const data=await libraryPage(filters,offset);
     if(epoch!==libraryLoadEpoch||collection!==selectedCollection||activePage!=="library-page")return;
     const panel=field("library-results"),scrollPosition=appendPage?window.scrollY:null;
     preserveViewport(()=>{
@@ -8964,16 +9075,14 @@ async function library(offset=0,keepSelection=false,refreshTags=true) {
         librarySelection.delete(row.source_id);
       libraryRows.push(row);existing.add(row.source_id);panel.append(renderLibraryCard(row,origin));
     }
-    if(!appendPage&&!libraryRows.length)emptyState(panel,bookmarkMode?
-      (Object.entries(librarySearch).some(([key,value])=>key==="origin"?value!=="all":value)?"No matching bookmarks.":"No bookmarks yet."):
-      "No matching saved documents.");
+    if(!appendPage&&!libraryRows.length)emptyLibraryResults(panel,bookmarkMode);
     if(!appendPage&&data.unindexed)append(panel,"p",data.unindexed+" unindexed documents require reconciliation.");
     // The sentinel moves as rows are inserted above it; never follow that movement.
     if(scrollPosition!==null&&window.scrollY!==scrollPosition)window.scrollTo({top:scrollPosition,behavior:"instant"});
     });
     desk.loaded("library");
-    libraryApplied={origin,filters,collection};
-    libraryNext=Number.isSafeInteger(data.next_offset)&&data.next_offset>offset?data.next_offset:null;
+    libraryApplied={origin,filters,collection,sequence:appendPage?libraryApplied.sequence:data.library_sequence};
+    libraryNext=libraryNextOffset(data,offset);
     if(!appendPage&&!tagMode)void refreshSearchSuggestions("library",collection);
   }finally{
     if(epoch===libraryLoadEpoch){
@@ -9045,8 +9154,7 @@ function renderLibraryCard(row,origin,historical=false){
     showLibraryForwardStatus(append(title,"span",""),row.forwarding_state);
     libraryBookmarkControl(controls,row);
   }
-  if(row.kind!=="book")quietText(section,[row.date_key||row.metadata.published_at,
-    ...row.metadata.authors].filter(Boolean).join(" · "));
+  if(row.kind!=="book")documentMetaLine(section,"library",row.metadata.authors,row.date_key||row.metadata.published_at);
   if(row.semantic_summary&&row.kind!=="book")append(section,"p",row.semantic_summary).className="source-summary";
   const automated=new Set(row.metadata.automated_tags||[]);
   const assigned=(row.metadata.tags||[]).filter(tag=>origin==="all"||
@@ -10604,7 +10712,7 @@ async function reviewPanel(offset=0) {
     check.onchange=()=>{if(check.checked)reviewSelected.set(item.source_id,{item,tags,summaryDraft});
       else reviewSelected.delete(item.source_id);updateReviewBulk();};
     if(!item.reindex&&item.mode==="review-all")badge(title,"Review all assignments","warn");
-    quietText(row,[item.date_key,...item.authors].filter(Boolean).join(" · "));
+    documentMetaLine(row,"review",item.authors,item.date_key);
     if(!item.reindex)quietText(row,"Indexed with "+reviewModelLabel(item.model)).classList.add("review-model");
     if(!item.reindex){
       const summary=append(row,"div","");summary.className="review-ai-summary";
@@ -10840,7 +10948,7 @@ async function researchSearch(offset=0) {
     const heading=sourceTitle(row,item.metadata.title);
     researchPriorityBadge(heading,item.research_priority);
     if(item.coverage)badge(heading,humanLabel(item.coverage),"neutral");
-    quietText(row,[item.date_key,...item.metadata.authors].filter(Boolean).join(" · "));
+    documentMetaLine(row,"research",item.metadata.authors,item.date_key);
     if(item.semantic_summary)append(row,"p",item.semantic_summary).className="source-summary";
     if(item.semantic_tags.length)tagList(row,item.semantic_tags);
     const actions=append(row,"footer","");actions.className="toolbar source-card-footer";
@@ -10909,6 +11017,7 @@ async function startDashboard() {
 }
 setInterval(()=>{void checkBrowserSession();},SESSION_CHECK_MS);
 document.addEventListener("visibilitychange",()=>{
+  if(!document.hidden&&activePage==="library-page")void refreshNavigationCounts();
   if(!document.hidden&&(!browserSession||Date.now()-browserSession.checkedAt>15000))
     void checkBrowserSession(true);
 });

@@ -392,7 +392,9 @@ const desk=(()=>{
     const url=meta.source_url||item.input?.locator;
     let host="";
     try{host=new URL(url).hostname.replace(/^www\./,"");}catch{}
-    const byline=[tweet?"X":host,tweet?.handle?"@"+tweet.handle:meta.authors?.[0]||item.authors?.[0]||item.kind||item.input?.kind].filter(Boolean);
+    const website=tweet?"X":host;
+    const author=tweet?.handle?"@"+tweet.handle:meta.authors?.[0]||item.authors?.[0]||item.author_key;
+    const byline=[website,author||item.kind||item.input?.kind].filter(Boolean);
     const row=document.createElement("div");row.className="desk-row";
     const check=card.querySelector(".stage-select input,.library-select input");
     let box;
@@ -403,17 +405,26 @@ const desk=(()=>{
     const seenKey=card.dataset.versionId||card.dataset.candidate||item.request_id;
     const entry={row,card,key,check,box,seenKey,title,byline:byline.join(" · ")};
     if(q.seen.has(seenKey))row.dataset.seen="true";
-    const open=button(row,"",()=>choose(q,entry,true,true),"open-item");
+    const itemLabel=el(row,"div","desk-fill");
+    const open=button(itemLabel,"",()=>choose(q,entry,true,true),"open-item");
     open.title=title;open.setAttribute("aria-label","Read "+title);
     append(open,"strong",title);
-    const metaRow=append(open,"span","");metaRow.className="item-meta";
-    append(metaRow,"small",byline.join(" · ")||humanLabel(item.state||item.action||"Document"));
-    const date=item.received_at||item.accepted_at||item.created_at||item.acted_at||meta.published_at;
-    if(date)append(metaRow,"small",dateStamp(date));
+    const metaRow=el(itemLabel,"div","item-meta");
+    const authorLine=append(metaRow,"small","");
+    if(author){
+      if(website)authorLine.append(website+" · ");
+      documentFacet(authorLine,q.prefix,"author",author);
+    }else authorLine.textContent=byline.join(" · ")||humanLabel(item.state||item.action||"Document");
+    const publishedDate=q.prefix==="library"&&(item.date_key||meta.published_at);
+    const date=publishedDate||item.received_at||item.accepted_at||item.created_at||item.acted_at||meta.published_at;
+    if(date)documentFacet(append(metaRow,"small",""),q.prefix,"date",documentDate(publishedDate||null),
+      publishedDate||dateStamp(date));
     const heading=card.querySelector(".stage-card-heading");
     if(heading&&byline.length){
-      const source=el(heading,"div","reader-byline",byline.join(" · "));
-      if(date){source.append(" · ");source.append(dateStamp(date));}
+      const source=el(heading,"div","muted");
+      const line=append(source,"small","");
+      line.append(...[...authorLine.childNodes].map(node=>node.cloneNode(true)));
+      if(date)line.append(" · ",dateStamp(date));
       heading.prepend(source);
     }
     q.rowCache.set(card,entry);return entry;
@@ -592,6 +603,7 @@ const desk=(()=>{
     if(changed&&pos&&item?.key===pos.key)q.full=!!pos.full;
     if(!item)q.full=false;
     if(changed||entries.length!==q.items.length||entries.some((entry,i)=>entry!==q.items[i])){
+      const atTop=q.list.scrollTop===0;
       const anchor=old?.row.isConnected?old.row.getBoundingClientRect().top:null;
       observeUnread(q,entries);
       // Reconcile by identity to retain focus, checkboxes and scroll while polling.
@@ -602,7 +614,8 @@ const desk=(()=>{
       }
       entries.forEach(({row},i)=>{if(q.rows.children[i]!==row)q.rows.insertBefore(row,q.rows.children[i]||null);});
       while(q.rows.children.length>entries.length)q.rows.lastElementChild.remove();
-      if(!changed&&old&&entries.includes(old)&&anchor!=null)q.list.scrollTop+=old.row.getBoundingClientRect().top-anchor;
+      if(!changed&&atTop)q.list.scrollTop=0;
+      else if(!changed&&old&&entries.includes(old)&&anchor!=null)q.list.scrollTop+=old.row.getBoundingClientRect().top-anchor;
     }
     q.items=entries;q.key=item?.key;
     layout(q);

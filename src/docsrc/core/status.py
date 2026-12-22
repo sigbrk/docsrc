@@ -11,6 +11,12 @@ from .library import Library
 from .staging import Staging
 
 
+def library_sequence(library: Library, collection: str) -> int:
+    """Use the collection's publication sequence to detect saves at a constant count."""
+    return library.db.execute("SELECT coalesce(max(sequence),0) FROM delivery_events WHERE collection=?",
+                              (collection,)).fetchone()[0]
+
+
 def navigation_counts(library: Library, actor: Actor, collection: str = "reference",
                       *, pending_discards: list[str] | None = None) -> dict[str,int | list[str]]:
     """Actual sidebar counts plus exact pending Inbox membership when requested."""
