@@ -2,7 +2,7 @@
 (() => {
   const themes = [["system", "System"], ["light", "Light"], ["dark", "Dark"]];
   const terminalPalettes = [
-    ["terminal", "Terminal"], ["tokyo-night", "Tokyo Night"], ["everforest", "Everforest"],
+    ["solarized", "Solarized"], ["tokyo-night", "Tokyo Night"], ["everforest", "Everforest"],
     ["rose-pine-moon", "Rosé Pine Moon"], ["solitude", "Solitude"], ["hackerman", "Hackerman"],
     ["ethereal", "Ethereal"], ["bloomberg", "Bloomberg"],
   ];
@@ -43,7 +43,7 @@
       const value = themeSelect.value;
       const palette = terminalPalettes.some(([id]) => id === value);
       root.dataset.theme = palette ? "terminal" : value;
-      if (palette && value !== "terminal") root.dataset.terminalPalette = value;
+      if (palette) root.dataset.terminalPalette = value;
       else delete root.dataset.terminalPalette;
       if (readingPanel) readingPanel.hidden = !palette;
       store(themeKey, value);
@@ -51,7 +51,9 @@
 
     themeSelect.replaceChildren();
     addOptions(themeSelect, [...themes, ...terminalPalettes]);
-    themeSelect.value = stored(themeKey) || defaultTheme;
+    if (defaultTheme === "terminal") defaultTheme = "solarized";
+    const savedTheme = stored(themeKey);
+    themeSelect.value = savedTheme === "terminal" ? "solarized" : savedTheme || defaultTheme;
     if (themeSelect.selectedIndex === -1) themeSelect.value = defaultTheme;
     if (themeSelect.selectedIndex === -1) themeSelect.value = "system";
     themeSelect.addEventListener("change", applyTheme);
@@ -377,7 +379,10 @@
           label.classList.add("tree-context");
           label.textContent = leaf;
         }
-        if (children.has(key)) branch(key, parent ? [...guides, last ? "blank" : "continues"] : []);
+        if (children.get(key)?.some(row => visible.has(path(row)))) {
+          label.dataset.branch = "";
+          branch(key, parent ? [...guides, last ? "blank" : "continues"] : []);
+        }
       });
     }
     branch("", []);

@@ -303,6 +303,7 @@ def check(page):
     nav("sources")
     directory = find(".directory-table")
     expect(directory.locator("tbody tr")).to_have_count(3)
+    expect(directory.locator("tbody tr").first.locator("td button").first).to_have_css("color","rgb(156, 188, 215)")
     for width in (1280, 390):
         page.set_viewport_size({"width":width,"height":850})
         layout = directory.evaluate("""grid => {

@@ -57,13 +57,8 @@
 }
 :root[data-theme="terminal"]{
   color-scheme:dark;
-  --bg:#161514; --sidebar:#1c1a18; --surface:#1b1e25; --surface-2:#13161c; --surface-3:#272d36;
-  --text:#ebe8e0; --muted:#b2b6bf; --border:#3d434e; --border-strong:#737d8b;
-  --accent:#e6ad59; --accent-hover:#f5c481; --accent-ink:#1d150c; --accent-soft:#36291c;
-  --good:#94c7a8; --good-soft:#1c2a23; --warn:#edbb76; --warn-soft:#33271b;
-  --danger:#f2aaa1; --danger-soft:#382423; --info:#a4c8f1; --info-soft:#212e43;
   --focus-ring:2px solid var(--accent); --control-radius:4px; --radius:6px; --shadow:none;
-  --terminal-selection:#20578f; --terminal-selection-text:#ffffff;
+  --terminal-selection-text:#ffffff;
   --terminal-font:"JetBrainsMono Nerd Font Mono",ui-monospace,"Cascadia Mono",Consolas,monospace;
   --terminal-plex-sans:"IBM Plex Sans",system-ui,sans-serif;
   --terminal-bloomberg-font:"Bloomberg Prop Unicode N",var(--terminal-plex-sans);
@@ -71,6 +66,15 @@
   font-family:var(--terminal-font);
   line-height:var(--terminal-line-height);
   scrollbar-color:var(--border-strong) var(--bg);
+}
+/* Ethan Schoonover's Solarized Dark. See solarized-MIT.txt. */
+:root[data-theme="terminal"][data-terminal-palette="solarized"]{
+  --bg:#002b36; --sidebar:#00212b; --surface:#073642; --surface-2:#00313d; --surface-3:#10434d;
+  --text:#eee8d5; --muted:#a0adad; --border:#305761; --border-strong:#779298;
+  --accent:#54b8ac; --accent-hover:#78ccbf; --accent-ink:#002b36; --accent-soft:#123f3d;
+  --good:#a8ba51; --good-soft:#263b24; --warn:#d8b34a; --warn-soft:#413419;
+  --danger:#f6847b; --danger-soft:#4a292d; --info:#62b3e9; --info-soft:#163c54;
+  --terminal-selection:#586e75; --terminal-selection-text:#fdf6e3;
 }
 /* Adapted from Tokyo Night Night, Everforest Dark Hard, and Rosé Pine Moon. */
 :root[data-theme="terminal"][data-terminal-palette="tokyo-night"]{
@@ -112,7 +116,7 @@
   --text:#ddf7ff; --muted:#acbdd7; --border:#3e4058; --border-strong:#7983a7;
   --accent:#82fb9c; --accent-hover:#a4ffbc; --accent-ink:#0b0c16; --accent-soft:#1a352b;
   --good:#4fe88f; --good-soft:#15342a; --warn:#f3dd85; --warn-soft:#3c3526;
-  --danger:#ff8d9e; --danger-soft:#3e2738; --info:#85e1fb; --info-soft:#1a3447;
+  --danger:#ff8d9e; --danger-soft:#3e2738; --info:#9cbcd7; --info-soft:#1a3447;
   --terminal-selection:#ddf7ff; --terminal-selection-text:#0b0c16;
 }
 :root[data-theme="terminal"][data-terminal-palette="ethereal"]{
@@ -177,6 +181,7 @@ h4{font-size:var(--dashboard-card-title-size);font-weight:650;margin-bottom:8px}
 p{margin-bottom:12px}
 label{font-size:var(--dashboard-meta-size)}
 a{color:var(--accent);text-underline-offset:3px}
+:where(:root[data-terminal-palette="hackerman"]) a:where([href]:not(.action-link)){color:var(--info)}
 form,.toolbar{display:flex;flex-wrap:wrap;align-items:center;gap:10px}
 form .toolbar{width:100%;margin-top:4px}
 fieldset{border:1px solid var(--border);border-radius:9px;min-width:0;padding:14px;width:100%}
@@ -495,8 +500,7 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:480px;overflow-y:auto
 :root.workbench[data-terminal-palette="hackerman"]{
   --bg:#0b0d16;--sidebar:#10131f;--surface:#161a2a;--surface-2:#101420;--surface-3:#22283a;
   --border:#2c3247;--border-strong:#4d5872;--text:#e2f0f8;--muted:#a4b2c9;
-  --info:#85e1fb;--accent:#84f8a6;--accent-soft:#17332d;--warn:#f9c67c;
-  --desk-metadata-link:#9cbcd7;
+  --accent:#84f8a6;--accent-soft:#17332d;--warn:#f9c67c;
 }
 :root.workbench .dashboard-shell{--side-width:176px;--workspace-gutter:20px;--workspace-content-padding:18px var(--workspace-gutter) 32px}
 :root.workbench .workspace-content{max-width:1600px}
@@ -548,7 +552,8 @@ kbd.shortcut-hint[data-key]::after{content:attr(data-key);text-transform:upperca
 .desk-row[data-seen=true] strong{font-weight:400}
 .desk-row small{color:var(--muted);font-size:12px}
 .desk-row :is(strong,small){white-space:nowrap;text-overflow:ellipsis;overflow:hidden}
-:root .desk-row small a[href]:not(.action-link){color:var(--desk-metadata-link,inherit);text-decoration:none}
+:root .desk-row small a[href]:not(.action-link){text-decoration:none}
+:root:where(:not([data-terminal-palette="hackerman"])) .desk-row small a[href]:not(.action-link){color:inherit}
 :root .desk-row small a[href]:not(.action-link):is(:hover,:focus-visible){color:var(--text)}
 :root .desk-row small a[href]:not(.action-link):focus-visible{outline-offset:-1px}
 .desk-reader{background:var(--surface)}
@@ -596,18 +601,26 @@ kbd.shortcut-hint[data-key]::after{content:attr(data-key);text-transform:upperca
 .table-scroll .tree-table td.tree-cell{padding-block:0;min-width:0}
 .tree-table .state-pill{white-space:nowrap;margin:0}
 .tree-table td button{min-height:28px;padding:3px 5px;overflow-wrap:anywhere}
-.tree-entry{display:flex;min-height:44px;--tree-joint:22px}
-.tree-guide{position:relative;flex:0 1 22px}
-.tree-guide:not(.blank)::before,.tree-guide:is(.ends,.forks)::after{content:"";position:absolute;inset-inline-start:45%}
+.tree-entry{display:flex;min-height:44px;--tree-joint:22px;--tree-indent:22px;--tree-rail-offset:.45}
+.tree-guide{position:relative;flex:0 1 var(--tree-indent)}
+.tree-guide:not(.blank)::before,.tree-guide:is(.ends,.forks)::after{content:"";position:absolute;inset-inline-start:calc(100% * var(--tree-rail-offset))}
 .tree-guide:not(.blank)::before{top:-1px;bottom:-1px;border-inline-start:1px solid var(--border-strong)}
 .tree-guide.ends::before{bottom:auto;height:calc(var(--tree-joint) + 1px)}
 .tree-guide:is(.ends,.forks)::after{top:var(--tree-joint);inset-inline-end:0;border-top:1px solid var(--border-strong)}
 .tree-label{min-width:min(45%,9rem);flex:1 0 0;overflow-wrap:anywhere;padding-block:8px}
 .tree-label>button{max-width:100%;text-align:start;white-space:normal;color:var(--accent);font-weight:600}
-.tree-label:not(:has(>button)),.tree-label p{padding-inline-start:var(--table-label-inset)}
+.tree-label:not(:has(>button)){--tree-text-inset:var(--table-label-inset)}
+.tree-label{padding-inline-start:var(--tree-text-inset,0px)}
+.tree-label p{padding-inline-start:var(--table-label-inset)}
 .tree-label p,.tree-context{color:var(--muted)}
 .tree-label p{margin:4px 0 0;font-size:12px}
 .tree-context{align-self:center}
+.tree-label[data-branch]{display:flex;flex-direction:column;align-items:start;align-self:stretch;padding-block-end:0}
+.tree-label[data-branch]::after{
+  content:"";flex:1;min-block-size:8px;
+  margin-inline-start:calc(var(--tree-indent) * var(--tree-rail-offset) - var(--tree-text-inset,0px));
+  border-inline-start:1px solid var(--border-strong)
+}
 @media(max-width:780px){
   .tree-table td button{min-height:44px}
   .tree-entry{min-height:60px;--tree-joint:30px}

@@ -1,8 +1,8 @@
 {
   "files": {
     "berg-MIT.txt": "98d9162d5fd418e0feadedb54247d40b3bb766e65c0cfcd1f952bcc34b295c65",
-    "dashboard.css": "673885bb3427486b36c17e8f9708cdf50e9020c80f2ce5efd491e1173a09e4ba",
-    "dashboard.js": "d079e14ef5e7151500adf1da2d2f7940f9b108d110782c28e3d06266a698b0d0",
+    "dashboard.css": "997d6b6d17bec7313c76118abc002d2d4b0b02e73f8838535e4bfb8574350792",
+    "dashboard.js": "90dbcfe4ffb06b7b782b1524f00311ccb1f9269e9df34de7e1fd9f78dcd8c11c",
     "ibm-plex-mono-OFL.txt": "d741e57d5f865e294df801f96b7b5161a88b211df65887e4358d271c9fc5fb4f",
     "ibm-plex-mono-bold-italic.woff2": "03e97fe28d44cc2bdf18d77284046bc9019ee626bdab1f06e7ea64837680824b",
     "ibm-plex-mono-bold.woff2": "ea576f38d05cc44cca48c45314984beb8cc1d2b886f58e1dce99f15dc344eb1d",
@@ -15,8 +15,9 @@
     "jetbrainsmono-nerd-font-mono-OFL.txt": "60d55f23c6ce05a81099a762cb67ca2c9b6ea251c7912720998b4c89ebfd4faa",
     "jetbrainsmono-nerd-font-mono-bold.woff2": "1341538b75e690190d6bad02bb9c365b7da5b223a24a9704b1b1f826f964796e",
     "jetbrainsmono-nerd-font-mono-regular.woff2": "07cadb2453f1ee17ffdb7adbf5f0dd70927ea6feede58f6214bad25e2e015b56",
+    "solarized-MIT.txt": "d84eb27dc0d0c2bd252ea216f278372ea02c850d38b7fc2b37d85414e8a87723",
     "ui.css": "b68a7ff0b353cfdef3f914b126673c2b2a3308643787f4ee191acbad42b0cf51"
   },
-  "revision": "5b48692aca0e7fdc4d13e6fba8f05ccc479e6234",
+  "revision": "21eca506cf8539ebd65a7fa21515ebb08b17187d",
   "source": "https://github.com/dardatech/ui"
 }
