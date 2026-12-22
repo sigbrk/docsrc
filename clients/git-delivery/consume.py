@@ -26,8 +26,10 @@ from uuid import NAMESPACE_URL, uuid5
 
 HEX=re.compile(r"[0-9a-f]{32}")
 SHA=re.compile(r"[0-9a-f]{64}")
-MAX_ARTIFACT=256*1024**2
-MAX_EVENT=512*1024**2
+MIB = 1024**2
+# GitHub rejects ordinary Git blobs over 100 MiB, including via SSH aliases.
+DEFAULT_MAX_ARTIFACT_MIB = 100
+DEFAULT_MAX_EVENT_MIB = 512
 DEFAULT_POLL_INTERVAL=5
 IDLE_HEARTBEAT_SECONDS=60
 
@@ -44,6 +46,20 @@ class RetryableError(RuntimeError):
     """Operational failure; retry only after rechecking the pinned destination."""
 
 
+class DeliverySizeError(RuntimeError):
+    """A verified manifest exceeds this consumer's configured byte budget."""
+
+
+def positive_mib(value: str) -> int:
+    try:
+        size = int(value)
+    except ValueError:
+        size = 0
+    if size < 1:
+        raise argparse.ArgumentTypeError("enter a positive whole number of MiB")
+    return size
+
+
 def report(message):
     print(datetime.now().astimezone().isoformat(timespec="seconds")+" "+message,file=sys.stderr,flush=True)
 
@@ -54,7 +70,8 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 class Client:
-    def __init__(self,origin,installation,collection,subscription,token):
+    def __init__(self,origin,installation,collection,subscription,token,*,
+                 max_artifact_mib=DEFAULT_MAX_ARTIFACT_MIB,max_event_mib=DEFAULT_MAX_EVENT_MIB):
         parsed=urlsplit(origin)
         try:
             port=parsed.port
@@ -74,6 +91,8 @@ class Client:
         self.installation=installation
         self.collection=collection
         self.subscription=subscription
+        self.max_artifact_bytes = max_artifact_mib * MIB
+        self.max_event_bytes = max_event_mib * MIB
         self.headers={"X-Docsrc-Client":"1","X-Docsrc-Installation":installation}
         if token:
             self.headers["Authorization"]="Bearer "+token
@@ -136,17 +155,40 @@ class Client:
         if event["kind"]=="accepted":
             if digest(canonical(manifest))!=event["manifest_digest"] or not 1<=len(manifest)<=4096:
                 raise RuntimeError("invalid artifact manifest")
-            total=0
+            total = 0
+            oversized = None
             for index,item in enumerate(manifest):
-                size=item["size"]
-                if type(size) is not int or not 0<=size<=MAX_ARTIFACT or not SHA.fullmatch(item["sha256"]):
-                    raise RuntimeError("invalid artifact size or digest")
-                total+=size
-                if total>MAX_EVENT:
-                    raise RuntimeError("artifact budget exceeded")
+                size, checksum = item.get("size"), item.get("sha256")
+                if type(size) is not int or size < 0:
+                    raise RuntimeError(f"event {event['id']} artifact {index + 1} has an invalid size in its manifest")
+                if not isinstance(checksum, str) or not SHA.fullmatch(checksum):
+                    raise RuntimeError(f"event {event['id']} artifact {index + 1} has an invalid SHA-256 in its manifest")
+                if size > self.max_artifact_bytes and oversized is None:
+                    oversized = index, size
+                total += size
+            if oversized is not None:
+                index, size = oversized
+                remedy = (
+                    " Update the Docsrc service and pull a fresh offer so oversized videos stay in private custody."
+                    if manifest[index]["media_type"].startswith("video/")
+                    else " Adjust --max-artifact-mib only if the destination supports larger files."
+                )
+                raise DeliverySizeError(
+                    f"Event {event['id']} artifact {index + 1} is {size / MIB:.1f} MiB "
+                    f"({size} bytes). The Git consumer file limit is {self.max_artifact_bytes // MIB} MiB."
+                    + remedy
+                )
+            if total > self.max_event_bytes:
+                raise DeliverySizeError(
+                    f"Event {event['id']} totals {total / MIB:.1f} MiB "
+                    f"({total} bytes). The Git consumer event limit is {self.max_event_bytes // MIB} MiB. "
+                    "Set --max-event-mib if the host can handle the larger download."
+                )
+            for index,item in enumerate(manifest):
+                size = item["size"]
                 data=self.get("/events/"+event["id"]+"/artifacts/"+str(index),lease=lease["lease_id"],limit=size)
                 if len(data)!=size or digest(data)!=item["sha256"]:
-                    raise RuntimeError("artifact byte verification failed")
+                    raise RuntimeError(f"event {event['id']} artifact {index + 1} byte verification failed")
                 role_name=(item["role"],item["name"])
                 if role_name==("markdown","document.md"):
                     path="document.md"
@@ -295,6 +337,12 @@ def run(client,repo,*,once=False,poll_interval=DEFAULT_POLL_INTERVAL):
                 last_idle=None
                 files=client.artifacts(lease)
                 event=lease["event"]
+                omitted = event.get("assessment", {}).get("extensions", {}).get(
+                    "delivery_media/v1", {}
+                ).get("omitted_large_videos")
+                if type(omitted) is int and omitted > 0:
+                    video_label = "video" if omitted == 1 else "videos"
+                    report(f"Event {event['id']}: Docsrc excluded {omitted} oversized {video_label}.")
                 report("Publishing "+event["kind"]+" event "+event["id"]+" to Git.")
                 head=repo.publish(event,files)
                 client.ack(lease)
@@ -330,11 +378,16 @@ def main(argv=None):
     p.add_argument("--once",action="store_true",help="process at most one event and exit (for scheduled runs)")
     p.add_argument("--poll-interval",type=int,default=DEFAULT_POLL_INTERVAL,metavar="SECONDS",
                    help="delay when no event is ready, 1–300 seconds (default: %(default)s)")
+    p.add_argument("--max-artifact-mib",type=positive_mib,default=DEFAULT_MAX_ARTIFACT_MIB,metavar="MIB",
+                   help="maximum verified bytes per Git file in MiB (default: %(default)s for GitHub)")
+    p.add_argument("--max-event-mib",type=positive_mib,default=DEFAULT_MAX_EVENT_MIB,metavar="MIB",
+                   help="maximum verified bytes per delivery in MiB (default: %(default)s)")
     args=p.parse_args(argv)
     if not 1<=args.poll_interval<=300:
         p.error("--poll-interval must be between 1 and 300 seconds")
     try:
-        client=Client(args.docsrc,args.installation,args.collection,args.subscription,os.getenv(args.token_env))
+        client=Client(args.docsrc,args.installation,args.collection,args.subscription,os.getenv(args.token_env),
+                      max_artifact_mib=args.max_artifact_mib,max_event_mib=args.max_event_mib)
         repo=Repository(args.repo,args.remote,args.branch)
         return run(client,repo,once=args.once,poll_interval=args.poll_interval)
     except KeyboardInterrupt:

@@ -18,6 +18,7 @@ from uuid import uuid4
 
 from .collections import require_collection_writable
 from .commands import Actor, Conflict, CoreError, IntegrityError
+from .filesystem import forward_video_limit
 from .models import fingerprint
 
 if TYPE_CHECKING:
@@ -36,6 +37,7 @@ DIGEST = re.compile(r"[0-9a-f]{64}")
 MAX_USER_CONTEXT = 16000
 CONTEXT_ROLE = "user_context"
 CONTEXT_NAME = "user-context.md"
+VIDEO_PROJECTIONS = "_delivery_video_projections"
 NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
 TOKEN = re.compile(r"[A-Za-z0-9_-]{43}")
 HEADER_FIELDS = ("id","collection","sequence","origin_installation","source_id",
@@ -56,6 +58,11 @@ def _manifest(db: sqlite3.Connection, version: str) -> list[dict]:
     if not any(r["role"] == "markdown" and r["name"] == "document.md" for r in rows):
         raise IntegrityError("accepted delivery version has no canonical Markdown")
     return rows
+
+
+def _without_large_videos(manifest: list[dict], limit: int) -> list[dict]:
+    return [entry for entry in manifest
+            if not (entry["media_type"].startswith("video/") and entry["size"] > limit)]
 
 
 def _header(row: sqlite3.Row | dict) -> dict:
@@ -93,8 +100,17 @@ def refresh_split_manifest(db: sqlite3.Connection, collection: str, version: str
         if row["kind"] == "accepted":
             record = _assessment_record(db, collection, accepted)
             context = record.get("_delivery_context")
+            archive_manifest = manifest
             if context and "archive" in context["digests"]:
-                context["digests"]["archive"] = fingerprint(_with_context(manifest, context["entry"]))
+                archive_manifest = _with_context(manifest, context["entry"])
+                context["digests"]["archive"] = fingerprint(archive_manifest)
+            projections = record.get(VIDEO_PROJECTIONS, {})
+            for projection in projections.values():
+                if projection["variant"] == "archive":
+                    projection["manifest_digest"] = fingerprint(
+                        _without_large_videos(archive_manifest, projection["limit"])
+                    )
+            if context or projections:
                 _write_assessment(db, collection, accepted, record)
 
 
@@ -167,6 +183,7 @@ def store_assessment(db,collection,event,assessment,*,manifest=None,variant=None
 def assessment_for(db,collection,event):
     record=_assessment_record(db,collection,event)
     record.pop("_delivery_context",None)
+    record.pop(VIDEO_PROJECTIONS,None)
     return record
 
 
@@ -608,6 +625,16 @@ def delete_subscription(library: Library, actor: Actor, collection: str, subscri
         row=_subscription(db,subscription,collection)
         if type(revision) is not int or row["revision"]!=revision:
             raise Conflict("subscription revision changed")
+        for result in db.execute("""SELECT a.event_id,a.assessment
+            FROM consumer_deliveries d JOIN delivery_ext_assessments a ON a.event_id=d.event_id
+            WHERE d.subscription_id=? AND json_type(a.assessment, ?)='object'""",
+            (subscription, f"$.{VIDEO_PROJECTIONS}")).fetchall():
+            record = json.loads(result["assessment"])
+            projections = record[VIDEO_PROJECTIONS]
+            if projections.pop(subscription, None) is not None:
+                if not projections:
+                    del record[VIDEO_PROJECTIONS]
+                _write_assessment(db, collection, result["event_id"], record)
         for table in ("consumer_credentials","delivery_ext_offers","consumer_deliveries"):
             db.execute(f"DELETE FROM {table} WHERE subscription_id=?",(subscription,))
         db.execute("DELETE FROM consumer_subscriptions WHERE collection=? AND id=?",(collection,subscription))
@@ -743,7 +770,13 @@ def _delivery(db: sqlite3.Connection, subscription: str, event: str) -> sqlite3.
     return row
 
 
-def _offer_header(db,row):
+def _video_projection(db, row):
+    original = row["accepted_event_id"] or row["id"]
+    record = _assessment_record(db, row["collection"], original)
+    return record.get(VIDEO_PROJECTIONS, {}).get(row["subscription_id"])
+
+
+def _offer_header(db,row,*,include_video_projection=True):
     header=_header(row)
     original=row["accepted_event_id"] or row["id"]
     if row["variant"]=="archive":
@@ -753,13 +786,22 @@ def _offer_header(db,row):
     context=context_for(db,row["collection"],original)
     if context and row["variant"] in context["digests"]:
         header["manifest_digest"]=context["digests"][row["variant"]]
+    projection = _video_projection(db,row) if include_video_projection else None
+    if projection:
+        header["manifest_digest"] = projection["manifest_digest"]
     if row["kind"]=="accepted":
         header["assessment"]=assessment_for(db,row["collection"],row["id"])
+        if projection:
+            extensions = header["assessment"].setdefault("extensions", {})
+            extensions["delivery_media/v1"] = {
+                "omitted_large_videos": projection["omitted"],
+                "max_video_bytes": projection["limit"],
+            }
     header.pop("event_digest")
     return {**header,"event_digest":fingerprint(header)}
 
 
-def _verified_manifest(library,row):
+def _verified_manifest(library,row,*,new_projection=None):
     if row["kind"]!="accepted":
         return []
     db=library.db
@@ -774,21 +816,44 @@ def _verified_manifest(library,row):
                           (row["collection"],row["version_id"])).fetchone()
         if record is None or record["state"]!="owned":
             raise Conflict("transient payload expired")
-        manifest=transient.verified_manifest(library,record)
+        manifest=transient.manifest(record)
     else:
         # Archival withdrawal need not revoke an already authorized offer.
         # Explicit delivery revocations above still fence every content read.
         if source is None or source["visibility"] not in ("active","withdrawn"):
             raise Conflict("version withdrawn or deleted")
         manifest=_manifest(db,row["version_id"])
-        library._verify_version(row["version_id"])
     context=context_for(db,row["collection"],row["id"])
     if context and row["variant"] in context["digests"]:
-        _context_data(context)
         manifest=_with_context(manifest,context["entry"])
-    if fingerprint(manifest)!=_offer_header(db,row)["manifest_digest"]:
+    if fingerprint(manifest)!=_offer_header(db,row,include_video_projection=False)["manifest_digest"]:
         raise IntegrityError("accepted delivery manifest changed")
-    return manifest
+    projection = _video_projection(db,row)
+    selected = manifest
+    if projection is not None:
+        selected = _without_large_videos(manifest, projection["limit"])
+        if fingerprint(selected) != projection["manifest_digest"]:
+            raise IntegrityError("projected delivery manifest changed")
+    elif new_projection is not None:
+        limit = forward_video_limit()
+        selected = _without_large_videos(manifest, limit)
+        if len(selected) != len(manifest):
+            new_projection.update(limit=limit, manifest_digest=fingerprint(selected),
+                                  omitted=len(manifest) - len(selected), variant=row["variant"])
+    if row["variant"] == "transient":
+        omitted = {entry["sha256"] for entry in manifest} - {entry["sha256"] for entry in selected}
+        transient.verified_manifest(library,record,omitted=omitted)
+    elif len(selected) == len(manifest):
+        library._verify_version(row["version_id"])
+    else:
+        from .filesystem import verify
+        keys = {(entry["role"], entry["name"]) for entry in selected}
+        for artifact in library._artifacts(row["version_id"]):
+            if (artifact["role"], artifact["name"]) in keys:
+                verify(library._path(artifact["path"]), artifact["sha256"], artifact["size"])
+    if context and row["variant"] in context["digests"]:
+        _context_data(context)
+    return selected
 
 
 def expire_due(db,collection,stamp):
@@ -843,24 +908,31 @@ def pull(library: Library, subscription: str, *, now: datetime | None=None) -> d
     row=db.execute("""SELECT event_id FROM consumer_deliveries
         WHERE subscription_id=? AND state='leased'""",(subscription,)).fetchone()
     if row:
-        leased=_delivery(db,subscription,row[0])
-        return _leased_view(db,leased,_verified_manifest(library,leased))
-    # Revocations take priority over pending acceptance, which may be backed
-    # off. Within each class, preserve event order, including historical versions.
-    next_row=db.execute("""SELECT d.event_id,d.due_at FROM consumer_deliveries d
-        JOIN delivery_events e ON e.id=d.event_id
-        WHERE d.subscription_id=? AND d.state='pending'
-        ORDER BY (e.kind='accepted'),e.sequence LIMIT 1""",(subscription,)).fetchone()
-    if next_row is None or next_row["due_at"]>stamp:
-        return {"schema":CONTRACT,"event":None,
-                "next_due_at":next_row["due_at"] if next_row else None}
-    event=next_row["event_id"]
-    row=_delivery(db,subscription,event)
-    manifest=_verified_manifest(library,row)
-    _offer_header(db,row)
+        leased = _delivery(db,subscription,row[0])
+    else:
+        # Revocations take priority. Preserve event order within each class.
+        next_row=db.execute("""SELECT d.event_id,d.due_at FROM consumer_deliveries d
+            JOIN delivery_events e ON e.id=d.event_id
+            WHERE d.subscription_id=? AND d.state='pending'
+            ORDER BY (e.kind='accepted'),e.sequence LIMIT 1""",(subscription,)).fetchone()
+        if next_row is None or next_row["due_at"]>stamp:
+            return {"schema":CONTRACT,"event":None,
+                    "next_due_at":next_row["due_at"] if next_row else None}
+        leased = _delivery(db,subscription,next_row["event_id"])
+    projection = {}
+    manifest = _verified_manifest(library,leased,new_projection=projection)
+    if row and not projection:
+        return _leased_view(db,leased,manifest)
+    event = leased["id"]
     with db:
+        if projection:
+            # Persist before publishing the lease. Existing full-video leases
+            # need a new ID so acknowledgments cannot cross representations.
+            record = _assessment_record(db,leased["collection"],event)
+            record.setdefault(VIDEO_PROJECTIONS, {})[subscription] = projection
+            _write_assessment(db,leased["collection"],event,record)
         db.execute("""UPDATE consumer_deliveries SET state='leased',attempts=attempts+1,
-            lease_id=?,lease_until=? WHERE subscription_id=? AND event_id=? AND state='pending'""",
+            lease_id=?,lease_until=? WHERE subscription_id=? AND event_id=? AND state IN ('pending','leased')""",
             (uuid4().hex,_stamp(instant+timedelta(seconds=LEASE_SECONDS)),subscription,event))
     return _leased_view(db,_delivery(db,subscription,event),manifest)
 
@@ -882,6 +954,9 @@ def read_artifact(library: Library, subscription: str, event: str, lease: str, i
     if type(index) is not int or not 0<=index<len(manifest):
         raise CoreError("unknown delivery artifact")
     entry=manifest[index]
+    if (_video_projection(library.db,row) is None and entry["media_type"].startswith("video/")
+            and entry["size"] > forward_video_limit()):
+        raise Conflict("Video exceeds the forwarding limit. Pull again for a renewed delivery lease.")
     context=context_for(library.db,row["collection"],row["id"])
     if context and entry==context["entry"]:
         return _context_data(context)

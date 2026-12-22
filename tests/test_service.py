@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+from dataclasses import replace
 from datetime import datetime, timezone
 from hashlib import sha256
 import http.client
@@ -388,6 +389,58 @@ serve(state,0,authentication="required")
         self.assertEqual(data["revision"],revision)
         self.assertEqual(len(data["items"]),151)
         self.assertTrue(all(not t["provisional"] and not t["direct_sources"] for t in data["items"]))
+
+    def test_git_adapter_drains_old_video_offer_and_next_document(self):
+        from docsrc.core import delivery
+        from docsrc.core.models import Artifact
+        from test_delivery import command, start
+
+        with open_installation(self.state) as (installation, db):
+            lib = Library(installation, db)
+            feed = start(lib, LOCAL_OWNER, "reference", "git-fixture")["id"]
+            video = Artifact("media", "fixture.mp4", "video/mp4", b"v" * (1024**2 + 1))
+            capture = command("reference", "video", "Verified transcript")
+            lib.save(LOCAL_OWNER, replace(capture, input=replace(capture.input, assets=(video,))))
+            lib.save(LOCAL_OWNER, command("reference", "after-video", "Next document"))
+            with patch.dict(os.environ, {"DOCSRC_MAX_FORWARD_VIDEO_MIB": "2"}):
+                old_lease = delivery.pull(lib, feed)
+            self.assertIn(video.name, [entry["name"] for entry in old_lease["artifacts"]])
+
+        remote = self.root / "feed.git"
+        clone = self.root / "consumer"
+
+        def git(*args):
+            return subprocess.run(["git", *map(str, args)], check=True, capture_output=True).stdout
+
+        git("init", "--bare", remote)
+        git("clone", remote, clone)
+        git("-C", clone, "config", "user.name", "Fixture")
+        git("-C", clone, "config", "user.email", "fixture@example.invalid")
+        git("-C", clone, "commit", "--allow-empty", "-m", "init")
+        git("-C", clone, "push", "origin", "HEAD:refs/heads/main")
+        with patch.dict(os.environ, {"DOCSRC_MAX_FORWARD_VIDEO_MIB": "1"}):
+            self.start(authentication=None)
+        adapter = Path(__file__).resolve().parents[1] / "clients/git-delivery/consume.py"
+        args = [sys.executable, str(adapter), "--docsrc", self.origin, "--installation", self.installation.id,
+                "--collection", "reference", "--subscription", feed, "--repo", str(clone),
+                "--remote", str(remote), "--branch", "main", "--max-artifact-mib", "1",
+                "--token-env", "DOCSRC_TEST_UNUSED_CONSUMER_TOKEN", "--confirm-private-destination", "--once"]
+        first = subprocess.run(args, check=True, capture_output=True, timeout=20)
+        event = json.loads(first.stdout)["event_id"]
+        self.assertEqual(event, old_lease["event"]["id"])
+        self.assertIn(b"excluded 1 oversized video", first.stderr)
+        self.assertIn(b"Verified transcript", git("-C", remote, "show", f"main:events/{event}/document.md"))
+        manifest = json.loads(git("-C", remote, "show", f"main:events/{event}/manifest.json"))
+        self.assertEqual([entry["name"] for entry in manifest], ["document.md"])
+        second = subprocess.run(args, check=True, capture_output=True, timeout=20)
+        following = json.loads(second.stdout)["event_id"]
+        self.assertNotEqual(following, event)
+        self.assertIn(b"Next document", git("-C", remote, "show", f"main:events/{following}/document.md"))
+        self.stop()
+        with open_installation(self.state) as (_, db):
+            self.assertEqual(db.execute(
+                "SELECT count(*) FROM consumer_deliveries WHERE subscription_id=? AND state='acked'", (feed,)
+            ).fetchone()[0], 2)
 
     def test_consumer_http_independent_grants_and_acks(self):
         self.start(authentication="required")

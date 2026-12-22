@@ -1,4 +1,5 @@
 """Private custody, v2 offers and Git adapter qualification on synthetic fixtures."""
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import importlib.util
 import json
@@ -7,6 +8,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 from uuid import uuid4
 
 from docsrc.core import delivery, transient
@@ -14,7 +16,7 @@ from docsrc.core.collections import local_collection_actor
 from docsrc.core.commands import Conflict
 from docsrc.core.installation import initialize, open_installation
 from docsrc.core.library import Library
-from docsrc.core.models import AdmissionPolicy
+from docsrc.core.models import AdmissionPolicy, Artifact
 from docsrc.core.staging import Staging
 from docsrc.core.collection_transfer import (
     activate_transfer, commit_transfer, export_transfer, import_transfer, plan_transfer,
@@ -45,6 +47,28 @@ class TransientTest(unittest.TestCase):
 
     def snapshot(self):
         return {str(p.relative_to(self.vault)): p.read_bytes() for p in self.vault.rglob("*") if p.is_file()}
+
+    def test_large_video_stays_private_in_forward_only_custody(self):
+        packet = command("finance", "video", "Transcript").input
+        video = Artifact("media", "video.mp4", "video/mp4", b"large video")
+        packet = replace(packet, assets=(*packet.assets, video))
+        before = self.snapshot()
+        with open_installation(self.state) as (i, db):
+            library = Library(i, db)
+            actor = local_collection_actor(db, "finance")
+            sub = subscribe(library, actor, "feed", "all_admitted")["id"]
+            receipt = transient.admit(library, actor, "finance", packet, assessment(datetime.now(timezone.utc)))
+            with patch.object(delivery, "forward_video_limit", return_value=3):
+                lease = delivery.pull(library, sub)
+            self.assertEqual(lease["event"]["id"], receipt["event_id"])
+            self.assertEqual(lease["representation"], "transient")
+            self.assertEqual({entry["name"] for entry in lease["artifacts"]}, {"document.md", "original.txt"})
+            self.assertEqual(delivery.pull(library, sub), lease)
+            index = next(n for n, item in enumerate(lease["artifacts"]) if item["role"] == "markdown")
+            data = delivery.read_artifact(library, sub, receipt["event_id"], lease["lease_id"], index)
+            self.assertEqual(data, packet.markdown)
+            self.assertEqual(ack(library, sub, lease)["status"], "acked")
+            self.assertEqual(self.snapshot(), before)
 
     def test_waiting_forward_survives_cleanup_and_routes_only_to_selected_match(self):
         now=datetime.now(timezone.utc)
@@ -704,6 +728,31 @@ class GitAdapterTest(unittest.TestCase):
         client.get=Mock(side_effect=[document,b"corrupted"])
         with self.assertRaisesRegex(RuntimeError,"byte verification"):
             client.artifacts(lease)
+
+    def test_preflight_size_diagnostics_before_any_download(self):
+        from unittest.mock import Mock
+        adapter = self.adapter()
+        client = adapter.Client("http://127.0.0.1:8765", "a"*32, "finance", "b"*32, None)
+        client.get = Mock()
+        manifest = [
+            {"role":"markdown", "name":"document.md", "media_type":"text/markdown", "size":8, "sha256":"e"*64},
+            {"role":"media", "name":"video.mp4", "media_type":"video/mp4", "size":900*adapter.MIB, "sha256":"f"*64},
+        ]
+        event = {"id":"c"*32, "origin_installation":"a"*32, "collection":"finance", "kind":"accepted"}
+
+        def lease():
+            event["manifest_digest"] = adapter.digest(adapter.canonical(manifest))
+            header = {k: v for k, v in event.items() if k != "event_digest"}
+            event["event_digest"] = adapter.digest(adapter.canonical(header))
+            return {"event":event, "artifacts":manifest, "lease_id":"d"*32}
+
+        with self.assertRaisesRegex(adapter.DeliverySizeError, "artifact 2 is 900.0 MiB"):
+            client.artifacts(lease())
+        client.get.assert_not_called()
+        manifest[1]["sha256"] = "bad"
+        with self.assertRaisesRegex(RuntimeError, "invalid SHA-256"):
+            client.artifacts(lease())
+        client.get.assert_not_called()
 
     def test_idempotent_remote_commit_and_revocation(self):
         adapter=self.adapter()

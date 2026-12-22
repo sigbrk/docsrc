@@ -1,6 +1,7 @@
 """Real registry/filesystem delivery tests using only disposable synthetic inputs."""
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import hashlib
 from pathlib import Path
@@ -55,6 +56,51 @@ class DeliveryTest(unittest.TestCase):
         initialize(self.state,self.notes,collection="biology")
         with open_installation(self.state) as (i,db):
             create_collection(db,"finance",library=i.library)
+
+    def test_large_video_legacy_lease_is_replaced_without_changing_old_ack(self):
+        with open_installation(self.state) as (i, db):
+            lib = Library(i, db)
+            actor = local_collection_actor(db, "biology")
+            original = start(lib, actor, "biology", "original")["id"]
+            pending = start(lib, actor, "biology", "pending")["id"]
+            command_obj = command("biology", "video", "Transcript remains")
+            video = Artifact("media", "large.mp4", "video/mp4", b"large fixture")
+            small = Artifact("media", "small.mp4", "video/mp4", b"short")
+            packet = replace(command_obj.input, assets=(*command_obj.input.assets, video, small))
+            saved = lib.save(actor, replace(command_obj, input=packet))
+            with patch.object(delivery, "forward_video_limit", return_value=1024):
+                legacy_ack_lease = delivery.pull(lib, original)
+                receipt = ack(lib, original, legacy_ack_lease)
+                legacy_pending = delivery.pull(lib, pending)
+                index = next(n for n, item in enumerate(legacy_pending["artifacts"]) if item["name"] == video.name)
+                self.assertEqual(delivery.read_artifact(
+                    lib, pending, legacy_pending["event"]["id"], legacy_pending["lease_id"], index
+                ), video.data)
+            with patch.object(delivery, "forward_video_limit", return_value=len(small.data)):
+                lease = delivery.pull(lib, pending)
+            event = lease["event"]
+            self.assertEqual(event["id"], legacy_pending["event"]["id"])
+            self.assertNotEqual(lease["lease_id"], legacy_pending["lease_id"])
+            self.assertNotEqual(event["manifest_digest"], legacy_pending["event"]["manifest_digest"])
+            self.assertEqual(event["manifest_digest"], fingerprint(lease["artifacts"]))
+            self.assertEqual(event["assessment"]["extensions"]["delivery_media/v1"]["omitted_large_videos"], 1)
+            self.assertEqual({item["name"] for item in lease["artifacts"]},
+                             {"document.md", "original.txt", "small.mp4"})
+            self.assertEqual(delivery.pull(lib, pending), lease)
+            self.assertEqual(ack(lib, original, legacy_ack_lease, id=receipt["ack_id"]), receipt)
+            with self.assertRaises(Conflict):
+                ack(lib, pending, legacy_pending)
+            with self.assertRaises(Conflict):
+                delivery.read_artifact(lib, pending, event["id"], legacy_pending["lease_id"], index)
+            self.assertEqual(ack(lib, pending, lease)["status"], "acked")
+            archived_video = next(item for item in lib._artifacts(saved.version_id) if item["name"] == video.name)
+            self.assertEqual(lib._path(archived_video["path"]).read_bytes(), video.data)
+            with db:
+                db.execute("BEGIN IMMEDIATE")
+                delivery.register_revocation(lib,"biology",event["source_id"],saved.version_id,"withdraw")
+            self.assertEqual(delivery.pull(lib, pending)["event"]["manifest_digest"], event["manifest_digest"])
+            self.assertEqual(delivery.pull(lib, original)["event"]["manifest_digest"],
+                             legacy_ack_lease["event"]["manifest_digest"])
 
     def test_library_forward_routes_to_all_matching_feeds_or_holds_the_version(self):
         with open_installation(self.state) as (i,db):

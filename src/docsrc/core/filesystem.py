@@ -37,6 +37,13 @@ def packet_limit() -> int | None:
     return _configured_limit("DOCSRC_MAX_PACKET_MIB", MAX_PACKET_BYTES)
 
 
+def forward_video_limit() -> int:
+    """Videos above the ordinary GitHub blob limit stay in private custody."""
+    limit = _configured_limit("DOCSRC_MAX_FORWARD_VIDEO_MIB", 100 * 1024**2, allow_unlimited=False)
+    assert limit is not None
+    return limit
+
+
 def manual_media_limits() -> tuple[int,int]:
     """Honor explicit installation caps while lifting the ordinary defaults."""
     budget = _configured_limit("DOCSRC_MAX_MANUAL_MEDIA_MIB", DEFAULT_MANUAL_MEDIA_BYTES, allow_unlimited=False)

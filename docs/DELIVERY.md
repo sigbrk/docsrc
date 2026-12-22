@@ -230,6 +230,28 @@ event digest independently. Store exact verified artifacts and the immutable
 header under consumer-owned private custody before ACK. Never treat an ACK
 as scientific review, public release, clinical intake, or analysis success.
 
+Docsrc excludes video files larger than 100 MiB from consumer offers. The post,
+available transcript, and other admitted artifacts keep their original bytes.
+The video stays under its existing private retention policy. Set
+`DOCSRC_MAX_FORWARD_VIDEO_MIB` to a positive whole number of MiB on the server
+to use a different video limit. The default fits GitHub's ordinary Git file
+limit. The selected manifest is frozen per subscription and carries
+`event.assessment.extensions["delivery_media/v1"]` with `omitted_large_videos`
+and `max_video_bytes` when any video was excluded.
+
+Queued older events also get the smaller manifest. If an active lease still
+references the full video, the next pull replaces it with a lease for the
+smaller manifest. Prior acknowledgments retain their original digest and replay
+behavior. A deployment that already pushed the full event to a different Git
+host without acknowledging it may need operator reconciliation. The consumer
+refuses to replace an existing event tree that disagrees with its lease.
+
+The Git adapter checks all manifest sizes before downloading files. Its
+`--max-artifact-mib` and `--max-event-mib` options default to 100 and 512 MiB.
+Only raise the per-file limit if the destination accepts larger ordinary Git
+blobs. If a size or integrity check fails, the adapter reports the affected
+event and leaves it unacknowledged.
+
 Write an optional **User context** note during Firefox or dashboard Capture
 (up to 2,000 characters), or in a single-document Inbox review (up to
 16,000 characters). Save and Send to staging keep capture notes private.

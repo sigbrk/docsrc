@@ -63,7 +63,7 @@ def read(library,row,entry):
     return verify(directory/entry["sha256"],entry["sha256"],entry["size"])
 
 
-def verified_manifest(library,row):
+def verified_manifest(library,row,*,omitted=frozenset()):
     from .deletion import _stage_entries
     if row["state"]!="owned":
         raise Conflict("transient payload unavailable")
@@ -73,7 +73,8 @@ def verified_manifest(library,row):
     if set(os.listdir(directory))!=set(expected):
         raise IntegrityError("transient payload inventory differs from registered custody")
     for digest,size in expected.items():
-        verify(directory/digest,digest,size)
+        if digest not in omitted:
+            verify(directory/digest,digest,size)
     return manifest(row)
 
 
