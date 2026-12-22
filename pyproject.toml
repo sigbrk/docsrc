@@ -4,7 +4,7 @@ version = "0.1.0"
 description = "Private document acquisition and library application"
 requires-python = ">=3.12"
 dependencies = [
-    "dardatech-platform @ git+https://github.com/dardatech/platform.git@3aa79f6f37832674a12dff01a4d28a93064ffe79",
+    "dardatech-platform @ git+https://github.com/dardatech/platform.git@3c2ac6e49ce570522c612e2092d89f78f45575d1",
     "pydantic==2.14.4", "truststore==0.10.5", "argcomplete==3.8.0", "markdown-it-py==4.2.0"]
 
 [project.scripts]

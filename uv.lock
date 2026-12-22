@@ -23,7 +23,7 @@ wheels = [
 [[package]]
 name = "dardatech-platform"
 version = "0.1.0"
-source = { git = "https://github.com/dardatech/platform.git?rev=3aa79f6f37832674a12dff01a4d28a93064ffe79#3aa79f6f37832674a12dff01a4d28a93064ffe79" }
+source = { git = "https://github.com/dardatech/platform.git?rev=3c2ac6e49ce570522c612e2092d89f78f45575d1#3c2ac6e49ce570522c612e2092d89f78f45575d1" }
 
 [[package]]
 name = "docsrc"
@@ -45,7 +45,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "argcomplete", specifier = "==3.8.0" },
-    { name = "dardatech-platform", git = "https://github.com/dardatech/platform.git?rev=3aa79f6f37832674a12dff01a4d28a93064ffe79" },
+    { name = "dardatech-platform", git = "https://github.com/dardatech/platform.git?rev=3c2ac6e49ce570522c612e2092d89f78f45575d1" },
     { name = "markdown-it-py", specifier = "==4.2.0" },
     { name = "pydantic", specifier = "==2.14.4" },
     { name = "truststore", specifier = "==0.10.5" },
