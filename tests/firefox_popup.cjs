@@ -214,7 +214,8 @@ serve(state, 0)
   assert.deepEqual(positions,[...positions].sort((a,b)=>a-b));
   assert.equal(await page.locator("select, details, #captureActions input").count(),0);
   const bookmarkOnSave=page.getByRole("checkbox",{name:"Bookmark when saved",exact:true});
-  assert.equal(await page.locator("#captureOptions").getByRole("checkbox",{name:"Bookmark when saved",exact:true}).count(),1);
+  assert.equal(await page.locator("#annotations").getByRole("checkbox",{name:"Bookmark when saved",exact:true}).count(),1);
+  assert.ok(await bookmarkOnSave.evaluate(input=>!!(input.compareDocumentPosition(document.getElementById("tags"))&Node.DOCUMENT_POSITION_FOLLOWING)));
   await page.setViewportSize({width:300,height:300});
   const controls=await page.locator("#captureActions button").evaluateAll(items=>items.map(item=>Math.round(item.getBoundingClientRect().height)));
   assert.equal(controls.length,3);

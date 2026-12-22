@@ -8,7 +8,7 @@ from playwright.sync_api import sync_playwright, expect
 
 root = Path(__file__).resolve().parents[1] / 'dist'
 capabilities = {
-    'version': 2, 'captureTags': True, 'destinations': [{'id': 'fixture.reference', 'label': 'Fixture',
+    'version': 2, 'captureTags': True, 'captureBookmarkOnSave': True, 'destinations': [{'id': 'fixture.reference', 'label': 'Fixture',
     'profiles': ['generic', 'content'], 'intents': ['link_only', 'content_only'],
     'acquisition': ['none'], 'assessment': False, 'handling': ['retain','stage'],
     'sensitivity': ['unknown', 'restricted', 'public']}], 'limits': {},
@@ -34,6 +34,7 @@ with sync_playwright() as pw:
             draft=message['draft']
             assert draft['note']=='Draft survives refresh' and draft['tags']==['research/ai','finance']
             assert draft['confidence']=='unassessed' and draft['rationale']=='' and draft['handling']=='stage'
+            assert draft['bookmarkOnSave'] is True
             return {'ok':True,'value':{**state,'completedCapture':draft['clientKey']}}
         if message['type'] == 'refresh':
             entry.update(outcome={'label': 'Saved', 'detail': 'Bookmark committed; no source retrieval.'})
@@ -46,9 +47,17 @@ with sync_playwright() as pw:
     html = re.sub(r'<script[^>]*src="js/popup.js"[^>]*></script>', '', html)
     page.route('**/*', lambda route: route.abort())
     page.set_content(html)
-    page.add_style_tag(content=(root/'ui.css').read_text()+'\n'+(root/'style.css').read_text())
+    page.add_style_tag(content='\n'.join((root/name).read_text() for name in ('ui.css','meter.css','style.css')))
     page.evaluate("""() => {
-        globalThis.browser={runtime:{sendMessage:message=>fixtureMessage(message)}};
+        let onMessage, pending=[];
+        globalThis.setPending=entries=>{
+            pending=entries;
+            onMessage({type:'outboxChanged'},{id:'fixture'});
+        };
+        globalThis.browser={runtime:{id:'fixture',onMessage:{addListener:fn=>onMessage=fn},sendMessage:message=>{
+            if (message.type==='pendingCaptures') return Promise.resolve({ok:true,value:pending});
+            return fixtureMessage(message);
+        }}};
         if (!crypto.randomUUID) Object.defineProperty(crypto, 'randomUUID', {value:()=> '12345678-1234-4123-8123-123456789abc'});
     }""")
     @lru_cache(None)
@@ -62,6 +71,31 @@ with sync_playwright() as pw:
     assert messages.count('popupState') == messages.count('target') == messages.count('refreshConnection') == messages.count('refresh') == 1, messages
     expect(page.locator('#tags')).to_be_visible()
     expect(page.locator('#note')).to_be_visible()
+    expect(page.locator('#note')).to_have_accessible_description(re.compile('Forward includes it'))
+    expect(page.get_by_text('Save and Stage keep this private.', exact=False)).to_have_count(0)
+    bookmark=page.locator('#annotations #bookmarkOnSave')
+    expect(bookmark).to_be_visible()
+    assert bookmark.evaluate("input => Boolean(input.compareDocumentPosition(document.getElementById('tags')) & Node.DOCUMENT_POSITION_FOLLOWING)")
+    bookmark.check()
+    page.emulate_media(reduced_motion='no-preference')
+    page.evaluate("""() => setPending([{
+        id:'inflight',label:'Video fixture',destination:'fixture.reference',base:'http://127.0.0.1:8765',
+        attempts:1,nextAt:0,blocked:false,working:true,operation:'Save and bookmark',retrieval:true,
+        progress:{startedAt:Date.now(),step:'retrieve'},message:'Transcribing with Whisper…'
+    }])""")
+    expect(page.locator('#capturePhase')).to_have_text('Transcribing with Whisper…')
+    expect(page.locator('#captureSteps [aria-current=step]')).to_have_text('Retrieve')
+    expect(page.locator('#captureOperation')).to_have_text('Save and bookmark')
+    page.wait_for_function("""() => document.querySelector('.meter-fill').getAnimations()
+        .some(animation=>animation.playState==='running' && animation.currentTime>0)""")
+    transform=page.locator('.meter-fill').evaluate('el => getComputedStyle(el).transform')
+    page.wait_for_function('before => getComputedStyle(document.querySelector(".meter-fill")).transform!==before', arg=transform)
+    page.emulate_media(reduced_motion='reduce')
+    page.wait_for_function('() => !document.querySelector(".meter-fill").getAnimations().length')
+    elapsed=page.locator('#captureElapsed').text_content()
+    page.wait_for_function('before => document.getElementById("captureElapsed").textContent!==before', arg=elapsed)
+    page.evaluate('() => setPending([])')
+    expect(page.locator('#captureProgress')).to_be_hidden()
     page.locator('#note').fill('Draft survives refresh')
     entry['stale'] = True
     page.locator('#refresh').click()
@@ -83,4 +117,4 @@ with sync_playwright() as pw:
     expect(page.locator('#sourcePanel')).to_be_hidden()
     assert messages[-1]=='submit',messages
     browser.close()
-print('Offline popup fixture passed: reopening refresh, stale display, preserved draft (mock messaging, Chromium).')
+print('Offline popup fixture passed: bookmark placement, live steps, motion preferences, preserved draft and receipt refresh (Chromium).')

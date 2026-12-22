@@ -12,10 +12,15 @@ const CAPTURE_ERRORS=new Set(['already_saved_for_staging','capture_rejected','ca
 // Give media acquisition time to settle before offering receipt reconciliation.
 const MEDIA_CAPTURE_WAIT_MS = 120_000;
 export const CAPTURE_PHASES = {
-    preparing: 'Preparing capture on Docsrc…', acquiring: 'Retrieving source…',
-    media: 'Downloading media…', captions: 'Looking for captions…', preparing_audio: 'Preparing audio for Whisper…',
-    transcribing: 'Transcribing with Whisper…', saving: 'Saving to library…',
-    forwarding: 'Queuing for forwarding…', staging: 'Sending to staging…',
+    preparing: {step:'prepare', message:'Preparing capture on Docsrc…'},
+    acquiring: {step:'retrieve', message:'Retrieving source…'},
+    media: {step:'retrieve', message:'Downloading media…'},
+    captions: {step:'retrieve', message:'Looking for captions…'},
+    preparing_audio: {step:'retrieve', message:'Preparing audio for Whisper…'},
+    transcribing: {step:'retrieve', message:'Transcribing with Whisper…'},
+    saving: {step:'finish', message:'Saving to library…'},
+    forwarding: {step:'finish', message:'Queuing for forwarding…'},
+    staging: {step:'finish', message:'Sending to staging…'},
 } as const;
 export type CapturePhase = keyof typeof CAPTURE_PHASES;
 export async function request(options: Options, token: string, path: string, body?: string, binding?: string,

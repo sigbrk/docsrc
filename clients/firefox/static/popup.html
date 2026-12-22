@@ -8,18 +8,23 @@
     <button id="stageSubmit" type="button" disabled>Send to staging</button>
   </div>
   <div id="captureProgress" class="meter" hidden>
-    <div class="meter-heading" role="status"><strong id="captureOperation"></strong><span id="capturePhase"></span></div>
-    <div class="meter-track" data-indeterminate><progress aria-labelledby="captureOperation capturePhase"></progress><span class="meter-fill" aria-hidden="true"></span></div>
+    <div class="meter-heading"><strong id="capturePhase" role="status"></strong><span id="captureElapsed" hidden></span></div>
+    <ol id="captureSteps" class="capture-steps" aria-label="Capture steps">
+      <li data-step="prepare">Prepare</li>
+      <li data-step="retrieve" hidden>Retrieve</li>
+      <li data-step="finish" id="captureOperation"></li>
+    </ol>
+    <div class="meter-track" data-indeterminate><progress aria-labelledby="capturePhase"></progress><span class="meter-fill" aria-hidden="true"></span></div>
   </div>
 </section>
 <div id="notice" role="status" aria-live="polite"></div>
 <section id="capturePanel" aria-label="Capture notes">
   <p id="captureLookup" class="hint" role="status" hidden></p>
   <div id="annotations">
+    <label class="check" id="bookmarkOnSaveOption" hidden><input id="bookmarkOnSave" type="checkbox" disabled> Bookmark when saved</label>
     <label for="tags">Tags</label><input id="tags" placeholder="Comma-separated tags" role="combobox" aria-autocomplete="list" aria-controls="tagSuggestions" aria-expanded="false" autocomplete="off" spellcheck="false">
     <div id="tagSuggestions" class="topic-suggestions" role="listbox" hidden></div><p id="tagFeedback" class="hint" role="status" hidden></p>
-    <label for="note">User context</label><textarea id="note" class="fit-textarea" rows="2" maxlength="2000" placeholder="Add context (optional)" aria-describedby="userContextHelp"></textarea>
-    <p id="userContextHelp" class="hint">Save and Stage keep this private. Forward includes it for matching feeds in the selected collection, including Git consumers.</p>
+    <label for="note">User context</label><textarea id="note" class="fit-textarea" rows="2" maxlength="2000" placeholder="Add context (optional)" title="Save and Stage keep this private. Forward includes it for matching feeds in the selected collection, including Git consumers."></textarea>
   </div>
 </section>
 <section id="destinationPanel" aria-label="Destination">
@@ -40,7 +45,6 @@
     </div>
     <div id="captureOptions" class="form-section">
       <h2>Capture options</h2>
-      <label class="check" id="bookmarkOnSaveOption" hidden><input id="bookmarkOnSave" type="checkbox" disabled> Bookmark when saved</label>
       <fieldset id="mode" class="choices"><legend>Input mode</legend></fieldset>
       <div id="urlPanel"><label for="url">URL</label><input id="url" type="url" spellcheck="false"></div>
       <div id="contentPanel" hidden><label for="content">Text to save</label><textarea id="content" class="fit-textarea" placeholder="Paste the text to capture" rows="4"></textarea></div>

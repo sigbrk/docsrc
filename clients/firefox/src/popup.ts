@@ -1,10 +1,10 @@
-import { type CaptureMatch, type Draft, type Mode, type Observation, type Sensitivity, type Target, type Handling, HANDLINGS, byteLength, envelope, locator, recognize, retrievalAvailable } from './contracts.js';
+import { type CaptureMatch, type Draft, type Mode, type Observation, type Sensitivity, type Target, type Handling, HANDLINGS, byteLength, envelope, locator, recognize, retrievalAvailable, retrievesBeforeReceipt } from './contracts.js';
 import { browserArticleImages } from './article-media.js';
 import { syncTagPicker } from './tag-picker.js';
 import { syncMonitoring } from './monitor-editor.js';
 import { monitorProfile, profileTitle } from './monitoring.js';
 import { contentObservation, locatorObservation } from './extraction.js';
-import { $, val, notice, action, call, choose, choiceValue, setChoices, text, hide, type PendingCapture, type ViewState } from './ui.js';
+import { $, val, notice, action, call, choose, choiceValue, setChoices, text, hide, type CaptureProgress, type PendingCapture, type ViewState } from './ui.js';
 let state: ViewState = {connected:false};
 let target: Target = { mode: 'auto' };
 let targetReady = false;
@@ -76,7 +76,9 @@ const pendingActions=new Set<string>();
 const pendingFeedback=new Map<string,string>();
 let pendingSignature='';
 let pendingRefresh=0;
-let localCapture: {id:string;operation:string;message:string} | undefined;
+let localCapture: {id:string;operation:string;message:string;retrieval:boolean;progress:CaptureProgress} | undefined;
+let elapsedSince: number | undefined;
+let elapsedTimer: ReturnType<typeof setInterval> | undefined;
 browser.runtime.onMessage?.addListener((message,sender)=>{
     const change=message as {type?:string;completed?:boolean}|null;
     if(sender.id!==browser.runtime.id||change?.type!=='outboxChanged')return undefined;
@@ -117,7 +119,7 @@ function renderPending() {
     hide('pendingPanel',!entries.length);
     text('pendingCount',String(entries.length));
     const message=(p:PendingCapture)=>p.working?p.message:pendingFeedback.get(p.id)??p.message;
-    const signature=JSON.stringify([entries.map(p=>({...p,message:p.working?undefined:message(p)})),[...pendingActions]]);
+    const signature=JSON.stringify([entries.map(p=>({...p,progress:undefined,message:p.working?undefined:message(p)})),[...pendingActions]]);
     if(signature===pendingSignature){
         const rows=$('pendingCaptures').children;
         entries.forEach((p,i)=>{
@@ -161,17 +163,40 @@ function renderPending() {
     });
     $('pendingCaptures').replaceChildren(...rows);
 }
+function showElapsed(startedAt?:number) {
+    if(elapsedSince===startedAt)return;
+    elapsedSince=startedAt;
+    clearInterval(elapsedTimer);
+    hide('captureElapsed',startedAt===undefined);
+    if(startedAt===undefined)return;
+    const update=()=>{
+        const seconds=Math.max(0,Math.floor((Date.now()-startedAt)/1000));
+        const label=seconds<60?`${seconds}s`:`${Math.floor(seconds/60)}m ${seconds%60}s`;
+        if($('captureElapsed').textContent!==label)text('captureElapsed',label);
+    };
+    update();
+    elapsedTimer=setInterval(update,1000);
+}
 function renderProgress(entries=state.pendingCaptures??[]) {
     const active=entries.filter(p=>p.working);
     const foreground=localCapture && (active.find(p=>p.id===localCapture?.id)??localCapture);
     const current=foreground??active[0];
     const count=active.length+Number(!!localCapture&&!active.some(p=>p.id===localCapture?.id));
+    const aggregate=count>1&&!foreground;
     if (current) {
-        const operation=count>1&&!foreground?`${count} captures in progress`:current.operation;
-        const phase=count>1?(foreground?`${current.message} · ${count-1} other in progress`:'See Pending submissions'):current.message;
-        if($('captureOperation').textContent!==operation)text('captureOperation',operation);
+        const phase=aggregate?`${count} captures in progress · See Pending submissions`:
+            count>1?`${current.message} · +${count-1} active`:current.message;
         if($('capturePhase').textContent!==phase)text('capturePhase',phase);
+        if($('captureOperation').textContent!==current.operation)text('captureOperation',current.operation);
+        for(const step of $('captureSteps').querySelectorAll<HTMLElement>('[data-step]')){
+            const name=step.dataset.step;
+            step.hidden=name==='retrieve'&&!current.retrieval&&current.progress?.step!=='retrieve';
+            if(name===current.progress?.step)step.setAttribute('aria-current','step');
+            else step.removeAttribute('aria-current');
+        }
     }
+    showElapsed(aggregate?undefined:localCapture?.progress.startedAt??current?.progress?.startedAt);
+    hide('captureSteps',aggregate);
     hide('captureProgress',!current);
     hide('captureHeader',$('captureActions').hidden&&!current);
 }
@@ -426,7 +451,8 @@ async function submitCapture(handling:Handling) {
     const largeMediaOverride = !field('largeMediaOverride').disabled && field('largeMediaOverride').checked;
     const bookmarkOnSave=handling!=='forward'&&!field('bookmarkOnSave').disabled&&field('bookmarkOnSave').checked;
     const operation=handling==='forward'?'Forward':handling==='stage'?'Stage':bookmarkOnSave?'Save and bookmark':'Save';
-    localCapture={id:clientKey,operation,message:'Preparing capture in Firefox…'};
+    localCapture={id:clientKey,operation,message:'Preparing capture in Firefox…',retrieval:false,
+        progress:{startedAt:Date.now(),step:'prepare'}};
     notice('');
     renderProgress();
     try {
@@ -471,6 +497,7 @@ async function submitCapture(handling:Handling) {
             ...(youtubeAudioFallback ? {youtubeAudioFallback} : {}),
             ...(largeMediaOverride && fetch && !article && ['tweet','youtube'].includes(obs.profile_hint) ? {largeMediaOverride} : {}),
         };
+        localCapture.retrieval=retrievesBeforeReceipt(handling,draft.acquisition,article);
         if (article && fetch && caps.xArticleImages && obs.snapshot) {
             localCapture.message='Collecting X Article images in Firefox…';
             renderProgress();
