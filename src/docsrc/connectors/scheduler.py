@@ -500,7 +500,7 @@ def _admission_context(live: LivePoll|None,exc: Exception) -> dict:
             frame=exc.__cause__.__traceback__
     while frame:
         module=frame.tb_frame.f_globals.get("__name__","")
-        if module.startswith("docsrc."):
+        if module.startswith("docsrc.") or module == "dardatech_platform.native_io":
             fields["failure_site"]=f"{module}.{frame.tb_frame.f_code.co_name}:{frame.tb_lineno}"[:144]
         frame=frame.tb_next
     return fields
