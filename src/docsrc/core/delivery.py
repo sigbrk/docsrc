@@ -626,7 +626,8 @@ def forward_archived(library: Library, actor: Actor, collection: str,
         raise ValueError("invalid library forwarding selection")
     db=library.db
     now=_stamp(_now())
-    counts={"queued":0,"already_offered":0,"filtered":0,"expired":0}
+    counts={"queued":0,"already_offered":0,"filtered":0,"expired":0,
+            "already_pending":0,"already_delivered":0,"already_expired":0,"already_cancelled":0}
     with db:
         if targets is None:
             counts["waiting_for_consumer"]=0
@@ -650,12 +651,15 @@ def forward_archived(library: Library, actor: Actor, collection: str,
                 raise Conflict("saved document changed or is unavailable; select its current version again")
             event_id=event["id"]
             assessment=assessment_for(db,collection,event_id)
-            offered={r[0] for r in db.execute("SELECT subscription_id FROM consumer_deliveries WHERE collection=? AND event_id=?",
-                                              (collection,event_id))}
+            offered=dict(db.execute(f"""SELECT d.subscription_id,{OFFER_DISPOSITION_SQL}
+                FROM consumer_deliveries d LEFT JOIN delivery_ext_offers o
+                ON (o.subscription_id,o.event_id)=(d.subscription_id,d.event_id)
+                WHERE d.collection=? AND d.event_id=?""",(now,collection,event_id)))
             unmatched=0
             for feed in feeds:
                 if feed["id"] in offered:
                     counts["already_offered"]+=1
+                    counts["already_"+offered[feed["id"]]]+=1
                 elif not override_filters and not _matches_filter(feed["filter"],assessment,archived=True):
                     counts["filtered"]+=1
                     unmatched+=1
@@ -663,7 +667,8 @@ def forward_archived(library: Library, actor: Actor, collection: str,
                     counts["expired"]+=1
                 elif _enqueue(db,collection,feed["id"],event_id,now):
                     counts["queued"]+=1
-            if targets is None and not offered and unmatched==len(feeds):
+            # Revoking an unacknowledged offer leaves an audit row but no route.
+            if targets is None and unmatched==len(feeds) and all(state=="cancelled" for state in offered.values()):
                 db.execute("INSERT OR IGNORE INTO delivery_waiting VALUES (?,?,?,?,?)",
                            (collection,event_id,now,"archive","no_matching_subscription" if feeds else "no_subscription"))
                 counts["waiting_for_consumer"]+=1

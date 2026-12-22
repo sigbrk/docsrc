@@ -8260,6 +8260,8 @@ function contentDisclosure(parent,label,path,initial=null){
 }
 const MAX_LIBRARY_SELECTION=100;
 const librarySelection=new Map();
+const libraryForwarding=new Set();
+let libraryForwardNotice="";
 let libraryRows=[],libraryLoadEpoch=0,libraryLoading=false,libraryBatchBusy=false,libraryFilterSignature="";
 let libraryApplied=null,libraryPaginationFailed=false,libraryRefreshInFlight=false;
 let librarySearch={query:"",author:"",tag:"",kind:"",website:"",since:"",until:"",origin:"all"};
@@ -8324,6 +8326,7 @@ function syncLibrarySelectionContent(){
     box.closest("section").classList.toggle("library-selected",box.checked);
   }
   for(const control of field("library-results").querySelectorAll(".library-card-action"))control.disabled=locked;
+  syncLibraryForwarding();
   for(const el of field("library-filters").querySelectorAll("input,select,button"))el.disabled=libraryBatchBusy;
   const tagLocked=libraryBatchBusy;
   field("library-tag-controls").disabled=tagLocked;
@@ -8345,32 +8348,66 @@ function setLibrarySelected(row,checked){
   }else librarySelection.delete(row.source_id);
   syncLibrarySelection();
 }
-const libraryForwarding=new Set();
+function libraryForwardingKey(scope,item){
+  return scope+"|"+item.source_id;
+}
+function syncLibraryForwarding(){
+  const scope=undoScope();
+  const pending=item=>libraryForwarding.has(libraryForwardingKey(scope,item));
+  const bulk=field("library-forward-selected");
+  const bulkPending=[...librarySelection.values()].some(pending);
+  const label=bulkPending?"Forwarding…":"Forward selected";
+  if(bulk.textContent!==label)bulk.textContent=label;
+  bulk.setAttribute("aria-busy",String(bulkPending));
+  for(const card of field("library-results").querySelectorAll(".library-card")){
+    const status=card.querySelector(".library-forward-status");
+    if(!status)continue;
+    const busy=pending(card.documentItem);
+    card.querySelector('[data-desk-shortcut="forward"]').setAttribute("aria-busy",String(busy));
+    showLibraryForwardStatus(status,busy?"forwarding":card.documentItem.forwarding_state);
+  }
+}
 async function forwardLibrary(items){
   const scope=undoScope();
-  const keys=items.map(item=>scope+"|"+item.source_id);
+  const keys=items.map(item=>libraryForwardingKey(scope,item));
   if(librarySelectionLocked()||!items.length||keys.some(key=>libraryForwarding.has(key))||
       items.some(item=>undoPending("library:"+item.source_id)))return;
+  const notice=field("status");
+  if(libraryForwardNotice&&notice.textContent===libraryForwardNotice)notice.textContent="";
+  libraryForwardNotice="";
   for(const key of keys)libraryForwarding.add(key);
   try{
+    preserveViewport(syncLibraryForwarding);
     const receipt=await call("/api/v2/library/forward",{
       items:items.map(({source_id,version_id})=>({source_id,version_id}))});
     if(scope!==undoScope()||sessionSuspended)return;
-    announce([receipt.queued?formatNumber(receipt.queued)+" queued for delivery":"",
-      receipt.already_offered?formatNumber(receipt.already_offered)+" already offered":"",
-      receipt.waiting_for_consumer?formatNumber(receipt.waiting_for_consumer)+" waiting for consumer":"",
-      receipt.expired?formatNumber(receipt.expired)+" past feed expiry":""].filter(Boolean).join(" · ")+".");
+    const pending=receipt.queued+(receipt.already_pending||0);
+    const message=[receipt.queued?formatNumber(receipt.queued)+" queued for delivery":"",
+      receipt.already_pending?formatNumber(receipt.already_pending)+" already pending":"",
+      receipt.already_delivered?formatNumber(receipt.already_delivered)+" already delivered":"",
+      receipt.waiting_for_consumer?formatNumber(receipt.waiting_for_consumer)+" held in Consumers → Waiting for consumer":"",
+      receipt.expired+receipt.already_expired?formatNumber(receipt.expired+receipt.already_expired)+" past the feed’s delivery window":"",
+      receipt.already_cancelled?formatNumber(receipt.already_cancelled)+" cancelled":""].filter(Boolean).join(" · ");
     if(activePage==="library-page"){
+      const versions=new Map(items.map(item=>[item.source_id,item.version_id]));
       for(const card of field("library-results").querySelectorAll(".library-card")){
-        const state=receipt.forwarding_states?.[card.dataset.sourceId],status=card.querySelector(".library-forward-status");
-        if(state&&status)showLibraryForwardStatus(status,state);
+        const row=card.documentItem,state=receipt.forwarding_states?.[row.source_id];
+        if(!state||versions.get(row.source_id)!==row.version_id)continue;
+        row.forwarding_state=state;
       }
     }
-    if(receipt.expired&&!receipt.queued&&!receipt.waiting_for_consumer){
-      field("status").textContent="The matching feed’s delivery window has expired.";
+    let summary=message?message+".":"No matching feeds for a new delivery.";
+    if(pending)summary+=" Awaiting consumer acknowledgment. See Consumers → Delivery audit.";
+    if(activePage==="library-page"){
+      notice.textContent=libraryForwardNotice=summary;
+    }else{
+      announce(summary);
     }
+  }catch(error){
+    if(scope===undoScope()&&!sessionSuspended)throw error;
   }finally{
     for(const key of keys)libraryForwarding.delete(key);
+    if(scope===undoScope()&&!sessionSuspended)preserveViewport(syncLibraryForwarding);
   }
 }
 field("library-forward-selected").onclick=report(()=>forwardLibrary([...librarySelection.values()]));
@@ -9093,16 +9130,18 @@ async function library(offset=0,keepSelection=false,refreshTags=true) {
 }
 function libraryForwardingLabels(state){
   return {
-    forwarded:["Delivered","info"],queued:["Delivery pending","warn"],waiting:["Waiting for consumer","warn"],
+    forwarding:["Forwarding…","info"],forwarded:["Delivered","info"],queued:["Delivery pending","warn"],waiting:["Waiting for consumer","warn"],
     unavailable:["Delivery status unavailable","neutral"]
   }[state]||["","neutral"];
 }
 function showLibraryForwardStatus(status,state){
   const [label,tone]=libraryForwardingLabels(state);
-  status.textContent=label;
+  if(status.textContent!==label)status.textContent=label;
   status.hidden=!label;
   status.className="state-pill library-forward-status";
   status.dataset.tone=tone;
+  if(state==="queued")status.title="Awaiting consumer acknowledgment. See Consumers → Delivery audit.";
+  else status.removeAttribute("title");
 }
 function libraryBookmarkControl(heading,row){
   const title=row.metadata.title;

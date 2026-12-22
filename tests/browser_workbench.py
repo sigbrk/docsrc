@@ -227,8 +227,30 @@ def check(page):
     expect(find("#library-page")).to_have_attribute("data-reading","focus")
     check_original(page,"post/0")
     expect(find("#library-page .desk-bar #undo-count")).to_have_text("0")
+    forward_status = find("#library-results .current-item .library-forward-status")
+    forward_notice = find("#status")
+    forward = find("#library-results .current-item").get_by_role("button",name="Forward",exact=True)
+    requests = []
+    page.route("**/library/forward",lambda route: requests.append(route))
+    with page.expect_request("**/library/forward"):
+        press("f")
+    expect(forward_status).to_have_text("Forwarding…")
+    expect(forward).to_have_attribute("aria-busy","true")
+    forward.click()
     press("f")
-    expect(find("#library-results .current-item .library-forward-status")).to_have_text("Waiting for consumer")
+    assert len(requests)==1
+    requests[0].continue_()
+    page.unroute("**/library/forward")
+    expect(forward_status).to_have_text("Waiting for consumer")
+    expect(forward).to_have_attribute("aria-busy","false")
+    expect(forward_notice).to_have_text("1 held in Consumers → Waiting for consumer.")
+    find("#dismiss-status").click()
+    with page.expect_response(lambda response: response.url.endswith("/library/forward")) as repeated:
+        forward.click()
+    assert repeated.value.json()["waiting_for_consumer"] == 1
+    expect(forward_notice).to_be_visible()
+    expect(forward_notice).to_have_text("1 held in Consumers → Waiting for consumer.")
+    find("#dismiss-status").click()
     expect(page.get_by_role("dialog",name="Forward to consumers")).to_be_hidden()
     press("d")
     expect(find("#library-page .desk-bar #undo-count")).to_have_text("1")

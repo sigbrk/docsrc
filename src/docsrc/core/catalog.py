@@ -232,17 +232,21 @@ class Catalog:
             (collection,)).fetchone()[0]
 
     def dashboard_state(self, collection: str, document: str) -> dict:
-        row=self.db.execute("""SELECT EXISTS(SELECT 1 FROM library_bookmarks b
-            WHERE (b.collection,b.document_id)=(:collection,:document)) AS bookmarked,
-            coalesce((SELECT max(CASE WHEN d.state='acked' THEN 3 WHEN d.state IN ('pending','leased') THEN 2
-                WHEN w.event_id IS NOT NULL THEN 1 ELSE 0 END)
+        from .delivery import OFFER_DISPOSITION_SQL
+        row=self.db.execute(f"""SELECT EXISTS(SELECT 1 FROM library_bookmarks b
+            WHERE (b.collection,b.document_id)=(?,?)) AS bookmarked,
+            coalesce((SELECT max(CASE WHEN disposition='pending' THEN 3 WHEN waiting THEN 2
+                WHEN disposition='delivered' THEN 1 ELSE 0 END) FROM (
+                SELECT {OFFER_DISPOSITION_SQL} AS disposition,w.event_id IS NOT NULL AS waiting
                 FROM delivery_events e
                 LEFT JOIN consumer_deliveries d ON (d.collection,d.event_id)=(e.collection,e.id)
+                LEFT JOIN delivery_ext_offers o ON (o.subscription_id,o.event_id)=(d.subscription_id,d.event_id)
                 LEFT JOIN delivery_waiting w ON w.event_id=e.id
-                WHERE (e.collection,e.document_id)=(:collection,:document) AND e.kind='accepted'),0) AS delivery
-            """,{"collection":collection,"document":document}).fetchone()
+                WHERE (e.collection,e.document_id)=(?,?) AND e.kind='accepted')),0) AS delivery
+            """,(collection,document,datetime.now(timezone.utc).isoformat(timespec="microseconds"),
+                 collection,document)).fetchone()
         return {"bookmarked":bool(row["bookmarked"]),
-                "forwarding_state":("unforwarded","waiting","queued","forwarded")[row["delivery"]]}
+                "forwarding_state":("unforwarded","forwarded","waiting","queued")[row["delivery"]]}
 
     def missing_count(self, actor: Actor, collection: str) -> int:
         actor.require(collection)

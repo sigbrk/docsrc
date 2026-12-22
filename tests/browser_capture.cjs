@@ -841,12 +841,18 @@ async function assertConsumerDeliveryControls(page,cli,root,origin){
   await card.getByRole("button",{name:"Forward",exact:true}).click();
   assert.equal(await page.getByRole("dialog",{name:"Forward to consumers"}).isVisible(),false);
   await card.getByText("Waiting for consumer",{exact:true}).waitFor();
+  await page.locator("#status").getByText("1 held in Consumers → Waiting for consumer.",{exact:true}).waitFor();
   assert.equal((await pull()).event,null);
   cli(...collection,"consumers","configure",sub.id,"--revision",String(sub.revision),"--filter","all_admitted");
+  await page.locator("#library-page .reader-heading select").selectOption("feed");
   await card.getByRole("checkbox").check();
   await page.getByRole("button",{name:"Forward selected",exact:true}).click();
-  await page.locator("#routine-status").getByText("1 queued for delivery.",{exact:true}).waitFor();
+  const status=page.locator("#status");
+  await status.getByText("1 queued for delivery. Awaiting consumer acknowledgment. See Consumers → Delivery audit.",{exact:true}).waitFor();
   await card.getByText("Delivery pending",{exact:true}).waitFor();
+  await card.getByRole("button",{name:"Forward",exact:true}).click();
+  await status.getByText("1 already pending. Awaiting consumer acknowledgment. See Consumers → Delivery audit.",{exact:true}).waitFor();
+  await page.getByRole("button",{name:"Dismiss notification",exact:true}).click();
   await page.getByRole("button",{name:"Consumers",exact:true}).click();
   const feed=page.locator('#consumer-list>section[data-subscription-id="'+sub.id+'"]');
   const audit=page.getByRole("region",{name:"Consumer audit",exact:true});
@@ -865,6 +871,10 @@ async function assertConsumerDeliveryControls(page,cli,root,origin){
   // The earlier search fixture can leave an active Library filter.
   await page.evaluate(({source_id})=>openCapturedDocument(source_id,null),saved);
   await card.getByText("Delivered",{exact:true}).waitFor();
+  await card.getByRole("button",{name:"Forward",exact:true}).click();
+  await status.getByText("1 already delivered.",{exact:true}).waitFor();
+  await page.getByRole("button",{name:"Dismiss notification",exact:true}).click();
+  assert.equal((await pull()).event,null,"repeat Forward reuses the acknowledged offer");
   const title=await card.locator(".source-title h3").textContent();
   const mark=card.getByRole("button",{name:"Bookmark "+title,exact:true});
   const unmark=card.getByRole("button",{name:"Remove bookmark "+title,exact:true});

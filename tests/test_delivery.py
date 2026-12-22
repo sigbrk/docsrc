@@ -10,6 +10,7 @@ from unittest.mock import patch
 from uuid import uuid4
 
 from docsrc.core import delivery
+from docsrc.core.catalog import Catalog
 from docsrc.core.collection_transfer import (
     activate_transfer,commit_transfer,export_transfer,import_transfer,plan_transfer,
 )
@@ -80,6 +81,39 @@ class DeliveryTest(unittest.TestCase):
             self.assertEqual(delivery.forward_archived(lib,bio,"biology",version)["already_offered"],2)
             self.assertIsNone(delivery.pull(lib,filtered["id"])["event"])
             self.assertIsNone(delivery.pull(lib,other["id"])["event"])
+
+    def test_library_forward_reenters_waiting_after_its_only_offer_is_revoked(self):
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            bio=local_collection_actor(db,"biology")
+            saved=lib.save(bio,command("biology","article","Private article"),delivery_enabled=False)
+            version=((saved.document_id,saved.version_id),)
+            original=start(lib,bio,"biology","original")
+            self.assertEqual(delivery.forward_archived(lib,bio,"biology",version)["queued"],1)
+            delivery.control_subscription(lib,bio,"biology",original["id"],original["revision"],"revoke")
+            delivery.create_subscription(lib,bio,"biology","filtered","from_now",filter="relevant")
+            self.assertEqual(delivery.forward_archived(lib,bio,"biology",version)["waiting_for_consumer"],1)
+            self.assertEqual(db.execute("SELECT count(*) FROM delivery_waiting").fetchone()[0],1)
+            replacement=start(lib,bio,"biology","replacement")
+            self.assertEqual(delivery.forward_archived(lib,bio,"biology",version)["queued"],1)
+            self.assertEqual(delivery.pull(lib,replacement["id"])["event"]["version_id"],saved.version_id)
+
+    def test_library_forward_keeps_pending_visible_after_another_feed_acknowledges(self):
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            bio=local_collection_actor(db,"biology")
+            first=start(lib,bio,"biology","first")["id"]
+            second=start(lib,bio,"biology","second")["id"]
+            saved=lib.save(bio,command("biology","article","Private article"),delivery_enabled=False)
+            version=((saved.document_id,saved.version_id),)
+            self.assertEqual(delivery.forward_archived(lib,bio,"biology",version)["queued"],2)
+            ack(lib,first,delivery.pull(lib,first))
+            repeat=delivery.forward_archived(lib,bio,"biology",version)
+            self.assertEqual((repeat["queued"],repeat["already_pending"],repeat["already_delivered"]),(0,1,1))
+            catalog=Catalog(lib)
+            self.assertEqual(catalog.dashboard_state("biology",saved.document_id)["forwarding_state"],"queued")
+            ack(lib,second,delivery.pull(lib,second))
+            self.assertEqual(catalog.dashboard_state("biology",saved.document_id)["forwarding_state"],"forwarded")
 
     def test_atomic_events_independent_consumers_and_exact_history(self):
         with open_installation(self.state) as (i,db):
@@ -243,7 +277,8 @@ class DeliveryTest(unittest.TestCase):
             self.assertEqual(delivery.delivery_audit(lib,bio,"biology")["items"],[])
 
             self.assertEqual(delivery.forward_archived(lib,bio,"biology",selection,targets),
-                             {"queued":1,"already_offered":0,"filtered":1,"expired":0})
+                             {"queued":1,"already_offered":0,"filtered":1,"expired":0,
+                              "already_pending":0,"already_delivered":0,"already_expired":0,"already_cancelled":0})
             self.assertEqual(delivery.forward_archived(lib,bio,"biology",selection,targets)["already_offered"],1)
             self.assertIsNone(delivery.pull(lib,other["id"])["event"])
             self.assertIsNone(delivery.pull(lib,filtered["id"])["event"])
