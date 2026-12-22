@@ -371,5 +371,10 @@
     handle.addEventListener("dblclick", () => { resize(41); save(); });
   }
 
-  window.DardaUI = Object.freeze({bindTableSort, bindSplitPane, setReaderFullscreen, mountAppearance, bindSectionPicker, bindDisclosure, bindSearchSuggestions, openDialog, closeDialogs, createMeter, updateMeter});
+  function fitTextarea(textarea) {
+    textarea.classList.add("fit-textarea");
+    if (!textarea.placeholder) textarea.placeholder = " ";
+  }
+
+  window.DardaUI = Object.freeze({bindTableSort, bindSplitPane, setReaderFullscreen, mountAppearance, bindSectionPicker, bindDisclosure, bindSearchSuggestions, openDialog, closeDialogs, createMeter, updateMeter, fitTextarea});
 })();
