@@ -1235,8 +1235,17 @@ const desk=(()=>{
   }
   function directory(parent,items,visibleEndpoints){
     const root=el(parent,"div","desk-grid directory-table");
-    const table=append(root,"table",""),head=append(append(table,"thead",""),"tr","");
-    for(const title of ["Source","Priority","Platforms","Active endpoints","Category"])append(head,"th",title).scope="col";
+    root.dataset.alignLabels="";
+    const table=append(root,"table",""),columns=append(table,"colgroup","");
+    const head=append(append(table,"thead",""),"tr","");
+    for(const title of ["Source","Priority","Platforms","Endpoints","Category"]){
+      const column=append(columns,"col",""),header=append(head,"th",title);
+      header.scope="col";
+      if(title==="Endpoints"){
+        column.className="table-compact-column";
+        header.setAttribute("aria-description","Actively monitored endpoints");
+      }
+    }
     const body=append(table,"tbody",""),priorities=Object.keys(sourcePriorities);
     for(const item of items){
       const row=append(body,"tr",""),endpoints=visibleEndpoints(item);
@@ -1251,7 +1260,7 @@ const desk=(()=>{
       const count=endpoints.filter(e=>e.status==="monitoring").length;
       append(row,"td",formatNumber(count)).dataset.sortValue=count;
       const cell=append(row,"td",item.categories.length?"":"—");
-      cell.className="source-categories";
+      cell.className="source-categories table-cell-actions";
       cell.dataset.sortValue=item.categories.join(", ");
       sourceCategoryButtons(cell,item);
     }

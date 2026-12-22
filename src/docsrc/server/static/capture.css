@@ -1169,7 +1169,6 @@ html:has(.source-inspector[open]){overflow:hidden}
 #dashboard .desk-grid td button{max-width:100%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--info)}
 #dashboard .desk-grid td:is(:first-child,:nth-child(2)){width:1%}
 #dashboard .directory-table td.source-categories{white-space:normal;overflow:visible}
-#dashboard .source-categories button{margin:2px;vertical-align:middle}
 #dashboard .desk-grid td:first-child input{margin:0}
 #dashboard .desk-grid :is(th,td){padding:6px 8px}
 #dashboard .poll-history section{padding-block:9px;border-top:1px solid var(--border)}

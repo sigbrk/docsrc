@@ -548,7 +548,12 @@ kbd.shortcut-hint[data-key]::after{content:attr(data-key);text-transform:upperca
 .desk-grid tr:last-child td{border-bottom:0}
 .desk-grid th{background:var(--sidebar)}
 .desk-grid tbody tr:is(:hover,:focus-within){background:var(--surface-3)}
-:root th button.table-sort{display:inline-flex;gap:.45em;align-items:center;justify-content:inherit;text-align:inherit;font:inherit;text-transform:inherit;letter-spacing:inherit;color:inherit;background:transparent;padding:3px 5px;min-height:28px}
+.desk-grid col.table-compact-column{width:1%}
+.desk-grid .table-cell-actions>button{margin-block:2px;margin-inline-end:4px;vertical-align:middle}
+.desk-grid[data-align-labels]{--table-label-padding:5px}
+.desk-grid[data-align-labels] td:not(:has(>button:first-child)){text-indent:calc(var(--table-label-padding) + 1px)}
+.desk-grid[data-align-labels] :is(td>button:first-child,.table-cell-actions>button):not(.icon-label-button){margin-inline-start:0;padding-inline-start:var(--table-label-padding);text-align:start}
+:root th button.table-sort{display:inline-flex;gap:.45em;align-items:center;justify-content:inherit;text-align:inherit;font:inherit;text-transform:inherit;letter-spacing:inherit;color:inherit;background:transparent;padding:3px var(--table-label-padding,5px);min-height:28px}
 :root th .table-sort span{min-width:1ch;color:var(--accent)}
 :root th .table-sort span:empty::before{content:"↕";color:var(--muted);opacity:.7}
 :root th[aria-sort] button.table-sort{color:var(--accent)}

@@ -2180,7 +2180,7 @@ async function assertArchiveHttpInspector(page,publication){
     assert.equal(await sourcePage.locator(".source-category-name").filter({hasText:"Global Macro"}).count(),1);
     await sourcePage.locator('[data-directory="table"]').click();
     const directoryTable=sourcePage.locator(".directory-table");
-    await directoryTable.getByRole("button",{name:"Active endpoints",exact:true}).waitFor();
+    await directoryTable.getByRole("button",{name:"Endpoints",exact:true}).waitFor();
     const analystRow=directoryTable.getByRole("row").filter({hasText:"Fixture analyst"});
     assert.match(await analystRow.getByRole("cell").nth(3).textContent(),/^\d+$/);
     const categoryCell=analystRow.locator(".source-categories");

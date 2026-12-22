@@ -13,6 +13,7 @@ from playwright.sync_api import sync_playwright, expect
 
 from docsrc.connectors.base import ScheduleDefinition
 from docsrc.connectors.scheduler import Scheduler
+from docsrc.core import source_directory
 from docsrc.core.commands import LOCAL_OWNER
 from docsrc.core.installation import initialize, open_installation
 from docsrc.core.library import Library
@@ -285,8 +286,32 @@ def check(page):
     nav("sources")
     directory = find(".directory-table")
     expect(directory.locator("tbody tr")).to_have_count(3)
+    for width in (1280, 390):
+        page.set_viewport_size({"width":width,"height":850})
+        layout = directory.evaluate("""grid => {
+          const textLeft = el => {
+            const range = document.createRange();
+            range.selectNodeContents(el.firstChild);
+            return range.getBoundingClientRect().left;
+          };
+          return [...grid.querySelectorAll("th")].map((header,index) => {
+            const button = header.querySelector("button");
+            const offsets = Array.from(grid.querySelector("tbody").rows).flatMap(row => {
+              const cell = row.cells[index];
+              const controls = [...cell.querySelectorAll("button")];
+              const firstOnLine = controls.filter((control,i) => !i ||
+                control.getBoundingClientRect().top > controls[i-1].getBoundingClientRect().top+1);
+              return (controls.length ? firstOnLine : [cell]).map(element => textLeft(element)-textLeft(button));
+            });
+            return {offsets,
+                    extra:header.offsetWidth-button.offsetWidth};
+          });
+        }""")
+        assert all(abs(offset) <= 1 for column in layout for offset in column["offsets"]), (width,layout)
+        assert layout[3]["extra"] <= 18, (width,layout)
+    page.set_viewport_size({"width":1280,"height":850})
     original = directory.locator("tbody td:first-child").all_text_contents()
-    for title in ("Source","Priority","Platforms","Active endpoints","Category"):
+    for title in ("Source","Priority","Platforms","Endpoints","Category"):
         header = directory.get_by_role("columnheader",name=title,exact=True)
         control = header.get_by_role("button")
         control.click()
@@ -525,6 +550,10 @@ with tempfile.TemporaryDirectory() as tmp:
         Scheduler(library).configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",settings={
             "accounts":[{"author_url":f"https://x.com/Fixture{i}", "poll_tier":tier, "research_priority":priority}
                         for i,(tier,priority) in enumerate([("standard","standard"),("low","experimental"),("high","high")])]}))
+        source=source_directory.list_sources(db,LOCAL_OWNER,"reference")["items"][0]
+        source_directory.edit(db,LOCAL_OWNER,"reference",source_directory.EditInput(
+            id=source["id"],revision=source["revision"],name=source["name"],kind=source["kind"],
+            aliases=source["aliases"],categories=["Macro","Energy","Equities"]))
     service = subprocess.Popen([os.environ.get("DOCSRC_PYTHON",sys.executable),"-m","docsrc",
         "--installation",str(state),"serve","--port","0","--auth","trusted"],stdout=subprocess.DEVNULL)
     try:
