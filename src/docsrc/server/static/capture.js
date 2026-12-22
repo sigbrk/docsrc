@@ -2885,7 +2885,7 @@ function warmConnectors(){
 function resetConnectorView(scope){
   connectorViewScope=scope;++connectorLoad;
   connectorScheduler=null;connectorArchiveQuotas=[];connectorClassifier=null;classifierSignature="";readCollectionDraft=null;
-  if(modelPickers.classifier){closeModelPicker(modelPickers.classifier);delete modelPickers.classifier;}
+  if(modelPickers.classifier){pickerControls.remove("classifier");}
   for(const id of ["connector-scheduler-status","connector-classifier","connector-collection-status","connector-health-summary"])
     field(id).hidden=true;
   field("connector-new").disabled=true;
@@ -3270,30 +3270,7 @@ function classifierSection(form,title){
   const grid=append(section,"div","");grid.className="classifier-settings-grid";
   return grid;
 }
-function choiceSlider(parent,label,choices,value,display,exactLabel=null){
-  // A legacy or CLI-entered value may be between powers of two. Keep it as
-  // a selectable notch so unrelated edits never silently change a budget.
-  const numbers=[...new Set([...choices.filter(v=>v!==null),...(value==null?[]:[value])])].sort((a,b)=>a-b);
-  const values=choices.includes(null)?[null,...numbers]:numbers;
-  const wrap=append(parent,"label","");wrap.className="choice-slider";
-  const head=append(wrap,"span","");head.className="choice-slider-heading";
-  append(head,"span",label);
-  const output=append(head,"output","");
-  const input=append(wrap,"input","");input.type="range";input.min="0";input.max=String(values.length-1);input.step="1";
-  input.setAttribute("aria-label",label);input.value=String(Math.max(0,values.indexOf(value)));
-  const read=()=>values[Number(input.value)];
-  const refresh=()=>{const v=read();output.textContent=display(v);
-    const detail=exactLabel?exactLabel(v):display(v);
-    if(exactLabel)output.title=detail;
-    input.setAttribute("aria-valuetext",detail);};
-  input.addEventListener("input",refresh);refresh();
-  return {input,read};
-}
-function powersOfTwo(min,max){
-  const values=[min,max];
-  for(let n=2**Math.ceil(Math.log2(min));n<=max;n*=2)values.push(n);
-  return values;
-}
+const {choiceSlider,powersOfTwo}=DardaUI;
 // Settings use the same compact byte notation, with binary units and exact
 // byte values in the tooltip, accessibility text and serialized definition.
 function compactByteLabel(value){
@@ -3475,7 +3452,7 @@ function closeClassifierEditor(){
   classifierEditPanel=null;readCollectionDraft=null;
   refreshInheritedEditors();
   if(modelPickers.classifier&&panel?.contains(modelPickers.classifier.container)){
-    closeModelPicker(modelPickers.classifier);delete modelPickers.classifier;
+    pickerControls.remove("classifier");
   }
   panel?.remove();classifierSignature="";connectorSignature="";
   renderConnectorClassifier(connectorClassifier);
@@ -9348,232 +9325,14 @@ let authorNext=null, dossierNext=null, researchNext=null, researchSelection=null
 const indexEndpoint=action=>"/api/v2/index/"+action;
 const linesOf=id=>field(id).value.split(/\r?\n/).map(s=>s.trim()).filter(Boolean);
 const numberOf=id=>Number(field(id).value);
-let codexCatalog=null,codexCatalogRequest=null,codexCatalogCheckedAt=0;
-let codexCatalogFailed=false;
-const modelPickers={};
-const reasoningEfforts=["none","minimal","low","medium","high","xhigh"];
-function reasoningLabel(effort){
-  return effort==="xhigh"?"Extra high":effort.charAt(0).toUpperCase()+effort.slice(1);
-}
-function isCodexModel(model){
-  return /^codex(?::[A-Za-z0-9_.:/-]{1,120})?$/.test(model);
-}
-function updateReasoningPicker(prefix,requested){
-  const model=field(prefix+"-model").value.trim(),select=field(prefix+"-reasoning");
-  const codex=isCodexModel(model);
-  field(prefix+"-reasoning-field").hidden=!codex;
-  select.disabled=!codex;
-  if(!codex){select.value="";select.setCustomValidity("");return;}
-  const current=requested===undefined?select.value:requested;
-  const slug=model==="codex"?codexCatalog?.configured_model:model.slice(6);
-  const match=codexCatalog?.models?.find(m=>m.id===slug);
-  const advertised=match?.reasoning_efforts||[];
-  const available=advertised.length?reasoningEfforts.filter(e=>advertised.includes(e)):reasoningEfforts;
-  const inherited=codexCatalog?.configured_reasoning_effort||match?.default_reasoning_effort;
-  select.replaceChildren(new Option(inherited?"Default ("+reasoningLabel(inherited)+")":"Default",""));
-  for(const effort of available)select.append(new Option(reasoningLabel(effort),effort));
-  // Retain an explicit saved choice even if a refreshed catalog no longer
-  // advertises it. Require a new choice instead of silently downgrading.
-  if(current&&!available.includes(current)){
-    const unsupported=new Option(reasoningLabel(current)+" (not advertised)",current);
-    select.append(unsupported);
-  }
-  select.value=current||"";
-  select.setCustomValidity(current&&!available.includes(current)?"Choose a supported reasoning effort or Default.":"");
-  field(prefix+"-reasoning-hint").textContent=advertised.length?
-    "Levels advertised for this model.":"Available levels are not verified by the local catalog.";
-}
-function setModelSelection(prefix,value){
-  const selection=/^(codex(?::[A-Za-z0-9_.:/-]{1,120})?)@(none|minimal|low|medium|high|xhigh)$/.exec(value);
-  field(prefix+"-model").value=selection?selection[1]:value;
-  updateReasoningPicker(prefix,selection?selection[2]:"");
-}
-function modelSelection(prefix){
-  const model=field(prefix+"-model").value.trim();
-  const select=field(prefix+"-reasoning");
-  if(isCodexModel(model)&&select.value){
-    if(!select.reportValidity())throw Error("Choose a supported reasoning effort.");
-    return model+"@"+select.value;
-  }
-  return model;
-}
-function modelChoices(){
-  const catalog=codexCatalog,models=catalog?.models||[];
-  const choices=[{value:"codex",display:catalog?.configured_model?"CLI default: "+catalog.configured_model:"Codex CLI default"}];
-  if(catalog?.configured_model&&!models.some(m=>m.id===catalog.configured_model))
-    choices.push({value:"codex:"+catalog.configured_model,display:"Configured model"});
-  for(const m of models)choices.push({value:m.value,display:m.display_name,
-    detail:m.default_reasoning_effort?"Default reasoning: "+m.default_reasoning_effort:""});
-  return choices;
-}
-function closeModelPicker(p){
-  p.open=false;p.active=-1;p.list.hidden=true;
-  p.input.setAttribute("aria-expanded","false");
-  p.browse.setAttribute("aria-expanded","false");
-  p.input.removeAttribute("aria-activedescendant");
-}
-function markModelChoice(p,index){
-  p.active=index;
-  const options=[...p.list.querySelectorAll('[role="option"]')];
-  for(const [i,option] of options.entries())option.setAttribute("aria-selected",String(i===index));
-  if(index>=0&&options[index]){
-    p.input.setAttribute("aria-activedescendant",options[index].id);
-    options[index].scrollIntoView({block:"nearest"});
-  }else p.input.removeAttribute("aria-activedescendant");
-}
-function chooseModel(p,value){
-  const previous=p.input.value.trim();
-  const effort=previous===value?field(p.prefix+"-reasoning").value:"";
-  p.input.value=value;p.input.dispatchEvent(new Event("change",{bubbles:true}));
-  updateReasoningPicker(p.prefix,effort);
-  closeModelPicker(p);updateModelCatalogHints();
-}
-function renderModelPicker(p){
-  if(!p.open)return;
-  const raw=p.input.value.trim().toLowerCase();
-  const q=p.all?"":raw.startsWith("codex:")?raw.slice(6):raw==="codex"?"":raw;
-  p.matches=modelChoices().filter(m=>{
-    if(raw.startsWith("codex:")&&m.value==="codex"&&!p.all)return false;
-    return !q||m.value.toLowerCase().includes(q)||m.display.toLowerCase().includes(q);
-  });
-  p.list.replaceChildren();p.active=-1;p.input.removeAttribute("aria-activedescendant");
-  if(!p.matches.length){
-    const note=append(p.list,"p",codexCatalogRequest?"Loading model suggestions…":
-      codexCatalogFailed?"Catalog request failed. Use Refresh model suggestions.":
-      codexCatalog?.models?.length?"No matching model IDs. You can enter one manually.":
-      "No explicit model IDs available. See catalog status below.");
-    note.className="model-option-empty";
-  }else{
-    p.matches.forEach((m,i)=>{
-      const option=append(p.list,"div","");
-      option.id=p.prefix+"-model-option-"+i;option.className="model-option";option.setAttribute("role","option");
-      option.setAttribute("aria-selected","false");
-      append(option,"strong",m.value);
-      const hint=append(option,"span",m.display+(m.detail?" · "+m.detail:""));hint.className="muted";
-      option.addEventListener("pointerdown",event=>event.preventDefault());
-      option.addEventListener("click",()=>chooseModel(p,m.value));
-    });
-  }
-  p.list.hidden=false;p.input.setAttribute("aria-expanded","true");p.browse.setAttribute("aria-expanded","true");
-}
-function openModelPicker(p,all=false){
-  p.open=true;p.all=all;renderModelPicker(p);void loadCodexCatalog();
-}
-function renderModelCatalog(){
-  updateModelCatalogHints();
-  for(const prefix of activeModelPrefixes())renderModelPicker(modelPickers[prefix]);
-}
-function updateModelCatalogHints(){
-  const catalog=codexCatalog;
-  const labels={cache:"Local Codex catalog (may be stale).",
-    bundled:"Installed CLI catalog; account access may differ.",
-    configured:"No local picker catalog for this configuration.",
-    unavailable:"Codex catalog unavailable."};
-  const issues={codex_configuration_unavailable:"Check Codex on the server's PATH and its supported configuration.",
-    custom_provider:"Custom provider configured; enter its exact model ID.",
-    cache_missing:"No local model cache.",cache_unreadable:"Local model cache unreadable.",
-    cache_empty:"Local cache contains no picker-visible text models.",
-    bundled_timeout:"Bundled catalog query timed out.",
-    bundled_command_failed:"Installed CLI rejected the bundled catalog command.",
-    bundled_unreadable:"Bundled catalog could not be read.",
-    bundled_empty:"Bundled catalog contains no picker-visible text models."};
-  for(const prefix of activeModelPrefixes()){
-    const input=field(prefix+"-model"),chosen=input.value.trim();
-    const match=catalog?.models?.find(m=>m.value===chosen||(chosen==="codex"&&m.id===catalog?.configured_model));
-    updateReasoningPicker(prefix);
-    let info=codexCatalogFailed?"Could not read model catalog. Retry or enter an exact model ID.":
-      labels[catalog?.source]||"Type codex: or browse model IDs.";
-    if(catalog&&!codexCatalogFailed){
-      if(catalog.models?.length)info+=" "+catalog.models.length+" model IDs.";
-      if(catalog.source==="cache"&&catalog.fetched_at)info+=" Saved "+shortDate(catalog.fetched_at)+".";
-      if(!catalog.models?.length){
-        if(issues[catalog.cache_issue])info+=" "+issues[catalog.cache_issue];
-        if(issues[catalog.catalog_issue])info+=" "+issues[catalog.catalog_issue];
-      }
-      if(chosen==="codex"&&catalog.configured_model)info+=" Configured default: "+catalog.configured_model+".";
-      if(chosen==="codex"||chosen.startsWith("codex:")){
-        const effort=field(prefix+"-reasoning").value;
-        if(effort)info+=" Selected reasoning: "+effort+".";
-        else if(catalog.configured_reasoning_effort)info+=" Configured reasoning: "+catalog.configured_reasoning_effort+".";
-        else if(match?.default_reasoning_effort)info+=" Model default reasoning: "+match.default_reasoning_effort+".";
-      }
-    }
-    field(prefix+"-model-catalog-status").textContent=info;
-  }
-}
-async function loadCodexCatalog(force=false){
-  if(codexCatalogRequest)return codexCatalogRequest;
-  if(!force&&codexCatalogCheckedAt&&Date.now()-codexCatalogCheckedAt<300000)return;
-  const installation=browserSession?.installation;
-  if(!installation||sessionSuspended)return;
-  for(const prefix of activeModelPrefixes()){
-    field(prefix+"-model-refresh").disabled=true;
-    field(prefix+"-model-catalog-status").textContent="Reading Codex model catalog…";
-  }
-  codexCatalogRequest=(async()=>{
-    try{
-      const value=await call("/api/v2/models/codex");
-      if(browserSession?.installation!==installation)return;
-      codexCatalog=value;codexCatalogFailed=false;codexCatalogCheckedAt=Date.now();
-    }catch{
-      if(browserSession?.installation===installation)codexCatalogFailed=true;
-    }finally{
-      for(const prefix of activeModelPrefixes())field(prefix+"-model-refresh").disabled=false;
-      codexCatalogRequest=null;
-      if(browserSession?.installation===installation)renderModelCatalog();
-    }
-  })();
-  return codexCatalogRequest;
-}
-function activeModelPrefixes(){
-  return Object.keys(modelPickers).filter(prefix=>modelPickers[prefix].container.isConnected);
-}
-function initModelPicker(prefix){
-  const p=modelPickers[prefix]={prefix,input:field(prefix+"-model"),browse:field(prefix+"-model-browse"),
-    list:field(prefix+"-model-options"),container:field(prefix+"-model-picker"),open:false,all:false,active:-1,matches:[]};
-  p.input.addEventListener("focus",()=>{
-    const raw=p.input.value.trim().toLowerCase();
-    if(!raw||"codex".startsWith(raw)||raw.startsWith("codex:"))openModelPicker(p);
-    else void loadCodexCatalog();
-  });
-  p.input.addEventListener("input",()=>{
-    updateReasoningPicker(prefix,"");
-    const raw=p.input.value.trim().toLowerCase();
-    if(!raw||"codex".startsWith(raw)||raw.startsWith("codex:"))openModelPicker(p);
-    else closeModelPicker(p);
-    updateModelCatalogHints();
-  });
-  p.input.addEventListener("keydown",event=>{
-    if(event.key==="Escape"&&p.open){event.preventDefault();closeModelPicker(p);}
-    else if(event.key==="ArrowDown"||event.key==="ArrowUp"){
-      event.preventDefault();if(!p.open)openModelPicker(p,true);
-      if(p.matches.length)markModelChoice(p,p.active<0?(event.key==="ArrowDown"?0:p.matches.length-1):
-        (p.active+(event.key==="ArrowDown"?1:-1)+p.matches.length)%p.matches.length);
-    }else if(event.key==="Enter"&&p.open){
-      // Do not accidentally submit an indexing run while choosing a model.
-      event.preventDefault();
-      if(p.active>=0)chooseModel(p,p.matches[p.active].value);
-      else if(p.matches.length===1)chooseModel(p,p.matches[0].value);
-      else closeModelPicker(p);
-    }else if(event.key==="Tab")closeModelPicker(p);
-  });
-  p.browse.onclick=report(()=>{
-    if(p.open)closeModelPicker(p);
-    else {p.input.focus();openModelPicker(p,true);}
-  });
-  p.container.addEventListener("focusout",event=>{
-    if(!p.container.contains(event.relatedTarget))closeModelPicker(p);
-  });
-  field(prefix+"-model-refresh").onclick=report(()=>loadCodexCatalog(true));
-  field(prefix+"-reasoning").onchange=()=>updateModelCatalogHints();
-  updateReasoningPicker(prefix,"");
-}
-for(const prefix of ["index","dossier","reindex"])initModelPicker(prefix);
-document.addEventListener("pointerdown",event=>{
-  for(const prefix of activeModelPrefixes()){
-    const p=modelPickers[prefix];if(p.open&&!p.container.contains(event.target))closeModelPicker(p);
-  }
+const pickerControls=DardaUI.createModelPickers({
+  load:()=>call("/api/v2/models/codex"),
+  scope:()=>sessionSuspended?null:browserSession?.installation,
+  shortDate,
 });
+const {modelPickers,initModelPicker,setModelSelection,modelSelection,closeModelPicker,
+  renderModelCatalog,updateModelCatalogHints,loadCodexCatalog,reasoningLabel}=pickerControls;
+for(const prefix of ["index","dossier","reindex"])initModelPicker(prefix);
 const countOf=n=>Number(n||0).toLocaleString();
 function indexTable(panel,headers,rows,decorate) {
   panel.replaceChildren();
@@ -9622,7 +9381,7 @@ function loadIndexConfig(scheduleOnly=false) {
   }
   loadIndexInterval(schedule?.interval_seconds??4*3600);
   if(!field("dossier-model").value)setModelSelection("dossier",modelSelection("index"));
-  if(codexCatalog)renderModelCatalog();
+  renderModelCatalog();
   markScopeUnchecked();
 }
 function modelOptions() {

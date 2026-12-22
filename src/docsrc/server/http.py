@@ -42,7 +42,9 @@ from .address import allowed_peer,authority,listener_address
 
 SESSION_COOKIE="docsrc_session"
 STATIC=Path(__file__).parent/"static"
-DASHBOARD_UI=STATIC/"vendor"/"dardatech-ui"
+DASHBOARD_UI=STATIC/"vendor"/"dardatech-ui"/"assets"
+if not (DASHBOARD_UI/"dashboard.js").is_file():
+    raise RuntimeError("Missing dashboard assets. Run git submodule update --init --recursive and reinstall.")
 STATIC_ASSETS={
     "/": (STATIC/"capture.html","text/html; charset=utf-8"),
     "/capture.css": (STATIC/"capture.css","text/css; charset=utf-8"),
@@ -841,7 +843,7 @@ class Handler(BaseHTTPRequestHandler):
         if path=="/api/v2/models/codex" and not scoped and not post:
             if parsed.query:
                 raise HttpError(404,"unknown model catalog route")
-            from docsrc.acquisition.codex_catalog import model_catalog
+            from dardatech_platform.codex_catalog import model_catalog
             self._json(200,model_catalog())
             return
         # Installation-level collection administration is owner-only.

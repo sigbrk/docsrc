@@ -20,7 +20,7 @@ from docsrc.core.admission_classifier import status
 from docsrc.core.overview import connector_activity
 
 STATIC=Path(__file__).resolve().parents[1]/"src/docsrc/server/static"
-UI=STATIC/"vendor"/"dardatech-ui"
+UI=STATIC/"vendor"/"dardatech-ui"/"assets"
 DASHBOARD_CSS="\n".join(path.read_text() for path in (UI/"ui.css", UI/"dashboard.css", STATIC/"capture.css"))
 with tempfile.TemporaryDirectory() as root:
     state=Path(root)/"state"
@@ -975,7 +975,8 @@ with sync_playwright() as pw:
       await list(0,true);
     }""")
     first_review=staging.locator("#results .stage-card").first
-    first_review.get_by_role("button",name="Don't save",exact=True).wait_for()
+    first_review.get_by_text("Source details & evidence",exact=True).click()
+    first_review.get_by_role("button",name="Discard",exact=True).wait_for()
     assert first_review.get_by_text("Delivery pending",exact=True).is_visible()
     assert first_review.get_by_text("Archival review requested",exact=True).is_visible()
     assert staging.locator("#stage-classify .nav-count").inner_text()=="2"
@@ -988,7 +989,7 @@ with sync_playwright() as pw:
     assert not first_review.get_by_role("button",name="Save & forward",exact=True).count()
     assert not first_review.get_by_role("button",name="Add user context",exact=True).count()
     first_review.locator(".stage-select input").check()
-    assert staging.locator("#bulk").get_by_role("button",name="Don't save selected",exact=True).is_visible()
+    assert staging.locator("#bulk").get_by_role("button",name="Discard selected",exact=True).is_visible()
     staging.get_by_role("button",name="Clear selection").click()
     staging.evaluate("""async()=>{
       fixtureItems[0]={...fixtureItems[0],forwarding_approved:false,revision:3,archival_review_requested:false,delivery:null};

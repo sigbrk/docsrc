@@ -8,109 +8,9 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from docsrc.acquisition import codex_provider as cp
+from dardatech_platform import codex_provider as cp
+from docsrc.acquisition.codex_provider import request_codex
 from docsrc.core.semantic_provider import ProviderError, infer, key_for, parse_model
-
-
-class CodexVersionProbeTest(unittest.TestCase):
-    def test_probe_is_bounded_and_receives_no_auth_or_inference_input(self):
-        config = cp.CodexConfig("/fixture/bin/codex", (), {
-            "PATH": "/fixture/bin", "CODEX_HOME": "/private/home",
-            "OPENAI_API_KEY": "fixture-secret", "DOCSRC_CODEX_PROVIDER_TOKEN": "fixture-token",
-        })
-        with tempfile.TemporaryDirectory() as directory:
-            scratch = Path(directory)
-            with patch.object(cp.native_io, "bounded_stdout", return_value=b"codex-cli 0.175.0\n") as run:
-                self.assertEqual(cp._cli_version(config, scratch), "0.175.0")
-                run.assert_called_once_with(["/fixture/bin/codex", "--version"], timeout=5, limit=1024,
-                    cwd=scratch, env={"PATH": "/fixture/bin", "HOME": directory, "CODEX_HOME": directory})
-            with patch.object(cp.native_io, "bounded_stdout", return_value=b"codex-cli 0.175.0-alpha.1\n"):
-                self.assertIsNone(cp._cli_version(config, scratch))
-            with patch.object(cp.native_io, "bounded_stdout", side_effect=TimeoutError):
-                self.assertIsNone(cp._cli_version(config, scratch))
-
-
-class CodexCatalogTest(unittest.TestCase):
-    def setUp(self):
-        from docsrc.acquisition import codex_catalog as catalog
-        self.catalog = catalog
-        temp = tempfile.TemporaryDirectory()
-        self.addCleanup(temp.cleanup)
-        self.home = Path(temp.name)
-        self.binary = self.home / "codex"
-        self.binary.write_bytes(b"fixture executable")
-        self.config = cp.CodexConfig(str(self.binary), (), {
-            "PATH": "/fixture/bin", "CODEX_HOME": str(self.home), "OPENAI_API_KEY": "fixture secret",
-        })
-        self.config_patch = patch.object(catalog, "codex_config", return_value=self.config)
-        self.config_patch.start()
-        self.addCleanup(self.config_patch.stop)
-        self.bundle_patch = patch.object(catalog, "_BUNDLE", None)
-        self.bundle_patch.start()
-        self.addCleanup(self.bundle_patch.stop)
-
-    def fixture(self):
-        return {"fetched_at": "2026-12-12T12:00:00Z", "identity": "private account metadata",
-                "models": [
-            {"slug": "fixture-sol", "display_name": "Fixture Sol", "visibility": "list", "priority": 1,
-             "default_reasoning_level": "low",
-             "supported_reasoning_levels": [{"effort": "low", "description": "Light"}, {"effort": "high"}],
-             "base_instructions": "do not expose raw instructions"},
-            {"slug": "fixture-astra", "display_name": "Fixture Astra", "visibility": "list", "priority": 0,
-             "input_modalities": ["text", "image"]},
-            {"slug": "hidden", "visibility": "hide"},
-            {"slug": "image-only", "visibility": "list", "input_modalities": ["image"]},
-            {"slug": "invalid\nmodel", "visibility": "list"},
-            {"slug": "fixture-sol", "visibility": "list"},
-        ]}
-
-    def test_cache_exact_ids_and_safe_metadata(self):
-        (self.home / "models_cache.json").write_text(json.dumps(self.fixture()))
-        with patch.object(self.catalog.native_io, "bounded_stdout") as probe:
-            value = self.catalog.model_catalog()
-        probe.assert_not_called()
-        self.assertEqual(value["source"], "cache")
-        self.assertEqual(value["fetched_at"], "2026-12-12T12:00:00+00:00")
-        self.assertEqual([m["value"] for m in value["models"]], ["codex:fixture-astra", "codex:fixture-sol"])
-        self.assertEqual(value["models"][1]["reasoning_efforts"], ["low", "high"])
-        self.assertEqual(value["models"][1]["default_reasoning_effort"], "low")
-        for secret in ("private account metadata", "do not expose raw instructions", "fixture secret", str(self.home)):
-            self.assertNotIn(secret, json.dumps(value))
-
-    def test_bundled_fallback_is_bounded_and_never_inherits_login(self):
-        def probe(argv, **kwargs):
-            self.assertEqual(argv, [str(self.binary), "debug", "models", "--bundled"])
-            self.assertEqual(kwargs["timeout"], 5)
-            self.assertEqual(kwargs["limit"], self.catalog._CATALOG_BYTES)
-            self.assertEqual(kwargs["env"]["CODEX_HOME"], str(kwargs["cwd"]))
-            self.assertNotEqual(kwargs["env"]["CODEX_HOME"], str(self.home))
-            self.assertNotIn("OPENAI_API_KEY", kwargs["env"])
-            return json.dumps(self.fixture()).encode()
-        with patch.object(self.catalog.native_io, "bounded_stdout", side_effect=probe) as run:
-            first = self.catalog.model_catalog()
-            second = self.catalog.model_catalog()
-        self.assertEqual(first, second)
-        self.assertEqual(first["source"], "bundled")
-        self.assertEqual(len(first["models"]), 2)
-        run.assert_called_once()
-
-    def test_unsupported_catalog_or_custom_provider_preserves_manual_entry(self):
-        with patch.object(self.catalog.native_io, "bounded_stdout", side_effect=TimeoutError):
-            unavailable = self.catalog.model_catalog()
-            self.assertEqual(unavailable["source"], "configured")
-            self.assertEqual(unavailable["catalog_issue"], "bundled_timeout")
-            self.assertEqual(unavailable["cache_issue"], "cache_missing")
-        with patch.object(self.catalog, "codex_config", return_value=cp.CodexConfig(
-                str(self.binary), ('model="custom/model"', 'model_provider="gateway"', 'model_reasoning_effort="high"'),
-                self.config.env)), patch.object(self.catalog.native_io, "bounded_stdout") as probe:
-            value = self.catalog.model_catalog()
-        probe.assert_not_called()
-        self.assertEqual(value["configured_model"], "custom/model")
-        self.assertEqual(value["configured_reasoning_effort"], "high")
-        self.assertEqual(value["models"], [])
-        self.assertEqual(value["source"], "configured")
-        with patch.object(self.catalog, "codex_config", side_effect=cp.CodexUnavailable("fixture")):
-            self.assertEqual(self.catalog.model_catalog()["source"], "unavailable")
 
 
 class RestrictedCodexTest(unittest.TestCase):
@@ -138,7 +38,7 @@ class RestrictedCodexTest(unittest.TestCase):
         self.which = patch.object(cp.shutil, "which", return_value="/fixture/bin/codex")
         self.which.start()
         self.addCleanup(self.which.stop)
-        version = patch.object(cp, "_cli_version", return_value="0.177.1")
+        version = patch.object(cp, "cli_version", return_value="0.177.1")
         self.cli_version = version.start()
         self.addCleanup(version.stop)
 
@@ -164,8 +64,8 @@ class RestrictedCodexTest(unittest.TestCase):
                          "danger-full-access", "private agent instructions", "approval_policy"):
             self.assertNotIn(rejected, overrides)
         self.assertEqual(config.env["CODEX_HOME"], str(self.home))
-        self.assertEqual(config.env["DOCSRC_CODEX_PROVIDER_TOKEN"], "secret-token-fixture")
-        self.assertEqual(config.env["DOCSRC_CODEX_HEADER_0"], "secret-header-fixture")
+        self.assertEqual(config.env["RESTRICTED_CODEX_PROVIDER_TOKEN"], "secret-token-fixture")
+        self.assertEqual(config.env["RESTRICTED_CODEX_HEADER_0"], "secret-header-fixture")
         self.assertIn('model="override"', cp.codex_config("codex:override").overrides)
         self.assertIsNone(key_for("codex"))
         self.assertEqual(parse_model("codex:override"), ("codex", "override"))
@@ -204,8 +104,8 @@ class RestrictedCodexTest(unittest.TestCase):
             self.assertIn('model_reasoning_effort="medium"',argv)
             self.assertNotIn('model_reasoning_effort="high"',argv)
             self.assertIn("--strict-config",argv)
-            self.assertIn('permissions.docsrc_inference.filesystem={":root"="deny"}',argv)
-            self.assertIn('permissions.docsrc_inference.network.enabled=false',argv)
+            self.assertIn('permissions.restricted_inference.filesystem={":root"="deny"}',argv)
+            self.assertIn('permissions.restricted_inference.network.enabled=false',argv)
             prompt=kwargs["input_path"].read_text()
             self.assertNotIn("a"*32,prompt)
             self.assertIn(json.dumps(wire,ensure_ascii=False,separators=(",",":")),prompt)
@@ -224,8 +124,8 @@ class RestrictedCodexTest(unittest.TestCase):
             self.assertIn("--strict-config", argv)
             self.assertIn("--ephemeral", argv)
             self.assertIn("suppress_unstable_features_warning=true", argv)
-            self.assertIn('permissions.docsrc_inference.filesystem={":root"="deny"}', argv)
-            self.assertIn('permissions.docsrc_inference.network.enabled=false', argv)
+            self.assertIn('permissions.restricted_inference.filesystem={":root"="deny"}', argv)
+            self.assertIn('permissions.restricted_inference.network.enabled=false', argv)
             self.assertNotIn("secret-token-fixture", args)
             self.assertNotIn("secret-header-fixture", args)
             disabled = tuple(argv[i + 1] for i, arg in enumerate(argv) if arg == "--disable")
@@ -243,9 +143,9 @@ class RestrictedCodexTest(unittest.TestCase):
             result = infer("codex", "Classify", {"text": "untrusted text"}, max_output_tokens=1024)
             self.assertEqual(result.response, {"documents": []})
             self.assertEqual((result.input_tokens, result.output_tokens, result.cost), (42, 17, None))
-            self.assertEqual(cp.request_codex("untrusted text", "codex")[0], {"documents": []})
+            self.assertEqual(request_codex("untrusted text", "codex")[0], {"documents": []})
             self.cli_version.return_value = "0.175.0"
-            self.assertEqual(cp.request_codex("untrusted text", "codex")[0], {"documents": []})
+            self.assertEqual(request_codex("untrusted text", "codex")[0], {"documents": []})
 
     def test_feature_policy_only_omits_absent_config_tools_on_reviewed_versions(self):
         for minor in range(166, 176):
@@ -282,7 +182,7 @@ class RestrictedCodexTest(unittest.TestCase):
     def test_sanitized_cli_diagnostics(self):
         def fail(argv, **kwargs):
             kwargs["stderr_path"].write_bytes(b"Unknown feature flag: fixture-secret")
-            raise cp.CoreError("arbitrary native exception")
+            raise cp.OperationError("arbitrary native exception")
         with patch.object(cp, "bounded_stdout", side_effect=fail):
             with self.assertRaises(ProviderError) as cm:
                 infer("codex", "Classify", {})
@@ -306,7 +206,7 @@ class RestrictedCodexTest(unittest.TestCase):
             with self.subTest(issue=issue, setting=setting):
                 def fail(argv, **kwargs):
                     kwargs["stderr_path"].write_bytes(diagnostic)
-                    raise cp.CoreError("arbitrary native exception")
+                    raise cp.OperationError("arbitrary native exception")
                 with patch.object(cp, "bounded_stdout", side_effect=fail):
                     with self.assertRaises(ProviderError) as cm:
                         infer("codex", "Classify", {})

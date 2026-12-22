@@ -22,7 +22,7 @@ class VersionTest(unittest.TestCase):
     def installed(self, provenance):
         dist = Mock(version="0.1.0")
         dist.read_text.return_value = json.dumps(provenance) if provenance is not None else None
-        return patch("docsrc.version.metadata.distribution", return_value=dist)
+        return patch("dardatech_platform.version.metadata.distribution", return_value=dist)
 
     def test_git_revision_and_commit_without_leaking_origin(self):
         value = {"url": "https://user:secret@example.test/private.git",
@@ -41,7 +41,7 @@ class VersionTest(unittest.TestCase):
             self.assertEqual(version_text(), "docsrc 0.1.0 (editable checkout; git revision unavailable)")
         with self.installed({"vcs_info": {"vcs": "git", "commit_id": "bad"}}):
             self.assertEqual(version_text(), "docsrc 0.1.0 (git commit unavailable)")
-        with patch("docsrc.version.metadata.distribution", side_effect=metadata.PackageNotFoundError):
+        with patch("dardatech_platform.version.metadata.distribution", side_effect=metadata.PackageNotFoundError):
             self.assertEqual(version_text(), "docsrc (uninstalled source; version unknown)")
 
     def test_long_git_version_is_one_line(self):

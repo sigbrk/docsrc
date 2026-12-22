@@ -1,0 +1,14 @@
+{
+  "cli": "doc",
+  "distribution": "docsrc",
+  "command_first": false,
+  "commands": {
+    "init": "init",
+    "serve": "serve",
+    "start": null,
+    "stop": null,
+    "logs": null,
+    "status": "status",
+    "doctor": "doctor"
+  }
+}

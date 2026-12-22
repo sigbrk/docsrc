@@ -1,0 +1,3 @@
+[submodule "src/docsrc/server/static/vendor/dardatech-ui"]
+	path = src/docsrc/server/static/vendor/dardatech-ui
+	url = https://github.com/dardatech/ui.git
