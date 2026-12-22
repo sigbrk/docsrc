@@ -2837,7 +2837,7 @@ function classifierControl(parent,label,value,options={}){
   if(options.choices)for(const [key,name] of options.choices)input.append(new Option(name,key));
   else if(options.type)input.type=options.type;
   if(options.type==="checkbox"){input.checked=!!value;wrap.prepend(input);}else input.value=String(value??"");
-  if(options.area){input.rows=3;input.maxLength=options.maxLength||4096;}
+  if(options.area){input.rows=3;input.maxLength=options.maxLength||4096;DardaUI.fitTextarea(input);}
   if(options.type==="number"){input.step=options.step||"1";if(options.min!=null)input.min=options.min;if(options.max!=null)input.max=options.max;}
   if(options.required)input.required=true;
   return input;
@@ -2951,6 +2951,7 @@ function classifierPolicyEditor(parent,value,parentPolicy,{baseline=false,prefix
     append(header,"strong",label);
     const input=append(group,"textarea","");input.rows=3;input.maxLength=4096;input.setAttribute("aria-label",label);
     input.value=rubric[key]??"";
+    DardaUI.fitTextarea(input);
     help(input,rubricHelp[key]);header.title=rubricHelp[key];
     editors.push({key,read:()=>input.value});
   }
@@ -5643,7 +5644,7 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
     else if(opts.type)el.type=opts.type;
     if(opts.min!==undefined)el.min=String(opts.min);if(opts.max!==undefined)el.max=String(opts.max);
     if(opts.maxLength!==undefined)el.maxLength=opts.maxLength;
-    if(opts.area)el.rows=3;
+    if(opts.area){el.rows=3;DardaUI.fitTextarea(el);}
     el.required=!!opts.required;
     if(opts.type==="checkbox")el.checked=!!value;else el.value=String(value??"");
     return el;
@@ -10173,7 +10174,7 @@ function showTopicEditor(panel,topic,revision,{localSave=null}={}){
     label=reviewInput(more,"Label",topic.label,160);
     description=reviewInput(more,"Description",topic.description,1024);
     const l=append(more,"label","Aliases (one per line) "),area=append(l,"textarea","");
-    area.rows=2;area.value=topic.aliases.join("\n");aliases=area;
+    area.rows=2;area.value=topic.aliases.join("\n");DardaUI.fitTextarea(area);aliases=area;
   }
   const actions=append(form,"div","");actions.className="toolbar";
   const save=append(actions,"button","Save changes");save.className="primary";save.type="submit";
@@ -10222,6 +10223,7 @@ field("taxonomy-add").onclick=report(()=>{
   const form=append(panel,"form","");form.className="topic-edit-form";
   const label=append(form,"label","Topic paths (one per line)"),input=append(label,"textarea","");
   input.placeholder="topic\ntopic/subtopic";input.rows=10;input.required=true;
+  DardaUI.fitTextarea(input);
   const count=quietText(form,"0 unique paths");count.className="muted";
   const submit=append(form,"button","Create topics");submit.className="primary";submit.disabled=true;
   function updateCount(){
@@ -11456,6 +11458,7 @@ function openSourceDirectoryEditor(card,item,mode,trigger,endpoint=null){
     sourceEditorField(form,"Aliases (one per line)",aliases);
     const categories=document.createElement("textarea");categories.rows=4;categories.value=item.categories.join("\n");
     sourceEditorField(form,"Categories (one per line)",categories);
+    for(const area of [reason,aliases,categories])DardaUI.fitTextarea(area);
     const existing=document.createElement("select");
     existing.replaceChildren(new Option("Choose an existing category…",""),...sourceCategoryOptions().map(([,name])=>new Option(name,name)));
     sourceEditorField(form,"Add existing category",existing);

@@ -53,6 +53,10 @@ input,select,textarea{background:var(--surface-2)}
 input::placeholder,textarea::placeholder{color:var(--muted);opacity:.8}
 input[type=checkbox]{accent-color:var(--accent);width:16px;height:16px;padding:0;flex:none}
 textarea{resize:vertical;min-height:72px}
+@supports(field-sizing:content){
+  :where(textarea.fit-textarea){inline-size:100%}
+  textarea.fit-textarea:not(:placeholder-shown){field-sizing:content;min-height:0}
+}
 label{display:inline-flex;gap:7px;align-items:center;flex-wrap:wrap;color:var(--muted);font-size:13px;font-weight:550;min-width:0;max-width:100%}
 label input,label select,label textarea{color:var(--text);font-size:14px;font-weight:400}
 /* Native disclosures retain keyboard and assistive-technology behavior. */

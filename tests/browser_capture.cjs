@@ -113,6 +113,31 @@ async function assertConnectorCache(page,catalogue){
   await choose("Overview");
 }
 
+async function assertSettingsTextareas(page){
+  await page.getByRole("button",{name:"Connectors",exact:true}).click();
+  const panel=page.locator("#connector-classifier");
+  await panel.getByRole("button",{name:"Classifier settings",exact:true}).click();
+  const reveal=panel.getByRole("button",{name:"Edit shared criteria for selective overrides"});
+  if(await reveal.isVisible())await reveal.click();
+  const rubric=panel.getByRole("textbox",{name:"Relevance boundaries",exact:true});
+  const viewport=page.viewportSize();
+  const size=()=>rubric.evaluate(el=>({height:el.clientHeight,content:el.scrollHeight}));
+  await page.evaluate(()=>document.fonts.ready);
+  await rubric.fill("");
+  const empty=await size();
+  await rubric.fill("Include first-hand reporting and evidence on the monitored topic. ".repeat(15));
+  const desktop=await size();
+  assert.ok(desktop.height>empty.height&&desktop.content<=desktop.height+1);
+  await page.setViewportSize({width:390,height:840});
+  const phone=await size();
+  assert.ok(phone.height>desktop.height&&phone.content<=phone.height+1);
+  await page.setViewportSize(viewport);
+  await rubric.fill("");
+  assert.deepEqual(await size(),empty);
+  await panel.getByRole("button",{name:"Cancel",exact:true}).click();
+  await page.getByRole("button",{name:"Overview",exact:true}).click();
+}
+
 async function assertLibraryWebsiteFilters(page) {
   const suggestions="**/collections/reference/library/suggestions";
   await page.route(suggestions,route=>route.fulfill({json:{authors:["Fixture Writer"],tags:["economics/credit"],
@@ -771,6 +796,12 @@ async function assertArchiveHttpInspector(page,publication){
     if(process.argv.includes("--connector-cache")){
       assert.deepEqual(errors,[]);
       console.log("Chromium connector cache and background refresh passed");
+      return;
+    }
+    await assertSettingsTextareas(page);
+    if(process.argv.includes("--settings-textareas")){
+      assert.deepEqual(errors,[]);
+      console.log("Chromium settings textarea sizing passed");
       return;
     }
     await assertDashboardHistory(page);
