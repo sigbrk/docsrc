@@ -427,6 +427,30 @@ def check(page):
     assert not errors, errors
 
 
+def check_reader_tab_headers(page):
+    for width in (1280, 850, 390):
+        page.set_viewport_size({"width":width,"height":850})
+        for page_id,tab_selector in (("library","[data-library-tab]"),("staging","[data-stage-view]")):
+            page.evaluate("(id) => showPage(id+'-page')",page_id)
+            section=page.locator(f"#{page_id}-page")
+            header=section.locator(".reader-heading")
+            tabs=header.locator(tab_selector)
+            if page_id=="library":
+                assert tabs.all_text_contents()==["Documents","Bookmarks","Tags","Withdrawn"]
+            page.evaluate("window.scrollTo(0,0)")
+            original=header.bounding_box()
+            positions=[tab.bounding_box() for tab in tabs.all()]
+            for tab in tabs.all():
+                tab.click()
+                expect(tab).to_have_attribute("aria-pressed","true")
+                # Measure at the top after the new view has finished loading.
+                page.wait_for_function("() => !libraryLoading && !stageListBusy")
+                page.evaluate("window.scrollTo(0,0)")
+                current=header.bounding_box()
+                assert current==original,(width,page_id,tab.inner_text(),current,original)
+                assert [item.bounding_box() for item in tabs.all()]==positions
+
+
 def check_library_refresh(page, browser, origin):
     page.goto(origin+"/#collection=reference&page=library-page&library=sources")
     rows=page.locator("#library-page .desk-row")
@@ -497,6 +521,7 @@ with tempfile.TemporaryDirectory() as tmp:
             page.goto(origin)
             check(page)
             check_library_refresh(browser.new_page(viewport={"width":1280,"height":850}),browser,origin)
+            check_reader_tab_headers(page)
             browser.close()
             print("Workbench browser checks passed")
     finally:

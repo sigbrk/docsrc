@@ -232,6 +232,9 @@ const desk=(()=>{
     const heading=el(page,"div","reader-heading");page.prepend(heading);
     heading.append(page.querySelector("h2"),page.querySelector(".dashboard-tabs"));
     if(stage)page.querySelector(".page-heading").remove();
+    page.classList.add("reader-page");
+    const content=el(page,"div","workspace-content reader-content");
+    content.append(...Array.from(page.children).slice(1,-1));
     new ResizeObserver(alignNotificationDock).observe(heading);
     const tools=el(heading,"div","desk-tools");
     const mode=append(tools,"select","");mode.setAttribute("aria-label","Reading layout");
@@ -502,7 +505,8 @@ const desk=(()=>{
     const view=!q.items.length||mode==="feed"&&!full?"feed":full?"focus":split?"split":"list";
     q.page.dataset.reading=view;
     if(currentQueue()===q)placeUndo(q);
-    q.tools.hidden=special;DardaUI.setReaderFullscreen(q.fullscreen,full);
+    q.tools.dataset.available=String(!special);
+    DardaUI.setReaderFullscreen(q.fullscreen,full);
     q.bar.hidden=view==="feed";q.list.hidden=["feed","focus"].includes(view);
     q.reader.hidden=view==="list";q.container.dataset.layout=view;
     if(q.stage){
@@ -513,7 +517,7 @@ const desk=(()=>{
     if(view==="feed"){
       if(q.container.nextElementSibling!==q.sentinel)q.container.after(q.sentinel);
     }else if(q.sentinel.parentElement!==q.list)q.list.append(q.sentinel);
-    q.select.hidden=q.stage&&stageView==="audit";
+    q.select.dataset.available=String(!q.stage||stageView!=="audit");
     const index=q.items.findIndex(item=>item.key===q.key);
     const total=Number(field(q.prefix+"-match-count").dataset.total)||q.items.length;
     q.count.textContent=formatNumber(index+1)+" / "+formatNumber(total);

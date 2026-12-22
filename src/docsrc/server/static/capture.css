@@ -1051,11 +1051,14 @@ select option:disabled{color:var(--muted)}
 #dashboard .overview-alert{padding-block:6px}
 .failure-cause{font:600 17px/1.4 var(--desk-prose);color:var(--danger)}
 .failure-remedy{color:var(--text);font:15px/1.45 var(--desk-prose)}
-/* Keep the outer viewport still. Only the list and the document scroll. */
-#dashboard-content:has(>.dashboard-page[data-reading]:not([hidden],[data-reading=feed])){padding:0;margin:0;max-width:none}
+/* Keep the header outside the reader's changing content layout. */
+#dashboard-content:has(>.reader-page:not([hidden])){padding:0;margin:0;max-width:none}
+#dashboard .reader-content{padding-block-start:0}
+.reader-page[data-reading]:not([data-reading=feed])>.reader-content{display:contents}
 .reader-heading{display:flex;align-items:center;gap:16px;flex-wrap:wrap;padding:13px 18px;border-bottom:1px solid var(--border)}
 .reader-heading h2{margin:0;color:var(--info)}
 .reader-heading .desk-tools{margin-left:auto}
+.reader-heading [data-available=false]{visibility:hidden}
 .reader-heading .dashboard-tabs{margin:0}
 #dashboard .reader-heading .desk-tools>*{font-size:12px;min-height:32px}
 #dashboard .reader-heading select{padding-block:4px;max-width:106px}
@@ -1137,7 +1140,6 @@ select option:disabled{color:var(--muted)}
 #dashboard .reading-queue[data-layout=feed] .desk-reader{overflow:visible;background:none}
 #dashboard .reading-queue[data-layout=feed] .rows>section.current-item{border-color:var(--border-strong)}
 #dashboard .reading-queue[data-layout=feed] .rows{max-width:980px;margin:14px auto}
-#dashboard .dashboard-page[data-reading=feed] .reader-heading{padding:0 0 12px}
 #dashboard .dashboard-page[data-reading=feed] :is(.queue-toolbar,.staging-toolbar){padding-inline:0}
 #dashboard .reading-queue .staged-tweet-text{font:400 var(--dashboard-reading-size)/1.55 var(--desk-prose)}
 #dashboard .reading-queue .rendered-markdown{font:400 var(--dashboard-reading-size)/1.56 var(--desk-prose)}
