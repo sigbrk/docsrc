@@ -52,6 +52,7 @@ with tempfile.TemporaryDirectory() as root:
         fixture={"items":[item],"kinds":scheduler.catalogue(),"classifier":status(lib,LOCAL_OWNER,"reference")}
         activities={str(days):connector_activity(lib,LOCAL_OWNER,"reference",days=days,now=now)
                     for days in (1,7,30,"lifetime")}
+        activities["all"]={"periods":dict(activities)}
         rss=scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="rss",settings={"feeds":[
             {"endpoint":"https://first.example.org/feed"},{"endpoint":"https://second.example.org/feed","enabled":False}
         ]}))
@@ -300,7 +301,7 @@ with sync_playwright() as pw:
     connector.locator('[data-provider-view="telemetry"]').click()
     live=connector.locator(".connector-poll-status + .connector-live-polls.card")
     assert live.count()==1
-    # The headline reports discoveries on this page, independently of pagination.
+    # Completed runs report discoveries in history, independently of pagination.
     page.evaluate("""()=>{
       const item=connectorItems[0],at=item.status_at;
       const result=(id,total,replayed)=>({id,source:"https://x.com/Fixture1",origin:"scheduled",page:1,
@@ -309,10 +310,14 @@ with sync_playwright() as pw:
       item.live_polls=[result("empty",0,0),result("seen",0,3),result("one",1,0),result("two",2,1)];
       renderConnectors(connectorItems);
     }""")
-    assert live.locator(".poll-run-heading .state-pill").inner_text()=="No new posts"
-    assert "More pages to fetch" in live.locator("[data-run=empty] [data-step=end]").inner_text()
-    for run,label in (("seen","No new posts"),("one","1 new post"),("two","2 new posts")):
-        assert live.locator(f"[data-run={run}] > div").inner_text().endswith(label)
+    idle=live.get_by_role("status").filter(has_text="No poll in progress.")
+    assert idle.is_visible()
+    assert live.locator(".poll-runs [data-run]").count()==0
+    history=live.locator(".poll-history")
+    assert history.locator("[data-run]").count()==4
+    assert "More pages to fetch" in history.locator("[data-run=empty] [data-step=end]").inner_text()
+    for run,label in (("empty","No new posts"),("seen","No new posts"),("one","1 new post"),("two","2 new posts")):
+        assert history.locator(f"[data-run={run}] > div").inner_text().endswith(label)
     failure_id="d"*32
     page.route("**/connectors/errors/"+failure_id,lambda route:route.fulfill(json={
         "kind":"twitter","host":"api.fxtwitter.com","endpoint":"/2/profile/{handle}/statuses",
@@ -329,7 +334,7 @@ with sync_playwright() as pw:
       item.poll_health={state:"healthy",active:10,on_schedule:10,retrying:1,persistent_overdue:0,last_success:at};
       Object.assign(author,{failure_count:1,due_at,provider_retry:true,last_completed_end:at,overdue_seconds:0,
         error_code:error.code,last_poll_error:{...error,at,author_url:author.author_url}});
-      item.provider_next_at=after(15);
+      item.provider_next_at=after(15);item.due_at=due_at;
       item.live_polls=[{...error,id:"retry",source:author.author_url,origin:"scheduled",page:1,
         started_at:at,finished_at:at,outcome:"failed",failure_count:1,due_at,
         steps:[{phase:"timeline",host:"api.fxtwitter.com",seconds:90,at,number:1,status:200,
@@ -339,9 +344,9 @@ with sync_playwright() as pw:
     network=connector.locator(".connector-poll-status")
     assert network.locator(":scope > .status-title .state-pill").inner_text()=="Healthy"
     assert network.get_attribute("data-persistent-error")=="false"
-    headline=live.locator(".poll-run-heading .state-pill")
-    assert headline.inner_text()=="Retry in 30 s" and headline.get_attribute("data-tone")=="neutral"
-    assert "Coverage on schedule" in live.inner_text()
+    scheduler_status=live.locator(".poll-health")
+    assert "Next poll in 30 s" in scheduler_status.inner_text()
+    assert history.locator("[data-run=retry] > div").inner_text().endswith("Temporary failure")
     assert "No new posts" not in live.inner_text()
     warning=live.locator("[data-run=retry] button")
     assert warning.count()==1 and warning.get_attribute("data-tone")=="neutral"
@@ -351,7 +356,7 @@ with sync_playwright() as pw:
       item.status_at=new Date(Date.parse(item.status_at)+10000).toISOString();
       renderConnectors(connectorItems);
     }""")
-    assert headline.inner_text()=="Retry in 20 s" and warning.evaluate("el=>el===retryButton")
+    assert "Next poll in 20 s" in scheduler_status.inner_text() and warning.evaluate("el=>el===retryButton")
     warning.click()
     dialog=page.get_by_role("dialog",name="FxTwitter API 500 response details")
     assert "Requested posts" in dialog.inner_text() and "Include replies" in dialog.inner_text()
@@ -362,14 +367,14 @@ with sync_playwright() as pw:
       item.live_polls[0].failure_count=item.authors[1].failure_count=2;
       renderConnectors(connectorItems,true);
     }""")
-    assert headline.inner_text()=="Retry in 1 min 30 s"
+    assert "Provider backoff ends · in 1 min 30 s" in scheduler_status.inner_text()
     assert "Retrying after" in network.inner_text()
     page.evaluate("""()=>{
       const item=connectorItems[0];
       item.live_polls[0].failure_count=item.authors[1].failure_count=3;
       renderConnectors(connectorItems,true);
     }""")
-    assert headline.inner_text()=="Retry in 1 min 30 s" and headline.get_attribute("data-tone")=="neutral"
+    assert history.locator("[data-run=retry] > div").inner_text().endswith("Temporary failure")
     assert network.get_attribute("data-persistent-error")=="false"
     assert "Healthy" in network.inner_text()
     assert page.evaluate("""()=>{
@@ -395,6 +400,8 @@ with sync_playwright() as pw:
         code:"http_500",detail:"FxTwitter API 500 inside HTTP 200.",phase:"discovery",finished_at:at,due_at:at}];
       renderConnectors(connectorItems);
     }""")
+    assert not idle.is_visible()
+    assert live.locator(".poll-runs [data-run=active]").is_visible()
     assert "GET api.fxtwitter.com" in live.inner_text()
     assert "Timeout in 1 min 30 s" in live.inner_text()
     # The request already explains this failure, so history needs just one link.
@@ -417,11 +424,11 @@ with sync_playwright() as pw:
         {phase:"classifier",assessed:8,pending:0,failed:0,at},
         {phase:"intake",counts:{saved:3,staged:1,filtered:1},at,index:6,action:"stage"});
       renderConnectors(connectorItems);
-      liveNodes.progress=card.querySelector("progress");
     }""")
     for text in ("HTTP 200","178 ms","4 already seen","8 assessed","Staging item 6","5 of 8 processed","3 saved"):
         assert text in live.inner_text(),live.inner_text()
     assert live.locator("progress").evaluate("el=>el.value===5&&el.max===8")
+    assert live.locator(".poll-runs [data-step=timeline]").evaluate("el=>el===liveNodes.request")
     page.evaluate("""()=>{
       const run=connectorItems[0].live_polls[0],at=run.started_at;
       Object.assign(run,{outcome:"failed",code:"admission_blocked",phase:"admission",detail:"Inbox full.",
@@ -429,10 +436,12 @@ with sync_playwright() as pw:
         retained:true,finished_at:at,due_at:new Date(Date.parse(at)+30000).toISOString()});
       renderConnectors(connectorItems,true);
     }""")
-    assert live.evaluate("""card=>card===liveNodes.card && card.querySelector('[data-step=timeline]')===liveNodes.request &&
-      card.querySelector("progress")===liveNodes.progress && document.activeElement===liveNodes.focus""")
-    assert live.locator(".poll-history [data-run]").first.is_visible()
-    for text in ("Inbox full.","Item 6 blocked","3 pending","Batch retained","in 30 s"):
+    assert live.evaluate("""card=>card===liveNodes.card && document.activeElement===liveNodes.focus""")
+    assert idle.is_visible()
+    assert live.locator(".poll-runs [data-run]").count()==0
+    assert history.locator("[data-run]").first.get_attribute("data-run")=="active"
+    assert history.locator("[data-run=active]").count()==1
+    for text in ("Inbox full.","Item 6 blocked","3 pending","Batch retained"):
         assert text in live.inner_text(),live.inner_text()
     live.get_by_role("button",name="Inbox full.",exact=True).click()
     dialog=page.get_by_role("dialog",name="Polling error details")
@@ -466,6 +475,7 @@ with sync_playwright() as pw:
     assert "Scheduler check" in dialog.inner_text()
     dialog.get_by_role("button",name="Close",exact=True).click()
     page.evaluate("renderConnectorScheduler(null,true)")
+    assert live.get_by_text("Current poll status unavailable.",exact=True).is_visible()
     assert "Updates unavailable" in live.inner_text() and "Inbox full." in live.inner_text()
     page.evaluate("""()=>{
       renderConnectorScheduler({last_completed_check:connectorItems[0].status_at});
@@ -481,6 +491,7 @@ with sync_playwright() as pw:
       window.pollFixture=connectorItems[0].live_polls;
       connectorItems[0].live_polls=[];renderConnectors(connectorItems);
     }""")
+    assert idle.is_visible() and not history.is_visible()
     # Current slot displays three newest distinct errors without growing
     # to fit older entries, and retains a reachable scroll region.
     page.evaluate("""()=>{

@@ -4243,6 +4243,7 @@ function createLivePollCard(parent,item){
   append(header,"h4","Live polling");
   badge(header,"Idle","neutral");
   append(header,"time","").className="poll-freshness";
+  emptyState(card,"").setAttribute("role","status");
   append(card,"div","").className="poll-runs";
   const health=append(card,"div","");health.className="poll-health";
   append(health,"span","Scheduler");append(health,"span","");
@@ -4277,9 +4278,10 @@ function syncPollSource(element,item,view){
 }
 function syncLivePollCard(card,item){
   const all=item.live_polls||[],active=all.filter(run=>!run.outcome);
-  const current=active.length?active:all.slice(0,1);
   const stale=connectorStatusStale;
-  const [header,body,health,recent]=card.children;
+  const [header,idle,body,health,recent]=card.children;
+  idle.hidden=active.length>0;
+  if(!idle.hidden)pollText(idle,stale?"Current poll status unavailable.":"No poll in progress.");
   const time=header.querySelector("time");
   if(item.status_at&&time.dateTime!==item.status_at){
     time.dateTime=item.status_at;
@@ -4291,7 +4293,7 @@ function syncLivePollCard(card,item){
   const pill=header.querySelector(".state-pill");
   pollText(pill,state);pill.dataset.tone=problem?"warn":active.length?"info":"neutral";
   const entries=new Map([...body.children].map(el=>[el.dataset.run,el]));
-  for(const run of current){
+  for(const run of active){
     const view=livePollView(item,run);
     let entry=entries.get(run.id);
     if(!entry){
@@ -4303,9 +4305,9 @@ function syncLivePollCard(card,item){
     }
     entries.delete(run.id);
     const title=entry.firstElementChild.children;
-    pollText(title[0],stale?"Last seen":run.outcome?"Latest":"Now");
+    pollText(title[0],stale?"Last seen":"Now");
     syncPollSource(title[1],item,view);pollText(title[2],view.context);
-    pollText(title[3],stale&&!run.outcome?"Unconfirmed":view.state);
+    pollText(title[3],stale?"Unconfirmed":view.state);
     title[3].dataset.tone=stale?"neutral":view.tone;
     renderPollSteps(entry.lastElementChild,view.rows);
   }
@@ -4317,18 +4319,16 @@ function syncLivePollCard(card,item){
     !active.length&&item.enabled&&!connectorScheduler?.delayed?item.scheduler_error:null;
   pollDetail(health.lastElementChild,liveSchedulerText(item,active.length,stale),
     !stale&&schedulerError&&{kind:item.definition.kind,step:"Scheduler check",...schedulerError});
-  const history=all.slice(current.length);
+  const history=all.filter(run=>run.outcome);
   recent.hidden=!history.length;
+  const summary=recent.firstElementChild.lastElementChild;
+  const interrupted=history.find(run=>run.restart);
+  summary.hidden=!interrupted;
+  if(interrupted)pollText(summary,"Interrupted before restart · "+shortDate(interrupted.updated_at));
   const list=recent.lastElementChild;
   const previous=new Map([...list.children].map(el=>[el.dataset.run,el]));
   history.forEach((run,index)=>{
     const view=livePollView(item,run,true);
-    const text=pollTime(run.started_at)+" · "+view.source+" · "+view.state;
-    if(!index){
-      const interrupted=history.find(entry=>entry.restart);
-      pollText(recent.firstElementChild.lastElementChild,interrupted?
-        "Interrupted before restart · "+shortDate(interrupted.updated_at):text);
-    }
     let record=previous.get(run.id);
     if(!record){
       record=append(list,"section","");record.dataset.run=run.id;
