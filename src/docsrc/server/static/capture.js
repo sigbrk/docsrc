@@ -547,7 +547,7 @@ function documentCopyControl(parent,title,read){
       clearTimeout(control.copyTimer);
       control.copyTimer=setTimeout(()=>delete control.dataset.copied,1500);
     }finally{control.disabled=false;}
-  },"document-copy");
+  },"document-copy icon-button");
   control.title="Copy text";control.setAttribute("aria-label","Copy text for "+title);
   const svg=document.createElementNS("http://www.w3.org/2000/svg","svg");
   svg.setAttribute("viewBox","0 0 20 20");svg.setAttribute("aria-hidden","true");
@@ -9179,7 +9179,7 @@ function libraryBookmarkControl(heading,row){
       showBookmark(row.bookmarked);
       throw error;
     }finally{control.disabled=false;}
-  },"library-bookmark");
+  },"library-bookmark icon-button");
   desk.shortcutControl(control,"bookmark");
   const svg=document.createElementNS("http://www.w3.org/2000/svg","svg");
   svg.setAttribute("viewBox","0 0 20 20");svg.setAttribute("aria-hidden","true");

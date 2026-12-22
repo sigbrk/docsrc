@@ -505,7 +505,7 @@ button.connector-error-control[data-tone=neutral]{--danger:var(--muted);--danger
 .library-card-heading{display:grid;grid-template-columns:24px minmax(0,1fr) auto;align-items:start;gap:10px}
 .library-card-heading h3{margin:0 0 8px;min-width:0}
 .document-quick-actions{display:flex;align-items:center;gap:6px}
-.library-bookmark,.document-copy{display:grid;place-items:center;width:35px;padding:6px}
+.document-quick-actions>.icon-button{inline-size:35px}
 .library-bookmark svg,.document-copy svg{width:17px;height:17px;fill:none;stroke:currentColor;stroke-width:1.7}
 .clipboard-copy-buffer{position:fixed;inset-inline-start:-1000px;top:0}
 .library-bookmark[aria-pressed="true"]{color:var(--accent);background:var(--accent-soft);border-color:var(--accent)}

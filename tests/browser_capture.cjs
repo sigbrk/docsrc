@@ -917,6 +917,13 @@ async function assertConsumerDeliveryControls(page,cli,root,origin){
   const title=await card.locator(".source-title h3").textContent();
   const mark=card.getByRole("button",{name:"Bookmark "+title,exact:true});
   const unmark=card.getByRole("button",{name:"Remove bookmark "+title,exact:true});
+  for(const control of [card.getByRole("button",{name:"Copy text for "+title,exact:true}),mark]){
+    const offset=await control.evaluate(button=>{
+      const outer=button.getBoundingClientRect(),icon=button.querySelector("svg").getBoundingClientRect();
+      return Math.hypot(icon.x+icon.width/2-outer.x-outer.width/2,icon.y+icon.height/2-outer.y-outer.height/2);
+    });
+    assert.ok(offset<0.25, "Document action icon is centered");
+  }
   await mark.click();
   await unmark.and(page.locator(":enabled")).waitFor();
   await page.getByRole("link",{name:"docsrc overview",exact:true}).click();
