@@ -706,6 +706,13 @@ kbd.shortcut-hint[data-key]::after{content:attr(data-key);text-transform:upperca
   & :is(.dashboard-nav,.dashboard-shortcuts,.dashboard-tabs,.desk-tabs) [aria-current=page],
   & :is(.dashboard-tabs,.desk-tabs) :is([aria-selected=true],[aria-pressed=true]){outline-offset:-2px}
   & :is(.toolbar,.desk-tools,.desk-bar,.page-heading,.panel-heading,.status-title){gap:0 1ch}
+  & :is(.dashboard-inline-icon,.icon-label-button>.icon-label-button-icon){
+    inline-size:2ch;block-size:min(2ch,var(--console-line));flex:0 0 2ch;object-fit:contain;
+  }
+  & .icon-label-button{
+    gap:0 1ch;min-block-size:var(--console-control);padding:0 1ch;border:0;
+  }
+  & :is(.dashboard-tabs,.desk-tabs) button:has(>.dashboard-inline-icon){column-gap:1ch}
   & .desk-bar{padding:0 1ch;border-block:0}
   & :is(.brand,.dashboard-nav){padding:0}
   & .brand{min-height:calc(2 * var(--console-line));align-items:start}
@@ -735,7 +742,7 @@ kbd.shortcut-hint[data-key]::after{content:attr(data-key);text-transform:upperca
      title and actions. Keep document headings outside the dashboard hierarchy. */
   --console-page:var(--info);
   --console-section:color-mix(in srgb,var(--text) 82%,var(--bg));
-  --console-subsection:var(--info-soft);
+  --console-subsection:color-mix(in srgb,var(--info) 32%,var(--bg));
   --console-table:var(--good);
   & .dashboard-shell{--workspace-gutter:1ch;--workspace-content-padding:0 1ch calc(2 * var(--console-line))}
   & .workspace-content{max-width:none}
@@ -831,6 +838,11 @@ kbd.shortcut-hint[data-key]::after{content:attr(data-key);text-transform:upperca
     & .nav-group{margin:0}
     & .sidebar{border-block:0;padding-inline:1ch}
     & .dashboard-shortcuts{gap:0;padding:0 0 env(safe-area-inset-bottom,0px)}
-    & .table-scroll .icon-label-button{width:var(--console-control);height:var(--console-control)}
+  }
+  @media(max-width:480px){
+    & .table-scroll .icon-label-button{
+      inline-size:var(--console-control);min-inline-size:var(--console-control);
+      block-size:var(--console-control);padding:0;
+    }
   }
 }

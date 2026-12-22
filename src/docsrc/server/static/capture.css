@@ -1206,6 +1206,42 @@ html:has(.source-inspector[open]){overflow:hidden}
 /* The shared Console layout supplies the shell, tables, meters and controls.
    These insets belong to Docsrc's overview, source inspector and queue reader. */
 :root[data-dashboard-layout="console"]{
+  & #connector-list .monitor-alert{
+    align-items:start;gap:0 1ch;padding:0 1ch;border:0;box-shadow:inset 2px 0 var(--warn);overflow-wrap:anywhere;
+  }
+  & #connector-list .monitor-alert button{
+    min-block-size:var(--console-control);padding:0 1ch;border:0;
+  }
+  & #connector-list{gap:var(--console-line);margin-block:var(--console-line)}
+  & #connector-list .connector-poll-status>.status-title{margin:0}
+  & #connector-list .connector-facts{gap:0 1ch;margin-block:var(--console-line)}
+  & .connector-facts dt{margin:0}
+  & :is(.connector-last-error,.timeline-reliability,.connector-activity,.connector-window-summary){
+    margin-block:var(--console-line) 0;padding-block:0;border-block:0;
+  }
+  & .timeline-reliability .status-title, & .connector-activity h5{margin:0}
+  & .connector-activity-totals{gap:0 1ch}
+  & .connector-activity-plot{block-size:calc(3 * var(--console-line));margin-top:0}
+  & .connector-activity-axis{margin:0}
+  & .connector-activity-detail{
+    margin-top:var(--console-line);padding:0 1ch;border:0;box-shadow:inset 0 0 0 1px var(--border);
+  }
+  & .connector-activity-detail>h5{margin:0 -1ch}
+  & .connector-finder .model-options{padding:0;border:0;outline:1px solid var(--border-strong);outline-offset:-1px}
+  & .connector-finder .model-option{padding:0 1ch;gap:0 1ch}
+  & .source-directory-endpoint{padding-block:var(--console-line) 0;gap:0 1ch;border:0;box-shadow:inset 0 1px var(--border)}
+  & .source-directory-endpoint-info>.status-title{margin:0}
+  & #dashboard .overview-health{padding:0}
+  & #dashboard .overview-alert{
+    grid-template-columns:2ch minmax(0,1fr) auto;gap:0 1ch;padding:0;border:0;
+  }
+  & #dashboard .overview-alert[data-provider]{grid-template-columns:2ch minmax(0,1fr)}
+  & #dashboard .overview-alert[data-provider] .status-title{gap:0 1ch}
+  & .overview-alert-marker{inline-size:2ch;block-size:var(--console-line)}
+  & .overview-alert p{margin:0}
+  @container(max-width:430px){
+    & #dashboard .overview-alert{grid-template-columns:2ch minmax(0,1fr)}
+  }
   & .settings-grid>.card>h4:first-child, & .source-directory-group>h3{
     background:var(--console-section);color:var(--bg);padding-inline:1ch;
   }
@@ -1216,6 +1252,7 @@ html:has(.source-inspector[open]){overflow:hidden}
     background:var(--console-subsection);color:var(--text);padding-inline:1ch;
   }
   & .overview-chart-heading :is(h4,.muted){color:inherit}
+  & :is(.connector-window-summary>h5>.window-overview,.poll-history>h5>span,.connector-live-polls>.status-title>.poll-freshness){color:inherit}
   & #dashboard .reader-content{padding-inline:0}
   & #dashboard .reading-queue[data-layout=feed] .rows{max-width:none;margin:var(--console-line) 1ch}
   & #dashboard :is(#stage-view-description,#stage-selection,#stage-classification-progress,#library-bulk,#bulk){padding-inline:1ch}
@@ -1295,5 +1332,8 @@ html:has(.source-inspector[open]){overflow:hidden}
     & #dashboard .reader-heading .desk-tools{gap:0}
     & #dashboard .reading-queue .desk-bar{gap:0}
     & #dashboard .dashboard-shortcuts button{padding-inline:0}
+  }
+  @media(max-width:480px){
+    & #connector-list .monitor-alert>.desk-fill{flex-basis:100%}
   }
 }

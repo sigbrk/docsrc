@@ -11184,7 +11184,7 @@ function sourcePlatformIcon(brand){
   const platform=brand==="substack"?"Substack":sourcePlatforms[brand]||brand;
   const el=document.createElementNS("http://www.w3.org/2000/svg","svg");
   el.setAttribute("viewBox","0 0 24 24");el.setAttribute("role","img");el.setAttribute("aria-label",platform);
-  el.classList.add("source-platform-icon");
+  el.classList.add("source-platform-icon","dashboard-inline-icon");
   const path=document.createElementNS(el.namespaceURI,"path");
   const marks={
     twitter:["M18.901 1.153h3.68l-8.04 9.19L24 22.846h-7.406l-5.8-7.584-6.64 7.584H.47l8.6-9.835L0 1.154h7.594l5.243 6.932ZM17.61 20.644h2.039L6.488 3.24H4.3Z","currentColor"],
@@ -11206,7 +11206,7 @@ function connectorProviderIcon(kind){
 function sourceEndpointIcon(endpoint,metadata){
   const brand=sourceEndpointBrand(endpoint);
   if(brand==="rss"&&/^data:image\/(?:png|jpeg|gif|webp|x-icon);base64,[A-Za-z0-9+/=]+$/.test(metadata.icon||"")){
-    const img=document.createElement("img");img.className="source-platform-icon";img.alt="Website favicon";
+    const img=document.createElement("img");img.className="source-platform-icon dashboard-inline-icon";img.alt="Website favicon";
     img.onerror=()=>img.replaceWith(sourcePlatformIcon(brand));img.src=metadata.icon;
     return img;
   }
