@@ -290,10 +290,15 @@ def produce(request: AcquisitionRequest, *, installation_state: Path | None = No
     elif profile == "tweet":
         assert request.locator is not None
         record=next((a for a in request.evidence if a.role=="tweet_record"),None)
+        reply_context = {}
+        if record is not None and record.name=="timeline-content.json" and request.tweet_thread and not tweet_replay:
+            reply_context["reply_observations"] = {a.name:a.data for a in request.observation_assets
+                if a.role=="provider_record" and a.name in {"reply-parent.json","reply-focal.json"}}
         try:
             packet = tweet(request.locator,record=record,include_thread=request.tweet_thread,media_mode=request.tweet_media,
                            image_max_bytes=request.tweet_image_max_bytes,video_max_bytes=request.tweet_video_max_bytes,
                            caption_language=request.tweet_caption_language,article_observations=request.observation_assets,
+                           **reply_context,
                            **({"media_cache":tweet_media_cache} if tweet_media_cache else {}),
                            **({"request_transport":tweet_transport,"paced_replay":tweet_replay} if tweet_transport is not None else {}))
         except TweetUnavailable:

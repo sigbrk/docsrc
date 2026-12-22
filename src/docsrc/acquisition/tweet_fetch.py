@@ -353,29 +353,88 @@ class LiveTweetFetcher:
             if not isinstance(focal, dict) or live_node_id(focal) != sid:
                 raise ValueError('FxTwitter did not return the requested status')
             author = focal.get('author') or {}
-            thread = [focal]; seen = {sid}
-            current = focal
-            # Follow only the explicitly recorded parent status chain, not
-            # arbitrary replies. Cross-author parents are genuine conversation
-            # context, subject to the existing request/time/size budgets.
-            while len(thread) < 50:
-                parent, handle = self.parent(current)
-                if not re.fullmatch(r'\d{1,25}', parent) or parent in seen:
-                    break
-                result = self.fx_json('/i/status/' + parent)
-                node = (result or {}).get('tweet')
-                if not isinstance(node, dict) or live_node_id(node) != parent:
-                    break
-                actual = normalize_twitter_author_key((node.get('author') or {}).get('screen_name'))
-                expected = normalize_twitter_author_key(handle)
-                if expected and actual and expected != actual:
-                    break
-                seen.add(parent); thread.insert(0, node); current = node
-                if not self.paced_replay:
-                    time.sleep(.5)
+            thread = [focal]
+            # Cross-author parents provide verified conversation context.
+            for node in self.parent_chain(focal, {sid}, 49):
+                thread.insert(0, node)
         for t in thread:
             self.translate(t)
         return self._fx_result(url,sid,focal,author,thread)
+
+    def parent_chain(self, current, seen, limit, *, known=None):
+        for _ in range(limit):
+            parent, handle = self.parent(current)
+            if not re.fullmatch(r'\d{1,25}', parent) or parent in seen:
+                return
+            node = known.get(parent) if known is not None else None
+            if node is None:
+                result = self.fx_json('/i/status/' + parent)
+                node = (result or {}).get('tweet')
+            if not isinstance(node, dict) or live_node_id(node) != parent:
+                return
+            actual = normalize_twitter_author_key((node.get('author') or {}).get('screen_name'))
+            expected = normalize_twitter_author_key(handle)
+            if expected and actual and expected != actual:
+                return
+            yield node
+            seen.add(parent)
+            current = node
+            if known is None and not self.paced_replay:
+                time.sleep(.5)
+
+    def from_approved_reply(self, url, focal, observations):
+        """Retrieve available context while keeping the approved focal revision."""
+        from .tweet_timeline import retained_reply_context, validate_status, status_time, _resolved_reference
+
+        sid = live_status_id(url)
+        focal = validate_status(focal, expected_id=sid)
+        author = focal["author"]
+        handle = normalize_twitter_author_key(author["screen_name"])
+        if handle != twitter_key_from_url(url):
+            raise ValueError("retained reply author does not match requested status")
+        reference, retained_parent = retained_reply_context(focal, observations)
+        thread = [focal]
+        try:
+            response = self.fx_json('/2/thread/' + sid, translated=False)
+            if response:
+                observed = validate_status(response.get("status"), expected_id=sid)
+                if (normalize_twitter_author_key(observed["author"]["screen_name"]) == handle
+                        and status_time(observed) == status_time(focal)):
+                    reference = reference or _resolved_reference(focal, observed)
+                    thread = []
+                    for node in self.thread_nodes(response, focal, sid):
+                        try:
+                            thread.append(focal if live_node_id(node) == sid else validate_status(node))
+                        except (ValueError, TypeError, AttributeError, OverflowError):
+                            continue
+        except (OSError, ValueError, TypeError, AttributeError, OverflowError):
+            pass
+
+        if reference:
+            # Fill gaps in the focal ancestry, reusing both the thread
+            # response and the verified parent retained at discovery.
+            known = {live_node_id(node):node for node in thread}
+            if retained_parent is not None:
+                known.setdefault(reference["id"], retained_parent)
+            current = {**focal, "replying_to":{"post":reference["id"],"screen_name":reference["handle"]}}
+            child_id = sid
+            try:
+                present = {live_node_id(node) for node in thread}
+                for node in self.parent_chain(current, {sid}, 49, known=known):
+                    parent = validate_status(node)
+                    parent_id = live_node_id(parent)
+                    if parent_id not in present:
+                        position = next(i for i,item in enumerate(thread) if live_node_id(item)==child_id)
+                        thread.insert(position, parent)
+                        present.add(parent_id)
+                    child_id = parent_id
+            except (OSError, ValueError, TypeError, AttributeError, OverflowError):
+                pass
+        result = self._fx_result(url, sid, focal, author, thread)
+        result["capture"] = dict(schema_version=1, fetched_at=self.clock(), requested_url=url,
+            provider="fxtwitter" if len(thread)>1 else "fxtwitter-timeline",
+            responses=self.responses, media=self.media, media_inventory="available")
+        return result
 
     def _fx_result(self,url,sid,focal,author,thread):
         rendered_focal = next((t for t in thread if live_node_id(t) == sid), focal)

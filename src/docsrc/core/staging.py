@@ -579,6 +579,27 @@ class Staging:
         return any(not item.get("local_path")
                    for packet in plan["packets"] for item in _prepared_tweet_media(directory,packet))
 
+    def needs_reply_thread(self, row) -> bool:
+        if row["state"]!="inbox" or row["retrieval"]!="ready":
+            return False
+        directory,plan=self._payload(row,"input_payload")
+        request=plan.get("request")
+        if not request or not request.get("tweet_thread"):
+            return False
+        preview=_timeline_preview(directory,request,detail=False)
+        if not preview or not preview["is_reply"]:
+            return False
+        directory,prepared=self._payload(row,"prepared_payload")
+        for packet in prepared["packets"]:
+            provenance=packet["provenance"]
+            if provenance["producer"]!="native-tweet-fetch" or provenance["detail"]!="fxtwitter-timeline":
+                continue
+            for entry in packet["assets"]:
+                if (entry["role"],entry["name"])==("provenance","observation.json"):
+                    data=verify(directory/entry["sha256"],entry["sha256"],entry["size"])
+                    return not json.loads(data).get("reply_thread_attempted")
+        return False
+
     def _images(self, row) -> dict[str, StagedImage]:
         directory,plan=self._payload(row,"prepared_payload" if row["prepared_payload"] else "input_payload")
         images={}
@@ -1602,7 +1623,7 @@ class Staging:
         if acquired:
             # Revalidate the acquisition binding; a failed or uncertain
             # attempt is rejected by review rather than silently retried.
-            yield from self.review_steps(actor,acquisition,collection,timeline_media=media)
+            yield from self.review_steps(actor,acquisition,collection,timeline_media=media,approved_thread=True)
             return (yield from self.review_steps(actor,promotion,collection,timeline_media=media))
         row=self._row(collection,candidate_id)
         if row["state"]!="inbox" or row["revision"]!=expected_revision:
@@ -1618,19 +1639,21 @@ class Staging:
         if plan["kind"]=="request" and plan["request"].get("vision_model"):
             raise CoreError("hosted vision requires separate authorized review")
         self.library.require_promotion_fence(collection)
-        reacquire=media=="all" and self.needs_tweet_media(row)
+        reacquire=self.needs_reply_thread(row) or media=="all" and self.needs_tweet_media(row)
         if row["retrieval"]=="ready" and not reacquire:
             return (yield from self.review_steps(actor,promotion,collection,timeline_media=media))
         if not reacquire and row["retrieval"] not in {"unacquired","failed","uncertain"}:
             raise Conflict("candidate acquisition is pending")
-        yield from self.review_steps(actor,acquisition,collection,timeline_media=media)
+        yield from self.review_steps(actor,acquisition,collection,timeline_media=media,approved_thread=True)
         return (yield from self.review_steps(actor,ReviewCommand(promotion_id,candidate_id,expected_revision+1,"promote"),collection,timeline_media=media))
 
     def review(self, actor: Actor, command: ReviewCommand,
                collection: str = "reference") -> StageReceipt:
         return run_inline(self.review_steps(actor,command,collection))
 
-    def review_steps(self, actor: Actor, command: ReviewCommand, collection: str = "reference", *, timeline_media: str|None=None, record_feedback: bool=True, tweet_transport=None):
+    def review_steps(self, actor: Actor, command: ReviewCommand, collection: str = "reference", *,
+                     timeline_media: str|None=None, record_feedback: bool=True, tweet_transport=None,
+                     approved_thread: bool=False):
         self._review_permission(actor, collection)
         require_collection_writable(self.db,collection)
         self.recover()
@@ -1651,7 +1674,21 @@ class Staging:
             raise CoreError("review attempt did not complete; inspect the candidate and use a new request ID")
         if self._other_request(args,review=True):
             raise Conflict("request ID belongs to another intake")
-        if row["revision"] != command.expected_revision:
+        expected_revision=command.expected_revision
+        if command.action=="promote":
+            acquisition=ReviewCommand("promote-thread-"+fingerprint(command.request_id),
+                                      command.candidate_id,expected_revision,"acquire")
+            earlier=self.db.execute("SELECT 1 FROM review_requests WHERE actor=? AND collection=? AND id=?",
+                                    (actor.id,collection,acquisition.request_id)).fetchone()
+            if earlier or (row["revision"]==expected_revision and self.needs_reply_thread(row)):
+                actor.require(collection,save=True)
+                acquired=yield from self.review_steps(actor,acquisition,collection,timeline_media=timeline_media,
+                                                      tweet_transport=tweet_transport,approved_thread=True)
+                expected_revision+=1
+                row=self._row(collection,command.candidate_id)
+                if acquired.revision!=expected_revision or row["state"]!="inbox" or row["retrieval"]!="ready":
+                    raise Conflict("candidate changed during thread acquisition")
+        if row["revision"] != expected_revision:
             raise Conflict("review revision changed; inspect before retrying")
         retry_article=command.action=="acquire_article"
         if retry_article and not self.needs_article(row):
@@ -1667,8 +1704,12 @@ class Staging:
         if action in {"refresh","promote"} and row["retrieval"] != "ready":
             raise Conflict("acquire and review the frozen representation before promotion")
         if action == "acquire":
-            reacquire_media=timeline_media=="all" and row["retrieval"]=="ready"
-            reacquire=retry_article or reacquire_media
+            if approved_thread:
+                actor.require(collection,save=True)
+                self.library.require_promotion_fence(collection)
+            expand_reply=approved_thread and self.needs_reply_thread(row)
+            reacquire_media=timeline_media=="all" and row["retrieval"]=="ready" and not expand_reply
+            reacquire=retry_article or expand_reply or reacquire_media
             if not reacquire and row["retrieval"] not in {"unacquired","failed","uncertain"}:
                 raise Conflict("candidate already has a frozen representation")
             frozen=self._packets(row) if reacquire else None
@@ -1677,6 +1718,10 @@ class Staging:
             directory,plan = self._payload(row,"input_payload")
             request = (decode_request(directory,plan["request"]) if plan["kind"]=="request" else
                        AcquisitionRequest(frozen[0].metadata.source_url,profile="tweet"))
+            if not approved_thread and request.tweet_thread and plan["kind"]=="request":
+                preview=_timeline_preview(directory,plan["request"],detail=False)
+                if preview and preview["is_reply"]:
+                    request=replace(request,tweet_thread=False,tweet_media="none",tweet_caption_language=None)
             if timeline_media is not None:
                 request=replace(request,tweet_media=timeline_media)
             profile = validate_request(request)

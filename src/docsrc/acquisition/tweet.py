@@ -119,7 +119,8 @@ def tweet(locator: str, *, record: Artifact | None = None, include_thread: bool 
           image_max_bytes: int = MAX_ARTIFACT_BYTES, video_max_bytes: int = MAX_ARTIFACT_BYTES,
           preview: bool = False, caption_language: str | None = None,
           request_transport=None, paced_replay: bool = False,
-          media_cache: TweetMediaCache | None = None, article_observations: tuple[Artifact, ...] = ()) -> DocumentPacket:
+          media_cache: TweetMediaCache | None = None, article_observations: tuple[Artifact, ...] = (),
+          reply_observations: dict[str, bytes] | None = None) -> DocumentPacket:
     status_id = live_status_id(locator)
     transport=_bounded_transport(request_transport=request_transport,media_cache=media_cache)
     media: dict[str,Artifact]={}
@@ -175,7 +176,11 @@ def tweet(locator: str, *, record: Artifact | None = None, include_thread: bool 
     observed = json.loads(record.data) if record is not None else None
     if observed is not None and focal_article_id(observed):
         return acquire_article(observed)
-    if observed is None or include_thread:
+    approved_reply = (include_thread and reply_observations is not None and observed is not None
+                      and any(fetcher.parent(observed)))
+    if approved_reply:
+        data = fetcher.from_approved_reply(locator, observed, reply_observations)
+    elif observed is None or include_thread:
         data = fetcher.fetch(locator)
     else:
         data = fetcher.from_timeline(locator, observed)
@@ -199,9 +204,11 @@ def tweet(locator: str, *, record: Artifact | None = None, include_thread: bool 
     body = "\n\n".join(data["thread_texts"])
     if not body.strip():
         raise CoreError("tweet has no readable content or archived media")
-    if record is not None and include_thread and capture["provider"]=="fxtwitter":
+    if approved_reply:
+        body += "\n\n> Partial conversation capture. Includes the verified reply and any available thread context."
+    elif record is not None and include_thread and capture["provider"]=="fxtwitter":
         body += "\n\n> Thread capture: available author thread context; completeness not verified."
-    if capture["provider"] == "fxtwitter-timeline":
+    elif capture["provider"] == "fxtwitter-timeline":
         body += "\n\n> Timeline capture: focal post and available embedded context; thread completeness not verified."
     if capture["provider"] == "oembed":
         body = markdown_text(body) + "\n\n> Partial capture: oEmbed may omit media or truncate text."
@@ -231,6 +238,8 @@ def tweet(locator: str, *, record: Artifact | None = None, include_thread: bool 
     record = {"provider": capture["provider"], "status_id": status_id,
               "author_key": key, "responses": responses, "media": capture["media"],
               "media_inventory": capture["media_inventory"]}
+    if approved_reply:
+        record["reply_thread_attempted"] = True
     if len(data["thread_texts"]) > 1:
         record["thread_rendering"] = "author-aware-v1"
     assets.append(Artifact("provenance", "observation.json", "application/json",

@@ -1642,7 +1642,6 @@ class TimelineTest(unittest.TestCase):
             if path=="/i/status/42":value={"code":200,"tweet":resolved}
             elif path=="/i/status/40":value={"code":200,"tweet":parent}
             elif path=="/i/status/43":value={"code":200,"tweet":missing}
-            elif path=="/2/thread/43":value={"code":200,"status":missing,"thread":[parent]}
             else:raise AssertionError(path)
             return json.dumps(value).encode()
         with open_installation(self.state) as (i,db):
@@ -1686,7 +1685,7 @@ class TimelineTest(unittest.TestCase):
             self.assertEqual(calls.count("/i/status/42"),1)
             self.assertEqual(calls.count("/i/status/40"),1)
             self.assertEqual(calls.count("/i/status/43"),1)
-            self.assertEqual(calls.count("/2/thread/43"),1)
+            self.assertNotIn("/2/thread/43",calls)
             items=Staging(lib).list(LOCAL_OWNER)["items"]
             self.assertEqual(len(items),2)
             self.assertEqual(scheduler.list(LOCAL_OWNER)[0]["acceptance"]["by_post_type"]["reply"]["discovered"],2)

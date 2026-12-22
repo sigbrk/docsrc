@@ -1730,10 +1730,11 @@ class Scheduler:
                             packets=()
                         else:
                             reviewer=Actor(actor.id,actor.collections,can_save=True,can_stage=True,can_review=True)
-                            if row["retrieval"]=="unacquired":
+                            if row["retrieval"]=="unacquired" or staging.needs_reply_thread(row):
                                 try:
                                     yield from staging.review_steps(reviewer,ReviewCommand(
                                         "transient-acquire-"+fingerprint(entry["request_id"]),candidate_id,row["revision"],"acquire"),collection,
+                                        approved_thread=True,
                                         **({"tweet_transport":self._live_tweet_transport(lease,mutate)}
                                            if lease.definition.kind=="twitter" else {}))
                                 except CoreError:

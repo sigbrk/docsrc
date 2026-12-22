@@ -403,7 +403,7 @@ def review_steps(library,actor,collection,candidate_id,revision,request_id,*,dis
     previous=db.execute("""SELECT 1 FROM delivery_ext_reviews WHERE actor=? AND collection=? AND request_id=?""",
                         (actor.id,collection,request_id)).fetchone()
     if prior:
-        yield from stage.review_steps(actor,acquire,collection,timeline_media=media)
+        yield from stage.review_steps(actor,acquire,collection,timeline_media=media,approved_thread=True)
         revision+=1
     elif not previous:
         row=stage._row(collection,candidate_id)
@@ -413,13 +413,18 @@ def review_steps(library,actor,collection,candidate_id,revision,request_id,*,dis
             directory,plan=stage._payload(row,"input_payload")
             timeline=(plan["kind"]=="request" and not plan["request"].get("vision_model")
                       and _timeline_preview(directory,plan["request"],detail=False) is not None)
-            reacquire=media=="all" and stage.needs_tweet_media(row)
+            # Closing an already-forwarded review must use the exact packet
+            # that was delivered, including approvals from older builds.
+            already_forwarded=disposition=="delivery" and db.execute("""SELECT 1 FROM delivery_ext_intakes
+                WHERE collection=? AND candidate_id=? LIMIT 1""",(collection,candidate_id)).fetchone()
+            reacquire=(not already_forwarded and stage.needs_reply_thread(row)
+                       or media=="all" and stage.needs_tweet_media(row))
             if media is not None and not timeline:
                 if row["retrieval"]!="ready" or any(
                         p.provenance.producer!="native-tweet-fetch" for p in stage._packets(row)):
                     raise CoreError("media choice requires a verified native tweet")
             if reacquire or (timeline and row["retrieval"] in ("unacquired","failed","uncertain")):
-                yield from stage.review_steps(actor,acquire,collection,timeline_media=media)
+                yield from stage.review_steps(actor,acquire,collection,timeline_media=media,approved_thread=True)
                 revision+=1
     from .delivery import WaitingCapacity
     try:

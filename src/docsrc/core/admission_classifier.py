@@ -1548,9 +1548,10 @@ def classify_staged_steps(library,actor: Actor,collection: str,items: list[tuple
                             "retry-filter-"+fingerprint(request),candidate,row["revision"],"filter"),collection)
                         actual=receipt.status
                     elif outcome=="archive" or automatic_delivery(dict(decision)):
-                        if row["retrieval"]=="unacquired":
+                        if row["retrieval"]=="unacquired" or staging.needs_reply_thread(row):
                             receipt=yield from staging.review_steps(reviewer,ReviewCommand(
-                                "retry-acquire-"+fingerprint(request),candidate,row["revision"],"acquire"),collection)
+                                "retry-acquire-"+fingerprint(request),candidate,row["revision"],"acquire"),collection,
+                                approved_thread=True)
                             row=staging._row(collection,candidate)
                             if row["revision"]!=receipt.revision or row["state"]!="inbox":
                                 raise Conflict("candidate changed after acquisition")

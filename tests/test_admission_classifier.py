@@ -866,7 +866,7 @@ class AdmissionIntegrationTest(unittest.TestCase):
             self.assertEqual(inbox["48"]["classifications"][0]["effective"]["relevance"]["label"],"uncertain")
             self.assertEqual(inbox["46"]["classifications"][0]["reason"],"insufficient_evidence")
             self.assertEqual(len(lib.list(LOCAL_OWNER)),0)
-            self.assertIn("/2/thread/43",calls)
+            self.assertNotIn("/2/thread/43",calls)
 
     def test_unclassified_short_reply_retry_applies_the_same_relevance_rules(self):
         from urllib.parse import urlsplit

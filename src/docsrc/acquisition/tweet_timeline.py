@@ -208,11 +208,11 @@ def retained_reply_context(focal: dict, observations: dict[str,bytes]) -> tuple[
 def resolve_reply_context(focal: dict, *, get: Fetcher | None=None,
                           reference: dict|None=None, cache: dict|None=None) -> tuple[dict,dict,dict|None]:
     """Resolve the immediate parent before approval, even for handle-only replies.
-    Only an explicitly identified parent is eligible; a thread may supply it.
+    Only a parent identified by the focal or exact status response is eligible.
+    Thread retrieval belongs to an approved Save or Forward.
     """
     reference=reference or reply_reference(focal)
     observed=None
-    parent=None
     if reference is None:
         sid=live_node_id(focal)
         if not sid or not re.fullmatch(r"\d{1,25}",sid):
@@ -220,21 +220,11 @@ def resolve_reply_context(focal: dict, *, get: Fetcher | None=None,
         observed=_status_json("i/status/"+sid,get).get("tweet")
         reference=_resolved_reference(focal,observed)
         if reference is None:
-            thread=_status_json("2/thread/"+sid,get)
-            observed=thread.get("status")
-            reference=_resolved_reference(focal,observed)
-            if reference is not None and isinstance(thread.get("thread"),list):
-                for candidate in thread["thread"][:MAX_PAGE_SIZE]:
-                    try:
-                        parent=validate_reply_parent(candidate,reference)
-                        break
-                    except (ValueError,TypeError,AttributeError,OverflowError):
-                        continue
-        if reference is None:
             raise ValueError("provider did not identify the immediate parent")
-    if parent is None:
-        try:parent=validate_reply_parent(focal.get("quote"),reference)
-        except (ValueError,TypeError,AttributeError,OverflowError):pass
+    try:
+        parent=validate_reply_parent(focal.get("quote"),reference)
+    except (ValueError,TypeError,AttributeError,OverflowError):
+        parent=None
     key=(reference["id"],reference["handle"])
     if parent is None and cache is not None:
         parent=cache.get(key)
