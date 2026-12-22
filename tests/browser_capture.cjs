@@ -60,6 +60,59 @@ async function assertDashboardHistory(page) {
   await choose("Overview");
 }
 
+async function holdConnectorCatalogue(page){
+  const path="**/collections/reference/connectors";
+  let release,requests=0;
+  const gate=new Promise(resolve=>{release=resolve;});
+  await page.route(path,async route=>{requests++;await gate;await route.continue();});
+  return {release,requests:()=>requests,unroute:()=>page.unroute(path)};
+}
+
+async function assertConnectorCache(page,catalogue){
+  const choose=name=>page.getByRole("button",{name,exact:true}).click();
+  const connectors=page.locator("#connectors-page"),scheduler=page.locator("#connector-scheduler-status");
+  const reliability=page.locator("#connector-collection-status");
+  const statusPath="**/collections/reference/connectors/status";
+  let releaseStatus,failStatus=false;
+  const gate=new Promise(resolve=>{releaseStatus=resolve;});
+  await page.route(statusPath,async route=>{
+    await gate;
+    if(failStatus)return route.fulfill({status:503,json:{detail:"Fixture unavailable"}});
+    const response=await route.fetch(),data=await response.json();
+    data.scheduler={last_check:new Date().toISOString(),error_code:"fixture"};
+    await route.fulfill({response,json:data});
+  });
+  try{
+    await waitUntil(()=>catalogue.requests()===1,"connector catalogue preloads from Overview");
+    await choose("Connectors");
+    await connectors.getByText("Loading connector catalogue…",{exact:true}).waitFor();
+    assert.equal(await connectors.getByRole("button",{name:"New connector",exact:true}).isDisabled(),true);
+    assert.equal(await page.locator("#connector-editor select").count(),0);
+    assert.equal(catalogue.requests(),1,"entry joins the in-flight preload");
+    catalogue.release();
+    await page.locator("#connector-new:enabled").waitFor();
+    const title=reliability.getByRole("heading",{name:"Collection reliability"});
+    await reliability.getByRole("button",{name:"Lifetime",exact:true}).waitFor();
+    const heading=await title.elementHandle();
+    const schedulerTitle=await scheduler.getByRole("heading",{name:"Scheduler"}).elementHandle();
+    await choose("Overview");
+    await page.goBack();
+    assert.equal(await title.evaluate((el,previous)=>el===previous,heading),true);
+    assert.equal(await scheduler.getByRole("heading",{name:"Scheduler"}).evaluate((el,previous)=>el===previous,schedulerTitle),true);
+    assert.equal(catalogue.requests(),1,"history traversal retains the hydrated view");
+    releaseStatus();
+    await scheduler.getByText("Check failed",{exact:true}).waitFor();
+    failStatus=true;
+    await scheduler.getByText("Status unavailable",{exact:true}).waitFor();
+    assert.equal(await reliability.isVisible(),true,"a failed update retains the last confirmed data");
+    assert.equal(catalogue.requests(),1);
+  }finally{
+    catalogue.release();releaseStatus();
+    await catalogue.unroute();await page.unroute(statusPath);
+  }
+  await choose("Overview");
+}
+
 async function assertLibraryWebsiteFilters(page) {
   const suggestions="**/collections/reference/library/suggestions";
   await page.route(suggestions,route=>route.fulfill({json:{authors:["Fixture Writer"],tags:["economics/credit"],
@@ -696,6 +749,7 @@ async function assertArchiveHttpInspector(page,publication){
     const page=await browser.newPage({acceptDownloads:true});
     const errors=[];
     page.on("pageerror",error=>errors.push(error.message));
+    const catalogue=await holdConnectorCatalogue(page);
     await page.goto(origin);
     assert.equal(await page.title(),"docsrc");
     if(!trusted) {
@@ -713,6 +767,12 @@ async function assertArchiveHttpInspector(page,publication){
     assert.equal(await page.getByText(/research workspace/i).count(),0);
     assert.equal(await page.getByText("Full access without sign-in",{exact:true}).count(),0);
     assert.equal(await page.locator("#session-label").textContent(),trusted?"Trusted local access":"Owner session");
+    await assertConnectorCache(page,catalogue);
+    if(process.argv.includes("--connector-cache")){
+      assert.deepEqual(errors,[]);
+      console.log("Chromium connector cache and background refresh passed");
+      return;
+    }
     await assertDashboardHistory(page);
     await assertLibraryWebsiteFilters(page);
     if(process.argv.includes("--library-website")){
@@ -1030,20 +1090,8 @@ async function assertArchiveHttpInspector(page,publication){
     assert.deepEqual(cli("library","tag-vocabulary").tags,["fixture/folder"]);
     await retainedTag.click();
     await retainedTag.waitFor({state:"detached"});
-    // Opening the editor before the asynchronous catalogue loads used to
-    // create an empty Kind selector and leave a broken form.
-    const connectorPattern="**/collections/reference/connectors";
-    let releaseConnectors;
-    const holdConnectors=new Promise(resolve=>{releaseConnectors=resolve;});
-    await page.route(connectorPattern,async route=>{await holdConnectors;await route.continue();});
-    try{
-      await page.getByRole("button",{name:"Connectors",exact:true}).click();
-      await page.locator("#connector-list").filter({hasText:"Loading connector catalogue"}).waitFor();
-      assert.equal(await page.getByRole("button",{name:"New connector",exact:true}).isDisabled(),true);
-      assert.equal(await page.locator("#connector-editor select").count(),0);
-    }finally{releaseConnectors();}
+    await page.getByRole("button",{name:"Connectors",exact:true}).click();
     await page.locator("#connector-new:enabled").waitFor();
-    await page.unroute(connectorPattern);
     await page.getByRole("button",{name:"New connector",exact:true}).click();
     const cancelEditor=page.locator("#connector-editor");
     assert.ok(await cancelEditor.evaluate(el=>el.previousElementSibling?.id==="connector-navigation" && el.nextElementSibling?.id==="connector-overview"),

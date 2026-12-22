@@ -1817,7 +1817,9 @@ async function connected(session) {
   if(resume){
     field("status").textContent="Signed in. Your unsaved edits are unchanged.";
     for(const [key,edit] of pollTierEdits)if(edit.error)notifyPollTierFailure(key,edit);
-    if(activePage==="connectors-page")syncPollingTierControls(field("connector-list"),connectorItems);
+    if(activePage==="connectors-page"){
+      syncPollingTierControls(field("connector-list"),connectorItems);void connectors();
+    }else warmConnectors();
     for(const p of reviewPreviews)if(p.state==="error")queueReviewPreview(p);
     for(const card of stageCards.values())if(card.state==="error")card.state="queued";
     restorePendingActions();void pumpReviewPreviews();void pumpStageCards();
@@ -1841,6 +1843,7 @@ async function connected(session) {
   field("capture").hidden=!selectedCollection;
   if(selectedCollection) {
     restorePendingActions();await restoreDashboardRoute(route);
+    if(activePage!=="connectors-page")warmConnectors();
   }
   else {
     navigationHash=location.hash;
@@ -1974,7 +1977,7 @@ async function showPage(page,{focus=true,captureInput=false,navigate="push",tab}
   if(!selectedCollection)return;
   if(page==="index-page"&&tab)activeIndexTab=tab;
   if(page==="connectors-page"&&tab){
-    if(connectorTabScope===undoScope()){
+    if(connectorTabScope===undoScope()&&connectorViewScope===connectorTabScope&&connectorKinds.length){
       selectConnectorTab(configuredConnectorTabs().includes(tab)?tab:"overview",{scroll:false,navigate:false});
     }else{
       connectorTabScope=undoScope();
@@ -2324,6 +2327,7 @@ field("delivery-retention").onsubmit=report(async()=>{
 });
 let connectorKinds=[];
 let connectorLoad=0,connectorStatusLoad=0,connectorSignature="",connectorItems=[];
+let connectorCatalogue=null,connectorViewScope=null;
 let connectorTabScope=null,activeConnectorTab="overview";
 let connectorEditPanel=null,classifierEditPanel=null,connectorScheduler=null,connectorClassifier=null,classifierSignature="";
 let connectorArchiveQuotas=[];
@@ -2608,24 +2612,28 @@ function ensureConnectorProfiles(){
   clearTimeout(connectorProfileTimer);
   const request={signature,expires:Date.now()+15*60*1000};
   connectorProfileRequest=request;
-  const current=()=>connectorProfileRequest===request&&scope===undoScope()&&load===connectorLoad&&
-    activePage==="connectors-page"&&!sessionSuspended;
+  const current=()=>connectorProfileRequest===request&&scope===undoScope()&&load===connectorLoad&&!sessionSuspended;
   async function refresh(){
     if(!current())return;
+    if(activePage!=="connectors-page"){connectorProfileRequest=null;return;}
     try{
       const data=await call("/api/v2/sources/profiles?platform=youtube");
       if(!current())return;
-      if(cacheSourceProfiles(cache,keys,data)&&!connectorViewportMoving())renderConnectors(connectorItems);
-      if(data.pending)connectorProfileTimer=setTimeout(()=>void refresh(),2000);
+      const changed=cacheSourceProfiles(cache,keys,data);
+      if(activePage==="connectors-page"){
+        if(changed&&!connectorViewportMoving())renderConnectors(connectorItems);
+        if(data.pending)connectorProfileTimer=setTimeout(()=>void refresh(),2000);
+      }else connectorProfileRequest=null;
     }catch{/* Profile metadata never blocks connector management. */}
   }
   void refresh();
 }
 async function refreshConnectors({background=false}={}){
-  const generation=connectorLoad,request=++connectorStatusLoad;
+  const scope=undoScope(),generation=connectorLoad,request=++connectorStatusLoad;
+  const current=()=>scope===undoScope()&&!sessionSuspended&&generation===connectorLoad&&request===connectorStatusLoad;
   try{
     const data=await call("/api/v2/connectors/status");
-    if(generation!==connectorLoad||request!==connectorStatusLoad)return;
+    if(!current())return;
     if(!Array.isArray(data.items))throw Error("Invalid connector status.");
     // New forms can use current source metadata while the visible list waits.
     connectorSourceChoices=data.source_choices||[];
@@ -2653,43 +2661,75 @@ async function refreshConnectors({background=false}={}){
     });
     ensureConnectorProfiles();
   }catch(error){
-    if(activePage==="connectors-page"&&generation===connectorLoad&&request===connectorStatusLoad&&
+    if(activePage==="connectors-page"&&current()&&
        !(background&&connectorViewportMoving()))renderConnectorScheduler(null,true);
     throw error;
   }
 }
-async function connectors() {
-  if(connectorEditPanel?.isConnected&&connectorEditPanel.querySelector("form")||classifierEditPanel?.isConnected||authorDrafts.size){
-    await refreshConnectors();return;
-  }
-  const generation=++connectorLoad;
-  ++connectorActivityRequest;connectorActivityLoading=false;connectorActivityAt=0;
+function loadConnectorCatalogue(scope){
+  if(connectorCatalogue?.scope===scope)return connectorCatalogue.promise;
+  const catalogue={scope};
+  catalogue.promise=call("/api/v2/connectors").then(data=>{
+    if(!Array.isArray(data.kinds)||!data.kinds.length||!Array.isArray(data.items))
+      throw Error("No connector catalogue returned by the service.");
+    return data;
+  }).catch(error=>{
+    if(connectorCatalogue===catalogue)connectorCatalogue=null;
+    throw error;
+  });
+  connectorCatalogue=catalogue;
+  return catalogue.promise;
+}
+function warmConnectors(){
+  const scope=undoScope();
+  if(!selectedCollection||sessionSuspended||connectorViewScope===scope&&connectorKinds.length)return;
+  // Keep private data in the current dashboard document. A visit during
+  // preloading joins this request; a failed preload can be retried on entry.
+  void loadConnectorCatalogue(scope).catch(()=>{});
+  void refreshConnectorActivity(false,{preload:true});
+}
+function resetConnectorView(scope){
+  connectorViewScope=scope;++connectorLoad;
   connectorScheduler=null;connectorArchiveQuotas=[];connectorClassifier=null;classifierSignature="";readCollectionDraft=null;
   if(modelPickers.classifier){closeModelPicker(modelPickers.classifier);delete modelPickers.classifier;}
   for(const id of ["connector-scheduler-status","connector-classifier","connector-collection-status","connector-health-summary"])
     field(id).hidden=true;
-  const create=field("connector-new");
-  create.disabled=true;
-  connectorKinds=[];
+  field("connector-new").disabled=true;
+  connectorKinds=[];connectorItems=[];
   const panel=field("connector-list");panel.replaceChildren();
+  panel.removeAttribute("aria-busy");
   field("connector-navigation").hidden=true;closeConnectorFinder();
   field("connector-overview").hidden=true;panel.hidden=false;
   field("connector-editor").replaceChildren();field("connector-editor").hidden=false;
   delete field("connector-editor").dataset.connectorDraftTab;connectorEditPanel=null;classifierEditPanel=null;
-  quietText(panel,"Loading connector catalogue…");
+}
+async function connectors() {
+  const scope=undoScope();
+  if(connectorViewScope!==scope)resetConnectorView(scope);
+  if(connectorKinds.length){
+    applyConnectorTab();ensureConnectorProfiles();return;
+  }
+  const panel=field("connector-list");
+  if(!panel.hasAttribute("aria-busy")){
+    panel.replaceChildren();quietText(panel,"Loading connector catalogue…");
+    panel.setAttribute("aria-busy","true");
+  }
+  if(activeConnectorTab==="overview")void refreshConnectorActivity(false,{preload:true});
+  const current=()=>scope===undoScope()&&!sessionSuspended&&activePage==="connectors-page";
   let data;
   try{
-    data=await call("/api/v2/connectors");
-    if(!Array.isArray(data.kinds)||!data.kinds.length||!Array.isArray(data.items))
-      throw Error("No connector catalogue returned by the service.");
+    data=await loadConnectorCatalogue(scope);
   }catch(error){
-    if(generation!==connectorLoad)return;
+    if(!current())return;
     panel.replaceChildren();
     quietText(panel,"Could not load connectors: "+error.message);
     button(panel,"Retry",()=>connectors());
     return;
+  }finally{
+    if(connectorViewScope===scope)panel.removeAttribute("aria-busy");
   }
-  if(generation!==connectorLoad)return;
+  if(!current()||connectorKinds.length)return;
+  connectorCatalogue=null;
   connectorKinds=data.kinds;
   connectorItems=data.items.map(next=>newestConnectorSnapshot(connectorItems.find(item=>item.generation===next.generation),next));
   connectorArchiveQuotas=data.archive_quotas||[];
@@ -3257,7 +3297,7 @@ function configuredConnectorTabs(){
   const kinds=["twitter","youtube","rss","substack","pubmed","reddit"].filter(kind=>configured.delete(kind));
   return ["overview",...kinds,...[...configured].sort()];
 }
-function applyConnectorTab({refreshActivity=false}={}){
+function applyConnectorTab(){
   const overview=field("connector-overview"),list=field("connector-list");
   overview.hidden=activeConnectorTab!=="overview";list.hidden=activeConnectorTab==="overview";
   const creation=field("connector-editor");
@@ -3270,7 +3310,7 @@ function applyConnectorTab({refreshActivity=false}={}){
   if(!list.hidden)list.setAttribute("aria-labelledby","connector-tab-"+activeConnectorTab);
   for(const card of list.querySelectorAll(":scope > .connector-group"))
     card.hidden=card.dataset.connectorKind!==activeConnectorTab;
-  if(!overview.hidden&&!document.hidden)void refreshConnectorActivity(refreshActivity);
+  if(!overview.hidden&&!document.hidden)void refreshConnectorActivity();
 }
 function selectConnectorTab(kind,{scroll=true,navigate=true}={}){
   if(!configuredConnectorTabs().includes(kind))throw Error("This connector is no longer configured.");
@@ -3285,7 +3325,7 @@ function selectConnectorTab(kind,{scroll=true,navigate=true}={}){
   }
   activeConnectorTab=kind;
   try{localStorage.setItem(connectorTabKey(),kind);}catch{/* Private browsing may disable storage. */}
-  applyConnectorTab({refreshActivity:true});
+  applyConnectorTab();
   closeConnectorFinder();
   updateConnectorCreate();
   if(navigate&&activePage==="connectors-page")rememberNavigation();
@@ -4654,6 +4694,7 @@ function orderWatchMembers(authors,order){
   });
 }
 let connectorActivityDays="lifetime",connectorActivityRequest=0,connectorActivityLoading=false,connectorActivityAt=0;
+let connectorActivityScope=null,connectorActivityPendingPulse=null;
 const CONNECTOR_ACTIVITY_REFRESH_MS=15000;
 function connectorActivityVisible(){
   return activePage==="connectors-page"&&activeConnectorTab==="overview"&&selectedCollection&&
@@ -4683,28 +4724,44 @@ function renderConnectorActivity(pulse){
     }
   });
 }
-async function refreshConnectorActivity(force=false){
-  if(!connectorActivityVisible())return;
+async function refreshConnectorActivity(force=false,{preload=false}={}){
+  if(sessionSuspended||!selectedCollection||!preload&&!connectorActivityVisible())return;
   const panel=field("connector-collection-status"),scope=undoScope();
-  const initial=panel.dataset.scope!==scope||panel.hidden;
-  const background=!force&&!initial;
+  if(connectorActivityScope!==scope){
+    connectorActivityScope=scope;++connectorActivityRequest;
+    connectorActivityLoading=false;connectorActivityAt=0;connectorActivityPendingPulse=null;
+  }
+  const initial=!preload&&(panel.dataset.scope!==scope||panel.hidden);
+  const background=!force&&!initial&&!preload;
   if(background&&connectorViewportMoving())return;
   if(initial){
-    ++connectorActivityRequest;connectorActivityLoading=false;connectorActivityAt=0;
     panel.dataset.scope=scope;delete panel.dataset.stale;panel.removeAttribute("aria-busy");panel.hidden=false;panel.replaceChildren();
     panelHeading(panel,"Collection reliability");quietText(panel,"Loading activity…");
     field("connector-health-summary").hidden=true;
   }
+  if(!preload&&connectorActivityPendingPulse?.days===connectorActivityDays){
+    renderConnectorActivity(connectorActivityPendingPulse.pulse);
+    connectorActivityPendingPulse=null;
+  }
+  if(!preload&&connectorActivityLoading)panel.setAttribute("aria-busy","true");
   if(!force&&(connectorActivityLoading||Date.now()-connectorActivityAt<CONNECTOR_ACTIVITY_REFRESH_MS))return;
   const request=++connectorActivityRequest,days=connectorActivityDays;
-  connectorActivityLoading=true;connectorActivityAt=Date.now();panel.setAttribute("aria-busy","true");
-  const current=()=>request===connectorActivityRequest&&scope===undoScope()&&connectorActivityVisible()&&
-    (!background||!connectorViewportMoving());
+  connectorActivityLoading=true;connectorActivityAt=Date.now();
+  if(!preload)panel.setAttribute("aria-busy","true");
+  const current=()=>request===connectorActivityRequest&&scope===undoScope()&&!sessionSuspended;
+  const canRender=()=>connectorActivityVisible()&&(!background||!connectorViewportMoving());
   try{
     const pulse=await call("/api/v2/connectors/activity?days="+days);
-    if(current())renderConnectorActivity(pulse);
+    if(!current())return;
+    if(canRender()){
+      renderConnectorActivity(pulse);connectorActivityPendingPulse=null;
+    }else connectorActivityPendingPulse={days,pulse};
   }catch(error){
     if(!current())return;
+    if(!canRender()){
+      if(preload)connectorActivityAt=0;
+      return;
+    }
     panel.dataset.stale="true";
     const updated=panel.querySelector(".connector-activity-updated");
     if(updated)updated.textContent="Activity unavailable · showing last confirmed information";
@@ -5170,7 +5227,7 @@ setInterval(async()=>{
      !connectorViewportMoving()&&!connectorStatusStale&&lastConnectorRefresh&&performance.now()-lastConnectorRefresh>3*connectorRefreshMs)
     renderConnectorScheduler(null,true);
   if(!selectedCollection||document.hidden||sessionSuspended||connectorRefreshBusy)return;
-  if(activePage==="connectors-page"? !connectorKinds.length :
+  if(activePage==="connectors-page"? connectorViewScope!==undoScope()||!connectorKinds.length :
       !scheduledPollNotificationsEnabled()&&!progressIsActive("poll:")&&!progressIsActive("archive:")&&!progressIsActive("scheduled-poll"))return;
   connectorRefreshBusy=true;
   try{await refreshConnectors({background:true});}catch{/* retain confirmed status; explicit reload shows service errors */}
