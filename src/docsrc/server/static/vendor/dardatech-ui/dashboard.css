@@ -496,6 +496,7 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:480px;overflow-y:auto
   --bg:#0b0d16;--sidebar:#10131f;--surface:#161a2a;--surface-2:#101420;--surface-3:#22283a;
   --border:#2c3247;--border-strong:#4d5872;--text:#e2f0f8;--muted:#a4b2c9;
   --info:#85e1fb;--accent:#84f8a6;--accent-soft:#17332d;--warn:#f9c67c;
+  --desk-metadata-link:#9cbcd7;
 }
 :root.workbench .dashboard-shell{--side-width:176px;--workspace-gutter:20px;--workspace-content-padding:18px var(--workspace-gutter) 32px}
 :root.workbench .workspace-content{max-width:1600px}
@@ -547,6 +548,9 @@ kbd.shortcut-hint[data-key]::after{content:attr(data-key);text-transform:upperca
 .desk-row[data-seen=true] strong{font-weight:400}
 .desk-row small{color:var(--muted);font-size:12px}
 .desk-row :is(strong,small){white-space:nowrap;text-overflow:ellipsis;overflow:hidden}
+:root .desk-row small a[href]:not(.action-link){color:var(--desk-metadata-link,inherit);text-decoration:none}
+:root .desk-row small a[href]:not(.action-link):is(:hover,:focus-visible){color:var(--text)}
+:root .desk-row small a[href]:not(.action-link):focus-visible{outline-offset:-1px}
 .desk-reader{background:var(--surface)}
 .desk-paper{padding:clamp(14px,2.2vw,34px);overflow-wrap:anywhere}
 .desk-bar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;border-bottom:1px solid var(--border);padding:10px 16px;background:var(--surface)}

@@ -585,12 +585,21 @@ def check_library_refresh(page, browser, origin):
     expect(read).to_be_focused()
 
     entry=rows.filter(has_text="Entry 04")
-    entry.get_by_role("link",name="Filter by author Fixture Author").click()
+    author=entry.get_by_role("link",name="Filter by author Fixture Author")
+    date=entry.get_by_role("link",name="Filter by date 2020-01-02")
+    page.mouse.move(0,0)
+    for link in (author,date):
+        expect(link).to_have_css("text-decoration-line","none")
+        expect(link).to_have_css("color","rgb(156, 188, 215)")
+    entry.get_by_role("button",name="Read Entry 04").press("Tab")
+    expect(author).to_be_focused()
+    expect(author).to_have_css("outline-style","solid")
+    author.click()
     expect(rows).to_have_count(before)
     expect(page).to_have_url(re.compile(r"library-author=Fixture\+Author"))
     page.go_back(wait_until="commit")
     expect(rows).to_have_count(before+1)
-    entry.get_by_role("link",name="Filter by date 2020-01-02").click()
+    date.click()
     expect(rows).to_have_count(1)
     expect(rows.first).to_contain_text("Entry 04")
 
