@@ -800,6 +800,17 @@ class Scheduler:
 
     def overview(self,actor: Actor,collection: str,*,start: int|None,end: int,step: int) -> list[dict]:
         """Collection-scoped compact health and period activity (or lifetime reliability)."""
+        windows=() if start is None else ((start,step),)
+        items=self.overview_periods(actor,collection,end=end,windows=windows,lifetime=start is None)
+        for item in items:
+            activity=item.pop("activity")
+            if start is not None:
+                item["activity"]=activity[start,step]
+        return items
+
+    def overview_periods(self,actor: Actor,collection: str,*,end: int,windows: tuple[tuple[int,int],...],
+                         lifetime: bool) -> list[dict]:
+        """Project all requested windows from a single connector health snapshot."""
         actor.require(collection,save=True)
         if not actor.can_manage_identity or not actor.can_review:
             raise CoreError("connector status requires owner access")
@@ -837,9 +848,10 @@ class Scheduler:
                 "provider_backoff_until":item.get("provider_backoff_until"),
                 "awaiting_intake":item["intake_progress"]["pending"],
                 "waiting_captions":item["intake_progress"].get("waiting_captions",0),
-                **({"activity":_intake_activity(self.db,row,_poll_counts(row["counts"]),start,end,step)}
-                   if start is not None else {"lifetime":{key:item[key] for key in
-                       ("intake_totals","intake_progress","acceptance")}}),
+                "activity":{(start,step):_intake_activity(self.db,row,_poll_counts(row["counts"]),start,end,step)
+                            for start,step in windows},
+                **({"lifetime":{key:item[key] for key in ("intake_totals","intake_progress","acceptance")}}
+                   if lifetime else {}),
             })
         return summaries
 

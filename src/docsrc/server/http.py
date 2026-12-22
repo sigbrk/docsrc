@@ -896,11 +896,13 @@ class Handler(BaseHTTPRequestHandler):
                 if action=="status":
                     value=index.status(lib,actor,collection,app.semantic_scheduler)
                 elif action=="activity":
-                    from docsrc.core.overview import indexing_activity
+                    from docsrc.core.overview import indexing_activity, indexing_activity_periods
                     q=parse_qs(parsed.query,keep_blank_values=True,max_num_fields=1)
                     if set(q)-{"days"} or any(len(v)!=1 for v in q.values()):
                         raise ValueError("invalid indexing activity period")
-                    value=indexing_activity(lib,actor,collection,days=int(q.get("days",["1"])[0]))
+                    days=q.get("days",["1"])[0]
+                    value=({"periods":indexing_activity_periods(lib,actor,collection)} if days=="all"
+                           else indexing_activity(lib,actor,collection,days=int(days)))
                 elif action=="topics":
                     value=index.topics(lib,actor,collection)
                 elif action in {"authors","dossiers"}:
@@ -1125,13 +1127,16 @@ class Handler(BaseHTTPRequestHandler):
                             "scheduler":self.app.connector_heartbeat.view()})
             return
         if path=="/api/v2/connectors/activity" and not post:
-            from docsrc.core.overview import connector_activity
+            from docsrc.core.overview import connector_activity, connector_activity_periods
             q=parse_qs(parsed.query,keep_blank_values=True,max_num_fields=1)
             if set(q)-{"days"} or any(len(v)!=1 for v in q.values()):
                 raise ValueError("invalid activity period")
             value=q.get("days",["1"])[0]
-            days=value if value=="lifetime" else int(value)
-            self._json(200,connector_activity(lib,actor,collection,days=days))
+            if value=="all":
+                pulse={"periods":connector_activity_periods(lib,actor,collection)}
+            else:
+                pulse=connector_activity(lib,actor,collection,days=value if value=="lifetime" else int(value))
+            self._json(200,pulse)
             return
         if path=="/api/v2/connectors/status" and not post:
             from docsrc.core.source_directory import source_choices
@@ -1202,12 +1207,14 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200,navigation_counts(lib,actor,collection,pending_discards=pending))
             return
         if path=="/api/v2/overview" and not post:
-            from docsrc.core.overview import activity
+            from docsrc.core.overview import activity, activity_periods
             from docsrc.core.semantic_registry import SemanticRegistry
             q=parse_qs(parsed.query,keep_blank_values=True,max_num_fields=2)
             if set(q)-{"days","intake"} or any(len(v)!=1 for v in q.values()) or q.get("intake",["lifetime"])!=["lifetime"]:
                 raise ValueError("invalid overview period")
-            days=int(q.get("days",["1"])[0])
+            days=q.get("days",["1"])[0]
+            if days=="all" and "intake" in q:
+                raise ValueError("invalid overview period")
             health=status(lib,actor,collection)
             index=SemanticRegistry(lib.db).status(actor,collection)
             catalog=Catalog(lib)
@@ -1216,7 +1223,8 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200,{**health,"scheduler":"enabled" if health["enabled_connectors"] else "idle",
                             "delivery":"configured" if health["consumer_subscriptions"] else "not_configured",
                             "scheduler_status":app.connector_heartbeat.view(),
-                            "activity":activity(lib,actor,collection,days=days,lifetime_intake="intake" in q),
+                            **(activity_periods(lib,actor,collection) if days=="all" else
+                               {"activity":activity(lib,actor,collection,days=int(days),lifetime_intake="intake" in q)}),
                             "bookmarks":catalog.recent_bookmarks(actor,collection,5),
                             "bookmark_count":catalog.bookmark_count(actor,collection),
                             "index":index})

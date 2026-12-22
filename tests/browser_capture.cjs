@@ -264,10 +264,10 @@ async function assertShortcutSettings(page){
   await nav.getByRole("button",{name:"Settings",exact:true}).click();
   await settingsTab(page,"Shortcuts");
   const editor=page.locator(".shortcut-settings-card"),next=editor.getByRole("textbox",{name:"Next item",exact:true});
-  assert.equal(await next.inputValue(),"Shift+Down");
-  await next.press("Shift+ArrowUp");
+  assert.equal(await next.inputValue(),"Down");
+  await next.press("ArrowUp");
   await editor.getByRole("status").filter({hasText:"already assigned to Previous item"}).waitFor();
-  assert.equal(await next.inputValue(),"Shift+Down");
+  assert.equal(await next.inputValue(),"Down");
   await next.press("Shift+n");
   assert.equal(await next.inputValue(),"Shift+n");
   await editor.getByRole("button",{name:"Clear Previous item",exact:true}).click();
@@ -284,44 +284,69 @@ async function assertShortcutSettings(page){
   await help.getByText("Shift+n",{exact:true}).waitFor();
   await help.getByRole("button",{name:"Edit shortcuts",exact:true}).click();
   await editor.getByRole("button",{name:"Restore default shortcuts",exact:true}).click();
-  assert.equal(await next.inputValue(),"Shift+Down");
-  assert.equal(await previous.inputValue(),"Shift+Up");
+  assert.equal(await next.inputValue(),"Down");
+  assert.equal(await previous.inputValue(),"Up");
   await nav.getByRole("button",{name:"Overview",exact:true}).click();
 }
 
 async function assertRapidActivityPeriods(page){
   const nav=page.getByRole("navigation",{name:"Dashboard sections"});
-  for(const [section,panel,endpoint,initial] of [
-    ["Overview",'[data-scroll-key="overview-intake"]',"overview","24h"],
-    ["Connectors","#connector-collection-status","connectors/activity","Lifetime"],
-    ["Indexing","#index-activity","index/activity","24h"],
+  for(const [section,panel,endpoint,initial,refresh] of [
+    ["Overview",'[data-scroll-key="overview-intake"]',"overview","24h",()=>overview()],
+    ["Connectors","#connector-collection-status","connectors/activity","Lifetime",()=>refreshConnectorActivity(true)],
+    ["Indexing","#index-activity","index/activity","24h",()=>refreshIndexActivity(true)],
   ]){
     if(section!=="Overview")await nav.getByRole("button",{name:section,exact:true}).click();
-    const periods=page.locator(panel).getByRole("group",{name:"Activity period"});
+    const card=page.locator(panel),periods=card.getByRole("group",{name:"Activity period"});
     const pick=name=>periods.getByRole("button",{name,exact:true});
     await pick(initial).waitFor();
-    const path="**/collections/reference/"+endpoint+"?days=7";
-    let release,count=0;
-    const gate=new Promise(resolve=>{release=resolve;});
-    await page.route(path,async route=>{count++;await gate;await route.continue();});
+    const path="**/collections/reference/"+endpoint+"?days=*";
+    if(section==="Overview"){
+      await page.route(path,async route=>{
+        const response=await route.fetch(),data=await response.json();
+        for(const pulse of Object.values(data.periods))
+          Object.assign(pulse.buckets[0],{discovered:125,accepted:85,acknowledged:18,indexed:40});
+        await route.fulfill({response,json:data});
+      });
+      await page.evaluate(refresh);
+      await card.locator(".overview-chart-column").first().waitFor();
+      await page.unroute(path);
+    }
+    let release,started,count=0;
+    const gate=new Promise(resolve=>{release=resolve;}),requested=new Promise(resolve=>{started=resolve;});
+    await page.route(path,async route=>{
+      count++;started();
+      await gate;await route.continue();
+    });
+    let pending;
     try{
-      const slow=page.waitForResponse(response=>response.url().endsWith("/"+endpoint+"?days=7"));
-      await pick("7d").click();
-      assert.equal(await pick("7d").getAttribute("aria-busy"),"true");
-      assert.equal(await pick(initial).getAttribute("aria-pressed"),"true");
-      await pick("7d").click();
-      await pick("30d").click();
-      assert.equal(await pick("7d").getAttribute("aria-busy"),null);
-      await periods.locator('button[aria-pressed="true"]').filter({hasText:"30d"}).waitFor();
-      assert.equal(count,1,"repeated clicks share the pending request");
+      // Hold the background refresh throughout the switches. Both the button
+      // and the plotted bucket count must update before any response returns.
+      pending=page.evaluate(refresh);
+      await requested;
+      for(const [label,slots] of [["7d",7],["30d",30],["24h",24],...(section==="Indexing"?[]:[["Lifetime",0]])]){
+        const result=await pick(label).evaluate((control,selector)=>{
+          const started=performance.now();control.click();
+          return new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>{
+            const card=document.querySelector(selector);
+            resolve({
+              ms:performance.now()-started,
+              slots:card.querySelectorAll(".overview-chart-column").length,
+              selected:card.querySelector('.period-choice[aria-pressed="true"]').textContent
+            });
+          })));
+        },panel);
+        assert.equal(result.selected,label);
+        assert.equal(result.slots,slots);
+        console.log(section+" "+label+" click to redraw: "+Math.round(result.ms)+" ms");
+      }
+      assert.equal(count,1,"period switches require no separate requests");
       release();
-      await (await slow).finished();
-      await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
-      assert.equal(await pick("30d").getAttribute("aria-pressed"),"true","an older response cannot replace the requested period");
+      await pending;
+      assert.equal(await card.locator('.period-choice[aria-pressed="true"]').textContent(),section==="Indexing"?"24h":"Lifetime");
       await pick(initial).click();
-      await periods.locator('button[aria-pressed="true"]').filter({hasText:initial}).waitFor();
     }finally{
-      release();await page.unroute(path);
+      release();await pending;await page.unroute(path);
     }
   }
   await nav.getByRole("button",{name:"Overview",exact:true}).click();
@@ -381,9 +406,9 @@ async function assertForwardReader(page){
     assert.equal(await stage.getAttribute("data-reading"),"split");
     await page.keyboard.press("j");
     assert.equal(await active(),first,"Vimium can keep plain j/k");
-    await page.keyboard.press("Shift+ArrowDown");
+    await page.keyboard.press("ArrowDown");
     assert.equal(await active(),second);
-    await page.keyboard.press("Shift+ArrowUp");
+    await page.keyboard.press("ArrowUp");
     assert.equal(await active(),first);
     await page.keyboard.press("f");
     await waitUntil(()=>requests.length===1,"first forward is in flight");
@@ -405,7 +430,7 @@ async function assertForwardReader(page){
     await strip.waitFor({state:"hidden"});
     await row(first).waitFor({state:"detached"});
     assert.equal(await active(),third);
-    await page.keyboard.press("Shift+ArrowDown");
+    await page.keyboard.press("ArrowDown");
     await row(forwarded).getByRole("button",{name:"Set aside",exact:true}).waitFor();
     assert.equal(await row(forwarded).getByRole("button",{name:"Don't save",exact:true}).count(),0);
     await mode.selectOption("feed");
@@ -1116,7 +1141,8 @@ async function assertArchiveHttpInspector(page,publication){
     await page.route(overviewActivityPath,async route=>{
       const response=await route.fetch();
       const data=await response.json();
-      Object.assign(data.activity.buckets[0],{discovered:1,accepted:1,acknowledged:1,indexed:1});
+      for(const pulse of Object.values(data.periods))
+        Object.assign(pulse.buckets[0],{discovered:1,accepted:1,acknowledged:1,indexed:1});
       await route.fulfill({response,json:data});
     });
     await page.evaluate(()=>overview());
@@ -1522,7 +1548,7 @@ async function assertArchiveHttpInspector(page,publication){
     await page.evaluate(()=>refreshConnectorActivity(true));
     assert.equal(await selectedConnectorSlot.getAttribute("data-bucket"),"22");
     assert.ok(await selectedConnectorSlot.evaluate(el=>document.activeElement===el));
-    const connectorActivityPath="**/collections/reference/connectors/activity?days=1";
+    const connectorActivityPath="**/collections/reference/connectors/activity?days=all";
     await page.route(connectorActivityPath,route=>route.fulfill({status:503,json:{detail:"fixture failure"}}));
     try{
       await page.evaluate(()=>refreshConnectorActivity(true));
@@ -1621,11 +1647,12 @@ async function assertArchiveHttpInspector(page,publication){
     assert.ok((await ytConnector.locator(".connector-activity-detail").textContent()).includes("@Fixture1 — YouTube authentication required"));
     // The lifetime option reuses the canonical full intake ledger, including
     // outstanding discoveries that are intentionally excluded from the time chart.
-    const videoActivityPath="**/collections/reference/connectors/activity?days=lifetime";
+    const videoActivityPath="**/collections/reference/connectors/activity?days=all";
     await page.route(videoActivityPath,async route=>{
       const response=await route.fetch(),data=await response.json();
-      data.lifetime={intake_totals:videoFixture.intake_totals,intake_progress:videoIntake,acceptance:videoAcceptance};
-      data.connectors=data.connectors.map(item=>item.kind==="youtube"?{
+      const pulse=data.periods.lifetime;
+      pulse.lifetime={intake_totals:videoFixture.intake_totals,intake_progress:videoIntake,acceptance:videoAcceptance};
+      pulse.connectors=pulse.connectors.map(item=>item.kind==="youtube"?{
         ...item,awaiting_intake:2,waiting_captions:1,totals:{discovered:3,accepted:0,unattributed:0}
       }:item);
       await route.fulfill({response,json:data});
@@ -1638,6 +1665,7 @@ async function assertArchiveHttpInspector(page,publication){
       if(tab===youtubeTab)await providerView(ytConnector,youtubeLevel++?"details":"telemetry");
       await panel.waitFor();
       if(tab===overviewTab){
+        await page.evaluate(()=>refreshConnectorActivity(true));
         await panel.getByRole("button",{name:"Lifetime",exact:true}).click();
         await waitUntil(()=>panel.getByRole("button",{name:"Lifetime",exact:true}).getAttribute("aria-pressed").then(v=>v==="true"),"lifetime intake");
       }
@@ -2147,7 +2175,11 @@ async function assertArchiveHttpInspector(page,publication){
     await renameCategory.waitFor({state:"detached"});
     assert.equal(await sourcePage.locator(".source-category-name").filter({hasText:"Global Macro"}).count(),1);
     await sourcePage.locator('[data-directory="table"]').click();
-    const categoryCell=sourcePage.locator(".directory-table tr").filter({hasText:"Fixture analyst"}).locator(".source-categories");
+    const directoryTable=sourcePage.locator(".directory-table");
+    await directoryTable.getByRole("button",{name:"Active endpoints",exact:true}).waitFor();
+    const analystRow=directoryTable.getByRole("row").filter({hasText:"Fixture analyst"});
+    assert.match(await analystRow.getByRole("cell").nth(3).textContent(),/^\d+$/);
+    const categoryCell=analystRow.locator(".source-categories");
     assert.equal(await categoryCell.getByRole("button").count(),2);
     await categoryCell.getByRole("button",{name:"Global Macro",exact:true}).click();
     assert.equal(await sourcePage.getByLabel("Category",{exact:true}).inputValue(),"tag:global macro");
@@ -2257,10 +2289,10 @@ async function assertArchiveHttpInspector(page,publication){
     await xQuotaDialog.getByRole("button",{name:"Cancel",exact:true}).click();
     await xQuota.getByRole("button",{name:"X / Twitter",exact:true}).click();
     assert.equal(await twitterTab.getAttribute("aria-selected"),"true");
-    const overviewPath="**/collections/reference/overview";
+    const overviewPath="**/collections/reference/overview?days=all";
     await page.route(overviewPath,async route=>{
       const response=await route.fetch(),data=await response.json();
-      data.activity.connectors=data.activity.connectors.map(item=>item.kind==="twitter"?{
+      for(const pulse of Object.values(data.periods))pulse.connectors=pulse.connectors.map(item=>item.kind==="twitter"?{
         ...item,enabled:true,active:2,failed_sources:2,failure_count:3,
         poll_health:{state:"degraded",active:2,on_schedule:0,persistent_overdue:2,retrying:2}}:item);
       await route.fulfill({response,json:data});
