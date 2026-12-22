@@ -913,8 +913,10 @@ function overviewPanel(parent,key,title,action){
 }
 function overviewConnectorAction(kind){return ()=>showPage("connectors-page",{tab:kind});}
 function openConnectorProvider(kind){
-  selectConnectorTab(kind);
-  field("connector-tab-"+kind)?.focus({preventScroll:true});
+  return visitDashboardView(()=>{
+    selectConnectorTab(kind);
+    field("connector-tab-"+kind)?.focus({preventScroll:true});
+  });
 }
 function connectorProviderButton(parent,kind,run){
   const label=connectorProviderName(kind);
@@ -986,7 +988,7 @@ function overviewIssues(data,now){
   if(data.uncertain_vision_attempts)add("Uncertain vision requests",formatNumber(data.uncertain_vision_attempts)+" requests require explicit resolution.","Inspect operations",ops,"danger");
   if(index.catalog_missing)add("Library reconciliation needed",index.catalog_missing===1?"One document lacks a verified catalog projection.":
     formatNumber(index.catalog_missing)+" documents lack a verified catalog projection.","Inspect operations",ops,"danger");
-  if(data.staging.backpressure)add("Staging capacity limit reached","New staging work may be blocked.","Staging limits",()=>{desk.settingsView("Staging",false);return showPage("settings-page");});
+  if(data.staging.backpressure)add("Staging capacity limit reached","New staging work may be blocked.","Staging limits",()=>showPage("settings-page",{tab:"Staging"}));
   const heartbeat=data.scheduler_status;
   if(data.enabled_connectors&&(heartbeat.error_code||heartbeat.delayed))add("Connector scheduler · "+(heartbeat.error_code?"check failed":"check delayed"),
     heartbeat.delayed?"Last check is delayed; the shared writer may be busy.":"Inspect the current operations and connector status.","Connectors",()=>showPage("connectors-page"),heartbeat.error_code?"danger":"warn");
@@ -1301,7 +1303,7 @@ function renderOverview(data){
     const breakdown=retainedCapacityBreakdown(data.staging);if(breakdown)quietText(capacity,breakdown);
     meter(capacity,"Collection storage",data.staging.bytes,data.staging.max_bytes,formatBytes(data.staging.bytes)+" / "+formatBytes(data.staging.max_bytes));
     quietText(capacity,formatBytes(data.staging.free_bytes)+" free disk space · "+formatBytes(data.staging.installation_bytes)+" installation staging usage");
-    button(capacity,"Staging limits",()=>{desk.settingsView("Staging",false);return showPage("settings-page");},"quiet");
+    button(capacity,"Staging limits",()=>showPage("settings-page",{tab:"Staging"}),"quiet");
     const {panel:library}=overviewPanel(workspace,"library","Library",["Browse library",()=>showPage("library-page")]);
     countsRow(library,{saved_documents:data.documents,accepted_versions:data.versions});
     if(data.withdrawn_documents)quietText(library,formatNumber(data.withdrawn_documents)+" withdrawn documents");
@@ -1462,7 +1464,7 @@ async function inspectConnectorFailure(error,record){
 async function operations(data) {
   data=data||await call("/api/v2/operations");
   const panel=field("ops");panel.replaceChildren();
-  const state=append(panel,"section","");state.className="card";
+  const state=append(panel,"section","");state.className="card";state.dataset.scrollKey="operations-recovery";
   const stateTitle=append(state,"div","");stateTitle.className="status-title";
   append(stateTitle,"h3","Recovery status");
   badge(stateTitle,data.recovery_required?"Recovery required":"No recovery required",data.recovery_required?"warn":"good");
@@ -1490,7 +1492,7 @@ async function operations(data) {
   const names={semantic_notes:"Semantic note publication",deliveries:"Pending consumer deliveries",connectors:"Connector runtime",saves:"Pending saves",acquisitions:"Pending acquisitions",deletions:"Pending deletions",reviews:"Review operations",independent_reviews:"Pending forwarding and archive approvals"};
   for(const [key,items] of Object.entries(data.operations)){
     if(key==="http_failures"||key==="archive_failures")continue;
-    const group=append(panel,"section","");group.className="card operation-group";
+    const group=append(panel,"section","");group.className="card operation-group";group.dataset.scrollKey="operations:"+key;
     const title=names[key]||humanLabel(key);
     append(group,"h3",title);
     if(!items.length){quietText(group,"No entries.");continue;}
@@ -1657,7 +1659,8 @@ async function settings() {
     append(title,"h3",credential.label);
     badge(title,credential.revoked_at?"revoked":"active");
     quietText(row,humanLabel(credential.role)+(credential.collection?" · "+credential.collection:""));
-    detailList(collapsible(row,"Credential details"),[["Credential ID",credential.credential_id],["Revoked",dateStamp(credential.revoked_at)]]);
+    const credentialDetails=collapsible(row,"Credential details");credentialDetails.dataset.scrollKey="credential-details:"+credential.credential_id;
+    detailList(credentialDetails,[["Credential ID",credential.credential_id],["Revoked",dateStamp(credential.revoked_at)]]);
     row.dataset.undoKey="credential:"+credential.credential_id;
     if(!credential.revoked_at)button(row,"Revoke",()=>{
       const path=scopedPath("/api/v2/settings/credentials/"+credential.credential_id+"/revoke");
@@ -1854,7 +1857,49 @@ async function connected(session) {
 }
 field("connect").onsubmit=report(async()=>connected(await call("/api/v2/session",{},field("token").value)));
 field("logout").onclick=report(async()=>{await call("/api/v2/session/logout",{});location.reload();});
-let navigationHash=null,navigationInProgress=null;
+let navigationHash=null,navigationInProgress=null,dashboardVisit=null;
+const dashboardPositions=new Map();
+const dashboardDisclosures="details[data-scroll-key]";
+// Restore after the route's data renders, when its anchor can be found again.
+history.scrollRestoration="manual";
+for(const event of ["wheel","touchmove","pointerdown","keydown"]){
+  window.addEventListener(event,()=>{if(dashboardVisit)dashboardVisit.interacted=true;},{capture:true,passive:true});
+}
+function rememberDashboardPosition(){
+  const page=field(activePage);
+  if(!navigationHash||dashboardVisit&&!dashboardVisit.interacted||page.hidden||field("dashboard").hidden)return;
+  const position=DardaUI.captureViewScroll(page,{selector:viewportRows,
+    key:element=>element.closest("dialog")?null:viewportKey(element),inset:visibleViewportTop()});
+  const disclosures=[...page.querySelectorAll(dashboardDisclosures+"[open]")]
+    .filter(details=>details.getClientRects().length&&!details.closest("dialog")).map(details=>details.dataset.scrollKey);
+  dashboardPositions.delete(navigationHash);
+  dashboardPositions.set(navigationHash,{position,disclosures,source:desk.inspectedSource(),scope:undoScope()});
+  if(dashboardPositions.size>80)dashboardPositions.delete(dashboardPositions.keys().next().value);
+}
+function restoreDashboardPosition({source=false,initial=false}={}){
+  const page=field(activePage),saved=dashboardPositions.get(navigationHash);
+  if(!saved||saved.scope!==undoScope()){
+    if(initial)DardaUI.restoreViewScroll(page,null);
+    return;
+  }
+  const open=new Set(saved.disclosures);
+  for(const details of page.querySelectorAll(dashboardDisclosures))
+    if(details.getClientRects().length&&!details.closest("dialog"))details.open=open.has(details.dataset.scrollKey);
+  DardaUI.restoreViewScroll(page,saved.position,visibleViewportTop());
+  if(source&&saved.source)desk.restoreSource(saved.source);
+}
+async function visitDashboardView(change,{restore=true}={}){
+  rememberDashboardPosition();
+  const visit={scope:undoScope(),previous:navigationHash,interacted:false};dashboardVisit=visit;
+  try{return await change();}
+  finally{
+    if(dashboardVisit===visit){
+      dashboardVisit=null;
+      if(restore&&!sessionSuspended&&undoScope()===visit.scope&&!visit.interacted)
+        restoreDashboardPosition({source:true,initial:visit.previous!==navigationHash});
+    }
+  }
+}
 const dashboardTagOrigins=["all","manual","automated","semantic"];
 const searchRouteLimits={query:200,author:200,kind:32,tag:512};
 function readSearchRoute(route,prefix){
@@ -1865,15 +1910,11 @@ function restoreRouteOption(id,value){
   select.selectedIndex=Math.max(0,index);
   return select.value;
 }
-async function restoreDashboardRoute(route){
-  desk.restore(route);
+function restoreDashboardRoute(route){
   const requested=route.get("page"),page=requested&&field(requested)?.classList.contains("dashboard-page")?requested:"overview-page";
-  let tab;
-  if(page==="index-page"){
-    const index=route.get("index");
-    tab=index&&field(index)?.hasAttribute("data-index-view")?index:"index-build-view";
-  }
-  if(page==="connectors-page")tab=route.get("connector");
+  return showPage(page,{focus:false,navigate:"replace",route});
+}
+function restoreDashboardParameters(page,route){
   if(page==="library-page"){
     if(libraryBatchBusy)throw Error("Finish the library operation first.");
     const view=route.get("library");
@@ -1908,10 +1949,11 @@ async function restoreDashboardRoute(route){
     clearStageSelection();
     closeQueueFilters("stage");
   }
-  await showPage(page,{focus:false,navigate:"replace",tab});
+}
+function restoreConnectorRoute(route,tab){
   const generation=route.get("connector-generation");
-  if(page==="connectors-page"&&activePage===page&&!generation)desk.restoreProvider(route);
-  if(page==="connectors-page"&&activePage===page&&generation&&selectedCollection===route.get("collection")){
+  if(!generation)desk.restoreProvider(route);
+  else if(selectedCollection===route.get("collection")){
     const connector=connectorItems.find(item=>item.generation===generation&&item.definition.kind===tab);
     const member=connector?.authors?.find(author=>author.source_ref===route.get("connector-source"));
     if(!connector||connector.authors&&!member)throw Error("The monitored source is no longer configured.");
@@ -1970,12 +2012,28 @@ function rememberNavigation(mode="push") {
   }
   desk.route(route);
   const hash="#"+route.toString();
-  if(location.hash!==hash)history[mode==="replace"?"replaceState":"pushState"](null,"",hash);
+  if(location.hash!==hash){
+    if(mode==="push")rememberDashboardPosition();
+    history[mode==="replace"?"replaceState":"pushState"](null,"",hash);
+  }
   navigationHash=hash;
 }
-async function showPage(page,{focus=true,captureInput=false,navigate="push",tab}={}) {
-  if(!selectedCollection)return;
+function showPage(page,options={}){
+  if(selectedCollection)return visitDashboardView(()=>displayDashboardPage(page,options),{restore:!options.captureInput});
+}
+async function displayDashboardPage(page,{focus=true,captureInput=false,navigate="push",tab,route}={}) {
+  const visit=dashboardVisit;
+  closeSourceMenu();desk.leave();
+  if(route){
+    restoreDashboardParameters(page,route);
+    if(page==="index-page"){
+      const index=route.get("index");
+      tab=index&&field(index)?.hasAttribute("data-index-view")?index:"index-build-view";
+    }else if(page==="connectors-page")tab=route.get("connector")||"overview";
+    else if(page==="settings-page")tab=route.get("settings")||"General";
+  }
   if(page==="index-page"&&tab)activeIndexTab=tab;
+  if(page==="settings-page"&&tab)desk.settingsView(tab,false);
   if(page==="connectors-page"&&tab){
     if(connectorTabScope===undoScope()&&connectorViewScope===connectorTabScope&&connectorKinds.length){
       selectConnectorTab(configuredConnectorTabs().includes(tab)?tab:"overview",{scroll:false,navigate:false});
@@ -1984,7 +2042,6 @@ async function showPage(page,{focus=true,captureInput=false,navigate="push",tab}
       activeConnectorTab=tab;
     }
   }
-  closeSourceMenu();desk.leave();
   if(activePage==="staging-page"&&page!=="staging-page"){
     ++stageGeneration;stageListBusy=false;resetStagePagination();
   }
@@ -2004,7 +2061,8 @@ async function showPage(page,{focus=true,captureInput=false,navigate="push",tab}
   }
   field("section-picker").setAttribute("aria-expanded","false");
   desk.navigate(page);
-  if(navigate!=="replace")window.scrollTo({top:0,behavior:"auto"});
+  if(captureInput)window.scrollTo({top:0,behavior:"instant"});
+  else restoreDashboardPosition({initial:true});
   if(focus){
     const heading=field(page).querySelector("h2");
     heading.tabIndex=-1;
@@ -2012,12 +2070,15 @@ async function showPage(page,{focus=true,captureInput=false,navigate="push",tab}
   }
   void refreshNavigationCounts();
   if(page==="overview-page")await overview();
-  else if(page==="capture-page")await captures();
+  else if(page==="capture-page")await captures(captureOffset);
   else if(page==="staging-page"){await list();}
   else if(page==="library-page")await library();
-  else if(page==="index-page"){await indexDashboard(true);if(activePage===page)await showIndexTab(activeIndexTab);}
+  else if(page==="index-page"){await indexDashboard(true);if(dashboardVisit===visit)await showIndexTab(activeIndexTab);}
   else if(page==="sources-page")await loadSourceDirectory();
-  else if(page==="connectors-page")await connectors();
+  else if(page==="connectors-page"){
+    await connectors();
+    if(route&&dashboardVisit===visit&&connectorKinds.length)restoreConnectorRoute(route,tab);
+  }
   else if(page==="consumers-page")await consumers();
   else if(page==="settings-page"){
     // Routing is browser-local. Initialize synchronously on navigation, not
@@ -2088,7 +2149,7 @@ function copyConsumerValue(parent,label,value,{secret=false}={}){
   },"quiet");
 }
 const consumerAuditLabels={delivered:"Acknowledged",pending:"Delivery pending",expired:"Delivery expired",cancelled:"Delivery cancelled"};
-let consumerAuditRequest=0;
+let consumerAuditRequest=0,consumerAuditOffset=0;
 async function consumerAudit(offset=0){
   const request=++consumerAuditRequest,scope=undoScope(),panel=field("consumer-audit-results");
   const current=()=>request===consumerAuditRequest&&scope===undoScope()&&activePage==="consumers-page";
@@ -2100,6 +2161,8 @@ async function consumerAudit(offset=0){
   try{
     const data=await call("/api/v2/consumers/audit?"+query);
     if(!current())return;
+    if(offset&&!data.items.length)return await consumerAudit(Math.max(0,offset-25));
+    consumerAuditOffset=offset;
     preserveViewport(()=>{
       panel.replaceChildren();
       if(!data.items.length)emptyState(panel,"No matching delivery records.");
@@ -2127,12 +2190,13 @@ async function consumerAudit(offset=0){
 field("consumer-audit-filters").onsubmit=report(()=>consumerAudit());
 for(const id of ["consumer-audit-feed","consumer-audit-days","consumer-audit-outcome"])
   field(id).onchange=report(()=>consumerAudit());
-let waitingRequest=0;
+let waitingRequest=0,consumerWaitingOffset=0;
 async function waitingForConsumer(feeds,offset=0){
   const request=++waitingRequest,scope=undoScope(),panel=field("consumer-waiting-results");
   const data=await call("/api/v2/consumers/waiting?offset="+offset);
   if(request!==waitingRequest||scope!==undoScope()||activePage!=="consumers-page")return;
   if(offset>=data.total&&offset>0)return waitingForConsumer(feeds,Math.max(0,offset-50));
+  consumerWaitingOffset=offset;
   preserveViewport(()=>{
     const sameScope=panel.dataset.waitingScope===scope;
     const previousFeed=sameScope?panel.querySelector("select")?.value:"";
@@ -2301,9 +2365,9 @@ async function consumers() {
   const feed=field("consumer-audit-feed"),selected=feed.value;
   feed.replaceChildren(new Option("All feeds",""),...data.items.map(item=>new Option(item.name,item.id)));
   if(data.items.some(item=>item.id===selected))feed.value=selected;
+  else if(selected)consumerAuditOffset=0;
   });
-  void consumerAudit();
-  await waitingForConsumer(data.items);
+  await Promise.all([consumerAudit(consumerAuditOffset),waitingForConsumer(data.items,consumerWaitingOffset)]);
   const retention=await call("/api/v2/consumers/retention");
   retentionRevision=retention.revision;
   field("transient-grace").value=retention.grace_seconds/3600;
@@ -3343,7 +3407,7 @@ function renderConnectorNavigation(){
     const focused=tabs.contains(document.activeElement);
     tabs.dataset.signature=signature;tabs.replaceChildren();
     for(const kind of kinds){
-      const control=button(tabs,kind==="overview"?"Overview":connectorProviderName(kind),()=>selectConnectorTab(kind));
+      const control=button(tabs,kind==="overview"?"Overview":connectorProviderName(kind),()=>visitDashboardView(()=>selectConnectorTab(kind)));
       control.id="connector-tab-"+kind;control.dataset.connectorTab=kind;
       control.setAttribute("role","tab");control.setAttribute("aria-controls",kind==="overview"?"connector-overview":"connector-list");
       if(kind!=="overview")control.prepend(connectorProviderIcon(kind));
@@ -3362,10 +3426,10 @@ field("connector-tabs").onkeydown=event=>{
   const next=event.key==="Home"?0:event.key==="End"?kinds.length-1:
     (index+(event.key==="ArrowRight"?1:-1)+kinds.length)%kinds.length;
   event.preventDefault();
-  void report(()=>{
+  void report(()=>visitDashboardView(()=>{
     selectConnectorTab(kinds[next]);
     field("connector-tab-"+kinds[next]).focus({preventScroll:true});
-  })(event);
+  }))(event);
 };
 // Account for sticky controls that wrap or disappear as the viewport changes.
 const dashboardNavigationResize=new ResizeObserver(()=>{
@@ -6299,14 +6363,15 @@ async function captures(offset=0,refresh=false) {
   }
   captureHistoryPending=data.items.some(r=>receiptPresentation(r).busy);
   if(activePage!=="capture-page")return;
-  captureOffset=offset;
   const signature=JSON.stringify(data.items);
-  if(refresh&&signature===captureSignature)return;
+  if(offset===captureOffset&&signature===captureSignature)return;
+  captureOffset=offset;
   captureSignature=signature;
   const panel=field("capture-results");panel.replaceChildren();
   for(const capture of data.items) {
     const item=capture.items[0],d=capture.dashboard||{},p=receiptPresentation(capture),row=append(panel,"section","");
     row.className="capture-receipt";
+    row.dataset.scrollKey="capture:"+capture.capture_id;
     const head=append(row,"div","");head.className="status-title";
     append(head,"h3",d.title||dateStamp(capture.received_at,"Capture · "));badge(head,p.title,p.tone);
     quietText(row,dateStamp(capture.received_at,"",item.coverage?" · Coverage: "+humanLabel(item.coverage):""));
@@ -6317,7 +6382,8 @@ async function captures(offset=0,refresh=false) {
       const version="/api/v2/library/"+d.source_id+"/versions/"+d.version_id;
       contentDisclosure(row,"Read saved content",version+"/preview");
     }
-    detailList(collapsible(row,"Receipt details"),[["Capture ID",capture.capture_id],["Received",dateStamp(capture.received_at)],
+    const details=collapsible(row,"Receipt details");details.dataset.scrollKey="capture-details:"+capture.capture_id;
+    detailList(details,[["Capture ID",capture.capture_id],["Received",dateStamp(capture.received_at)],
       ["Processing",humanLabel(item.processing_state)],["Retrieval",humanLabel(item.retrieval_state)],["Scope",humanLabel(item.accepted_scope)]]);
   }
   if(!data.items.length)emptyState(panel,"No capture receipts.");
@@ -8026,9 +8092,9 @@ async function classifyUnclassified(){
     syncStageSelection();
   }
 }
-for(const tab of document.querySelectorAll("[data-stage-view]"))tab.onclick=report(async()=>{
+for(const tab of document.querySelectorAll("[data-stage-view]"))tab.onclick=report(()=>visitDashboardView(async()=>{
   setStageView(tab.dataset.stageView);await list();
-});
+}));
 field("classifier-audit-days").onchange=report(()=>{rememberNavigation();return list();});
 field("classifier-audit-outcome").onchange=report(()=>{rememberNavigation();return list();});
 setInterval(async()=>{
@@ -8502,7 +8568,7 @@ async function showLibraryTab(tab){
   field("library-match-count").textContent="";
   await library();
 }
-for(const b of document.querySelectorAll("[data-library-tab]"))b.onclick=report(()=>showLibraryTab(b.dataset.libraryTab));
+for(const b of document.querySelectorAll("[data-library-tab]"))b.onclick=report(()=>visitDashboardView(()=>showLibraryTab(b.dataset.libraryTab)));
 field("library-tag-search").oninput=renderLibraryTags;
 field("library-tag-origin").onchange=report(async()=>{
   librarySelectedTag="";libraryTagTree=[];libraryTagsLoaded=false;libraryTagSourceCount=null;
@@ -10315,6 +10381,7 @@ function updateReviewBulk(){
 const markdownTags=new Set(["p","h1","h2","h3","h4","h5","h6","blockquote","ul","ol","li",
   "em","strong","s","a","span","code","pre","br","hr","table","thead","tbody","tr","th","td"]);
 const SOURCE_PREVIEW_CHARS=1800;
+const expandedSourceReaders=new Set();
 function expandableSource(parent,render){
   const full=document.createElement("div");full.className="source-reading-text";
   render(full);
@@ -10324,6 +10391,8 @@ function expandableSource(parent,render){
     (text.match(/\n/g)||[]).length>24;
   if(!long){parent.append(full);return;}
   const reader=append(parent,"div","");reader.className="source-reading";
+  const card=parent.closest(".library-card,.stage-card");
+  const readerKey=card&&JSON.stringify([undoScope(),viewportKey(card),card.dataset.versionId,parent.className,text.length,text.slice(0,32)]);
   const clip=document.createElement("div");clip.className="source-reading-text source-reading-clipped";
   const range=document.createRange();range.setStart(full,0);
   let remaining=SOURCE_PREVIEW_CHARS;
@@ -10334,18 +10403,27 @@ function expandableSource(parent,render){
     remaining-=node.length;
   }
   if(!node)range.setEnd(full,full.childNodes.length);
-  clip.append(range.cloneContents());reader.append(clip);
+  clip.append(range.cloneContents());
+  const expanded=expandedSourceReaders.has(readerKey);
+  reader.classList.toggle("expanded",expanded);reader.append(expanded?full:clip);
   const toolbar=append(reader,"div","");toolbar.className="source-reading-toggle";
-  const toggle=button(toolbar,"Expand",()=>{
+  const toggle=button(toolbar,expanded?"Collapse":"Expand",()=>{
     const expanded=toggle.getAttribute("aria-expanded")==="true";
     // Keep the reading position when collapsing from a deeply scrolled body.
     if(expanded){
       full.replaceWith(clip);reader.classList.remove("expanded");
       if(reader.getBoundingClientRect().bottom<100)reader.scrollIntoView({block:"start",behavior:"auto"});
-    }else {clip.replaceWith(full);reader.classList.add("expanded");}
+      if(readerKey)expandedSourceReaders.delete(readerKey);
+    }else {
+      clip.replaceWith(full);reader.classList.add("expanded");
+      if(readerKey){
+        expandedSourceReaders.add(readerKey);
+        if(expandedSourceReaders.size>80)expandedSourceReaders.delete(expandedSourceReaders.values().next().value);
+      }
+    }
     toggle.textContent=expanded?"Expand":"Collapse";toggle.setAttribute("aria-expanded",String(!expanded));
   },"quiet");
-  toggle.setAttribute("aria-expanded","false");
+  toggle.setAttribute("aria-expanded",String(expanded));
   reader.fullText=full;reader.clip=clip;
 }
 function renderSourceMarkdown(parent,nodes,cardTitle,inlineImagePath){
@@ -10577,7 +10655,7 @@ field("semantic-review-next").onclick=report(async()=>{if(await canReloadReview(
 
 async function showIndexTab(id) {
   const changed=id!==activeIndexTab;
-  cancelIndexConfirmation();if(id!=="index-history-view")clearReindexHistory();activeIndexTab=id;rememberNavigation();
+  cancelIndexConfirmation();activeIndexTab=id;rememberNavigation();
   if(indexState)renderManualRun(indexState);
   for(const p of document.querySelectorAll("[data-index-view]"))p.hidden=p.id!==id;
   for(const b of document.querySelectorAll("[data-index-tab]")){
@@ -10591,14 +10669,14 @@ async function showIndexTab(id) {
     void pumpReviewPreviews();
   }
 }
-for(const b of document.querySelectorAll("[data-index-tab]"))b.onclick=report(()=>showIndexTab(b.dataset.indexTab));
+for(const b of document.querySelectorAll("[data-index-tab]"))b.onclick=report(()=>visitDashboardView(()=>showIndexTab(b.dataset.indexTab)));
 field("index-navigation").onkeydown=event=>{
   const tabs=[...field("index-navigation").querySelectorAll("[data-index-tab]")],i=tabs.indexOf(document.activeElement);
   if(i<0)return;
   const next={ArrowLeft:(i+tabs.length-1)%tabs.length,ArrowRight:(i+1)%tabs.length,Home:0,End:tabs.length-1}[event.key];
   if(next===undefined)return;
   event.preventDefault();tabs[next].focus();
-  void showIndexTab(tabs[next].dataset.indexTab).catch(error=>{field("status").textContent=error.message;});
+  void visitDashboardView(()=>showIndexTab(tabs[next].dataset.indexTab)).catch(error=>{field("status").textContent=error.message;});
 };
 function signature(s) {
   return JSON.stringify([s.taxonomy_revision,s.active_sources,s.indexed,s.published,s.pending_taxonomy_proposals,
