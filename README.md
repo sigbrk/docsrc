@@ -219,8 +219,8 @@ Use the search field or Filters. For example, enter `author:"Ada Lovelace" tag:r
 | --- | --- |
 | c | Find a page, collection, setting, saved view or action |
 | / | Focus the page search |
-| j / k | Next / previous item |
-| Enter / Esc | Toggle the fullscreen reader / exit fullscreen |
+| Alt+J / Alt+K | Next / previous item |
+| Space or Enter / Esc | Toggle the fullscreen reader / exit fullscreen |
 | o | Open the current document’s original URL in a new tab |
 | x | Toggle selection |
 | s | Save the open Staging item to Library |
@@ -230,9 +230,9 @@ Use the search field or Filters. For example, enter `author:"Ada Lovelace" tag:r
 | u | Use the most recent available Undo |
 | ? | Show keyboard shortcuts |
 
-Single-key shortcuts pause while editing a field or using a dialog. If Vimium intercepts these keys, exclude `d` (scroll down) and `o` (Vomnibar) for the Docsrc site. The `o` shortcut uses the visible document’s recorded web URL. It skips documents without one.
+Single-key shortcuts pause while editing a field or using a dialog. Vimium can keep `j` and `k` for scrolling. To use shortcuts such as `f`, `d`, and `o` in Docsrc, open Vimium’s **Excluded URLs and keys**, add a rule for your Docsrc URL, and enter `f d o` under **Keys to exclude**. Leave that field populated to keep the rest of Vimium active. The `o` shortcut uses the visible document’s recorded web URL. It skips documents without one.
 
-The reader advances as you set items aside or queue a Library deletion. Press `u` repeatedly to undo recent actions, newest first. Each action has its own 30-second window. Select the number beside **Undo** to see the remaining time and choose an individual action. Undo returns you to a restored item when it matches the current view. In Library, the same Undo controls are available in the page header when the reader is closed. Library forwarding opens the feed chooser. Press Esc to close it before submitting.
+The reader advances while a Staging forward is still running. The progress strip in the reader header shows when Docsrc is preparing delivery. Setting an item aside or queuing a Library deletion also advances the reader. Press `u` repeatedly to undo recent actions, newest first. Each action has its own 30-second window. Select the number beside **Undo** to see the remaining time and choose an individual action. Undo returns you to a restored item when it matches the current view. In Library, the same Undo controls are available in the page header when the reader is closed. Library forwarding opens the feed chooser. Press Esc to close it before submitting.
 
 Open **Activity** for background progress and the link to your most recent Staging save. Errors and warnings that need attention still appear as dismissible notifications.
 

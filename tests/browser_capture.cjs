@@ -259,6 +259,127 @@ async function assertLibraryWebsiteFilters(page) {
   }
 }
 
+async function assertForwardReader(page){
+  const ids=["a","b","c","d"].map(char=>char.repeat(32));
+  const [first,second,third,forwarded]=ids;
+  const staging="**/collections/reference/staging";
+  const librarySearch="**/collections/reference/library/search";
+  const requests=[],hooks=[];
+  const gate=()=>{let release;const promise=new Promise(resolve=>{release=resolve;});hooks.push(release);return {promise,release};};
+  const nextPage=gate(),firstForward=gate(),secondForward=gate(),thirdForward=gate();
+  const approved=new Set();
+  const item=id=>({candidate_id:id,revision:1,state:"inbox",retrieval:"unacquired",output_count:0,
+    forwarding_approved:id===forwarded,
+    input:{locator:"https://x.com/fixture/status/"+(ids.indexOf(id)+1),profile:"tweet"},
+    tweet_preview:{author:"Fixture "+(ids.indexOf(id)+1),handle:"fixture",text:"A retained post for the reader.",
+      url:"https://x.com/fixture/status/"+(ids.indexOf(id)+1),media_mode:"none"}});
+  const routes=[staging+"?*",...ids.map(id=>staging+"/"+id),...ids.slice(0,3).map(id=>staging+"/"+id+"/actions")];
+  const nav=page.getByRole("navigation",{name:"Dashboard sections"});
+  const stage=page.locator("#staging-page");
+  const desktop=page.viewportSize();
+  const active=()=>stage.locator(".stage-card.current-item").getAttribute("data-candidate");
+  const strip=stage.locator(".desk-bar").getByRole("progressbar",{name:"Forwarding staged items"});
+  try{
+    await page.route(routes[0],async route=>{
+      const next=Number(new URL(route.request().url()).searchParams.get("offset"))>0;
+      if(next)await nextPage.promise;
+      return route.fulfill({json:{items:(next?[third,forwarded]:[first,second]).filter(id=>!approved.has(id)).map(item),
+        total:4-approved.size,next_offset:next?null:25,capacity:{items:4,max_items:100,bytes:100,max_bytes:10000,
+          overflow_policy:"oldest-first"}}});
+    });
+    for(const id of ids)await page.route(staging+"/"+id,route=>route.fulfill({json:item(id)}));
+    for(const [id,pending] of [[first,firstForward],[second,secondForward],[third,thirdForward]]){
+      await page.route(staging+"/"+id+"/actions",async route=>{
+        const body=route.request().postDataJSON();
+        assert.equal(body.action,"deliver");assert.equal(body.revision,1);
+        requests.push(id);await pending.promise;
+        if(id===second)return route.fulfill({status:503,json:{detail:"Fixture forwarding failed"}});
+        approved.add(id);
+        return route.fulfill({json:{status:"delivery_approved",matched_subscriptions:1,revision:2}});
+      });
+    }
+    await nav.getByRole("button",{name:"Staging",exact:true}).click();
+    const mode=stage.getByLabel("Reading layout");
+    await mode.selectOption("split");
+    const row=id=>stage.locator('.stage-card[data-candidate="'+id+'"]');
+    await row(first).getByRole("button",{name:"Forward",exact:true}).waitFor();
+    await stage.locator(".reader-heading h2").focus();
+    await page.keyboard.press("Space");
+    assert.equal(await stage.getAttribute("data-reading"),"focus","Space enters fullscreen from the normal reader");
+    await page.keyboard.press("Space");
+    assert.equal(await stage.getAttribute("data-reading"),"split");
+    await page.keyboard.press("j");
+    assert.equal(await active(),first,"Vimium can keep plain j/k");
+    await page.keyboard.press("Alt+j");
+    assert.equal(await active(),second);
+    await page.keyboard.press("Alt+k");
+    assert.equal(await active(),first);
+    await page.keyboard.press("f");
+    await waitUntil(()=>requests.length===1,"first forward is in flight");
+    assert.equal(await active(),second,"the reader advances before forwarding responds");
+    await strip.waitFor();
+    assert.equal(await strip.getAttribute("value"),null);
+    assert.equal(await stage.locator(".desk-bar #undo-controls").isVisible(),true);
+    await row(second).getByRole("button",{name:"Forward",exact:true}).waitFor();
+    await page.keyboard.press("f");
+    await waitUntil(()=>requests.length===2,"second forward starts independently");
+    nextPage.release();
+    await waitUntil(async()=>await active()===third,"reader advances when the next batch arrives");
+    secondForward.release();
+    await page.locator("#status").filter({hasText:"Fixture forwarding failed"}).waitFor();
+    assert.equal(await active(),third,"an earlier failure leaves the current reader item in place");
+    await strip.waitFor();
+    await page.locator("#dismiss-status").click();
+    firstForward.release();
+    await strip.waitFor({state:"hidden"});
+    await row(first).waitFor({state:"detached"});
+    assert.equal(await active(),third);
+    await page.keyboard.press("Alt+j");
+    await row(forwarded).getByRole("button",{name:"Set aside",exact:true}).waitFor();
+    assert.equal(await row(forwarded).getByRole("button",{name:"Don't save",exact:true}).count(),0);
+    await mode.selectOption("feed");
+    await row(forwarded).getByRole("checkbox").check();
+    await stage.locator("#bulk").getByText("1 selected",{exact:true}).waitFor();
+    assert.equal(await stage.locator("#bulk").getByRole("button",{name:/Don't save|Forward selected/}).count(),0);
+    await stage.getByRole("button",{name:"Clear selection",exact:true}).click();
+    await row(third).getByRole("button",{name:"Forward",exact:true}).click();
+    await waitUntil(()=>requests.length===3,"forward from the feed is in flight");
+    const postStrip=row(forwarded).locator(".stage-card-header").getByRole("progressbar",{name:"Forwarding staged items"});
+    await postStrip.waitFor();
+    assert.equal(await active(),forwarded);
+    thirdForward.release();
+    await postStrip.waitFor({state:"hidden"});
+    await row(third).waitFor({state:"detached"});
+
+    await page.route(librarySearch,route=>route.fulfill({json:{items:[{
+      source_id:first,version_id:second,kind:"document",version_count:1,
+      metadata:{title:"Fullscreen Library fixture",authors:["Fixture"],tags:[]},
+      preview:{nodes:[["p",["Retained document"]]],truncated:false}
+    }],total:1,next_offset:null,unindexed:0}}));
+    await nav.getByRole("button",{name:"Library",exact:true}).click();
+    const library=page.locator("#library-page");
+    await library.getByLabel("Reading layout").selectOption("split");
+    await page.setViewportSize({width:390,height:790});
+    await waitUntil(async()=>await library.getAttribute("data-reading")==="list","mobile Library starts with its list");
+    await library.locator(".reader-heading h2").focus();
+    await page.keyboard.press("Space");
+    assert.equal(await library.getAttribute("data-reading"),"focus");
+    await page.keyboard.press("Space");
+    assert.equal(await library.getAttribute("data-reading"),"list");
+    const search=page.locator("#library-keyword");
+    await search.fill("Fixture");await search.press("Space");
+    assert.equal(await search.inputValue(),"Fixture ");
+    assert.equal(await library.getAttribute("data-reading"),"list");
+    await search.fill("");
+  }finally{
+    for(const release of hooks)release();
+    for(const pattern of routes)await page.unroute(pattern);
+    await page.unroute(librarySearch);
+    await page.setViewportSize(desktop);
+    await nav.getByRole("button",{name:"Overview",exact:true}).click();
+  }
+}
+
 async function assertIndependentStagingActions(page) {
   const first="a".repeat(32),second="b".repeat(32);
   const staging="**/collections/reference/staging";
@@ -882,6 +1003,12 @@ async function assertArchiveHttpInspector(page,publication){
     if(process.argv.includes("--library-website")){
       assert.deepEqual(errors,[]);
       console.log("Chromium Library website filters passed");
+      return;
+    }
+    await assertForwardReader(page);
+    if(process.argv.includes("--forward-reader")){
+      assert.deepEqual(errors,[]);
+      console.log("Chromium reader forwarding, progress and shortcuts passed");
       return;
     }
     await assertIndependentStagingActions(page);
