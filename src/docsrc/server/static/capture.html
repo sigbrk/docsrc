@@ -546,6 +546,32 @@
 <label class="settings-wide">When staging is full <select id="staging-overflow" disabled><option value="oldest-first">Set aside first, then Inbox</option><option value="reject">Reject new candidates</option></select></label>
 <p class="muted capture-wide">Eviction permanently removes automatically filtered items first, then eligible Inbox items, oldest first in each group. New filtered items never replace Inbox items. Items you set aside manually, retained delivery copies, unfinished operations and saved documents stay protected.</p>
 <button class="primary" disabled>Save limits</button></form></section>
+<section class="card"><h4>Manual X videos</h4>
+<p id="manual-video-budget" class="muted"></p>
+<form id="video-retention-form" class="form-grid">
+<label class="settings-wide"><input type="checkbox" id="auto-delete-videos" disabled> Auto-delete transcribed video files</label>
+<div id="video-retention-days" class="settings-wide"></div>
+<p class="muted settings-wide">Retention applies across collections to copies from manual X captures using the larger-media override after Whisper succeeds. The transcript stays in the Library.</p>
+<button type="submit" id="save-video-retention" class="primary" disabled>Save video retention</button>
+</form>
+<div class="toolbar"><button type="button" id="plan-video-purge" disabled>Purge retained videos</button></div>
+<dialog id="video-purge-dialog" class="dashboard-dialog" aria-labelledby="video-purge-title">
+<h3 id="video-purge-title">Purge retained videos?</h3>
+<p id="video-purge-summary"></p>
+<div class="panel-actions">
+<button type="button" id="cancel-video-purge">Cancel</button>
+<button type="button" id="confirm-video-purge" class="danger">Purge videos</button>
+</div>
+</dialog>
+</section>
+<section class="card settings-wide"><h4>Saved video storage</h4>
+<p id="video-inventory-summary" class="muted" role="status"></p>
+<div id="video-inventory" class="table-scroll" tabindex="0" role="region" aria-label="Saved videos"></div>
+<div class="toolbar">
+<button type="button" id="video-inventory-refresh">Refresh videos</button>
+<button type="button" id="video-inventory-previous" hidden>Previous</button>
+<button type="button" id="video-inventory-next" hidden>Next</button>
+</div></section>
 <section class="card settings-wide"><h4>Approved path tags</h4>
 <p class="muted">Folder imports with <code>--tags-from-path</code> can apply these tags when folder names match. Capture-only Firefox connections also use this list for tag suggestions.</p>
 <div id="tag-vocabulary" class="tag-list"></div>

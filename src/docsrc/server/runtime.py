@@ -48,7 +48,7 @@ class WriterDispatch:
     """
     def __init__(self,db=None):
         self.queue=Queue()
-        self.network_queues={lane:Queue() for lane in ("interactive","poll","classification","recurring","capture","reply")}
+        self.network_queues={lane:Queue() for lane in ("interactive","manual-media","poll","classification","recurring","capture","reply")}
         self.bookkeeping=Queue()
         # Give every ready continuation a turn even under continuous
         # dashboard traffic. Short worker bookkeeping still goes first.
@@ -302,6 +302,7 @@ def serve(state: Path,port: int=8765, *, lan: str | None=None, authentication: s
                 nonlocal next_maintenance
                 if time.monotonic()>=next_maintenance:
                     from docsrc.core.transient import maintain
+                    from docsrc.core.video_retention import maintain as maintain_videos
                     try:
                         expire_connector_diagnostics(db,scheduler.clock())
                         scheduler.live_polls.expire()
@@ -312,6 +313,10 @@ def serve(state: Path,port: int=8765, *, lan: str | None=None, authentication: s
                             maintain(lib,row[0])
                         except (CoreError,OSError,ValueError,sqlite3.Error):
                             pass
+                    try:
+                        maintain_videos(lib,now=scheduler.clock())
+                    except (CoreError,OSError,ValueError,sqlite3.Error):
+                        pass
                     next_maintenance=time.monotonic()+60
                 app.connector_heartbeat.begin()
                 failed=True

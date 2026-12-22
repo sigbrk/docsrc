@@ -1741,6 +1741,78 @@ field("scheduled-poll-notifications").onchange=report(async()=>{
   if(control.checked)await refreshConnectors();
   else removeProgressNotice("scheduled-poll");
 });
+let videoRetention;
+function renderVideoRetention(value) {
+  const toggle=field("auto-delete-videos"),days=field("video-retention-days");
+  days.replaceChildren();
+  const slider=choiceSlider(days,"Delete after",[1,3,7,14,30,60,90,180,365],value.days??7,
+    count=>count===1?"1 day":count+" days");
+  toggle.disabled=false;toggle.checked=value.days!==null;
+  const display=()=>{days.hidden=!toggle.checked;slider.input.disabled=!toggle.checked;};
+  toggle.onchange=display;display();
+  field("save-video-retention").disabled=false;
+  field("plan-video-purge").disabled=false;
+  videoRetention={revision:value.revision,read:()=>toggle.checked?slider.read():null};
+}
+field("video-retention-form").onsubmit=report(async()=>{
+  const work=videoRetention,submit=field("save-video-retention");
+  if(!work||submit.disabled)return;
+  submit.disabled=true;
+  try {
+    renderVideoRetention(await call("/api/v2/settings/video-retention",{revision:work.revision,days:work.read()}));
+    announce("Video retention saved.");
+  } finally {submit.disabled=false;}
+});
+let videoPurgePlan;
+let videoInventoryNext,videoInventoryPrevious,videoInventoryCheck=0;
+async function loadVideoInventory(offset=0){
+  const check=++videoInventoryCheck;
+  const value=await call("/api/v2/settings/videos?offset="+offset);
+  if(check!==videoInventoryCheck||activePage!=="settings-page")return;
+  if(offset&&!value.items.length)return loadVideoInventory(0);
+  videoInventoryNext=value.next_offset;videoInventoryPrevious=value.previous_offset;
+  field("video-inventory-summary").textContent=formatNumber(value.files)+(value.files===1?" video · ":" videos · ")+
+    formatBytes(value.bytes)+" total · "+formatNumber(value.retained)+" retained for transcription · "+
+    formatNumber(value.archived)+" archived"+(value.queued?" · "+formatNumber(value.queued)+" queued for purge":"");
+  const panel=field("video-inventory");panel.replaceChildren();
+  if(value.items.length){
+    const table=append(panel,"table","");
+    const columns=append(append(table,"thead",""),"tr","");
+    for(const name of ["Video","Collection","Size","Saved","Storage"])append(columns,"th",name).scope="col";
+    const rows=append(table,"tbody","");
+    const statuses={retained:"Transcription copy",archived:"Library version",queued:"Purge queued"};
+    for(const item of value.items){
+      const row=append(rows,"tr","");
+      for(const cell of [item.title||"Video",item.collection,formatBytes(item.size),dateStamp(item.saved_at),statuses[item.custody]])append(row,"td",cell);
+    }
+  }
+  field("video-inventory-previous").hidden=!offset;
+  field("video-inventory-next").hidden=videoInventoryNext===null;
+}
+field("video-inventory-refresh").onclick=report(()=>loadVideoInventory());
+field("video-inventory-previous").onclick=report(()=>videoInventoryPrevious===null?undefined:loadVideoInventory(videoInventoryPrevious));
+field("video-inventory-next").onclick=report(()=>videoInventoryNext===null?undefined:loadVideoInventory(videoInventoryNext));
+field("plan-video-purge").onclick=report(async()=>{
+  const dialog=field("video-purge-dialog");
+  const plan=await call("/api/v2/settings/video-purge/plan",{});
+  if(activePage!=="settings-page"||dialog.open)return;
+  if(!plan.files){announce("No retained transcription videos to purge.");return;}
+  videoPurgePlan=plan;
+  field("video-purge-summary").textContent="Queue "+formatNumber(plan.files)+(plan.files===1?" video copy":" video copies")+
+    " ("+formatBytes(plan.bytes)+" total) for permanent removal across collections. Transcripts and videos attached to Library versions are kept.";
+  dialog.showModal();field("cancel-video-purge").focus();
+});
+field("cancel-video-purge").onclick=()=>field("video-purge-dialog").close();
+field("confirm-video-purge").onclick=report(async()=>{
+  const button=field("confirm-video-purge"),dialog=field("video-purge-dialog");
+  if(!dialog.open||!videoPurgePlan||button.disabled)return;
+  button.disabled=true;
+  try{
+    await call("/api/v2/settings/video-purge",{digest:videoPurgePlan.digest});
+    dialog.close();announce("Retained videos queued for removal.");
+    await loadVideoInventory();
+  } finally {button.disabled=false;}
+});
 async function settings() {
   const scope=undoScope(), vocabularyEpoch=pathTagEpoch;
   field("settings-source-grouping").value=defaultSourceGrouping();
@@ -1753,7 +1825,7 @@ async function settings() {
   syncPathTagControls();
   const controls=field("staging-limits").querySelectorAll("input,select,button");
   for(const control of controls)control.disabled=true;
-  const [data,index]=await Promise.all([call("/api/v2/settings"),call(indexEndpoint("status"))]);
+  const [data,index]=await Promise.all([call("/api/v2/settings"),call(indexEndpoint("status")),loadVideoInventory()]);
   preserveViewport(()=>{
   reviewSavedMode=null;updateReviewStatus(index);
   const access=field("installation-access"),paths=field("installation-paths");
@@ -1764,6 +1836,10 @@ async function settings() {
   field("max-bytes").value=String(data.staging.max_bytes);
   field("staging-overflow").value=data.staging.overflow_policy||"oldest-first";
   for(const control of controls)control.disabled=false;
+  const video=data.video_retention;
+  field("manual-video-budget").textContent="Manual capture budget "+formatBytes(video.manual_capture_bytes)+
+    " · Per file "+formatBytes(video.manual_artifact_bytes)+" before capture overhead. Routine X video limits are configured per author in Connectors.";
+  renderVideoRetention(video);
   if(scope===undoScope()&&vocabularyEpoch===pathTagEpoch){renderPathTags(data.tag_vocabulary);syncPathTagControls();}
   const panel=field("credentials");panel.replaceChildren();
   for(const credential of data.credentials) {
@@ -9179,6 +9255,10 @@ function renderLibraryCard(row,origin,historical=false){
     button(footer,"Reindex",()=>openReindex([{source_id:row.source_id,version_id:row.version_id,title:row.metadata.title}]),"library-card-action");
   }
   link(footer,"Download Markdown",version+"/markdown",true);
+  for(const [i,name] of (row.temporary_videos||[]).entries()){
+    const label=row.temporary_videos.length===1?"Download temporary video":"Download temporary video "+(i+1);
+    link(footer,label,version+"/artifact?"+new URLSearchParams({role:"temporary_video",name}),true);
+  }
   obsidianLink(footer,row);
   return section;
 }

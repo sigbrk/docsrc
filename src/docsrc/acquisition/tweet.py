@@ -12,7 +12,7 @@ from urllib.parse import urlsplit
 
 from docsrc.core.commands import CoreError
 from docsrc.core.filesystem import MAX_ARTIFACT_BYTES, MAX_PACKET_BYTES, manual_media_limits
-from docsrc.core.models import Artifact, DocumentMetadata, DocumentPacket, Provenance, DocumentIdentity, sha256
+from docsrc.core.models import Artifact, DocumentMetadata, DocumentPacket, Provenance, DocumentIdentity, TEMPORARY_VIDEO_ROLE, sha256
 from .network import clean_url
 from .progress import report
 from .render import markdown_text
@@ -278,6 +278,43 @@ def tweet(locator: str, *, record: Artifact | None = None, include_thread: bool 
                                            authors=(author_label,), published_at=data.get("tweet_date_iso")),
                           body.encode(), tuple(assets), "partial",
                           Provenance("native-tweet-fetch", now, capture["provider"]))
+
+
+def temporary_transcribed_videos(packet: DocumentPacket) -> DocumentPacket:
+    """Keep Whisper inputs as observations, outside the permanent revision."""
+    captions = next((a for a in packet.assets if (a.role,a.name)==("provenance","x-caption-info.json")), None)
+    if captions is None:
+        return packet
+    outcomes = json.loads(captions.data)["outcomes"]
+    transcribed = {o["video_sha256"] for o in outcomes if o["status"]=="transcribed"}
+    if not transcribed:
+        return packet
+    videos = {a.name.split(".",1)[0]:a for a in packet.assets
+              if a.role=="media" and a.media_type.startswith("video/") and a.name.split(".",1)[0] in transcribed}
+    if not videos:
+        return packet
+    record = next(a for a in packet.assets if (a.role,a.name)==("provenance","observation.json"))
+    evidence = json.loads(record.data)
+    links = {}
+    for item in evidence["media"]:
+        digest = item.get("local_path", "").removeprefix("docsrc-asset:")
+        if digest in videos:
+            del item["local_path"]
+            item["retention"] = "temporary"
+            links.setdefault(digest,remote_media_link(item["requested_url"]))
+    body = packet.markdown.decode()
+    for digest, link in links.items():
+        body = re.sub(r"!\[\[docsrc-asset:"+digest+r"(?:\|[^\]\n]*)?\]\]",
+                      lambda _match:link,body)
+        body = body.replace(f"[Original media](docsrc-asset:{digest})",
+                            f"[Video on X](https://x.com/i/status/{packet.identity.external_id})")
+    if not links:
+        return packet
+    revision = tuple(replace(a,data=json.dumps(evidence,ensure_ascii=False,sort_keys=True,separators=(",", ":")).encode())
+                     if a is record else a for a in packet.assets if a.role!="media" or a.name.split(".",1)[0] not in links)
+    temporary = tuple(replace(videos[digest],role=TEMPORARY_VIDEO_ROLE) for digest in links)
+    return replace(packet,markdown=body.encode(),assets=revision,observation_assets=(*packet.observation_assets,*temporary),
+                   provenance=replace(packet.provenance,observed_at=datetime.now(timezone.utc)))
 
 
 def without_tweet_media(packet: DocumentPacket) -> DocumentPacket:

@@ -158,7 +158,7 @@ const desk=(()=>{
     add("Appearance",field("appearance"));
     add("Shortcuts",shortcutSettings());
     add("Collections",card("settings-collections-title"),field("collection-menu"));
-    add("Acquisition",card("tag-form"));
+    add("Acquisition",card("video-retention-form"),card("video-inventory"),card("tag-form"));
     add("Staging",card("staging-limits"));
     add("Classification",jump("Collection defaults and examples","Open admission classifier","connectors-page","overview"));
     add("Indexing",card("semantic-review-mode-form"));

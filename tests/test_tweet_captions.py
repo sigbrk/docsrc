@@ -17,7 +17,7 @@ from docsrc.core.filesystem import MAX_ARTIFACT_BYTES
 from docsrc.core.installation import initialize, open_installation
 from docsrc.core.library import Library, packet_fingerprint
 from docsrc.core.models import AcquisitionRequest, Artifact, sha256
-from docsrc.core.prepared import encode_packets, encode_request
+from docsrc.core.prepared import encode_request
 from docsrc.core.representation import read_packet
 from docsrc.server.capture import capabilities, submit
 from test_transcript_acquisition import VTT
@@ -131,11 +131,12 @@ class XCaptionTest(unittest.TestCase):
                 self.assertEqual(submit(lib,LOCAL_OWNER,json.dumps(large).encode()),response)
                 saved = lib.list(LOCAL_OWNER)[0]
                 packet = read_packet(lib,saved["document_id"],saved["version_id"])
-                self.assertTrue(packet.large_media_override)
                 self.assertIn(b"Fixture transcript",packet.markdown)
-                self.assertEqual(next(len(a.data) for a in packet.assets if a.role=="media"),len(video_bytes))
+                self.assertFalse(any(a.role=="media" for a in packet.assets))
+                version=saved["version_id"]
+                name=lib.temporary_videos(LOCAL_OWNER,"reference",(version,))[version][0]
+                self.assertEqual(lib.read_artifact(LOCAL_OWNER,saved["document_id"],version,"temporary_video",name),video_bytes)
                 packet_fingerprint(packet)
-                self.assertTrue(encode_packets((packet,))[0][0]["large_media_override"])
 
     def test_oversized_video_explains_why_whisper_did_not_start(self):
         focal = {**self.fixture(), "url": URL, "text": "Fixture post", "author": {"screen_name": "fixture"}, "lang": "en"}

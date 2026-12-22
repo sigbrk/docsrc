@@ -534,9 +534,11 @@ class Catalog:
         rows=self._page_rows(sql,args)
         total=len(rows) if not offset and len(rows)<=limit else self.db.execute(count_sql,count_args).fetchone()[0]
         images={}
+        temporary_videos={}
         if dashboard_preview is not None:
             preview_versions=tuple(row["version_id"] for row in rows[:limit] if row["kind"]!="book")
             images=self.library.saved_images(actor,collection,preview_versions)
+            temporary_videos=self.library.temporary_videos(actor,collection,preview_versions)
         priorities={}
         if dashboard_preview is not None or include_source_priority:
             from .source_directory import document_research_priorities
@@ -546,6 +548,7 @@ class Catalog:
                 row["research_priority"]=priorities[row["document_id"]]
             if dashboard_preview is not None:
                 row.update(self.dashboard_state(collection,row["document_id"]))
+                row["temporary_videos"]=temporary_videos.get(row["version_id"],[])
                 row["version_count"]=self.db.execute(
                     "SELECT count(*) FROM versions WHERE document_id=?",(row["document_id"],)).fetchone()[0]
                 # Book cards show title and type only. Their exact artifacts

@@ -1399,7 +1399,7 @@ serve(Path(sys.argv[1]),0,authentication="required")
 
     def test_owner_settings_metadata_and_recovery_controls(self):
         self.start()
-        for path in ("/api/v2/settings","/api/v2/operations"):
+        for path in ("/api/v2/settings","/api/v2/settings/videos","/api/v2/operations"):
             self.assertEqual(self.http("GET",path,headers=self.bearer())[0],403)
         self.login()
         settings=self.owner_call("GET","/api/v2/settings")
@@ -1407,6 +1407,14 @@ serve(Path(sys.argv[1]),0,authentication="required")
         self.assertNotIn("token_digest",json.dumps(settings))
         self.assertNotIn(self.capture["token"],json.dumps(settings))
         self.assertFalse(settings["lan_http"])
+        video=settings["video_retention"]
+        self.assertEqual(video["days"],7)
+        changed=self.owner_call("POST","/api/v2/settings/video-retention",{"days":None,"revision":video["revision"]})
+        self.assertIsNone(changed["days"])
+        self.assertIsNone(self.owner_call("GET","/api/v2/settings")["video_retention"]["days"])
+        self.assertEqual(self.owner_call("GET","/api/v2/settings/videos")["files"],0)
+        purge=self.owner_call("POST","/api/v2/settings/video-purge/plan",{})
+        self.assertFalse(self.owner_call("POST","/api/v2/settings/video-purge",{"digest":purge["digest"]})["queued"])
         self.owner_call("POST","/api/v2/settings/staging-limits",{"max_items":7,"max_bytes":1048576})
         self.owner_call("POST","/api/v2/settings/tag-vocabulary",{"tags":["History/WW1"]})
         self.assertEqual(self.owner_call("GET","/api/v2/settings")["tag_vocabulary"],["history/ww1"])

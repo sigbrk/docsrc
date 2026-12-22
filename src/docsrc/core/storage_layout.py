@@ -7,7 +7,7 @@ from pathlib import PurePosixPath
 import re
 import unicodedata
 
-from .models import Artifact, DocumentPacket, artifact_storage_name
+from .models import Artifact, DocumentPacket, TEMPORARY_VIDEO_ROLE, artifact_storage_name
 
 _TYPE_DIR = {
     "tweet": "tweets", "book": "books", "document": "documents",
@@ -103,7 +103,7 @@ def note_stem(packet: DocumentPacket, kind: str) -> str:
 
 
 def asset_directory(collection: str, kind: str, asset: Artifact) -> str:
-    folder = "assets" if asset.role in {"media", "section", "caption"} else "raw"
+    folder = "assets" if asset.role in {"media", "section", "caption", TEMPORARY_VIDEO_ROLE} else "raw"
     return type_root(collection, kind) + "/" + folder
 
 

@@ -11,7 +11,7 @@ from .commands import CoreError, IntegrityError
 
 MAX_ARTIFACT_BYTES = 25 * 1024 * 1024
 MAX_PACKET_BYTES = 100 * 1024 * 1024
-DEFAULT_MANUAL_MEDIA_BYTES = 256 * 1024 * 1024
+DEFAULT_MANUAL_MEDIA_BYTES = 1024**3
 # Managed Markdown includes a bounded metadata header in addition to the body.
 MAX_MANAGED_BYTES = MAX_ARTIFACT_BYTES + 1024 * 1024
 
