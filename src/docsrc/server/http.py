@@ -13,7 +13,7 @@ import secrets
 import sqlite3
 import sys
 import time
-from typing import Literal
+from typing import Annotated, Literal
 from urllib.parse import parse_qs,urlsplit
 
 from pydantic import BaseModel,ConfigDict,Field,ValidationError
@@ -128,6 +128,8 @@ class EmptyInput(Strict):
 class NavigationCountsInput(Strict):
     pending_discards: list[str] | None=Field(default=None,max_length=10000)
     include_library_sequence: bool=False
+    library_delivery: list[Annotated[str,Field(pattern=r"^[0-9a-f]{32}$")]]=Field(default_factory=list,max_length=100)
+    staging_delivery: list[Annotated[str,Field(pattern=r"^[0-9a-f]{32}$")]]=Field(default_factory=list,max_length=100)
 
 
 class LimitsInput(Strict):
@@ -1233,9 +1235,16 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path=="/api/v2/navigation-counts":
             options=self._model(NavigationCountsInput) if post else NavigationCountsInput()
-            counts=navigation_counts(lib,actor,collection,pending_discards=options.pending_discards)
+            counts: dict[str,object]={**navigation_counts(lib,actor,collection,pending_discards=options.pending_discards)}
             if options.include_library_sequence:
                 counts["library_sequence"]=library_sequence(lib,collection)
+            if options.library_delivery:
+                catalog=Catalog(lib)
+                counts["library_delivery"]={document:catalog.dashboard_state(collection,document)["forwarding_state"]
+                                            for document in dict.fromkeys(options.library_delivery)}
+            if options.staging_delivery:
+                counts["staging_delivery"]={candidate:delivery.candidate_delivery_counts(lib.db,collection,candidate)
+                                            for candidate in dict.fromkeys(options.staging_delivery)}
             self._json(200,counts)
             return
         if path=="/api/v2/overview" and not post:

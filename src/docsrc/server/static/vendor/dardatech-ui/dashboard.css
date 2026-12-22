@@ -529,6 +529,13 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:480px;overflow-y:auto
 :root.workbench button:not(.primary,.danger):hover:enabled{background:var(--surface-3);color:var(--text);border-color:var(--border-strong)}
 .workbench button{min-height:33px;padding:6px 10px;line-height:1.35}
 button.icon-button{display:inline-grid;place-content:center;min-inline-size:33px;padding:0}
+button.notice-link{
+  min-height:0;padding:3px 6px;border:1px solid var(--border-strong);background:transparent;
+  color:var(--accent);font:inherit;text-align:start;text-decoration:underline;text-underline-offset:3px;
+}
+button.notice-link:hover:enabled{color:var(--accent-hover)}
+.shortcut-actions button>.shortcut-hint{margin-inline-start:6px;font-size:11px}
+@media(max-width:780px){.shortcut-actions .shortcut-hint{display:none}}
 :root.workbench :is(input:not([type=checkbox],[type=radio],[type=range]),select){min-height:34px}
 :root.workbench :is(button,select):focus-visible{outline-offset:-2px}
 :root.workbench :is(.page-heading h1,h2,h3,h4,.source-title,.desk-prose){font-family:var(--desk-prose);font-weight:600;letter-spacing:-.015em}
@@ -791,6 +798,7 @@ kbd.shortcut-hint[data-key]::after{content:attr(data-key);text-transform:upperca
   & :is(details>summary,.disclosure-trigger){min-height:var(--console-control);padding:0 1ch;border:0;gap:1ch}
   & .state-pill{padding:0 1ch;border:0;margin:0}
   & kbd{background:var(--accent);color:var(--accent-ink);border:0;opacity:1;padding:0}
+  & .shortcut-actions button>.shortcut-hint{margin-inline-start:1ch}
 
   & :is(.desk-grid,.table-scroll) thead th{
     background:var(--console-table);color:var(--bg);border-color:var(--console-table);letter-spacing:0;

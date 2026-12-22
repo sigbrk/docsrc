@@ -44,12 +44,16 @@ under their respective ownership. CLI equivalent:
 Filter by feed, period and outcome. Acknowledged means the consumer confirmed
 receipt. Pending rows show their scheduled attempt time, expired rows show their
 expiry, and cancelled rows show their last scheduled time.
+The audit refreshes while Consumers is open and keeps the selected filters.
 
 In **Library**, use **Forward** on a document or **Forward selected** on a batch.
 Docsrc queues the selected current versions for all matching feeds in the
 collection, honoring their filters and expiry rules. Existing offers and
 acknowledgments are reused. If no feed matches, the version appears under
 **Consumers → Waiting for consumer**.
+The forwarding notification opens the audit or the waiting list. Delivery
+badges on visible Library and Staging cards refresh as consumers acknowledge
+their offers.
 
 **Save to library** in the Firefox popup or dashboard Capture page retains the
 item and any capture note privately. A capture saved this way is excluded from

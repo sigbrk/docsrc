@@ -56,8 +56,8 @@
 .operation-notice[data-state=paused]{border-left-color:var(--warn)}
 .operation-notice[data-state=completed]{border-left-color:var(--good)}
 #status{margin:0;font-size:13px;overflow-wrap:anywhere}
-#status .notice-link{min-height:0;padding:3px 6px;border:1px solid var(--border-strong);background:transparent;color:var(--accent);font:inherit;text-align:left;text-decoration:underline;text-underline-offset:3px}
-#status .notice-link:hover{color:var(--accent-hover)}
+.stage-delivery-badges{display:contents}
+#consumer-audit,#consumer-waiting{scroll-margin-block-start:calc(var(--dashboard-inset-top) + 8px)}
 #dismiss-status,.operation-notice>button{background:transparent;border:1px solid var(--border-strong);color:var(--muted);padding:0 5px;min-height:24px;font-size:20px}
 .overview-grid,.research-grid,.review-layout{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px;margin:16px 0;align-items:start}
 .overview-grid>.card,.research-grid>.card,.review-layout>.card{margin:0;height:100%}
@@ -1094,8 +1094,6 @@ select option:disabled{color:var(--muted)}
 #dashboard .reading-queue .source-card-footer :is(button,a){margin:0;font-size:12.5px}
 #dashboard .reading-queue .stage-action-group{gap:6px}
 #dashboard .reading-queue .stage-action-secondary{margin-left:auto}
-#dashboard .reading-queue .stage-action-group kbd{margin-left:6px;font-size:11px}
-@media(max-width:780px){#dashboard .stage-action-group kbd{display:none}}
 @media(min-width:781px){#dashboard[data-rail=true] .sidebar .desk-wide{display:none}}
 
 #dashboard .reading-queue[data-layout=focus] .rows>.current-item{max-width:920px;margin:auto}
