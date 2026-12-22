@@ -877,10 +877,19 @@ async function assertConsumerDeliveryControls(page,cli,root,origin){
   }),[[],["Delivery expired"],["Delivery cancelled"]]);
   await assertDocumentCopy(page,card,/Saved before this subscription exists/);
   assert.equal(await card.locator(".document-copy + .library-bookmark").count(),1);
+  for(const [name,shortcut] of [["Forward","forward"],["Delete","setAside"]]){
+    const action=card.getByRole("button",{name,exact:true});
+    const key=await action.getAttribute("aria-keyshortcuts");
+    assert.ok(key,shortcut+" is mapped");
+    assert.equal(await action.locator("kbd").isVisible(),true);
+    assert.equal(await action.locator("kbd").getAttribute("data-key"),key.replace("Control+","Ctrl+"));
+  }
   await card.getByRole("button",{name:"Forward",exact:true}).click();
   assert.equal(await page.getByRole("dialog",{name:"Forward to consumers"}).isVisible(),false);
   await card.getByText("Waiting for consumer",{exact:true}).waitFor();
-  await page.locator("#status").getByText("1 held in Consumers → Waiting for consumer.",{exact:true}).waitFor();
+  await page.locator("#status").getByRole("button",{name:"1 held in Consumers → Waiting for consumer.",exact:true}).click();
+  await page.waitForFunction(()=>document.activeElement.id==="consumer-waiting-title");
+  await page.evaluate(({source_id})=>openCapturedDocument(source_id,null),saved);
   assert.equal((await pull()).event,null);
   cli(...collection,"consumers","configure",sub.id,"--revision",String(sub.revision),"--filter","all_admitted");
   await page.locator("#library-page .reader-heading select").selectOption("feed");
@@ -890,26 +899,36 @@ async function assertConsumerDeliveryControls(page,cli,root,origin){
   await status.getByText("1 queued for delivery. Awaiting consumer acknowledgment. See Consumers → Delivery audit.",{exact:true}).waitFor();
   await card.getByText("Delivery pending",{exact:true}).waitFor();
   await card.getByRole("button",{name:"Forward",exact:true}).click();
-  await status.getByText("1 already pending. Awaiting consumer acknowledgment. See Consumers → Delivery audit.",{exact:true}).waitFor();
-  await page.getByRole("button",{name:"Dismiss notification",exact:true}).click();
-  await page.getByRole("button",{name:"Consumers",exact:true}).click();
-  const feed=page.locator('#consumer-list>section[data-subscription-id="'+sub.id+'"]');
-  const audit=page.getByRole("region",{name:"Consumer audit",exact:true});
-  await feed.getByRole("button",{name:"Delivery audit",exact:true}).click();
+  await status.getByRole("button",{name:"1 already pending. Awaiting consumer acknowledgment. See Consumers → Delivery audit.",exact:true}).click();
+  await page.waitForFunction(()=>document.activeElement.id==="consumer-audit-title");
+  const auditPage=await page.context().newPage();
+  await auditPage.goto(page.url());
+  const audit=auditPage.getByRole("region",{name:"Consumer audit",exact:true});
   await audit.getByText("Delivery pending",{exact:true}).waitFor();
+  await audit.getByLabel("Status",{exact:true}).selectOption("delivered");
+  await audit.getByText("No matching delivery records.",{exact:true}).waitFor();
+  await page.evaluate(({source_id})=>openCapturedDocument(source_id,null),saved);
+  await deliveryStatus.getByText("Delivery pending",{exact:true}).waitFor();
 
   const leased=await pull();
   assert.equal(leased.event.version_id,saved.version_id);
-  const receipt=await fetch(base+"/events/"+leased.event.id+"/ack",{method:"POST",headers,body:JSON.stringify({
-    ack_id:"8".repeat(32),lease_id:leased.lease_id,event_digest:leased.event.event_digest,manifest_digest:leased.event.manifest_digest})});
-  assert.equal(receipt.status,200);
-  await audit.getByLabel("Status",{exact:true}).selectOption("delivered");
-  await audit.getByRole("cell",{name:"Acknowledged",exact:true}).waitFor();
+  await card.evaluate(el=>el.dataset.fixtureOpen="true");
+  const acknowledge=async({event,lease_id},ack_id)=>{
+    const receipt=await fetch(base+"/events/"+event.id+"/ack",{method:"POST",headers,body:JSON.stringify({
+      ack_id,lease_id,event_digest:event.event_digest,manifest_digest:event.manifest_digest})});
+    assert.equal(receipt.status,200);
+  };
+  await acknowledge(leased,"8".repeat(32));
+  await deliveryStatus.getByText("Delivered",{exact:true}).waitFor({timeout:12000});
+  assert.equal(await card.getAttribute("data-fixture-open"),"true");
+  await audit.getByRole("cell",{name:"Acknowledged",exact:true}).waitFor({timeout:12000});
   assert.equal(await audit.locator("tbody tr").count(),1);
-
-  // The earlier search fixture can leave an active Library filter.
-  await page.evaluate(({source_id})=>openCapturedDocument(source_id,null),saved);
-  await card.getByText("Delivered",{exact:true}).waitFor();
+  assert.equal(await audit.getByLabel("Status",{exact:true}).inputValue(),"delivered");
+  const auditTitle=await card.locator(".source-title h3").textContent();
+  await audit.getByRole("button",{name:auditTitle,exact:true}).click();
+  await auditPage.locator('#library-results [data-source-id="'+saved.source_id+'"]')
+    .getByText("Delivered",{exact:true}).waitFor();
+  await auditPage.close();
   await card.getByRole("button",{name:"Forward",exact:true}).click();
   await status.getByText("1 already delivered.",{exact:true}).waitFor();
   await page.getByRole("button",{name:"Dismiss notification",exact:true}).click();
@@ -943,8 +962,38 @@ async function assertConsumerDeliveryControls(page,cli,root,origin){
   await page.reload();
   await unmark.click();
   await page.locator("#library-results").getByText("No bookmarks yet.",{exact:true}).waitFor();
+
+  const stagedFile=path.join(root,"live-staging-delivery.md");
+  fs.writeFileSync(stagedFile,"# Staging delivery fixture\n\nAn acknowledgment should update this candidate while its card is open.\n");
+  const staged=cli(...collection,"stage",stagedFile);
+  const approved=await page.evaluate(async ({candidate_id})=>{
+    const path="/api/v2/staging/"+candidate_id;
+    let item=await call(path);
+    if(item.retrieval!=="ready"){
+      await call(path+"/actions",{action:"acquire",request_id:requestId(),revision:item.revision});
+      item=await call(path);
+    }
+    const receipt=await call(path+"/actions",{action:"deliver",request_id:requestId(),revision:item.revision});
+    return {status:receipt.status,delivery:(await call(path)).delivery};
+  },staged);
+  assert.equal(approved.status,"delivery_approved");
+  assert.ok(approved.delivery?.pending,"The staged offer is pending: "+JSON.stringify(approved.delivery));
+  const stagePage=await page.context().newPage();
+  await stagePage.goto(origin+"/#collection=reference&page=staging-page&stage=all&stage-sort=newest");
+  await stagePage.locator("#staging-page .reader-heading select").selectOption("feed");
+  const stagedCard=stagePage.locator('#results [data-candidate="'+staged.candidate_id+'"]');
+  await stagedCard.getByText(/^Delivery pending(?: \(\d+\))?$/).waitFor();
+  await stagedCard.scrollIntoViewIfNeeded();
+  await stagedCard.evaluate(el=>el.dataset.fixtureOpen="true");
+  const stagedOffer=await pull();
+  assert.ok(stagedOffer.event);
+  await acknowledge(stagedOffer,"9".repeat(32));
+  await stagedCard.getByText(/^Delivered(?: \(\d+\/\d+\))?$/).waitFor({timeout:12000});
+  assert.equal(await stagedCard.getAttribute("data-fixture-open"),"true");
+  await stagePage.close();
   await page.getByRole("button",{name:"Consumers",exact:true}).click();
 
+  const feed=page.locator('#consumer-list>section[data-subscription-id="'+sub.id+'"]');
   const remove=feed.getByRole("button",{name:"Delete feed",exact:true});
   const undo=page.locator('#undo-actions .undo-action[aria-label="Deleting feed '+sub.name+'"]').locator("button");
   await remove.click();
@@ -1112,7 +1161,8 @@ async function assertArchiveHttpInspector(page,publication){
     }
     if(!origin)throw Error("Fixture service not available");
     browser=await chromium.launch({executablePath:process.env.CAPTURE_TEST_CHROMIUM,headless:true,args:["--no-proxy-server"]});
-    const page=await browser.newPage({acceptDownloads:true});
+    const context=await browser.newContext({acceptDownloads:true});
+    const page=await context.newPage();
     const errors=[];
     page.on("pageerror",error=>errors.push(error.message));
     const catalogue=await holdConnectorCatalogue(page);
@@ -1134,6 +1184,12 @@ async function assertArchiveHttpInspector(page,publication){
     assert.equal(await page.getByText("Full access without sign-in",{exact:true}).count(),0);
     assert.equal(await page.locator("#session-label").textContent(),trusted?"Trusted local access":"Owner session");
     await assertConnectorCache(page,catalogue);
+    if(process.argv.includes("--delivery-ui")){
+      await assertConsumerDeliveryControls(page,cli,root,origin);
+      assert.deepEqual(errors,[]);
+      console.log("Chromium delivery notifications, live receipts and shortcut hints passed");
+      return;
+    }
     if(process.argv.includes("--connector-cache")){
       assert.deepEqual(errors,[]);
       console.log("Chromium connector cache and background refresh passed");

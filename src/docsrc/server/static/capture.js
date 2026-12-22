@@ -692,6 +692,8 @@ async function refreshNavigationCounts(force=false){
     const options={};
     if(pending.length)options.pending_discards=pending.map(entry=>entry.id);
     if(activePage==="library-page")options.include_library_sequence=true;
+    const deliveries=pendingDeliveryCards();
+    if(deliveries.length)options[deliveries[0].kind+"_delivery"]=deliveries.map(entry=>entry.id);
     const counts=await call("/api/v2/navigation-counts",Object.keys(options).length?options:undefined);
     if(request!==navigationCountRequest||collection!==selectedCollection||sessionSuspended)return;
     if(Number.isSafeInteger(counts.staging)&&counts.staging>=0&&(!pending.length||Array.isArray(counts.pending_inbox))){
@@ -705,13 +707,55 @@ async function refreshNavigationCounts(force=false){
       setNavigationCount("library",compactCount(counts.library),counts.library,formatNumber(counts.library)+" active documents");
     }
     if(Number.isSafeInteger(counts.library_sequence))void refreshOpenLibrary(counts.library_sequence);
+    refreshDeliveryBadges(deliveries,counts);
     const displayed=renderNavigationStaging();
     if(displayed!==null)desk.inboxCount(displayed);
     return displayed===null?counts:{...counts,staging:displayed};
   }catch{/* Do not replace the last confirmed count with a guessed zero. */}
   finally{if(request===navigationCountRequest)navigationCountBusy=false;}
 }
-setInterval(()=>{void refreshNavigationCounts();},3000);
+setInterval(()=>{
+  void refreshNavigationCounts();
+  if(activePage==="consumers-page"&&selectedCollection&&!document.hidden&&!sessionSuspended&&
+     !field("consumer-audit-results").hasAttribute("aria-busy"))
+    void consumerAudit(consumerAuditOffset,{background:true});
+},3000);
+
+function pendingDeliveryCards(){
+  const library=activePage==="library-page";
+  if(!library&&activePage!=="staging-page")return [];
+  const panel=field(library?"library-results":"results"),items=[];
+  for(const card of panel.querySelectorAll(library?".library-card[data-source-id]":".stage-card[data-candidate]")){
+    const item=card.documentItem;
+    const state=library?item.forwarding_state:item.delivery;
+    const pending=library?["queued","waiting"].includes(state):state?.pending||state?.waiting;
+    if(!pending)continue;
+    const rect=card.getBoundingClientRect();
+    if(!rect.height||rect.bottom<=0||rect.top>=innerHeight)continue;
+    items.push({card,item,state,kind:library?"library":"staging",id:library?item.source_id:item.candidate_id});
+    if(items.length===100)break;
+  }
+  return items;
+}
+function refreshDeliveryBadges(deliveries,counts){
+  const changes=[];
+  for(const {card,item,state,kind,id} of deliveries){
+    const values=counts[kind+"_delivery"];
+    if(activePage!==kind+"-page"||!card.isConnected||!values||!Object.hasOwn(values,id))continue;
+    const next=values[id];
+    if(kind==="library"){
+      const badge=card.querySelector(".library-forward-status");
+      if(badge&&item.forwarding_state===state&&next!==state&&!libraryForwarding.has(libraryForwardingKey(undoScope(),item)))
+        changes.push(()=>{item.forwarding_state=next;showLibraryForwardStatus(badge,next);});
+    }else if(item.delivery===state&&JSON.stringify(state)!==JSON.stringify(next)&&!stageItemBusy(id)){
+      const badges=card.querySelector(".stage-delivery-badges");
+      if(badges)changes.push(()=>{
+        item.delivery=next;badges.replaceChildren();deliveryBadges(badges,next,item.forwarding_approved||item.state==="forwarded");
+      });
+    }
+  }
+  if(changes.length)preserveViewport(()=>changes.forEach(update=>update()));
+}
 function formatBytes(n) {
   if(!Number.isFinite(n)||n<0)return "—";
   const units=["B","KiB","MiB","GiB","TiB"];
@@ -2283,10 +2327,10 @@ function copyConsumerValue(parent,label,value,{secret=false}={}){
   },"quiet");
 }
 const consumerAuditLabels={delivered:"Acknowledged",pending:"Delivery pending",expired:"Delivery expired",cancelled:"Delivery cancelled"};
-let consumerAuditRequest=0,consumerAuditOffset=0;
-async function consumerAudit(offset=0){
+let consumerAuditRequest=0,consumerAuditOffset=0,consumerAuditSnapshot=null;
+async function consumerAudit(offset=0,{background=false}={}){
   const request=++consumerAuditRequest,scope=undoScope(),panel=field("consumer-audit-results");
-  const current=()=>request===consumerAuditRequest&&scope===undoScope()&&activePage==="consumers-page";
+  const current=()=>request===consumerAuditRequest&&scope===undoScope()&&activePage==="consumers-page"&&!sessionSuspended;
   const query=new URLSearchParams({days:field("consumer-audit-days").value,
     outcome:field("consumer-audit-outcome").value,offset:String(offset)});
   const subscription=field("consumer-audit-feed").value;
@@ -2295,27 +2339,34 @@ async function consumerAudit(offset=0){
   try{
     const data=await call("/api/v2/consumers/audit?"+query);
     if(!current())return;
-    if(offset&&!data.items.length)return await consumerAudit(Math.max(0,offset-25));
+    if(offset&&!data.items.length)return await consumerAudit(Math.max(0,offset-25),{background});
     consumerAuditOffset=offset;
+    const snapshot=JSON.stringify([scope,query.toString(),data]);
+    if(snapshot===consumerAuditSnapshot)return;
     preserveViewport(()=>{
+      const focused=panel.contains(document.activeElement)?document.activeElement.dataset.auditFocus:null;
       panel.replaceChildren();
       if(!data.items.length)emptyState(panel,"No matching delivery records.");
       else tableRows(panel,"Audit results",["Document","Feed","Status","When","Attempts"],data.items.map(row=>{
         const title=row.title||"Document unavailable";
         const documentControl=row.library_available?button(document.createDocumentFragment(),title,
           ()=>openCapturedDocument(row.source_id,row.version_id),"quiet"):title;
+        if(row.library_available)documentControl.dataset.auditFocus=row.subscription_id+":"+row.event_id;
         const tone=row.status==="delivered"?"info":row.status==="pending"?"warn":"neutral";
         return [documentControl,row.consumer,badge(document.createDocumentFragment(),consumerAuditLabels[row.status],tone),
           dateStamp(row.at,row.status==="pending"?"Due ":row.status==="cancelled"?"Last scheduled ":""),row.attempts];
       }));
       if(offset||data.next_offset!==null){
         const actions=panelActions(panel);
-        if(offset)button(actions,"Previous",()=>consumerAudit(Math.max(0,offset-25)),"quiet");
-        if(data.next_offset!==null)button(actions,"Next",()=>consumerAudit(data.next_offset),"quiet");
+        if(offset)button(actions,"Previous",()=>consumerAudit(Math.max(0,offset-25)),"quiet").dataset.auditFocus="previous";
+        if(data.next_offset!==null)button(actions,"Next",()=>consumerAudit(data.next_offset),"quiet").dataset.auditFocus="next";
       }
+      if(focused)panel.querySelector("[data-audit-focus="+JSON.stringify(focused)+"]")?.focus({preventScroll:true});
     });
+    consumerAuditSnapshot=snapshot;
   }catch(error){
-    if(current())preserveViewport(()=>{
+    if(current()&&!background)preserveViewport(()=>{
+      consumerAuditSnapshot=null;
       panel.replaceChildren();quietText(panel,"Could not load consumer audit. "+error.message);
       button(panel,"Retry",()=>consumerAudit(offset),"quiet");
     });
@@ -2324,6 +2375,20 @@ async function consumerAudit(offset=0){
 field("consumer-audit-filters").onsubmit=report(()=>consumerAudit());
 for(const id of ["consumer-audit-feed","consumer-audit-days","consumer-audit-outcome"])
   field(id).onchange=report(()=>consumerAudit());
+async function openConsumerDelivery(section){
+  const scope=undoScope();
+  field("dismiss-status").click();
+  if(section==="consumer-audit"){
+    field("consumer-audit-feed").value="";
+    field("consumer-audit-outcome").value="all";
+    consumerAuditOffset=0;
+  }
+  await showPage("consumers-page");
+  if(activePage!=="consumers-page"||scope!==undoScope()||sessionSuspended)return;
+  const target=field(section),heading=target.querySelector("h3");
+  heading.tabIndex=-1;heading.focus({preventScroll:true});
+  target.scrollIntoView({block:"start"});
+}
 let waitingRequest=0,consumerWaitingOffset=0;
 async function waitingForConsumer(feeds,offset=0){
   const request=++waitingRequest,scope=undoScope(),panel=field("consumer-waiting-results");
@@ -6345,6 +6410,10 @@ function captureReceiptActions(parent,receipt){
     if(d.source_id&&d.version_id){
       button(parent,"Open in Library",()=>openCapturedDocument(d.source_id,d.version_id),"primary");
     }else button(parent,"View library",()=>showPage("library-page"),"primary");
+  }else if(item.handling_intent==="forward"&&item.processing_state==="registered"){
+    const waiting=item.delivery_state==="waiting";
+    button(parent,waiting?"Waiting for consumer":"Delivery audit",
+      ()=>openConsumerDelivery(waiting?"consumer-waiting":"consumer-audit"),"quiet");
   }else if(item.reference_state==="staged"){
     const aside=d.stage_state==="filtered"||item.disposition==="filtered";
     button(parent,aside?"View set aside":"Open staging",()=>openCapturedCandidate(d.candidate_id,aside?"filtered":d.stage_state),"quiet");
@@ -6371,6 +6440,11 @@ function renderCaptureFeedback(notify=false){
     if(receipt?.items[0]?.reference_state==="saved"&&receipt.items[0].native_commit_verified){
       if(activePage==="capture-page")savedNotice(message,[receipt.dashboard||{}]);
       else desk.saved(message,[receipt.dashboard||{}]);
+    }else if(receipt?.items[0]?.handling_intent==="forward"&&receipt.items[0].processing_state==="registered"){
+      const waiting=receipt.items[0].delivery_state==="waiting",status=field("status");
+      status.replaceChildren();
+      button(status,waiting?"Waiting for consumer. See Consumers → Waiting for consumer.":message,
+        ()=>openConsumerDelivery(waiting?"consumer-waiting":"consumer-audit"),"notice-link");
     }else if(p.tone==="danger"||p.tone==="warn")field("status").textContent=message;
     else announce(message);
   }
@@ -7146,7 +7220,8 @@ function stageCard(item){
   else if(item.outputs?.some(output=>output.metadata?.tags?.includes("substack/subscriber-acquired")))
     badge(titleRow,"Subscriber article","neutral").title="Substack returned a subscriber body; full text coverage is not yet verified.";
   if(item.forwarding_approved&&!item.delivery)badge(titleRow,"Approved for forwarding","neutral");
-  deliveryBadges(titleRow,item.delivery,item.forwarding_approved||item.state==="forwarded");
+  const delivery=append(titleRow,"span","");delivery.className="stage-delivery-badges";
+  deliveryBadges(delivery,item.delivery,item.forwarding_approved||item.state==="forwarded");
   if(item.archival_review_requested||item.forwarding_approved)archivalReviewBadge(titleRow,item.archival_review_resolved);
   const count=item.output_count>1?item.output_count+" documents":null;
   if(count)quietText(main,count);
@@ -7534,7 +7609,9 @@ async function executePendingAction(job){
     const summary="Deleted "+completed+" of "+data.body.items.length+" selected documents.";
     if(result.status!=="completed"){
       field("notice").classList.add("error");
-      field("status").textContent=summary+" Batch stopped. "+(result.error||"Inspect Operations before retrying.");
+      const status=field("status");
+      status.textContent=summary+" Batch stopped. "+(result.error?result.error+" ":"");
+      button(status,"Inspect Operations",()=>showPage("operations-page"),"notice-link");
     }else announce(summary);
     return;
   }
@@ -7692,12 +7769,22 @@ async function runStageAction(card,item,action,label,key,media=null,labels=null)
       desk.saved("Saved to library.",receipt.outputs);
     }else if(action==="deliver"){
       const confirmation=forwardingMessage(receipt);
-      if(receipt.waiting_for_consumer||!receipt.matched_subscriptions)field("status").textContent=confirmation;
+      if(receipt.waiting_for_consumer){
+        const status=field("status");status.replaceChildren();
+        button(status,confirmation,()=>openConsumerDelivery("consumer-waiting"),"notice-link");
+      }else if(!receipt.matched_subscriptions)field("status").textContent=confirmation;
       else announce(confirmation);
     }else if(action==="save_and_forward"){
       if(receipt.status!=="saved_and_forwarded")throw Error("Save and forward not confirmed.");
-      const saved=receipt.waiting_for_consumer||!receipt.matched_subscriptions?savedNotice:desk.saved;
-      saved("Saved to library. "+forwardingMessage(receipt),receipt.outputs);
+      const confirmation=forwardingMessage(receipt);
+      if(receipt.waiting_for_consumer){
+        const status=field("status");
+        savedNotice("Saved to library.",receipt.outputs,status);
+        button(status,confirmation,()=>openConsumerDelivery("consumer-waiting"),"notice-link");
+      }else{
+        const saved=receipt.matched_subscriptions?desk.saved:savedNotice;
+        saved("Saved to library. "+confirmation,receipt.outputs);
+      }
     }else if(moving){
       announce(action==="filter"?"Moved to Set aside.":"Restored to Inbox.");
       queueRequest(action==="filter"?"Moved to Set aside":"Restored to Inbox",[],
@@ -7807,7 +7894,7 @@ function showStagedImages(parent,item,output){
     image=>endpoint+"?"+new URLSearchParams({revision:String(item.revision),image:image.id}),
     image=>call(endpoint,{revision:item.revision,image:image.id}));
 }
-function stageShortcut(control,action){
+function showActionShortcut(control,action){
   const hint=append(control,"kbd","");
   hint.className="shortcut-hint";
   hint.dataset.key="";
@@ -7942,9 +8029,9 @@ async function loadStageCard(card){
     const contextEligible=ready&&!item.forwarding_approved&&(item.output_count===1||item.outputs?.length===1||canSaveTweet(item));
     if(contextEligible||stageUserContext(item))stageContextEditor(panel,item,contextEligible);
     if(ready){
-      const primary=append(actions,"div","");primary.className="stage-action-group";
+      const primary=append(actions,"div","");primary.className="stage-action-group shortcut-actions";
       const save=button(primary,"Save",()=>runStageAction(card,item,"archive_only","Save",requestId(),canSaveTweet(item)?"none":null,null),"primary");
-      stageShortcut(save,"save");
+      showActionShortcut(save,"save");
       save.title="Save to the library without initiating delivery. Existing deliveries are unaffected.";
       if(canSaveTweet(item)&&tweetHasMedia(item)){
         const media=button(primary,"Save + media",()=>runStageAction(card,item,"archive_only","Save + media",requestId(),"all",null));
@@ -7952,7 +8039,7 @@ async function loadStageCard(card){
       }
       if(!item.forwarding_approved){
         const forward=button(primary,"Forward",()=>runStageAction(card,item,"deliver","Forward",requestId()));
-        stageShortcut(forward,"forward");
+        showActionShortcut(forward,"forward");
         forward.title="Queue for matching consumers without archiving and complete the review. Subscription filters and expiry apply.";
         const both=button(primary,"Save & forward",()=>runStageAction(card,item,"save_and_forward","Save & forward",requestId(),null,null));
         both.title="Save to the library and queue for matching consumers using the source's configured acquisition settings.";
@@ -7971,10 +8058,10 @@ async function loadStageCard(card){
       button(actions,"Restore to inbox",()=>runStageAction(card,item,"restore","Restore to inbox",requestId()),"primary");
     }
     if(["inbox","filtered"].includes(item.state)&&!awaitingAcquisition(item)){
-      const secondary=append(actions,"div","");secondary.className="stage-action-group stage-action-secondary";
+      const secondary=append(actions,"div","");secondary.className="stage-action-group stage-action-secondary shortcut-actions";
       if(item.state==="inbox"){
         const aside=button(secondary,"Set aside",()=>runStageAction(card,item,"filter","Set aside",requestId()));
-        stageShortcut(aside,"setAside");
+        showActionShortcut(aside,"setAside");
         aside.title="Keep privately in Staging → Set aside. Restore to Inbox later.";
       }
       button(item.state==="filtered"?secondary:metadata,"Discard",()=>runStageAction(card,item,"discard","Discard",requestId()),"danger");
@@ -8389,11 +8476,10 @@ async function forwardLibrary(items){
     const receipt=await call("/api/v2/library/forward",{
       items:items.map(({source_id,version_id})=>({source_id,version_id}))});
     if(scope!==undoScope()||sessionSuspended)return;
-    const pending=receipt.queued+(receipt.already_pending||0);
+    const pending=receipt.queued+(receipt.already_pending||0),waiting=receipt.waiting_for_consumer;
     const message=[receipt.queued?formatNumber(receipt.queued)+" queued for delivery":"",
       receipt.already_pending?formatNumber(receipt.already_pending)+" already pending":"",
       receipt.already_delivered?formatNumber(receipt.already_delivered)+" already delivered":"",
-      receipt.waiting_for_consumer?formatNumber(receipt.waiting_for_consumer)+" held in Consumers → Waiting for consumer":"",
       receipt.expired+receipt.already_expired?formatNumber(receipt.expired+receipt.already_expired)+" past the feed’s delivery window":"",
       receipt.already_cancelled?formatNumber(receipt.already_cancelled)+" cancelled":""].filter(Boolean).join(" · ");
     if(activePage==="library-page"){
@@ -8404,10 +8490,19 @@ async function forwardLibrary(items){
         row.forwarding_state=state;
       }
     }
-    let summary=message?message+".":"No matching feeds for a new delivery.";
-    if(pending)summary+=" Awaiting consumer acknowledgment. See Consumers → Delivery audit.";
-    if(activePage==="library-page"){
-      notice.textContent=libraryForwardNotice=summary;
+    const waitingMessage=waiting?formatNumber(waiting)+" held in Consumers → Waiting for consumer.":"";
+    const resultMessage=message?message+".":"";
+    const auditMessage=pending?resultMessage+" Awaiting consumer acknowledgment. See Consumers → Delivery audit.":resultMessage;
+    const summary=[auditMessage,waitingMessage].filter(Boolean).join(" ")||"No matching feeds for a new delivery.";
+    if(activePage==="library-page"||pending||waiting){
+      notice.replaceChildren();
+      if(pending&&waiting){
+        button(notice,auditMessage,()=>openConsumerDelivery("consumer-audit"),"notice-link");
+        button(notice,waitingMessage,()=>openConsumerDelivery("consumer-waiting"),"notice-link");
+      }else if(pending||waiting){
+        button(notice,summary,()=>openConsumerDelivery(pending?"consumer-audit":"consumer-waiting"),"notice-link");
+      }else notice.textContent=summary;
+      libraryForwardNotice=notice.textContent;
     }else{
       announce(summary);
     }
@@ -9218,10 +9313,10 @@ function renderLibraryCard(row,origin,historical=false){
     });
     renderSourceImages(body,images,"Saved",imagePath);
   }
-  const footer=append(section,"footer","");footer.className="toolbar source-card-footer";
+  const footer=append(section,"footer","");footer.className="toolbar source-card-footer shortcut-actions";
   if(!historical){
-    desk.shortcutControl(button(footer,"Forward",()=>forwardLibrary([row]),"library-card-action"),"forward");
-    desk.shortcutControl(button(footer,"Delete",()=>deletionPlan(row),"danger library-card-action"),"setAside");
+    showActionShortcut(button(footer,"Forward",()=>forwardLibrary([row]),"library-card-action"),"forward");
+    showActionShortcut(button(footer,"Delete",()=>deletionPlan(row),"danger library-card-action"),"setAside");
     button(footer,"Correct metadata",()=>metadataForm(row),"library-card-action");
     button(footer,"Reindex",()=>openReindex([{source_id:row.source_id,version_id:row.version_id,title:row.metadata.title}]),"library-card-action");
   }
