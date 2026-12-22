@@ -118,7 +118,8 @@ def operations(library: Library, actor: Actor, collection: str = "reference") ->
         "deliveries": """SELECT d.subscription_id,d.event_id,e.kind,d.state,d.attempts,d.due_at,d.lease_until
             FROM consumer_deliveries d JOIN delivery_events e ON e.id=d.event_id
             WHERE d.collection=? AND d.state IN ('pending','leased') ORDER BY e.sequence,d.subscription_id LIMIT 50""",
-        "connectors": """SELECT i.id,json_extract(i.definition,'$.kind') AS kind,i.enabled,r.due_at,r.last_attempt,r.last_success,r.lease_until,r.failure_count,r.coverage,r.error_code FROM connector_instances i JOIN connector_runtime r ON i.id=r.instance_id WHERE i.collection=? ORDER BY i.id LIMIT 50""",
+        "connectors": """SELECT i.id,json_extract(i.definition,'$.kind') AS kind,i.enabled,r.due_at,r.last_attempt,r.last_success,r.lease_until,r.failure_count,r.coverage,r.error_code,
+            json_extract(r.counts,'$.last_poll_error') AS recorded_error FROM connector_instances i JOIN connector_runtime r ON i.id=r.instance_id WHERE i.collection=? ORDER BY i.id LIMIT 50""",
         "saves": """SELECT actor,id AS request_id,status,operation_id FROM requests
                      WHERE collection=? AND operation_id IS NOT NULL ORDER BY id LIMIT 50""",
         "acquisitions": """SELECT actor,id AS request_id FROM acquisition_groups
@@ -141,7 +142,18 @@ def operations(library: Library, actor: Actor, collection: str = "reference") ->
     now=datetime.now(timezone.utc)
     cutoff=http_failure_cutoff(now)
     pending["http_failures"]=_http_failures(db,collection,cutoff)
-    archive_failures={}
+    from docsrc.connectors.substack import SubstackCookieDiagnostics
+    cookie_diagnostics=SubstackCookieDiagnostics(library.installation.state)
+    for item in pending["connectors"]:
+        recorded=item.pop("recorded_error",None)
+        if item["kind"]=="substack" and recorded and item["error_code"]:
+            failure=json.loads(recorded)
+            if item["error_code"]==failure.get("code"):
+                current=cookie_diagnostics.current(failure)
+                item["error_code"]=current["code"] if current else None
+                if current is None:
+                    item["failure_count"]=0
+    archive_failures=[]
     for row in db.execute("""SELECT json_extract(i.definition,'$.kind') AS kind,
             a.job_id,a.source_key,a.status,json_extract(a.state,'$.last_error') AS failure
         FROM connector_archives a JOIN connector_instances i ON i.id=a.instance_id
@@ -149,17 +161,12 @@ def operations(library: Library, actor: Actor, collection: str = "reference") ->
           AND json_type(a.state,'$.last_error')='object'
         ORDER BY a.due_at DESC,a.job_id LIMIT 50""",(collection,)):
         error=current_http_reference(json.loads(row["failure"]),now)
-        archive_failures[row["job_id"],error.get("at")]={**error,"kind":row["kind"],"job_id":row["job_id"],
-            "author_key":row["source_key"],"state":row["status"]}
-    for row in db.execute("""SELECT json_extract(i.definition,'$.kind') AS kind, f.value AS failure
-        FROM connector_instances i JOIN connector_runtime r ON r.instance_id=i.id
-        JOIN json_each(r.counts,'$.poll_activity.archive_errors') f
-        WHERE i.collection=? AND json_extract(f.value,'$.at')>?
-        ORDER BY json_extract(f.value,'$.at') DESC LIMIT 50""",(collection,cutoff)):
-        error=json.loads(row["failure"])
-        error.pop("bin",None)
-        archive_failures.setdefault((error["job_id"],error["at"]),{**error,"kind":row["kind"]})
-    pending["archive_failures"]=list(archive_failures.values())[:50]
+        if row["kind"]=="substack":
+            error=cookie_diagnostics.current(error,row["source_key"])
+        if error is not None:
+            archive_failures.append({**error,"kind":row["kind"],"job_id":row["job_id"],
+                "author_key":row["source_key"],"state":row["status"]})
+    pending["archive_failures"]=archive_failures
     return {**health,"operations":pending,"page_limit":50}
 
 

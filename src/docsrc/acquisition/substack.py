@@ -64,6 +64,21 @@ def post_endpoint(locator: str, host: str) -> tuple[str, str]:
 
 def session_cookie(host: str, *, installation_state: Path | None = None) -> str:
     """Read an exact-host override or explicitly shared native-domain session."""
+    header, _, _ = _read_session_cookie(host, installation_state)
+    return header
+
+
+def check_session_cookie(host: str, *, installation_state: Path) -> dict:
+    """Check the same local session as acquisition without exposing it or sending it."""
+    try:
+        _, filename, location = _read_session_cookie(host, installation_state)
+    except SubstackCookieError as exc:
+        return {"status":"unreadable", "detail":str(exc)}
+    return {"status":"readable", "detail":f"Docsrc can read {filename} under {location}. "
+            "Retry the failed operation to check subscriber access with Substack."}
+
+
+def _read_session_cookie(host: str, installation_state: Path | None) -> tuple[str, str, str]:
     if not publication_host(host):
         raise SubstackAccessError("Invalid Substack publication hostname.")
     configured = os.environ.get(COOKIES_ENV)
@@ -115,7 +130,7 @@ def session_cookie(host: str, *, installation_state: Path | None = None) -> str:
             f"Invalid format in {filename} under {location}. Paste the actual cookie name and value as "
             "substack.sid=VALUE or connect.sid=VALUE (separate both with a semicolon). "
             "Use a local editor, not JSON, a browser export or only the value. Then retry.") from None
-    return "; ".join(f"{name}={value}" for name,value in values.items())
+    return "; ".join(f"{name}={value}" for name,value in values.items()), filename, location
 
 
 def fetch_post(url: str, size: int, host: str, *, authenticated: bool = True,

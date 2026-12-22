@@ -924,6 +924,9 @@ async function assertArchiveHttpInspector(page,publication){
     subscriber_request:true,content_type:"application/json",body_json:body};
   let recorded=false,localFailure=false,jobId;
   const cookieDetail="The state cookies/ directory is missing in this installation.";
+  const cookieCheck="**/collections/reference/connectors/substack/session-check?source=*";
+  const cookieStatus="Docsrc can read substack.com.cookie for this publication.";
+  await page.route(cookieCheck,route=>route.fulfill({json:{status:"readable",detail:cookieStatus}}));
   const failure=()=>localFailure?{at,code:"substack_cookie_lookup_failed",detail:cookieDetail,phase:"credentials"}:
     {code:"http_400",detail:"HTTP 400",...(recorded?{at,response_id:id,phase:"request"}:{})};
   await page.route(statusPath,async route=>{
@@ -1008,8 +1011,12 @@ async function assertArchiveHttpInspector(page,publication){
     await legacy.getByText(cookieDetail,{exact:true}).waitFor();
     await legacy.getByText("Reading the local subscriber session",{exact:true}).waitFor();
     await legacy.getByText("No request was sent",{exact:true}).waitFor();
+    await legacy.getByRole("button",{name:"Check local session",exact:true}).click();
+    await legacy.getByText(cookieStatus,{exact:true}).waitFor();
+    await legacy.getByText(cookieDetail,{exact:true}).waitFor({state:"hidden"});
     await legacy.getByRole("button",{name:"Close",exact:true}).click();
   }finally{
+    await page.unroute(cookieCheck);
     await page.unroute(statusPath);await page.unroute(opsPath);await page.unroute(errorPath);
   }
   await page.getByRole("button",{name:"Connectors",exact:true}).click();

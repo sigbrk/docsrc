@@ -314,7 +314,7 @@ class BookmarkInput(Strict):
 _METADATA_GET={"/api/v2/capture-tags","/api/v2/access","/api/v2/session","/api/v2/capabilities",
                "/api/v2/collections","/api/v2/name","/api/v2/overview","/api/v2/navigation-counts","/api/v2/operations","/api/v2/models/codex",
                "/api/v2/settings","/api/v2/sources","/api/v2/sources/profiles","/api/v2/connectors","/api/v2/connectors/status","/api/v2/connectors/activity","/api/v2/connectors/classifier","/api/v2/consumers",
-               "/api/v2/consumers/audit","/api/v2/consumers/waiting","/api/v2/library","/api/v2/library/tags","/api/v2/library/suggestions","/api/v2/library/withdrawn","/api/v2/staging","/api/v2/staging/suggestions","/api/v2/staging/examples","/api/v2/staging/classifier-audit",
+               "/api/v2/connectors/substack/session-check","/api/v2/consumers/audit","/api/v2/consumers/waiting","/api/v2/library","/api/v2/library/tags","/api/v2/library/suggestions","/api/v2/library/withdrawn","/api/v2/staging","/api/v2/staging/suggestions","/api/v2/staging/examples","/api/v2/staging/classifier-audit",
                "/api/v2/index/status","/api/v2/index/activity","/api/v2/index/topics","/api/v2/index/authors","/api/v2/index/author-review",
                "/api/v2/index/proposals","/api/v2/index/dossiers","/api/v2/index/reviews"}
 
@@ -1110,10 +1110,30 @@ class Handler(BaseHTTPRequestHandler):
             return
         scheduler=Scheduler(lib,live_polls=getattr(app,"live_polls",None))
         def with_live_polls(item):
-            return {**item,"live_polls":scheduler.live_polls.view(collection,item["generation"])}
+            runs=scheduler.live_polls.view(collection,item["generation"])
+            if item["definition"]["kind"]=="substack":
+                from docsrc.connectors.substack import SubstackCookieDiagnostics
+                diagnostics=SubstackCookieDiagnostics(lib.installation.state)
+                runs=[current for run in runs if (current:=diagnostics.current(run)) is not None]
+            return {**item,"live_polls":runs}
 
         def connector_items():
             return [with_live_polls(item) for item in scheduler.list(actor)]
+        if path=="/api/v2/connectors/substack/session-check" and not post:
+            from docsrc.acquisition.substack import check_session_cookie
+            from docsrc.connectors.substack import SubstackSettings, publication_feed
+
+            query=parse_qs(parsed.query,keep_blank_values=True,max_num_fields=1)
+            if set(query)!={"source"} or len(query["source"])!=1:
+                raise HttpError(400,"Select a configured Substack publication.")
+            endpoint=publication_feed(query["source"][0])
+            row=lib.db.execute("""SELECT json_extract(definition,'$.settings') FROM connector_instances
+                WHERE collection=? AND json_extract(definition,'$.kind')='substack'""",(collection,)).fetchone()
+            if row is None or not any(feed.endpoint==endpoint and feed.acquisition=="subscriber"
+                                      for feed in SubstackSettings.model_validate_json(row[0]).feeds):
+                raise HttpError(404,"Subscriber retrieval is not configured for this publication in the selected collection.")
+            self._json(200,check_session_cookie(urlsplit(endpoint).netloc,installation_state=lib.installation.state))
+            return
         if path=="/api/v2/connectors/classifier":
             if post:
                 m=self._model(ClassifierConfigInput)

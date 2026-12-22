@@ -6,6 +6,7 @@ is obtained. Feed records keep the same identity as generic RSS captures.
 from __future__ import annotations
 
 from dataclasses import replace
+from pathlib import Path
 from typing import Literal
 from urllib.error import HTTPError
 from urllib.parse import urljoin, urlsplit
@@ -17,12 +18,63 @@ from docsrc.acquisition.html_text import PageText
 from docsrc.acquisition.network import clean_url, MAX_EXACT_JSON_INTEGER
 from docsrc.acquisition.render import plain_html, markdown_text
 from docsrc.acquisition.substack import (default_post_bytes, GATED_AUDIENCES, PAID_AUDIENCES, SubstackAccessError,
-    publication_host, post_endpoint, parse_post, verify_body)
+    check_session_cookie, publication_host, post_endpoint, parse_post, verify_body)
 from docsrc.core.models import Artifact, DocumentMetadata, DocumentPacket, Provenance, fingerprint
 from .base import Discovery, Fetcher, PollContext, PollResult
 from .rss import CONTENT, RSSConnector, RSSFeed, RSSSettings, feed_endpoint, _text
 
 LIKELY_PAID_PREVIEW = "substack/likely-paid-preview"
+
+
+class SubstackCookieDiagnostics:
+    """Recheck local failures against the current service filesystem, once per host per response."""
+
+    def __init__(self, state: Path):
+        self.state=state
+        self.checks: dict[str,dict]={}
+
+    def current(self, failure: dict | None, source: str | None=None) -> dict | None:
+        if not failure:
+            return failure
+        code=failure.get("code")
+        legacy=(code=="substack_access_unverified" and (failure.get("detail") or "").endswith(
+            "Check the selected installation and any path override."))
+        if code!="substack_cookie_lookup_failed" and not legacy:
+            return failure
+        source=source or failure.get("author_url") or failure.get("author_key") or failure.get("source")
+        try:
+            host=urlsplit(source if "://" in source else "//"+source).hostname if source else None
+        except ValueError:
+            return failure
+        if not host or not publication_host(host):
+            return failure
+        if host not in self.checks:
+            self.checks[host]=check_session_cookie(host,installation_state=self.state)
+        check=self.checks[host]
+        if check["status"]=="readable":
+            return None
+        return {**failure,"code":"substack_cookie_lookup_failed","phase":"credentials","detail":check["detail"]}
+
+    def apply(self, view: dict) -> None:
+        """Update the presentation without changing retry state or diagnostic history."""
+        for source in [view,*view.get("authors",[])]:
+            endpoint=source.get("author_url")
+            recorded=source.get("last_poll_error")
+            if recorded:
+                current=self.current(recorded,endpoint)
+                source["last_poll_error"]=current
+                if source.get("error_code") and source["error_code"]==recorded.get("code"):
+                    source["error_code"]=current["code"] if current else None
+                    if current is None:
+                        source["failure_count"]=0
+                        source.pop("error_detail",None)
+            job=source.get("archive")
+            if job and job.get("last_error"):
+                current=self.current(job["last_error"],endpoint)
+                source["archive"]={**job,"last_error":current,
+                                   "can_skip":job["can_skip"] and current is not None}
+        for bucket in view["poll_activity"]["buckets"]:
+            bucket["errors"]=[current for error in bucket["errors"] if (current:=self.current(error)) is not None]
 
 
 def subscriber_revision(revision: str) -> str:

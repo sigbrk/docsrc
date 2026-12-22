@@ -52,7 +52,7 @@ from . import watch_schedule as ws
 from .youtube import caption_queue
 from .rss import receipt_key as rss_receipt_key, publication_date as rss_publication_date
 from .twitter import PollTier, TwitterPage, TwitterSettings
-from .substack import subscriber_revision
+from .substack import SubstackCookieDiagnostics, subscriber_revision
 from . import archive
 from .substack_archive import SubstackArchiveCheckpointError, reconcile_live, reconcile_article_update
 from docsrc.acquisition.tweet_timeline import canonical_author, TimelinePaginationStalled, enrich_article_observation, enrich_reply_observation
@@ -776,7 +776,7 @@ class Scheduler:
                              provider_pause_until=pause,provider_backoff_until=ts.provider_backoff(self.db,now))
         intake_progress=_intake_progress(totals,_pending_total(pages),waiting_total)
         acceptance["discovered"]=intake_progress["discovered"]
-        return {"id":row["id"],"definition":definition,"revision":row["config_revision"],
+        view={"id":row["id"],"definition":definition,"revision":row["config_revision"],
                 "generation":row["generation"],"enabled":bool(row["enabled"]),"status_at":_stamp(now),
                 "pending_configuration":pending,"scheduler_error":accounting.get("scheduler_error"),
                 "due_at":row["due_at"],"last_attempt":row["last_attempt"],"last_success":row["last_success"],
@@ -792,6 +792,9 @@ class Scheduler:
                 "window_begin":row["window_begin"],"window_end":row["window_end"],
                 "pending_batch":ready,
                 "batch_digest":digests.get(focus),**extra}
+        if definition["kind"]=="substack":
+            SubstackCookieDiagnostics(self.library.installation.state).apply(view)
+        return view
 
     def list(self,actor: Actor) -> list[dict]:
         return [self._view(self._row(r["id"])) for r in self.db.execute(

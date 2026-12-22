@@ -1489,15 +1489,18 @@ function connectorFailureDialog(error,record){
     record?"HTTP "+record.status+" response details":archival?"Historical archival error details":"Polling error details";
   const time=record?.at||error?.at;
   const source=connectorErrorSource(error)||record?.source||record?.host;
+  const phase=error?.phase;
   const step=error?.step||({preparation:archival?"Preparing archive step":"Preparing poll",request:"Provider request",processing:"Processing response",
-    credentials:"Reading the local subscriber session",discovery:"Discovery",admission:"Admission"})[error?.phase];
-  const stoppedLocally=error?.phase==="credentials"||error?.code==="substack_archive_checkpoint_incompatible";
+    credentials:"Reading the local subscriber session",discovery:"Discovery",admission:"Admission"})[phase];
+  const stoppedLocally=phase==="credentials"||error?.code==="substack_archive_checkpoint_incompatible";
   const videoId=typeof error?.video_id==="string"&&/^[A-Za-z0-9_-]{11}$/.test(error.video_id)?error.video_id:null;
   const video=videoId?link(document.createDocumentFragment(),"Open video ("+videoId+")",
     "https://www.youtube.com/watch?v="+videoId):null;
   dialog.setAttribute("aria-label",title);
   append(dialog,"h3",title);
-  if(error?.code||error?.detail)append(dialog,"p",error.code?connectorDiagnostic(error.code,error.detail):error.detail).className="failure-cause";
+  const cause=error?.code||error?.detail?
+    append(dialog,"p",error.code?connectorDiagnostic(error.code,error.detail):error.detail):null;
+  if(cause)cause.className="failure-cause";
   if(error?.next_action)append(dialog,"p",error.next_action).className="failure-remedy";
   detailList(dialog,[...(error?.retry_at?[["Retry eligible",dateStamp(error.retry_at)]]:[]),
     ["Connector",connectorProviderName(record?.kind||error?.kind)],
@@ -1542,6 +1545,24 @@ function connectorFailureDialog(error,record){
       body.setAttribute("aria-label","JSON response body");
       append(body,"code",record.body_json);
     }else if(!message)quietText(dialog,record.body_note||"No error message was recorded for this response.");
+  }
+  const publication=error?.author_url||error?.author_key;
+  if(error?.kind==="substack"&&publication?.startsWith("https://")&&
+     (phase==="credentials"||["substack_access_unverified","substack_session_rejected"].includes(error.code))){
+    const actions=append(dialog,"div","");actions.className="toolbar";
+    const result=quietText(dialog,"");result.setAttribute("role","status");result.hidden=true;
+    const check=button(actions,"Check local session",async()=>{
+      check.disabled=true;result.hidden=false;result.textContent="Checking the session file on the Docsrc server…";
+      try{
+        const current=await call("/api/v2/connectors/substack/session-check?"+new URLSearchParams({source:publication}));
+        result.textContent=current.detail;
+        if(phase==="credentials"&&cause){
+          if(current.status==="readable")cause.hidden=true;
+          else{cause.hidden=false;cause.textContent=current.detail;result.hidden=true;}
+        }
+      }catch(err){result.textContent=err.message;}
+      finally{check.disabled=false;}
+    },"quiet");
   }
   dialog.addEventListener("close",()=>dialog.remove(),{once:true});showDashboardDialog(dialog);
 }

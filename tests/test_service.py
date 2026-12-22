@@ -1402,6 +1402,75 @@ serve(Path(sys.argv[1]),0,authentication="required")
         self.assertEqual(recovered["steps"][-1]["host"],"example.org")
         self.assertNotIn("ended_at",recovered["steps"][-1])
 
+    def test_fixed_substack_cookie_removes_recorded_lookup_failure_from_status(self):
+        from docsrc.acquisition.substack import COOKIES_ENV
+        from docsrc.connectors.base import ScheduleDefinition
+        from docsrc.connectors.scheduler import Scheduler
+        from docsrc.core.installation import open_read_snapshot
+
+        endpoint="https://fixture.substack.com/feed"
+        now=datetime.now(timezone.utc)
+        failure={"at":now.isoformat(),"code":"substack_access_unverified","phase":"request",
+                 "detail":"The state cookies/ directory is missing. Check the selected installation and any path override."}
+        with open_installation(self.state) as (installation,db):
+            scheduler=Scheduler(Library(installation,db),clock=lambda:now)
+            connector=scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="substack",
+                settings={"feeds":[{"endpoint":endpoint,"acquisition":"subscriber","enabled":False}]}))
+            job=scheduler.archives.control(LOCAL_OWNER,connector["id"],endpoint,"archive_start",
+                connector["revision"],connector["generation"],None,None)["authors"][0]["archive"]
+            row=scheduler._row(connector["id"])
+            _,_,schedules,_=scheduler._watch_state(row)
+            poll_failure={**failure,"author_url":endpoint}
+            schedules[endpoint].update(error_code=failure["code"],failure_count=1,last_poll_error=poll_failure)
+            counts={**json.loads(row["counts"]),"author_schedule":schedules,"last_poll_error":poll_failure}
+            with db:
+                db.execute("UPDATE connector_runtime SET counts=?,error_code=?,failure_count=1 WHERE instance_id=?",
+                           (json.dumps(counts),failure["code"],connector["id"]))
+                db.execute("""UPDATE connector_archives SET status='paused',state=json_set(state,'$.last_error',json(?))
+                              WHERE job_id=?""",(json.dumps(failure),job["job_id"]))
+                scheduler.record_archive_failure(connector["id"],endpoint,job["job_id"],failure,None,now)
+
+        with patch.dict(os.environ,{"DOCSRC_INSTALLATION":str(self.root/"other-installation")}):
+            os.environ.pop(COOKIES_ENV,None)
+            self.start()
+        self.login()
+        base="/api/v2/collections/reference/connectors"
+        route=base+"/substack/session-check?"+urlencode({"source":endpoint})
+        self.assertEqual(self.http("GET",route,headers=self.bearer())[0],403)
+        missing=self.owner_call("GET",route)
+        self.assertEqual(missing["status"],"unreadable")
+        self.assertIn("No request was sent to Substack",missing["detail"])
+        def current():
+            return self.owner_call("GET",base+"/status")["items"][0]
+        blocked=current()["authors"][0]
+        self.assertEqual(blocked["archive"]["last_error"]["phase"],"credentials")
+        self.assertEqual(blocked["error_code"],"substack_cookie_lookup_failed")
+
+        parent=self.state/"cookies"
+        parent.mkdir(mode=0o700)
+        directory=parent/"substack.com"
+        directory.mkdir(mode=0o700)
+        cookie=directory/"substack.com.cookie"
+        cookie.write_text("substack.sid=fixture-private-value")
+        cookie.chmod(0o600)
+        checked=self.owner_call("GET",route)
+        self.assertEqual(checked["status"],"readable")
+        self.assertNotIn("fixture-private-value",json.dumps(checked))
+        self.assertNotIn(str(self.state),json.dumps(checked))
+        status=current()
+        archive=status["authors"][0]["archive"]
+        self.assertEqual((archive["job_id"],archive["status"],archive["last_error"]),
+                         (job["job_id"],"paused",None))
+        self.assertIsNone(status["authors"][0]["error_code"])
+        self.assertFalse(any(bucket["errors"] for bucket in status["poll_activity"]["buckets"]))
+        operations=self.owner_call("GET","/api/v2/operations")["operations"]
+        self.assertEqual(operations["archive_failures"],[])
+        self.assertIsNone(operations["connectors"][0]["error_code"])
+        with open_read_snapshot(self.state) as (_,db):
+            recorded=db.execute("SELECT json_extract(state,'$.last_error') FROM connector_archives WHERE job_id=?",
+                                (job["job_id"],)).fetchone()[0]
+        self.assertEqual(json.loads(recorded),failure)
+
     def test_fxtwitter_api_failure_has_one_redacted_record_across_restart(self):
         self.start_poll_fixture(b'HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n'
             b'{"code":500,"message":"Upstream timeline lookup failed","error":{"token":"private-token"},'
