@@ -117,6 +117,7 @@ def check(page):
     reader.evaluate("el=>{el.scrollTop=180}")
     nav("overview")
     nav("staging")
+    expect(reader).not_to_have_attribute("aria-busy","true")
     expect(find("#staging-page")).to_have_attribute("data-reading","focus")
     expect(heading).to_have_text("Entry 34")
     expect(reader).to_have_js_property("scrollTop",180)

@@ -603,7 +603,7 @@ const desk=(()=>{
     if(changed&&pos&&item?.key===pos.key)q.full=!!pos.full;
     if(!item)q.full=false;
     if(changed||entries.length!==q.items.length||entries.some((entry,i)=>entry!==q.items[i])){
-      const atTop=q.list.scrollTop===0;
+      const atTop=!q.stage&&q.list.scrollTop===0;
       const anchor=old?.row.isConnected?old.row.getBoundingClientRect().top:null;
       observeUnread(q,entries);
       // Reconcile by identity to retain focus, checkboxes and scroll while polling.
