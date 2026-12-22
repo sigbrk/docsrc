@@ -37,8 +37,8 @@ export function makeMock({trusted=false,collections=['fixture.reference','other.
   path='/api/v2'+match[2];
   if(req.method==='GET'&&/^\/api\/v2\/captures\/by-request\/[0-9a-f-]+\?progress=1$/.test(path)&&controls.capturePhase){
     const binding=req.headers['x-docsrc-capture-binding'];
-    const phase=controls.capturePhase(binding);
-    return reply(200,{phase},{'X-Docsrc-Capture-Binding':binding});
+    const progress=controls.capturePhase(binding);
+    return reply(200,typeof progress==='string'||progress===null?{phase:progress}:progress,{'X-Docsrc-Capture-Binding':binding});
   }
   if(req.method==='GET'&&/^\/api\/v2\/captures\/(?:by-request\/)?[0-9a-f-]+$/.test(path)){
     statusRequests.push(path);

@@ -6,6 +6,7 @@ capture row binds wire bytes and keeps human notes outside portable Markdown.
 from __future__ import annotations
 
 import base64
+from collections import deque
 from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from datetime import datetime, timezone
@@ -265,11 +266,11 @@ def _validate_destination(actor: Actor,collection: str) -> None:
 
 
 class CaptureProgress:
-    """Live phase of exact, authorized submissions, with no durable state."""
+    """Recent phase transitions of exact, authorized live submissions."""
 
     def __init__(self):
         self._lock=Lock()
-        self._active: dict[tuple[str,str,str,str],dict[object,str]]={}
+        self._active: dict[tuple[str,str,str,str],dict[object,deque[str]]]={}
 
     @contextmanager
     def track(self, actor: Actor, collection: str, cid: str, binding: str):
@@ -277,12 +278,14 @@ class CaptureProgress:
         attempt=object()
         with self._lock:
             phases=self._active.setdefault(key,{})
-            phases[attempt]="preparing"
+            # Bound the history returned in each status response, even for multi-item media.
+            history=deque(["preparing"],maxlen=16)
+            phases[attempt]=history
 
         def update(phase: str):
             with self._lock:
-                if attempt in phases:
-                    phases[attempt]=phase
+                if attempt in phases and history[-1]!=phase:
+                    history.append(phase)
 
         try:
             yield update
@@ -292,13 +295,13 @@ class CaptureProgress:
                 if not phases:
                     del self._active[key]
 
-    def phase(self, actor: Actor, cid: str, binding: str) -> str | None:
+    def snapshot(self, actor: Actor, cid: str, binding: str) -> dict:
         collection=select_collection(actor.collections,None)
         actor.require(collection)
         key=(actor.id,collection,_uuid(cid),binding)
         with self._lock:
-            phases=self._active.get(key,{})
-            return next(iter(phases.values()),None)
+            history=next(iter(self._active.get(key,{}).values()),None)
+            return {"phase":history[-1] if history else None,"phases":list(history or ())}
 
 
 def capabilities(actor: Actor, *, capture_only: bool) -> dict:

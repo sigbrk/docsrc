@@ -12,17 +12,21 @@ const CAPTURE_ERRORS=new Set(['already_saved_for_staging','capture_rejected','ca
 // Give media acquisition time to settle before offering receipt reconciliation.
 const MEDIA_CAPTURE_WAIT_MS = 120_000;
 export const CAPTURE_PHASES = {
-    preparing: {step:'prepare', message:'Preparing capture on Docsrc…'},
-    acquiring: {step:'retrieve', message:'Retrieving source…'},
-    media: {step:'retrieve', message:'Downloading media…'},
-    captions: {step:'retrieve', message:'Looking for captions…'},
-    preparing_audio: {step:'retrieve', message:'Preparing audio for Whisper…'},
-    transcribing: {step:'retrieve', message:'Transcribing with Whisper…'},
-    saving: {step:'finish', message:'Saving to library…'},
-    forwarding: {step:'finish', message:'Queuing for forwarding…'},
-    staging: {step:'finish', message:'Sending to staging…'},
+    preparing: 'Preparing capture on Docsrc…',
+    acquiring: 'Retrieving source…',
+    media: 'Downloading media…',
+    captions: 'Looking for captions…',
+    preparing_audio: 'Preparing audio for Whisper…',
+    transcribing: 'Transcribing with Whisper…',
+    saving: 'Saving to library…',
+    forwarding: 'Queuing for forwarding…',
+    staging: 'Sending to staging…',
 } as const;
 export type CapturePhase = keyof typeof CAPTURE_PHASES;
+export const MAX_CAPTURE_PHASES = 16;
+function isCapturePhase(value: unknown): value is CapturePhase {
+    return typeof value==='string'&&Object.hasOwn(CAPTURE_PHASES,value);
+}
 export async function request(options: Options, token: string, path: string, body?: string, binding?: string,
                               timeout = path === ROUTES.captureLookup ? 4000 : 20000,
                               timing?: { active?: () => boolean; signal?: AbortSignal }): Promise<{
@@ -125,15 +129,17 @@ export async function send(options: Options, token: string, body: string, dest: 
     if (r.status !== 202) throw new ApiError('No durable HTTP 202 receipt; reconcile before retry.');
     return receipt(r.data,dest,id,id);
 }
-export async function capturePhase(options: Options, token: string, id: string, binding: string,
-                                   signal: AbortSignal): Promise<CapturePhase | null> {
+export async function captureProgress(options: Options, token: string, id: string, binding: string,
+                                      signal: AbortSignal): Promise<{phase:CapturePhase|null; phases?:CapturePhase[]}> {
     const r = await request(options, token, ROUTES.captures+'/by-request/'+uuid(id)+'?progress=1',
         undefined, binding, 4000, {signal});
-    const phase=(r.data as {phase?:unknown}|null)?.phase;
-    if (phase === null) return null;
-    if (typeof phase !== 'string' || !Object.hasOwn(CAPTURE_PHASES,phase))
+    const {phase,phases}=(r.data as {phase?:unknown;phases?:unknown}|null)??{};
+    if (phase!==null&&!isCapturePhase(phase))
         throw new ApiError('Invalid capture progress.');
-    return phase as CapturePhase;
+    if (phases!==undefined&&(!Array.isArray(phases)||phases.length>MAX_CAPTURE_PHASES||
+        !phases.every(isCapturePhase)||(phases.at(-1)??null)!==phase))
+        throw new ApiError('Invalid capture progress history.');
+    return {phase,phases};
 }
 export async function status(options: Options, token: string, id: string, dest: string, key: string): Promise<Receipt> {
     if (options.destination !== dest) fail('Receipt collection binding conflict.');

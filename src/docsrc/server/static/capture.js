@@ -4278,7 +4278,7 @@ function syncLivePollCard(card,item){
       const title=append(entry,"div","");title.className="poll-run-heading";
       append(title,"span","");append(title,"strong","");append(title,"span","");
       badge(title,"","neutral").setAttribute("role","status");
-      append(entry,"ol","").className="poll-steps";
+      append(entry,"ol","").className="progress-ladder poll-steps";
     }
     entries.delete(run.id);
     const title=entry.firstElementChild.children;
@@ -4315,7 +4315,7 @@ function syncLivePollCard(card,item){
       syncPollSource(append(summary,"span",""),item,view);
       summary.append(" · "+view.state);
       renderPollSteps(append(record,"ol",""),view.rows);
-      record.lastElementChild.className="poll-steps";
+      record.lastElementChild.className="progress-ladder poll-steps";
       list.insertBefore(record,list.children[index]);
     }
     previous.delete(run.id);

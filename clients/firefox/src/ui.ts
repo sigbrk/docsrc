@@ -1,4 +1,5 @@
 import type { Capabilities, Options, Receipt } from './contracts.js';
+import type { CapturePhase } from './api.js';
 import type { Outcome } from './receipt-status.js';
 export type RecentReceipt = {
     id: string;
@@ -8,8 +9,7 @@ export type RecentReceipt = {
     outcome: Outcome;
     items: Array<Omit<Receipt['items'][number], 'user_assessment'> & { confidence?: string }>;
 };
-export type CaptureStep = 'prepare' | 'retrieve' | 'finish';
-export type CaptureProgress = { startedAt: number; step?: CaptureStep };
+export type CaptureProgress = { startedAt: number; phase?: CapturePhase; phases?: CapturePhase[] };
 export type PendingCapture = {
     id: string;
     label: string;
@@ -20,7 +20,6 @@ export type PendingCapture = {
     blocked: boolean;
     working: boolean;
     operation: string;
-    retrieval: boolean;
     progress?: CaptureProgress;
     message: string;
 };

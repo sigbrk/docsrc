@@ -58,7 +58,7 @@ test('Updating preserves the previous pending request byte for byte',async()=>{
  await clean();
 });
 
-test('A slow capture exposes its verified current step and elapsed time to a reopened popup', {timeout:10000},async t=>{
+test('A slow capture exposes verified phase history and elapsed time to a reopened popup', {timeout:10000},async t=>{
  await clean();
  const m=await fixture(t,{trusted:true,collections:['reference']});
  let release, phase='captions', observedBinding;
@@ -74,7 +74,7 @@ test('A slow capture exposes its verified current step and elapsed time to a reo
   while(Date.now()<deadline){
    const item=(await msg('popupState')).pendingCaptures.find(p=>p.id===entry.clientKey);
    if(item?.message===message){
-    assert.equal(item.working,true);assert.equal(item.operation,'Save');assert.equal(item.retrieval,true);
+    assert.equal(item.working,true);assert.equal(item.operation,'Save');
     return item.progress;
    }
    await delay(20);
@@ -83,13 +83,15 @@ test('A slow capture exposes its verified current step and elapsed time to a reo
  }
  try{
   const first=await expectPhase('Looking for captions…');
-  assert.equal(first.step,'retrieve');
+  assert.equal(first.phase,'captions');
+  assert.deepEqual(first.phases,['captions']);
   assert.ok(first.startedAt<=Date.now());
   assert.equal(observedBinding,createHash('sha256').update(m.requests[0].body).digest('hex'));
-  phase='transcribing';
-  assert.deepEqual(await expectPhase('Transcribing with Whisper…'),first);
-  phase='saving';
-  assert.deepEqual(await expectPhase('Saving to library…'),{...first,step:'finish'});
+  const retrieval=['acquiring','captions','media','preparing_audio','transcribing'];
+  phase={phase:'transcribing',phases:retrieval};
+  assert.deepEqual(await expectPhase('Transcribing with Whisper…'),{...first,...phase});
+  phase={phase:'saving',phases:[...retrieval,'saving']};
+  assert.deepEqual(await expectPhase('Saving to library…'),{...first,...phase});
  }finally{release();}
  assert.equal((await result).completedCapture,entry.clientKey);
  assert.deepEqual((await msg('popupState')).pendingCaptures,[]);

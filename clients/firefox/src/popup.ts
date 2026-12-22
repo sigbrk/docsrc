@@ -1,4 +1,5 @@
-import { type CaptureMatch, type Draft, type Mode, type Observation, type Sensitivity, type Target, type Handling, HANDLINGS, byteLength, envelope, locator, recognize, retrievalAvailable, retrievesBeforeReceipt } from './contracts.js';
+import { CAPTURE_PHASES, type CapturePhase } from './api.js';
+import { type CaptureMatch, type Draft, type Mode, type Observation, type Sensitivity, type Target, type Handling, HANDLINGS, byteLength, envelope, locator, recognize, retrievalAvailable } from './contracts.js';
 import { browserArticleImages } from './article-media.js';
 import { syncTagPicker } from './tag-picker.js';
 import { syncMonitoring } from './monitor-editor.js';
@@ -76,7 +77,7 @@ const pendingActions=new Set<string>();
 const pendingFeedback=new Map<string,string>();
 let pendingSignature='';
 let pendingRefresh=0;
-let localCapture: {id:string;operation:string;message:string;retrieval:boolean;progress:CaptureProgress} | undefined;
+let localCapture: {id:string;operation:string;message:string;progress:CaptureProgress} | undefined;
 let elapsedSince: number | undefined;
 let elapsedTimer: ReturnType<typeof setInterval> | undefined;
 browser.runtime.onMessage?.addListener((message,sender)=>{
@@ -177,29 +178,69 @@ function showElapsed(startedAt?:number) {
     update();
     elapsedTimer=setInterval(update,1000);
 }
+const retrievalPhases=new Set<CapturePhase>(['acquiring','media','captions','preparing_audio','transcribing']);
+let captureStepsSignature='';
+function renderCaptureSteps(phases:CapturePhase[],phase?:CapturePhase) {
+    const list=$('captureSteps');
+    const steps=phases.filter(value=>retrievalPhases.has(value));
+    const current=phase!==undefined&&phase===steps.at(-1);
+    const signature=JSON.stringify([steps,phase]);
+    if(captureStepsSignature!==signature){
+        captureStepsSignature=signature;
+        list.replaceChildren(...steps.map((value,index)=>{
+            const row=document.createElement('li');
+            const marker=document.createElement('span');
+            marker.setAttribute('aria-hidden','true');
+            const label=document.createElement('strong');
+            label.textContent=CAPTURE_PHASES[value].replace(/…$/,'');
+            const last=index===steps.length-1;
+            if(last&&current){
+                row.dataset.tone='info';
+                row.setAttribute('aria-current','step');
+                marker.textContent='●';
+            }else if(last&&phase===undefined){
+                row.dataset.tone='neutral';
+                marker.textContent='↻';
+                row.setAttribute('aria-label',label.textContent+' · Last confirmed step');
+            }else{
+                row.dataset.tone='good';
+                marker.textContent='✓';
+                row.setAttribute('aria-label',label.textContent+' · Finished');
+            }
+            row.append(marker,label);
+            return row;
+        }));
+        list.hidden=!steps.length;
+        if(steps.length)requestAnimationFrame(()=>{list.scrollTop=list.scrollHeight;});
+    }
+    hide('captureWait',!!steps.length);
+    return current;
+}
 function renderProgress(entries=state.pendingCaptures??[]) {
     const active=entries.filter(p=>p.working);
     const foreground=localCapture && (active.find(p=>p.id===localCapture?.id)??localCapture);
     const current=foreground??active[0];
     const count=active.length+Number(!!localCapture&&!active.some(p=>p.id===localCapture?.id));
     const aggregate=count>1&&!foreground;
+    const inLadder=renderCaptureSteps(aggregate?[]:current?.progress?.phases??[],
+        aggregate?undefined:current?.progress?.phase);
     if (current) {
-        const phase=aggregate?`${count} captures in progress · See Pending submissions`:
-            count>1?`${current.message} · +${count-1} active`:current.message;
-        if($('capturePhase').textContent!==phase)text('capturePhase',phase);
-        if($('captureOperation').textContent!==current.operation)text('captureOperation',current.operation);
-        for(const step of $('captureSteps').querySelectorAll<HTMLElement>('[data-step]')){
-            const name=step.dataset.step;
-            step.hidden=name==='retrieve'&&!current.retrieval&&current.progress?.step!=='retrieve';
-            if(name===current.progress?.step)step.setAttribute('aria-current','step');
-            else step.removeAttribute('aria-current');
-        }
+        const concurrent=count>1?' · +'+(count-1)+' active':'';
+        const message=aggregate?count+' captures in progress · See Pending submissions':current.message+concurrent;
+        if($('capturePhase').textContent!==message)text('capturePhase',message);
+        if(inLadder&&$('captureOperation').textContent!==current.operation+concurrent)
+            text('captureOperation',current.operation+concurrent);
     }
+    $('capturePhase').classList.toggle('current-in-ladder',inLadder);
+    hide('captureOperation',!inLadder);
     showElapsed(aggregate?undefined:localCapture?.progress.startedAt??current?.progress?.startedAt);
-    hide('captureSteps',aggregate);
     hide('captureProgress',!current);
     hide('captureHeader',$('captureActions').hidden&&$('monitorActions').hidden&&!current);
 }
+new ResizeObserver(([entry])=>{
+    const height=entry!.target.getBoundingClientRect().height;
+    document.documentElement.style.setProperty('--popup-header-height',height+'px');
+}).observe($('captureHeader'));
 function renderReceipts(s: ViewState) {
     const entries = s.recent ?? [];
     hide('receiptPanel', !entries.length || (!!monitorProfile(target.url) && !receiptOnly));
@@ -452,8 +493,7 @@ async function submitCapture(handling:Handling) {
     const largeMediaOverride = !field('largeMediaOverride').disabled && field('largeMediaOverride').checked;
     const bookmarkOnSave=handling!=='forward'&&!field('bookmarkOnSave').disabled&&field('bookmarkOnSave').checked;
     const operation=handling==='forward'?'Forward':handling==='stage'?'Stage':bookmarkOnSave?'Save and bookmark':'Save';
-    localCapture={id:clientKey,operation,message:'Preparing capture in Firefox…',retrieval:false,
-        progress:{startedAt:Date.now(),step:'prepare'}};
+    localCapture={id:clientKey,operation,message:'Preparing capture in Firefox…',progress:{startedAt:Date.now()}};
     notice('');
     renderProgress();
     try {
@@ -498,7 +538,6 @@ async function submitCapture(handling:Handling) {
             ...(youtubeAudioFallback ? {youtubeAudioFallback} : {}),
             ...(largeMediaOverride && fetch && !article && ['tweet','youtube'].includes(obs.profile_hint) ? {largeMediaOverride} : {}),
         };
-        localCapture.retrieval=retrievesBeforeReceipt(handling,draft.acquisition,article);
         if (article && fetch && caps.xArticleImages && obs.snapshot) {
             localCapture.message='Collecting X Article images in Firefox…';
             renderProgress();

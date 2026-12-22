@@ -379,9 +379,6 @@ export function richCapabilities(v: unknown): Capabilities {
         captureLargeMedia: o.capture_large_media === true,
         tweetSnapshotFallback: o.tweet_snapshot_fallback === true };
 }
-export function retrievesBeforeReceipt(handling: Handling | undefined, acquisition: Acquisition | undefined, article: boolean): boolean {
-    return acquisition === 'server_if_allowed' && (handling !== 'stage' || article);
-}
 export function retrievalAvailable(target: Destination, raw?: string): boolean {
     if (!target.acquisition.includes('server_if_allowed') || !raw || monitorProfile(raw)) return false;
     let url: URL; try { url = new URL(locator(raw)); } catch { return false; }

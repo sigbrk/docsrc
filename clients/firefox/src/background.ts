@@ -1,10 +1,10 @@
-import { type Options, type Capabilities, type CaptureMatch, type Receipt, type Target, type Mode, type Observation, type Handling, type Acquisition, validateOptions, validateToken, permissionPattern, dashboardUrl, uuid, obj, envelope, safeId, safeCaptureTag, fail, LIMITS, byteLength, locator, retrievesBeforeReceipt } from './contracts.js';
-import { discover, send, status, byRequest, capturePhase, CAPTURE_PHASES, ApiError, checkPermissions, request, ROUTES } from './api.js';
+import { type Options, type Capabilities, type CaptureMatch, type Receipt, type Target, type Mode, type Observation, type Handling, validateOptions, validateToken, permissionPattern, dashboardUrl, uuid, obj, envelope, safeId, safeCaptureTag, fail, LIMITS, byteLength, locator } from './contracts.js';
+import { discover, send, status, byRequest, captureProgress, CAPTURE_PHASES, MAX_CAPTURE_PHASES, type CapturePhase, ApiError, checkPermissions, request, ROUTES } from './api.js';
 import { inspectTab, extract, locatorObservation } from './extraction.js';
 import { monitorProfile, monitoringPath, monitoringResult } from './monitoring.js';
 import { RECENT_LIMIT, outcome, redactReceipt, type ReceiptEntry } from './receipt-status.js';
 import { setToolbarProgress } from './toolbar-progress.js';
-import type { CaptureProgress, CaptureStep } from './ui.js';
+import type { CaptureProgress } from './ui.js';
 
 type Pin = { collection: string; principalId: string };
 type Server = {
@@ -17,7 +17,7 @@ type Pending = {
     profileId: string; base: string; binding: string; destination: string; id: string;
     body: string; requestDigest: string; attempts: number; nextAt: number; blocked: boolean; message: string;
 };
-type PendingSummary = Omit<Pending,'body'|'requestDigest'> & {label:string;submittedAt:string;operation:string;retrieval:boolean};
+type PendingSummary = Omit<Pending,'body'|'requestDigest'> & {label:string;submittedAt:string;operation:string};
 const session = browser.storage.session, local = browser.storage.local;
 // Only the compact index stays in memory. Each exact submission is stored
 // separately, subject to Firefox storage and the server's per-request limit.
@@ -35,18 +35,16 @@ async function active(): Promise<Server|undefined> { const id=await activeId(); 
 function indexPending(p:Pending) {
     const {body,requestDigest,...summary}=p;
     let label='Captured content',submittedAt='',operation='Capture';
-    let retrieval=false;
     try{
         const value=JSON.parse(body) as {submitted_at:string;items:{locator?:string;metadata?:{title?:string};
-            handling_intent?:Handling; acquisition_policy?:Acquisition; snapshot?:{extractor?:string}; bookmark_on_save?:boolean}[]};
+            handling_intent?:Handling; bookmark_on_save?:boolean}[]};
         const item=value.items[0];
         label=item?.metadata?.title||item?.locator||label;
         operation=item?.handling_intent==='forward'?'Forward':item?.handling_intent==='stage'?'Stage':
             item?.bookmark_on_save?'Save and bookmark':'Save';
-        retrieval=retrievesBeforeReceipt(item?.handling_intent,item?.acquisition_policy,item?.snapshot?.extractor==='x_article_dom');
         submittedAt=value.submitted_at||'';
     }catch{/* An unreadable envelope remains visible for explicit discard. */}
-    outbox.set(p.id,{...summary,label,submittedAt,operation,retrieval});
+    outbox.set(p.id,{...summary,label,submittedAt,operation});
 }
 async function loadOutbox() {
     const saved=await local.get(null);
@@ -82,8 +80,8 @@ function pendingCaptures() {
     return [...outbox.values()].sort((a,b)=>b.submittedAt.localeCompare(a.submittedAt)).map(p=>{
         const progress=sending.get(p.id);
         return {id:p.id,label:p.label,base:p.base,destination:p.destination,attempts:p.attempts,nextAt:p.nextAt,
-            operation:p.operation,retrieval:p.retrieval,
-            progress:progress&&{startedAt:progress.startedAt,step:progress.step},
+            operation:p.operation,
+            progress:progress&&{startedAt:progress.startedAt,phase:progress.phase,phases:progress.phases},
             blocked:p.blocked,working:!!progress,message:progress?.message??
                 (p.message===awaitingReceipt?'No receipt confirmed. Check this attempt or retry it.':p.message)};
     });
@@ -365,10 +363,11 @@ async function attempt(id:string) {
 
 async function sendWithProgress(p:Pending,opts:Options,a:Connection):Promise<Receipt> {
     const waiting='Waiting for Docsrc…';
-    function showProgress(message:string,step?:CaptureStep) {
+    let history:CapturePhase[]=[];
+    function showProgress(message:string,phase?:CapturePhase) {
         const current=sending.get(p.id);
-        if(!current || current.message===message && current.step===step)return;
-        sending.set(p.id,{...current,message,step});
+        if(!current || current.message===message && current.phase===phase && current.phases===history)return;
+        sending.set(p.id,{...current,message,phase,phases:history});
         outboxChanged();
     }
     showProgress(waiting);
@@ -380,13 +379,18 @@ async function sendWithProgress(p:Pending,opts:Options,a:Connection):Promise<Rec
     let timer=setTimeout(()=>void refreshPhase(),550);
     async function refreshPhase() {
         try {
-            const phase=await capturePhase(opts,a.token,p.id,p.requestDigest,controller.signal);
+            const {phase,phases}=await captureProgress(opts,a.token,p.id,p.requestDigest,controller.signal);
             if(controller.signal.aborted)return;
             if(phase){
                 confirmedAt=performance.now();
+                // Older servers report only the current phase.
+                if(phases){
+                    if(phases.join()!==history.join())history=phases;
+                }else if(phase!==history.at(-1)){
+                    history=[...history,phase].slice(-MAX_CAPTURE_PHASES);
+                }
                 const savingBookmark=phase==='saving'&&outbox.get(p.id)?.operation==='Save and bookmark';
-                const {message,step}=CAPTURE_PHASES[phase];
-                showProgress(savingBookmark?'Saving and bookmarking…':message,step);
+                showProgress(savingBookmark?'Saving and bookmarking…':CAPTURE_PHASES[phase],phase);
             } else if(confirmedAt!==-Infinity){
                 showProgress('Confirming receipt…');
             }

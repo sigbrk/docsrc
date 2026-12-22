@@ -2390,6 +2390,9 @@ from docsrc.acquisition.progress import report
 state=Path(sys.argv[1])
 def produce(request, **kwargs):
     for phase in ('captions','transcribing'):
+        if phase=='transcribing':
+            report('media')
+            report('preparing_audio')
         report(phase)
         (state/phase).touch()
         deadline=time.monotonic()+8
@@ -2409,13 +2412,13 @@ main(['--installation',str(state),'serve','--port','0','--auth','required'])
         route=base+"/by-request/"+value["capture_id"]+"?progress=1"
         binding_key="X-Docsrc-Capture-Binding"
         binding=sha256(body).hexdigest()
-        def phase(credential=None, digest=binding):
+        def progress(credential=None, digest=binding):
             code,headers,raw=self.http("GET",route,headers=self.bearer(credential)|{binding_key:digest})
             self.assertEqual(code,200,raw)
             self.assertEqual(headers[binding_key],digest)
-            return json.loads(raw)["phase"]
+            return json.loads(raw)
 
-        self.assertIsNone(phase())
+        self.assertEqual(progress(),{"phase":None,"phases":[]})
         self.assertEqual(self.http("GET",route,headers=self.bearer())[0],400)
         with ThreadPoolExecutor(max_workers=1) as executor:
             response=executor.submit(self.http,"POST",base,body,self.bearer())
@@ -2424,15 +2427,18 @@ main(['--installation',str(state),'serve','--port','0','--auth','required'])
                     deadline=time.monotonic()+4
                     while not (self.state/expected).exists() and time.monotonic()<deadline:
                         time.sleep(0.02)
-                    self.assertEqual(phase(),expected)
+                    snapshot=progress()
+                    self.assertEqual(snapshot["phase"],expected)
+                    if expected=="transcribing":
+                        self.assertEqual(snapshot["phases"][-4:],["captions","media","preparing_audio","transcribing"])
                     self.assertFalse(response.done())
-                    self.assertIsNone(phase(self.other))
-                    self.assertIsNone(phase(digest="0"*64))
+                    self.assertEqual(progress(self.other),{"phase":None,"phases":[]})
+                    self.assertEqual(progress(digest="0"*64),{"phase":None,"phases":[]})
                     (self.state/(expected+"-done")).touch()
                 code,_,raw=response.result(timeout=4)
                 self.assertEqual(code,202,raw)
                 self.assertEqual(json.loads(raw)["items"][0]["processing_state"],"registered")
-                self.assertIsNone(phase())
+                self.assertEqual(progress(),{"phase":None,"phases":[]})
             finally:
                 for expected in ("captions","transcribing"):
                     (self.state/(expected+"-done")).touch()

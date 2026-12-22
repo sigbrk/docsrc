@@ -135,7 +135,7 @@
   font-variant-numeric:tabular-nums;
 }
 :root[data-theme="terminal"][data-terminal-palette="bloomberg"] .workspace-content a{color:var(--info)}
-:root[data-theme="terminal"][data-terminal-palette="hackerman"] :is(.page-heading h2,.dashboard-page>h2){color:var(--info)}
+:root[data-theme="terminal"][data-terminal-palette="hackerman"] :is(.page-heading :is(h1,h2),.dashboard-page>h2){color:var(--info)}
 :root[data-theme="terminal"] :is(pre,code){font-family:var(--terminal-font)}
 :root[data-theme="terminal"] :is(h1,h2,h3,h4,.brand strong,.count-strip strong,.metric-value){letter-spacing:-.025em}
 :root[data-theme="terminal"] :is(.nav-group,.dashboard-section-label,.panel-stat-section>h4){text-transform:uppercase;letter-spacing:.045em}
@@ -171,7 +171,7 @@
 main{min-height:100vh}
 h1,h2,h3,h4,p{margin-top:0}
 h1,h2,h3,h4{line-height:1.28;letter-spacing:-.02em;overflow-wrap:anywhere}
-h2{font-size:var(--dashboard-title-size);font-weight:700;margin-bottom:9px;text-wrap:balance}
+h2,.page-heading h1{font-size:var(--dashboard-title-size);font-weight:700;margin-bottom:9px;text-wrap:balance}
 h3{font-size:var(--dashboard-section-size);font-weight:650;margin-bottom:10px}
 h4{font-size:var(--dashboard-card-title-size);font-weight:650;margin-bottom:8px}
 p{margin-bottom:12px}
@@ -186,7 +186,7 @@ fieldset textarea{width:min(100%,620px)}
 .muted{color:var(--muted);font-size:var(--dashboard-meta-size)}
 .page-heading,.section-heading,.row-heading{display:flex;align-items:flex-start;justify-content:space-between;gap:14px;flex-wrap:wrap}
 .page-heading{align-items:center;row-gap:10px;margin-bottom:20px}
-.page-heading h2,.page-heading p:last-child,.row-heading h3,.row-heading h4{margin-bottom:0}
+.page-heading :is(h1,h2),.page-heading p:last-child,.row-heading h3,.row-heading h4{margin-bottom:0}
 .page-heading .muted{margin-top:7px}
 .section-heading{margin-bottom:12px}
 .row-heading h3,.row-heading h4{flex:1;min-width:0}
@@ -307,6 +307,7 @@ progress::-moz-progress-bar{background:var(--accent);border-radius:8px}
 .count-strip strong{font-size:20px;font-weight:650;line-height:1.35;overflow-wrap:anywhere}
 .count-strip span{color:var(--muted);font-size:12px}
 .panel-heading{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px 14px;min-width:0;margin-bottom:9px}
+.panel-heading>h2{font-size:var(--dashboard-section-size);margin:0}
 .panel-heading>.status-title{flex:1 1 auto}
 .panel-heading>button{flex:0 0 auto}
 .panel-stat-section{border-top:1px solid var(--border);padding-top:12px;margin-top:15px;min-width:0;container:metrics / inline-size}
@@ -343,7 +344,7 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:480px;overflow-y:auto
 
 .form-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));align-items:start;gap:14px}
 .form-grid>label{display:flex;flex-direction:column;align-items:stretch;gap:5px}
-.form-grid>fieldset,.form-grid>.toolbar,.form-grid>button{grid-column:1/-1}
+.form-grid>fieldset,.form-grid>.toolbar,.form-grid>.form-wide,.form-grid>button{grid-column:1/-1}
 
 .filter-form{margin:16px 0}
 .filter-form label{flex:1 1 145px;flex-direction:column;align-items:stretch}
@@ -487,7 +488,7 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:480px;overflow-y:auto
 .workbench button{min-height:33px;padding:6px 10px;line-height:1.35}
 :root.workbench :is(input:not([type=checkbox],[type=radio],[type=range]),select){min-height:34px}
 :root.workbench :is(button,select):focus-visible{outline-offset:-2px}
-:root.workbench :is(h2,h3,h4,.source-title,.desk-prose){font-family:var(--desk-prose);font-weight:600;letter-spacing:-.015em}
+:root.workbench :is(.page-heading h1,h2,h3,h4,.source-title,.desk-prose){font-family:var(--desk-prose);font-weight:600;letter-spacing:-.015em}
 :root.workbench[data-theme] :is(.rendered-markdown,.reading-text,.desk-paper){font:400 var(--dashboard-reading-size)/1.56 var(--desk-prose);--markdown-measure:76ch;--markdown-paragraph-gap:.85em}
 :root.workbench .page-heading{margin-bottom:15px}
 :root.workbench :is(p.muted,.desk-caption){font-family:var(--desk-prose)}
@@ -574,6 +575,7 @@ kbd.shortcut-hint[data-key]::after{content:attr(data-key);text-transform:upperca
   :root.workbench .nav-group{margin:8px 0 3px}
   :root.workbench .dashboard-shortcuts{position:fixed;bottom:0;inset-inline:0;z-index:35;background:var(--sidebar);border-top:1px solid var(--border);padding:5px 8px calc(5px + env(safe-area-inset-bottom,0px))}
   :root.workbench :is(.dashboard-nav,.dashboard-tabs,.dashboard-shortcuts,.desk-tabs,.desk-bar,.desk-tools,.brand,.desk-grid) button{min-height:44px}
+  :root.workbench .dashboard-nav a{min-height:44px}
   :root.workbench :is(.desk-tabs,.dashboard-tabs){flex-wrap:nowrap;overflow-x:auto;scrollbar-width:thin;max-width:100%}
   :root.workbench :is(.desk-tabs,.dashboard-tabs)>button{flex:none}
   :root.workbench .card{padding:12px}

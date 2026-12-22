@@ -826,8 +826,8 @@ class Handler(BaseHTTPRequestHandler):
             if parsed.query=="progress=1" and match[1]:
                 if not binding:
                     raise HttpError(400,"capture progress requires an exact request binding")
-                phase=self.server.capture_progress.phase(actor,match[2],binding[0])
-                self._json(200,{"phase":phase},{"X-Docsrc-Capture-Binding":binding[0]})
+                snapshot=self.server.capture_progress.snapshot(actor,match[2],binding[0])
+                self._json(200,snapshot,{"X-Docsrc-Capture-Binding":binding[0]})
                 return
             result=capture_status(lib,actor,match[2],binding=binding[0] if binding else None)
             if result is None:

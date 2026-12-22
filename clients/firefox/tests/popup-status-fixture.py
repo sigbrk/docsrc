@@ -78,22 +78,53 @@ with sync_playwright() as pw:
     assert bookmark.evaluate("input => Boolean(input.compareDocumentPosition(document.getElementById('tags')) & Node.DOCUMENT_POSITION_FOLLOWING)")
     bookmark.check()
     page.emulate_media(reduced_motion='no-preference')
-    page.evaluate("""() => setPending([{
-        id:'inflight',label:'Video fixture',destination:'fixture.reference',base:'http://127.0.0.1:8765',
-        attempts:1,nextAt:0,blocked:false,working:true,operation:'Save and bookmark',retrieval:true,
-        progress:{startedAt:Date.now(),step:'retrieve'},message:'Transcribing with Whisper…'
-    }])""")
-    expect(page.locator('#capturePhase')).to_have_text('Transcribing with Whisper…')
-    expect(page.locator('#captureSteps [aria-current=step]')).to_have_text('Retrieve')
-    expect(page.locator('#captureOperation')).to_have_text('Save and bookmark')
+    page.evaluate("""() => {
+        globalThis.fixtureCapture={
+            id:'inflight',label:'Video fixture',destination:'fixture.reference',base:'http://127.0.0.1:8765',
+            attempts:1,nextAt:0,blocked:false,working:true,operation:'Save and bookmark',
+            progress:{startedAt:Date.now()},message:'Waiting for Docsrc…'
+        };
+        setPending([fixtureCapture]);
+    }""")
+    expect(page.locator('#captureSteps')).to_be_hidden()
     page.wait_for_function("""() => document.querySelector('.meter-fill').getAnimations()
         .some(animation=>animation.playState==='running' && animation.currentTime>0)""")
     transform=page.locator('.meter-fill').evaluate('el => getComputedStyle(el).transform')
     page.wait_for_function('before => getComputedStyle(document.querySelector(".meter-fill")).transform!==before', arg=transform)
     page.emulate_media(reduced_motion='reduce')
     page.wait_for_function('() => !document.querySelector(".meter-fill").getAnimations().length')
+    page.set_viewport_size({"width":300,"height":300})
+    page.evaluate("""() => {
+        fixtureCapture.progress.phase='transcribing';
+        fixtureCapture.progress.phases=['preparing','acquiring','captions','media','preparing_audio','transcribing'];
+        fixtureCapture.message='Transcribing with Whisper…';
+        setPending([fixtureCapture]);
+    }""")
+    expect(page.locator('#capturePhase')).to_have_text('Transcribing with Whisper…')
+    expect(page.locator('#captureSteps [aria-current=step] strong')).to_have_text('Transcribing with Whisper')
+    expect(page.locator('#captureSteps [aria-current=step]')).to_be_in_viewport()
+    expect(page.locator('#captureSteps strong')).to_have_text([
+        'Retrieving source','Looking for captions','Downloading media',
+        'Preparing audio for Whisper','Transcribing with Whisper'])
+    expect(page.locator('#captureSteps [data-tone=good]')).to_have_count(4)
+    expect(page.locator('#captureOperation')).to_have_text('Save and bookmark')
+    expect(page.locator('#captureWait')).to_be_hidden()
+    assert page.evaluate("document.documentElement.scrollWidth===innerWidth")
+    assert page.locator('#captureSteps').evaluate("""list => {
+        const rows=[...list.children];
+        return rows.every((row,i) => i===0 || row.offsetTop>rows[i-1].offsetTop);
+    }""")
     elapsed=page.locator('#captureElapsed').text_content()
     page.wait_for_function('before => document.getElementById("captureElapsed").textContent!==before', arg=elapsed)
+    page.evaluate("""() => {
+        delete fixtureCapture.progress.phase;
+        fixtureCapture.message='Confirming receipt…';
+        setPending([fixtureCapture]);
+    }""")
+    expect(page.locator('#captureSteps li').last).to_have_attribute('data-tone','neutral')
+    expect(page.locator('#capturePhase')).to_be_visible()
+    expect(page.locator('#capturePhase')).to_have_text('Confirming receipt…')
+    page.set_viewport_size({"width":440,"height":650})
     page.evaluate('() => setPending([])')
     expect(page.locator('#captureProgress')).to_be_hidden()
     page.locator('#note').fill('Draft survives refresh')
