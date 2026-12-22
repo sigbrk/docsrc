@@ -257,14 +257,16 @@ def _routed_intake(row,accounting: dict,window: tuple[int,int]|None=None) -> tup
     ), automatically_forwarded AS (
         SELECT candidate_id FROM delivery_ext_intakes WHERE collection=(SELECT collection FROM scope)
             AND candidate_id IS NOT NULL
+    ), evicted AS (
+        SELECT rr.candidate_id FROM review_requests rr JOIN scope x
+        ON (rr.actor,rr.collection)=(x.eviction_actor,x.collection)
+        WHERE rr.action='discard' AND rr.status='done'
     ), items AS (
         SELECT x.collection,x.actor,ci.request_id,c.id AS candidate_id,ci.observed_at,ci.disposition,
             CASE WHEN c.state='filtered' THEN 'set_aside'
                 WHEN c.state IN ('inbox','promoting','promoted_cleanup','discarding') THEN 'pending_review'
                 WHEN c.state='discarded' OR ci.disposition='discarded' THEN
-                    CASE WHEN EXISTS (SELECT 1 FROM review_requests rr
-                        WHERE rr.collection=c.collection AND rr.candidate_id=c.id
-                        AND rr.action='discard' AND rr.status='done' AND rr.actor=x.eviction_actor)
+                    CASE WHEN c.id IN (SELECT candidate_id FROM evicted)
                     THEN 'evicted' ELSE 'discarded' END
                 ELSE 'unaccepted' END AS review_outcome,
             CASE WHEN ci.source_key IS NOT NULL THEN ci.source_key
@@ -310,13 +312,17 @@ def _intake_activity(db,row,accounting: dict,start: int,end: int,step: int) -> l
     """
     sql,args=_routed_intake(row,accounting,(start,end))
     buckets=[Counter() for _ in range((end-start)//step)]
-    for result in db.execute(sql+"""SELECT (unixepoch(s.observed_at)-?)/? AS bucket,s.outcome,count(*) AS n,
+    # Build the collection's retry membership set once. A correlated scan of
+    # stage requests for each observation makes longer periods grow quadratically.
+    for result in db.execute(sql+""", classified_retries AS (
+        SELECT r.candidate_id FROM stage_requests r JOIN admission_decisions d
+            ON (d.collection,d.actor,d.request_id)=(r.collection,r.actor,r.id)
+        WHERE d.collection=(SELECT collection FROM scope)
+            AND d.actor LIKE 'stage-classifier-%' AND d.proposed IS NOT NULL AND d.outcome IS NOT NULL
+    ) SELECT (unixepoch(s.observed_at)-?)/? AS bucket,s.outcome,count(*) AS n,
         sum(NOT s.historical AND (EXISTS (SELECT 1 FROM admission_decisions d WHERE (d.collection,d.actor,d.request_id)=
                 (s.collection,s.actor,s.request_id) AND d.proposed IS NOT NULL AND d.outcome IS NOT NULL)
-            OR EXISTS (SELECT 1 FROM stage_requests r JOIN admission_decisions d
-                ON (d.collection,d.actor,d.request_id)=(r.collection,r.actor,r.id)
-                WHERE r.collection=s.collection AND r.candidate_id=s.candidate_id
-                AND d.actor LIKE 'stage-classifier-%' AND d.proposed IS NOT NULL AND d.outcome IS NOT NULL))) AS classified
+            OR (s.candidate_id IS NOT NULL AND s.candidate_id IN (SELECT candidate_id FROM classified_retries)))) AS classified
         FROM routed s GROUP BY bucket,s.outcome""",(*args,start,step)):
         bucket=buckets[result["bucket"]]
         bucket[result["outcome"]]+=result["n"]
