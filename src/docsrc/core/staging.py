@@ -27,7 +27,7 @@ from .commands import Actor, Conflict, CoreError, IntegrityError, IntakeRequest,
 from .collections import require_collection_writable, validate_collection_id
 from .catalog import FILTER_KINDS, KINDS, FILE_TYPES, classify_metadata
 from .filesystem import artifact_limit, checked_dir, fsync_dir, verify, write_new, read_regular
-from .models import AcquisitionRequest, AdmissionPolicy, DocumentPacket, fingerprint, sha256
+from .models import AcquisitionRequest, AdmissionPolicy, Artifact, DocumentPacket, fingerprint, sha256
 from .prepared import decode_packet, decode_request, encode_packets, encode_request
 from .retention import identity_digest, require_active, require_identity, require_request, require_cache
 from .tweet_reconciliation import choose_source
@@ -121,17 +121,29 @@ def _timeline_preview(directory: Path, request: dict, *, detail: bool) -> dict |
     """Present already retained tweet evidence without acquisition or writes."""
     from docsrc.acquisition.tweet_identity import live_status_id
     from docsrc.acquisition.tweet_timeline import MAX_RECORD_BYTES
+    from docsrc.acquisition.x_article import ARTICLE_OBSERVATION, article_text, focal_article_id, observed_article
     raw=_timeline_record(directory,request)
     if raw is None:
         return None
     observations={}
     for entry in request.get("observation_assets",[]):
-        if (entry["role"]=="provider_record" and entry["name"] in {"reply-focal.json","reply-parent.json"}
+        if (entry["role"]=="provider_record" and entry["name"] in {"reply-focal.json","reply-parent.json",ARTICLE_OBSERVATION}
                 and 0<entry["size"]<=MAX_RECORD_BYTES):
             observations[entry["name"]]=verify(directory/entry["sha256"],entry["sha256"],entry["size"])
     try:
-        result=timeline_post_preview(json.loads(raw),observations,expected_id=live_status_id(request["locator"]),
-            focal_limit=32768 if detail else 8192,context_limit=8192 if detail else 2048)
+        focal=json.loads(raw)
+        limit=32768 if detail else 8192
+        result=timeline_post_preview(focal,observations,expected_id=live_status_id(request["locator"]),
+            focal_limit=limit,context_limit=8192)
+        if (article_id:=focal_article_id(focal)):
+            evidence=(Artifact("provider_record",ARTICLE_OBSERVATION,"application/json",observations[ARTICLE_OBSERVATION]),) if ARTICLE_OBSERVATION in observations else ()
+            article=observed_article(focal,evidence)
+            result["article"]={"id":article_id,"title":article["title"][:512] if article else None,"available":article is not None}
+            if article:
+                text=article_text(article)
+                result.update(text=text[:limit],truncated=len(text)>limit)
+                result.pop("quote",None)
+                result.pop("reply_to",None)
     except (ValueError,TypeError,AttributeError,OverflowError):
         return None
     result["media_mode"]=request["tweet_media"]
@@ -533,6 +545,32 @@ class Staging:
 
         return {plan["url"]:(plan["requested_url"],partial(verify,directory/plan["image"]["sha256"],
                    plan["image"]["sha256"],plan["image"]["size"])) for directory,plan in self._cached_images(row)}
+
+    def article_image_sources(self, row, output: int) -> dict[str, int]:
+        """Bind inline article embeds to owned images of the selected output."""
+        if not row["prepared_payload"]:
+            return {}
+        _, plan=self._payload(row,"prepared_payload")
+        if not 0<=output<len(plan["packets"]) or plan["packets"][output]["provenance"]["producer"]!="native-x-article":
+            return {}
+        images=(image for image in self._images(row).values() if image.output==output)
+        return {"docsrc-asset:"+image.entry["sha256"]:index for index,image in enumerate(images)
+                if image.entry is not None}
+
+    def needs_article(self, row) -> bool:
+        """A retained focal article whose acquired packet still contains only the wrapper."""
+        if row["retrieval"] != "ready" or row["input_payload"] == row["prepared_payload"]:
+            return False
+        from docsrc.acquisition.x_article import NATIVE_ARTICLE, focal_article_id
+
+        directory, plan = self._payload(row, "input_payload")
+        if plan["kind"] != "request":
+            return False
+        raw = _timeline_record(directory, plan["request"])
+        if raw is None or not focal_article_id(json.loads(raw)):
+            return False
+        _, prepared = self._payload(row, "prepared_payload")
+        return not any(packet["provenance"]["producer"] == NATIVE_ARTICLE for packet in prepared["packets"])
 
     def needs_tweet_media(self, row) -> bool:
         if row["retrieval"]!="ready":
@@ -1615,7 +1653,10 @@ class Staging:
             raise Conflict("request ID belongs to another intake")
         if row["revision"] != command.expected_revision:
             raise Conflict("review revision changed; inspect before retrying")
-        action = command.action
+        retry_article=command.action=="acquire_article"
+        if retry_article and not self.needs_article(row):
+            raise Conflict("candidate does not have a prepared X Article teaser")
+        action = "acquire" if retry_article else command.action
         state = row["state"]
         if state not in {"inbox","filtered"}:
             raise Conflict("candidate is not available for a new review action")
@@ -1626,7 +1667,8 @@ class Staging:
         if action in {"refresh","promote"} and row["retrieval"] != "ready":
             raise Conflict("acquire and review the frozen representation before promotion")
         if action == "acquire":
-            reacquire=timeline_media=="all" and row["retrieval"]=="ready"
+            reacquire_media=timeline_media=="all" and row["retrieval"]=="ready"
+            reacquire=retry_article or reacquire_media
             if not reacquire and row["retrieval"] not in {"unacquired","failed","uncertain"}:
                 raise Conflict("candidate already has a frozen representation")
             frozen=self._packets(row) if reacquire else None
@@ -1693,7 +1735,7 @@ class Staging:
             self.library.active_review_acquisitions.add(row["id"])
             try:
                 try:
-                    if reacquire:
+                    if reacquire_media:
                         from docsrc.acquisition.tweet import complete_tweet_media
                         result=yield IO(lambda:tuple(complete_tweet_media(p,image_max_bytes=request.tweet_image_max_bytes,
                             video_max_bytes=request.tweet_video_max_bytes,
@@ -1726,10 +1768,14 @@ class Staging:
                 payload_id,victims = self._write_payload(collection,row["id"],{"kind":"packets","packets":plan},blobs)
             except Exception as exc:
                 with self.db:
-                    self.db.execute("""UPDATE stage_candidates SET retrieval='failed',updated_at=? WHERE id=?
-                        AND revision=? AND state='inbox' AND retrieval='acquiring'""",(_now(),row["id"],row["revision"]+1))
+                    self.db.execute("""UPDATE stage_candidates SET retrieval=?,updated_at=? WHERE id=?
+                        AND revision=? AND state='inbox' AND retrieval='acquiring'""",
+                        ("ready" if retry_article else "failed",_now(),row["id"],row["revision"]+1))
                     self.db.execute("UPDATE review_requests SET status='failed' WHERE actor=? AND collection=? AND id=?",args)
-                # Avoid retaining provider errors/private response text in state.
+                # The article error contains a fixed, operator-facing message.
+                from docsrc.acquisition.x_article import ArticleBodyUnavailable
+                if isinstance(exc,ArticleBodyUnavailable):
+                    raise
                 raise CoreError("staged acquisition failed; inspect and retry explicitly") from exc
             with self.db:
                 self.db.execute("UPDATE stage_payloads SET status='owned' WHERE id=? AND status='writing'",(payload_id,))

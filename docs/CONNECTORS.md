@@ -326,6 +326,21 @@ The dashboard separates individually paused X authors into a collapsed **Paused 
 
 The admission assessment display uses directional percentages: a positive label shows its confidence, a negative label shows the complement of its confidence, and uncertain labels remain explicitly uncertain. These are display-only, not calibrated probabilities or a change to the stored categorical judgments, thresholds, or automatic admission decisions.
 
+### X Articles
+
+The connector reads the article attached to the focal post. When a timeline
+entry only includes an X Article link, Docsrc looks up the same status through
+FxTwitter and verifies the article ID. The document keeps the original status
+identity. Its title, text and available image references come from the article.
+Media settings and download limits apply, and article links are preserved.
+Classification uses the body when it fits the configured evidence limit.
+
+Live polling leaves an unavailable article in Staging with **Acquire X Article**
+so one missing body does not hold up the timeline. Use the same action to replace
+an already prepared teaser. Historical archival reports the unavailable article
+and can resume at that item. For an already saved teaser, run
+`doc add --reprocess <status-url>` to acquire a fresh version of the same status.
+
 ### Focal post type and author filters
 The v23 registry stores verified native X post/reply type on the connector receipt. The existing offline migration recovers it from typed receipt IDs, retained exact audit or staged focal records, and retained native responses linked to accepted/transient versions. The migration reports unavailable types; where evidence has been purged the post/reply breakdown explicitly reports coverage without inventing a type. All original intake bindings, corpus and delivery receipts remain unchanged. Exact verified overlap observations may enrich a still-untyped receipt. Author filtering uses resolved decisions only (default minimum ten; high signal ≥60% accepted, high noise ≤20% accepted, with set-aside and discard counted as non-acceptance). Configure these three thresholds in global Settings (installation-scoped browser preferences, shared across connectors and collections). Sort authors by the displayed accepted/discovered rate, highest or lowest first; authors without discoveries remain last and paused authors remain grouped separately. Behind coverage means enabled connector/author with established post coverage and a lag above twice the current poll interval or 15 minutes, whichever is greater. A successfully completed but empty poll still advances the scheduler checkpoint. The author card displays “No posts discovered” rather than a green coverage age, and No coverage yet matches authors without completed windows or discovered posts (paused authors stay in the collapsed paused group). Network window lag and overdue polling remain based on actual checkpoints. Tier filters count all matching authors, including separately listed paused authors.
 

@@ -1,6 +1,8 @@
 """Render a browser-supplied X Article and optionally retain its public images."""
 import base64
 import binascii
+from datetime import datetime, timezone
+import json
 from collections.abc import Callable
 from dataclasses import replace
 import re
@@ -8,12 +10,16 @@ from urllib.parse import parse_qsl, urlsplit
 
 from docsrc.core.commands import CoreError
 from docsrc.core.filesystem import MAX_ARTIFACT_BYTES, MAX_PACKET_BYTES, artifact_limit, packet_limit
-from docsrc.core.models import Artifact, DocumentPacket
+from docsrc.core.models import AcquisitionRequest, Artifact, DocumentIdentity, DocumentMetadata, DocumentPacket, Provenance
+from .network import clean_url
 from .render import markdown_text
 from .tweet import MEDIA_TYPES, _archive_media, _bounded_transport, browser_image_type, fetch_staged_tweet_image
-from .tweet_identity import live_status_id
+from .tweet_identity import live_status_id, normalize_twitter_author_key
+from .tweet_fetch import TweetRequestNeeded
 
 EXTRACTOR = "x_article_dom"
+NATIVE_ARTICLE = "native-x-article"
+ARTICLE_OBSERVATION = "x-article-status.json"
 MAX_BROWSER_IMAGES = 62  # Leave room for the original snapshot and observation.
 IMAGE = re.compile(r"!\[Article image\]\(<(https://[^<>\s]{1,512})>\)")
 IMAGE_OPTIONS = {"format": r"jpe?g|png|webp|gif|avif", "name": r"orig|large|medium|small|thumb|\d{2,4}x\d{2,4}"}
@@ -236,3 +242,209 @@ def render(packet: DocumentPacket, *, archive_images: bool = False,
                         refs[ref] = f"![Article image]({link})"
         lines.append(refs[ref])
     return replace(packet, markdown=("\n".join(lines) + "\n").encode(), assets=(*packet.assets, *images.values()))
+
+
+class ArticleBodyUnavailable(CoreError):
+    """The focal status indicates an article but its verified body is unavailable."""
+
+    def __init__(self):
+        super().__init__("X Article body unavailable. Retry acquisition.")
+
+
+def focal_article_id(node: dict) -> str | None:
+    """Recognize a focal attachment or a complete article URL in focal text."""
+    article = node.get("article")
+    if isinstance(article, dict) and re.fullmatch(r"[0-9]{1,25}", str(article.get("id"))):
+        return str(article["id"])
+    text = node.get("text")
+    links = set(re.findall(
+        r"(?<![\w/])https://(?:www\.)?(?:x\.com|twitter\.com)/i/article/([0-9]{1,25})(?=$|[\s?#),.!])",
+        text if isinstance(text, str) else "",
+    ))
+    return next(iter(links)) if len(links) == 1 else None
+
+
+def focal_article(node: dict, expected: str | None) -> dict | None:
+    article = node.get("article")
+    if not isinstance(article, dict) or str(article.get("id")) != expected:
+        return None
+    title, content = article.get("title"), article.get("content")
+    if not isinstance(title, str) or not title.strip() or not isinstance(content, dict):
+        return None
+    blocks = content.get("blocks")
+    if not isinstance(blocks, list) or not blocks or any(
+            not isinstance(block, dict) or not isinstance(block.get("text"), str) for block in blocks):
+        return None
+    if not any(block["text"].strip() for block in blocks):
+        return None
+    try:
+        title.encode("utf-8")
+        for block in blocks:
+            block["text"].encode("utf-8")
+    except UnicodeError:
+        return None
+    return article
+
+
+def article_text(article: dict) -> str:
+    return "\n\n".join(block["text"] for block in article["content"]["blocks"] if block["text"].strip())
+
+
+def observed_article(node: dict, observations: tuple[Artifact, ...]) -> dict | None:
+    from .tweet_timeline import validate_status
+
+    expected = focal_article_id(node)
+    if not expected:
+        return None
+    if attached := focal_article(node, expected):
+        return attached
+    for asset in observations:
+        if (asset.role, asset.name) != ("provider_record", ARTICLE_OBSERVATION):
+            continue
+        try:
+            other = validate_status(json.loads(asset.data), expected_id=str(node["id"]))
+            if _same_author(node, other) and (article:=focal_article(other,expected)):
+                return article
+        except (ValueError, TypeError, AttributeError, OverflowError):
+            pass
+    return None
+
+
+
+def request_article(request: AcquisitionRequest) -> tuple[str | None, dict | None]:
+    record = next((asset for asset in request.evidence if asset.role == "tweet_record"), None)
+    if record is None:
+        return None, None
+    node = json.loads(record.data)
+    identifier = focal_article_id(node)
+    return identifier, observed_article(node, request.observation_assets) if identifier else None
+
+def _same_author(first: dict, second: dict) -> bool:
+    a, b = first["author"], second["author"]
+    return (normalize_twitter_author_key(a["screen_name"]) == normalize_twitter_author_key(b["screen_name"])
+            and (not a.get("id") or not b.get("id") or str(a["id"]) == str(b["id"])))
+
+
+def retrieve_article_status(node: dict, get) -> dict:
+    from .tweet_timeline import fetch_public_status, status_time
+
+    expected = focal_article_id(node)
+    try:
+        found = fetch_public_status(node["url"], get)
+        if _same_author(node, found) and status_time(node) == status_time(found) and focal_article(found, expected):
+            return found
+    except TweetRequestNeeded:
+        raise
+    except (CoreError, OSError, ValueError, TypeError, AttributeError, OverflowError) as error:
+        raise ArticleBodyUnavailable() from error
+    raise ArticleBodyUnavailable()
+
+
+_BLOCK_PREFIX = {"header-one": "## ", "header-two": "### ", "header-three": "#### ",
+                 "blockquote": "> ", "unordered-list-item": "- ", "ordered-list-item": "1. "}
+
+
+
+def _linked_text(block: dict, entities: dict[str, object]) -> str:
+    text = block["text"]
+    raw = text.encode("utf-16-le")
+    links = []
+    for span in _objects(block.get("entityRanges")):
+        entity = entities.get(str(span.get("key")))
+        if not isinstance(entity, dict) or entity.get("type") != "LINK":
+            continue
+        data = entity.get("data")
+        url = data.get("url") if isinstance(data, dict) else None
+        offset, length = span.get("offset"), span.get("length")
+        if not isinstance(url, str) or type(offset) is not int or type(length) is not int:
+            continue
+        begin, end = 2*offset, 2*(offset+length)
+        if not 0 <= begin < end <= len(raw) or any(ch in url for ch in "<>"):
+            continue
+        try:
+            links.append((begin, end, clean_url(url)))
+        except ValueError:
+            continue
+    cursor, parts = 0, []
+    for begin, end, url in sorted(links):
+        if begin < cursor:
+            continue
+        try:
+            before = raw[cursor:begin].decode("utf-16-le")
+            label = raw[begin:end].decode("utf-16-le")
+        except UnicodeError:
+            continue
+        if "\n" in label or "\r" in label:
+            continue
+        parts.extend((markdown_text(before),f"[{markdown_text(label)}](<{url}>)"))
+        cursor = end
+    parts.append(markdown_text(raw[cursor:].decode("utf-16-le")))
+    return "".join(parts)
+
+def _article_lines(article: dict, image_link) -> list[str]:
+    images = _public_article_images(article)
+    entities = {str(entity.get("key")): entity.get("value") for entity in _objects(article["content"].get("entityMap"))}
+    used = set()
+
+    def media(media_id: object) -> str:
+        url = images.get(str(media_id))
+        if not url or url in used:
+            return ""
+        used.add(url)
+        return image_link(url)
+
+    cover = article.get("cover_media")
+    lines = [media(cover.get("media_id"))] if isinstance(cover, dict) else []
+    for block in article["content"]["blocks"]:
+        kind = block.get("type")
+        text = block["text"]
+        if kind == "atomic":
+            for entity_range in _objects(block.get("entityRanges")):
+                entity = entities.get(str(entity_range.get("key")))
+                if not isinstance(entity, dict):
+                    continue
+                if entity.get("type") == "DIVIDER":
+                    lines.append("---")
+                elif entity.get("type") == "MEDIA" and isinstance(entity.get("data"), dict):
+                    lines.extend(media(item.get("mediaId")) for item in _objects(entity["data"].get("mediaItems")))
+        if text.strip():
+            prefix = _BLOCK_PREFIX.get(kind, "") if isinstance(kind, str) else ""
+            lines.append("\n".join(prefix + line for line in _linked_text(block,entities).splitlines()))
+    # Some provider records omit an entity range for a published image.
+    lines.extend(media(media_id) for media_id in images)
+    return [line for line in lines if line]
+
+
+def native_article_packet(node: dict, article: dict, *, transport, archive_images: bool,
+                          image_max_bytes: int, evidence: tuple[Artifact, ...], retained: tuple[Artifact, ...]) -> DocumentPacket:
+    from .tweet_timeline import status_time
+
+    status_id = str(node["id"])
+    handle = normalize_twitter_author_key(node["author"]["screen_name"])
+    locator = f"https://x.com/{handle}/status/{status_id}"
+    title = article["title"].strip().encode()[:512].decode("utf-8", "ignore")
+    images: dict[str, Artifact] = {}
+    existing = (*evidence, *retained)
+    body_bytes = len(article_text(article).encode())
+    remaining = (packet_limit() or MAX_PACKET_BYTES) - body_bytes*2 - sum(len(asset.data) for asset in existing)
+    image_cap = min(image_max_bytes, artifact_limit() or MAX_ARTIFACT_BYTES)
+
+    def image_link(url: str) -> str:
+        nonlocal remaining
+        if archive_images and remaining > 0 and len(images) < 64 - len(existing):
+            try:
+                _, mime, data = fetch_staged_tweet_image(url, min(image_cap,remaining), transport=transport)
+                remaining -= len(data)
+                extension = next(suffix for suffix, kind in MEDIA_TYPES.items() if kind == mime)
+                return f"![Article image]({_archive_media(images, data, extension)})"
+            except (CoreError, OSError, ValueError):
+                pass
+        return f"[View image on X](<{url}>)"
+
+    lines = _article_lines(article, image_link)
+    lines.append(f"[View article](https://x.com/i/article/{article['id']}) · [Original post]({locator})")
+    return DocumentPacket(DocumentIdentity("tweet_status", status_id),
+        DocumentMetadata(title, locator, ("@" + handle,), status_time(node).isoformat()),
+        ("\n\n".join(lines) + "\n").encode(), tuple(images.values()), "full_text",
+        Provenance(NATIVE_ARTICLE, datetime.now(timezone.utc), f"fxtwitter; article={article['id']}"),
+        observation_assets=evidence)

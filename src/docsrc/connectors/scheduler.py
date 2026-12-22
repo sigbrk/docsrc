@@ -40,7 +40,7 @@ from docsrc.core.io_steps import IO, run_inline
 from docsrc.core.library import Library, packet_fingerprint
 from docsrc.core.models import AcquisitionRequest, AdmissionPolicy, DocumentPacket, DocumentIdentity, fingerprint
 from docsrc.core.prepared import encode_packets, encode_request, decode_packet, decode_request
-from docsrc.core.retention import identity_digest, request_revoked, require_no_deletion
+from docsrc.core.retention import identity_digest, request_revoked, require_no_deletion, suppressed
 from .base import Discovery, Fetcher, PollContext, PollLimits, PollResult, PollBudgetExceeded, ScheduleDefinition, SourceConnector, scoped_fetch
 from .http_diagnostics import current_http_reference, http_failure, record_http_failure, MAX_ACTIVITY_ERRORS
 from .reddit import RedditSettings, retry_reset_seconds
@@ -55,7 +55,7 @@ from .twitter import PollTier, TwitterPage, TwitterSettings
 from .substack import subscriber_revision
 from . import archive
 from .substack_archive import SubstackArchiveCheckpointError, reconcile_live, reconcile_article_update
-from docsrc.acquisition.tweet_timeline import canonical_author, TimelinePaginationStalled, enrich_reply_observation
+from docsrc.acquisition.tweet_timeline import canonical_author, TimelinePaginationStalled, enrich_article_observation, enrich_reply_observation
 from docsrc.acquisition.tweet_fetch import check_api_retryable_status
 
 MAX_CONFIG_BYTES=512*1024
@@ -1367,22 +1367,29 @@ class Scheduler:
         self._fence(lease)
         return IO(lease.live.wrap(work),deadline=time.monotonic()+(lease.deadline-self.clock()).total_seconds())
 
-    def _reply_observations(self,lease: Lease,result: PollResult,get: Fetcher):
-        # Known revisions receive no extra context requests during overlap.
-        fresh={index for index,item in enumerate(result.items)
+    def _twitter_observations(self,lease: Lease,result: PollResult,get: Fetcher):
+        from docsrc.acquisition.x_article import request_article
+
+        fresh=[index for index,item in enumerate(result.items)
             if isinstance(item.input,AcquisitionRequest)
-            and (item.resolved_policy is None or item.resolved_policy.archive!="all" or item.resolved_policy.admission=="review")
             and not self.db.execute("SELECT 1 FROM connector_items WHERE instance_id=? AND item_key=?",
-                (lease.instance_id,fingerprint([item.provider_item_id,item.revision_key]))).fetchone()}
+                (lease.instance_id,fingerprint([item.provider_item_id,item.revision_key]))).fetchone()
+            and not suppressed(self.db,lease.definition.collection,[item.identity])]
         if not fresh:
             return result
+
         def enrich():
-            cache={}
+            replies,articles={},{}
             items=list(result.items)
-            for index in sorted(fresh):
+            for index in fresh:
                 item=items[index]
                 try:
-                    value=enrich_reply_observation(item.input,get,cache)
+                    if request_article(item.input)[0]:
+                        value=enrich_article_observation(item.input,get,articles)
+                    elif item.resolved_policy is None or item.resolved_policy.archive!="all" or item.resolved_policy.admission=="review":
+                        value=enrich_reply_observation(item.input,get,replies)
+                    else:
+                        continue
                 except PollBudgetExceeded:
                     break
                 except HTTPError as error:
@@ -1393,6 +1400,7 @@ class Scheduler:
                 if value is not item.input:
                     items[index]=replace(item,input=value)
             return replace(result,items=tuple(items))
+
         return (yield self._discovery_io(lease,enrich))
 
     def _subscriber_observations(self,lease: Lease,result: PollResult,adapter,publication,get: Fetcher):
@@ -1681,8 +1689,17 @@ class Scheduler:
                     actual_admission=AdmissionPolicy.AUTO_SAVE if assessment["outcome"]=="archive" else (
                         AdmissionPolicy.CLASSIFY if actual_admission==AdmissionPolicy.CLASSIFY else AdmissionPolicy.STAGE)
                 command=IntakeRequest(entry["request_id"],collection,actual_admission,value)
-                auto_delivery=classifier.automatic_delivery(assessment)
-                action=("delivery" if auto_delivery else "filter" if assessment and assessment["outcome"]=="filter"
+                article_missing=False
+                if lease.definition.kind=="twitter" and isinstance(value,AcquisitionRequest):
+                    from docsrc.acquisition.x_article import request_article
+                    article_id,article=request_article(value)
+                    article_missing=article_id is not None and article is None
+                if article_missing:
+                    command=replace(command,admission=AdmissionPolicy.STAGE)
+                    actual_admission=AdmissionPolicy.STAGE
+                auto_delivery=not article_missing and classifier.automatic_delivery(assessment)
+                action=("stage" if article_missing else "delivery" if auto_delivery
+                        else "filter" if assessment and assessment["outcome"]=="filter"
                         else "save" if actual_admission==AdmissionPolicy.AUTO_SAVE else "stage")
                 live.step("intake",index=index,action=action,counts=dict(counts))
                 delivered=self.db.execute("""SELECT * FROM delivery_ext_intakes
@@ -1748,7 +1765,9 @@ class Scheduler:
                     else:
                         disposition=receipt.status if receipt else "staged"
                 else:
-                    if assessment is not None and assessment["outcome"]=="filter":
+                    if article_missing:
+                        receipt=Staging(self.library).stage(actor,command)
+                    elif assessment is not None and assessment["outcome"]=="filter":
                         receipt=Staging(self.library).stage(actor,command,initial_filtered=True)
                     else:
                         try:
@@ -2144,7 +2163,7 @@ class Scheduler:
                 if lease.definition.kind=="twitter":
                     if queried:
                         self._record_timeline_outcome(lease,success=True)
-                    result=yield from self._reply_observations(lease,result,get)
+                    result=yield from self._twitter_observations(lease,result,get)
                 if lease.definition.kind in ws.FEED_KINDS:
                     self._fence(lease)
                     result,public_updates=reconcile_live(self,lease,result)

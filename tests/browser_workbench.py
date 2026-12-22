@@ -118,7 +118,7 @@ def check(page):
     nav("staging")
     expect(find("#staging-page")).to_have_attribute("data-reading","focus")
     expect(heading).to_have_text("Entry 34")
-    assert reader.evaluate("el=>el.scrollTop")==180
+    expect(reader).to_have_js_property("scrollTop",180)
     press("Escape")
     expect(find("#staging-page")).to_have_attribute("data-reading","split")
     press("/")

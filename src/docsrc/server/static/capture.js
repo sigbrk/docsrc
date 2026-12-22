@@ -6593,12 +6593,18 @@ async function pumpReplyContexts(){
     }
   }finally{replyPreviewBusy=false;}
 }
+function preparedXArticle(item){
+  return item.outputs?.[0]?.provenance?.producer==="native-x-article";
+}
+function canAcquireXArticle(item){
+  return !!item.tweet_preview?.article&&!preparedXArticle(item);
+}
 function canSaveTweet(item){
-  return (!!item.tweet_preview||item.retrieval==="ready"&&item.output_count===1&&item.outputs?.[0]?.provenance?.producer==="native-tweet-fetch")&&item.state==="inbox"&&!awaitingAcquisition(item)&&
+  return !item.tweet_preview?.article&&!preparedXArticle(item)&&(!!item.tweet_preview||item.retrieval==="ready"&&item.output_count===1&&item.outputs?.[0]?.provenance?.producer==="native-tweet-fetch")&&item.state==="inbox"&&!awaitingAcquisition(item)&&
     ["unacquired","ready","failed","uncertain"].includes(item.retrieval);
 }
 function canForwardStage(item){
-  return item.state==="inbox"&&!awaitingAcquisition(item)&&
+  return item.state==="inbox"&&!awaitingAcquisition(item)&&!canAcquireXArticle(item)&&
     (item.retrieval==="ready"||canSaveTweet(item));
 }
 function forwardingMessage(receipt){
@@ -6895,11 +6901,14 @@ function stageCard(item){
   }else head.classList.add("no-selection");
   const main=append(head,"div","");main.className="stage-card-heading";
   const tweet=item.tweet_preview;
-  const title=tweet?[tweet.author,"@"+tweet.handle].filter(Boolean).join(" · "):
+  const acquiredArticle=preparedXArticle(item);
+  const title=(acquiredArticle?item.outputs[0].metadata.title:tweet?.article?.title)||
+    (tweet&&!acquiredArticle?[tweet.author,"@"+tweet.handle].filter(Boolean).join(" · "):null)||
     item.outputs?.[0]?.metadata?.title||item.input?.locator||item.input?.file?.name||"Staged source";
   head.querySelector("input")?.setAttribute("aria-label","Select "+title);
   const titleRow=sourceTitle(main,title,tweet&&(tweet.reply_to||tweet.is_reply)?["Reply"]:[]);
   researchPriorityBadge(titleRow,item.research_priority);
+  if(tweet?.article||preparedXArticle(item))badge(titleRow,"X Article","neutral");
   stageStatus(titleRow,item,main);
   if(item.waiting_capacity_blocked)badge(titleRow,"Waiting limit reached","warn").title=
     "Kept in staging. Retry Forward after making space in Consumers or adding a matching subscription.";
@@ -6917,7 +6926,7 @@ function stageCard(item){
     head.classList.add("has-source-preferences");
     const controls=append(head,"div","");controls.className="document-quick-actions";
     if(item.output_count||tweet?.text)documentCopyControl(controls,title,async()=>{
-      if(!item.output_count)return tweet.text;
+      if(!item.output_count||canAcquireXArticle(item))return tweet.text;
       const base="/api/v2/staging/"+item.candidate_id+"/artifact?";
       const documents=Array.from({length:item.output_count},(_,i)=>
         call(base+new URLSearchParams({revision:String(item.revision),output:String(i+1),role:"markdown",name:"document.md"}),undefined,undefined,true));
@@ -6926,7 +6935,7 @@ function stageCard(item){
     addSourcePreferences(head,item,controls);
   }
   const body=append(row,"div","");body.className="stage-card-body";
-  if(tweet)showTweetPreview(body,tweet);
+  if(tweet&&!preparedXArticle(item))showTweetPreview(body,tweet);
   showAdmissionAssessment(row,item);
   const footer=append(row,"footer","");footer.className="source-card-footer stage-card-actions";
   stageFooterResize.observe(footer);
@@ -7593,9 +7602,10 @@ async function loadStageCard(card){
       });
       return;
     }
-    const tweet=item.tweet_preview||item.reply_preview;
+    const tweet=preparedXArticle(item)?null:item.tweet_preview||item.reply_preview;
     preserveViewport(()=>{
     panel.replaceChildren();
+    if(tweet?.article&&!tweet.article.available)quietText(panel,"X Article body unavailable. Acquire the article to retry.");
     const preview=item.outputs?.[0]?.preview;
     if(!tweet&&card.titleRow.firstElementChild.textContent==="Supplied text"&&typeof preview==="string"){
       const line=preview.trim().split(/\r?\n/,1)[0].replace(/^#{1,6}\s+/,"").trim();
@@ -7640,7 +7650,9 @@ async function loadStageCard(card){
             section.replaceChildren();
             const title=item.outputs.length>1?output.metadata?.title:card.titleRow.firstElementChild.textContent;
             expandableSource(section,target=>{
-              renderSourceMarkdown(target,nodes,title);
+              const images=(item.images||[]).filter(image=>image.output===i);
+              renderSourceMarkdown(target,nodes,title,index=>images[index]&&base+"/image?"+
+                new URLSearchParams({revision:String(item.revision),image:images[index].id}));
               if(truncated)quietText(target,"Preview limited; download the acquired Markdown for the rest.");
             });
           });
@@ -7712,6 +7724,9 @@ async function loadStageCard(card){
         const recheck=button(metadata,"Recheck version",()=>runStageAction(card,item,"refresh","Recheck version",requestId()),"quiet");
         recheck.title="Recheck the accepted document baseline without downloading again.";
       }
+    }else if(item.state==="inbox"&&canAcquireXArticle(item)&&!awaitingAcquisition(item)&&item.retrieval!=="acquiring"){
+      const action=item.retrieval==="ready"?"acquire_article":"acquire";
+      button(actions,"Acquire X Article",()=>runStageAction(card,item,action,"Acquire X Article",requestId()),"primary");
     }else if(item.state==="inbox"&&!awaitingAcquisition(item)&&["unacquired","failed","uncertain"].includes(item.retrieval)){
       const label=item.retrieval==="unacquired"?"Acquire content":"Retry acquisition";
       button(actions,label,()=>runStageAction(card,item,"acquire",label,requestId()),"primary");

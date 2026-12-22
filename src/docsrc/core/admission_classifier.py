@@ -711,6 +711,15 @@ def _source_text(value,metadata: dict,limit: int,*,for_example: bool=False) -> d
     elif isinstance(value,AcquisitionRequest):
         for asset in (*value.evidence,*value.observation_assets):
             if asset.role=="tweet_record" and asset.name=="timeline-content.json":
+                from docsrc.acquisition.x_article import article_text, request_article
+                article_id, article = request_article(value)
+                if article_id:
+                    if article is None:
+                        return None
+                    metadata = {**metadata, "title": article["title"]}
+                    text = article_text(article)
+                    coverage = "full article body"
+                    break
                 from .staging import timeline_post_preview
                 from docsrc.acquisition.tweet_identity import live_status_id
                 observations={a.name:a.data for a in value.observation_assets if a.role=="provider_record"}

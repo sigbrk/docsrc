@@ -17,6 +17,7 @@ from urllib.parse import urlsplit
 from docsrc.acquisition.dispatch import produce
 from docsrc.acquisition.tweet_fetch import TweetRequestNeeded, check_api_retryable_status, live_check_http_url, live_http
 from docsrc.acquisition.tweet_identity import twitter_key_from_url
+from docsrc.acquisition.x_article import ArticleBodyUnavailable
 from docsrc.acquisition.tweet_timeline import HOST, MAX_PAGE_BYTES, fetch_page, canonical_author, cursor_value
 from docsrc.core.commands import IntakeRequest
 from docsrc.core.filesystem import artifact_limit
@@ -142,8 +143,11 @@ class TwitterHistory:
         # exact timeline evidence remains immutable, but a user can disable
         # threads or change media preferences and resume this same job.
         if not self.account.include_thread:
-            entry.pop("responses",None)
-            entry.pop("next_request",None)
+            focal_url=f"https://{HOST}/i/status/{entry['id']}"
+            if entry.get("next_request",{}).get("url")!=focal_url:
+                entry.pop("next_request",None)
+            if "responses" in entry:
+                entry["responses"]={url:value for url,value in entry["responses"].items() if url==focal_url}
         responses=entry.get("responses",{})
         if need:=entry.get("next_request"):
             if len(responses)>=self.definition.budget.requests:
@@ -211,6 +215,8 @@ class TwitterHistory:
                     focal_only=True
                 else:
                     return ("need",{"url":need.url,"limit":need.limit})
+            except ArticleBodyUnavailable:
+                return ("article_unavailable",None)
             except ValueError:
                 return ("invalid",None)
             if (not isinstance(packet,DocumentPacket) or packet.identity!=self._identity(entry)
@@ -257,6 +263,10 @@ class TwitterHistory:
         if self._existing(state):
             return
         entry=state["pending"][0]
+        if phase=="article_unavailable":
+            entry.pop("responses",None)
+            entry.pop("next_request",None)
+            raise TwitterArchiveError("X Article body unavailable. Resume to retry this article or skip the failed item.")
         if phase=="invalid":
             entry.pop("responses",None)
             entry.pop("next_request",None)

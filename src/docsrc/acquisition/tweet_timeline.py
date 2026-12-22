@@ -269,6 +269,29 @@ def enrich_reply_observation(request: AcquisitionRequest, get: Fetcher, cache: d
         if not (a.role=="provider_record" and a.name in names))+tuple(extra))
 
 
+
+def enrich_article_observation(request: AcquisitionRequest, get: Fetcher, cache: dict) -> AcquisitionRequest:
+    from .x_article import ARTICLE_OBSERVATION, ArticleBodyUnavailable, focal_article, focal_article_id, retrieve_article_status
+
+    record = next((asset for asset in request.evidence if asset.role=="tweet_record"),None)
+    if record is None:
+        return request
+    focal = json.loads(record.data)
+    expected = focal_article_id(focal)
+    if expected is None or focal_article(focal,expected):
+        return request
+    key = (focal["id"], expected)
+    if key not in cache:
+        try:
+            cache[key] = Artifact("provider_record", ARTICLE_OBSERVATION,"application/json",
+                                 _json(_content(retrieve_article_status(focal,get))))
+        except ArticleBodyUnavailable as exc:
+            cache[key] = None
+            if isinstance(exc.__cause__,HTTPError) and exc.__cause__.code==429:
+                raise exc.__cause__
+    asset = cache[key]
+    return replace(request,observation_assets=(*request.observation_assets,asset)) if asset else request
+
 def _json(value: object) -> bytes:
     return json.dumps(value,ensure_ascii=False,sort_keys=True,separators=(",",":"),allow_nan=False).encode()
 
@@ -280,6 +303,9 @@ def _content(node: dict, depth: int=0) -> dict:
     value={k:node[k] for k in keys if k in node}
     author=node.get("author") or {}
     value["author"]={k:author[k] for k in ("id","name","screen_name") if k in author}
+    if depth==0 and isinstance(node.get("article"),dict):
+        article=node["article"]
+        value["article"]={k:article[k] for k in ("id","title","content","cover_media","media_entities") if k in article}
     if isinstance(node.get("quote"),dict) and depth<12:
         value["quote"]=_content(node["quote"],depth+1)
     return value

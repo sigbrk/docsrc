@@ -105,7 +105,7 @@ class ReviewCommand:
     request_id: str
     candidate_id: str
     expected_revision: int
-    action: Literal["acquire", "refresh", "promote", "filter", "restore", "discard"]
+    action: Literal["acquire", "acquire_article", "refresh", "promote", "filter", "restore", "discard"]
     allow_hosted_vision: bool = False
 
     def __post_init__(self) -> None:
@@ -113,7 +113,7 @@ class ReviewCommand:
             raise ValueError("invalid review request or candidate ID")
         if type(self.expected_revision) is not int or self.expected_revision < 1:
             raise ValueError("invalid expected review revision")
-        if self.action not in {"acquire", "refresh", "promote", "filter", "restore", "discard"}:
+        if self.action not in {"acquire", "acquire_article", "refresh", "promote", "filter", "restore", "discard"}:
             raise ValueError("invalid review action")
         if type(self.allow_hosted_vision) is not bool or (self.allow_hosted_vision and self.action != "acquire"):
             raise ValueError("hosted vision approval is only for acquisition")

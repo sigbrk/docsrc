@@ -334,7 +334,8 @@ const desk=(()=>{
     const item=card.documentItem||card.auditItem||{},meta=item.metadata||item.outputs?.[0]?.metadata||{};
     const tweet=item.tweet_preview;
     const key=card.dataset.candidate||card.dataset.sourceId||card.dataset.scrollKey;
-    const title=(tweet?.text?.trim()||meta.title||item.title||card.querySelector(".source-title h3")?.textContent||
+    const acquiredArticle=item.outputs?.[0]?.provenance?.producer==="native-x-article";
+    const title=((acquiredArticle?meta.title:tweet?.article?.title)||(!tweet?.article&&!acquiredArticle&&tweet?.text?.trim())||meta.title||item.title||card.querySelector(".source-title h3")?.textContent||
       item.input?.locator||"Document").replace(/\s+/g," ").slice(0,220);
     const url=meta.source_url||item.input?.locator;
     let host="";

@@ -408,6 +408,8 @@ def review_steps(library,actor,collection,candidate_id,revision,request_id,*,dis
     elif not previous:
         row=stage._row(collection,candidate_id)
         if row["revision"]==revision and row["state"]=="inbox":
+            if stage.needs_article(row):
+                raise CoreError("Acquire the full X Article before saving or forwarding.")
             directory,plan=stage._payload(row,"input_payload")
             timeline=(plan["kind"]=="request" and not plan["request"].get("vision_model")
                       and _timeline_preview(directory,plan["request"],detail=False) is not None)

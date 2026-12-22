@@ -119,7 +119,7 @@ def tweet(locator: str, *, record: Artifact | None = None, include_thread: bool 
           image_max_bytes: int = MAX_ARTIFACT_BYTES, video_max_bytes: int = MAX_ARTIFACT_BYTES,
           preview: bool = False, caption_language: str | None = None,
           request_transport=None, paced_replay: bool = False,
-          media_cache: TweetMediaCache | None = None) -> DocumentPacket:
+          media_cache: TweetMediaCache | None = None, article_observations: tuple[Artifact, ...] = ()) -> DocumentPacket:
     status_id = live_status_id(locator)
     transport=_bounded_transport(request_transport=request_transport,media_cache=media_cache)
     media: dict[str,Artifact]={}
@@ -151,10 +151,38 @@ def tweet(locator: str, *, record: Artifact | None = None, include_thread: bool 
         escape_text=markdown_text, remote_embed=remote_embed, paced_replay=paced_replay,
         preferred_media_urls={url:attempt for url,(attempt,_) in (media_cache or {}).items()},
     )
-    if record is None or include_thread:
+    from .x_article import (ArticleBodyUnavailable, focal_article,
+                            focal_article_id, native_article_packet, observed_article, retrieve_article_status)
+
+    def acquire_article(node: dict) -> DocumentPacket:
+        from .tweet_timeline import validate_status
+
+        validate_status(node,expected_id=status_id)
+        article = observed_article(node, article_observations)
+        fetched = ()
+        if article is None:
+            original = node
+            node = retrieve_article_status(original, lambda url, limit, _host: transport(url, limit=limit, retries=1))
+            article = focal_article(node, focal_article_id(original))
+            if article is None:
+                raise ArticleBodyUnavailable()
+            fetched = (Artifact("provider_record", "x-article-retrieved.json", "application/json",
+                                json.dumps(node, ensure_ascii=False, sort_keys=True).encode()),)
+        return native_article_packet(node, article, transport=transport,
+            archive_images=not preview and "image" in kinds, image_max_bytes=image_max_bytes, evidence=fetched,
+            retained=(*article_observations, *((record,) if record else ())))
+
+    observed = json.loads(record.data) if record is not None else None
+    if observed is not None and focal_article_id(observed):
+        return acquire_article(observed)
+    if observed is None or include_thread:
         data = fetcher.fetch(locator)
     else:
-        data = fetcher.from_timeline(locator,json.loads(record.data))
+        data = fetcher.from_timeline(locator, observed)
+    if fetcher.focal is not None and focal_article_id(fetcher.focal):
+        return acquire_article(fetcher.focal)
+    if fetcher.focal is None and focal_article_id({"text": data["tweet_text"]}):
+        raise ArticleBodyUnavailable()
     if live_status_id(data["url"]) != status_id:
         raise ValueError("tweet identity changed during acquisition")
     capture = data["capture"]
