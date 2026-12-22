@@ -15,7 +15,7 @@ from docsrc.core import delivery
 from docsrc.core.commands import LOCAL_OWNER
 from docsrc.core.installation import initialize, open_installation
 from docsrc.core.library import Library
-from test_twitter_timeline import NOW, node, page
+from test_twitter_timeline import ARTICLE, ARTICLE_URL, NOW, node, page
 
 
 class TwitterHistoryTest(unittest.TestCase):
@@ -78,6 +78,39 @@ class TwitterHistoryTest(unittest.TestCase):
         self.now+=timedelta(minutes=minutes,seconds=seconds)
         s.run_due(LOCAL_OWNER)
         return s.list(LOCAL_OWNER)[0]["authors"][0]["archive"]
+
+    def test_history_replays_article_lookup_with_threads_disabled(self):
+        self.focal=node(42,text=ARTICLE_URL)
+        available=False
+
+        def get(url,size,host):
+            if urlsplit(url).path=="/i/status/42" and available:
+                self.calls.append("/i/status/42")
+                return json.dumps({"code":200,"tweet":{**self.focal,"article":ARTICLE}}).encode()
+            return self.get(url,size,host)
+
+        with open_installation(self.root) as (i,db):
+            lib=Library(i,db)
+            s=Scheduler(lib,clock=lambda:self.now,get=get)
+            item=self.configure(s,thread=False)
+            self.action(s,item,"archive_start")
+            for _ in range(8):
+                job=self.step(s,5)
+                if job["status"]=="paused":
+                    break
+            self.assertEqual(job["status"],"paused",job)
+            self.assertIn("X Article body unavailable",str(job["last_error"]))
+            self.assertEqual(job["counts"]["saved"],0)
+            available=True
+            self.action(s,s.list(LOCAL_OWNER)[0],"archive_resume")
+            for _ in range(8):
+                job=self.step(s,5)
+                if job["status"]=="completed":
+                    break
+            self.assertEqual(job["status"],"completed",job)
+            self.assertEqual(self.calls.count("/i/status/42"),2)
+            self.assertFalse(any(path.startswith("/2/thread/") for path in self.calls))
+            self.assertIn(ARTICLE["title"],[r["metadata"]["title"] for r in lib.list(LOCAL_OWNER)])
 
     def test_pending_live_page_only_holds_archival_for_its_own_author(self):
         with open_installation(self.root) as (i,db):

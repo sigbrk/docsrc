@@ -24,7 +24,7 @@ from docsrc.core.commands import Actor,CoreError,IntakeRequest,LOCAL_OWNER
 from docsrc.core.installation import initialize,open_installation
 from docsrc.core.intake import acquire
 from docsrc.core.library import Library
-from docsrc.core.models import AdmissionPolicy
+from docsrc.core.models import AdmissionPolicy,DocumentIdentity
 from docsrc.core.staging import Staging
 
 NOW=datetime(2026,1,10,12,tzinfo=timezone.utc)
@@ -42,6 +42,17 @@ def node(sid,author="fixture",date=NOW-timedelta(hours=1),**extra):
 
 def page(*nodes,bottom=None):
     return json.dumps({"code":200,"results":list(nodes),"cursor":{"top":None,"bottom":bottom}}).encode()
+
+
+ARTICLE_URL = "https://x.com/i/article/12345"
+ARTICLE = {"id": "12345", "title": "Quarterly outlook",
+           "content": {"blocks": [{"type": "header-one", "text": "Demand outlook"},
+                       {"type": "atomic", "text": "", "entityRanges": [{"key": 0}]},
+                       {"type": "unstyled", "text": "The article body contains details about infrastructure spending."},
+                       {"type": "unstyled", "text": "📊 Data", "entityRanges": [{"key":1,"offset":3,"length":4}]}],
+                       "entityMap": [{"key": 0, "value": {"type": "MEDIA", "data": {"mediaItems": [{"mediaId": "30"}]}}},
+                                     {"key":1,"value":{"type":"LINK","data":{"url":"https://fixture.example/data"}}}]},
+           "media_entities": [{"media_id": "30", "media_info": {"__typename": "ApiImage", "original_img_url": PHOTO}}]}
 
 
 class TimelineTest(unittest.TestCase):
@@ -80,6 +91,111 @@ class TimelineTest(unittest.TestCase):
         self.state=self.root/"state"
         self.notes=self.root/"notes"
         initialize(self.state,self.notes)
+
+    def test_live_article_uses_focal_status_and_saves_under_wrapper_identity(self):
+        focal=node(42,text=ARTICLE_URL)
+        calls=[]
+        def get(url, size, host):
+            path=urlsplit(url).path
+            calls.append(path)
+            if path.endswith("/statuses"):
+                return page(focal)
+            self.assertEqual(path,"/i/status/42")
+            return json.dumps({"code":200,"tweet":{**focal,"article":ARTICLE}}).encode()
+
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            scheduler=Scheduler(lib,get=get,clock=lambda:NOW)
+            scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="available",
+                admission_default="auto_save",settings={"accounts":[{"author_url":"https://x.com/fixture",
+                    "media":"none","include_thread":False}]}))
+            result=scheduler.poll(LOCAL_OWNER,"reference-twitter")
+            self.assertIsNone(result["error_code"],result.get("error_detail"))
+            self.assertEqual(calls,["/2/profile/fixture/statuses","/i/status/42"])
+            record,=lib.list(LOCAL_OWNER)
+            self.assertEqual(record["metadata"]["title"],ARTICLE["title"])
+            self.assertEqual(record["metadata"]["source_url"],focal["url"])
+            self.assertIsNotNone(lib._document("reference",DocumentIdentity("tweet_status","42")))
+            text=next(self.notes.rglob("*.md")).read_text()
+            self.assertIn("## Demand outlook",text)
+            self.assertIn("The article body contains details",text)
+            self.assertIn(PHOTO,text)
+
+    def test_unavailable_article_does_not_stall_live_batch_and_can_retry(self):
+        from docsrc.core.commands import ReviewCommand
+
+        focal=node(42,text=ARTICLE_URL)
+        def get(url, size, host):
+            if urlsplit(url).path.endswith("/statuses"):
+                return page(focal,node(43))
+            # A different attached article must not satisfy the wrapper link.
+            return json.dumps({"code":200,"tweet":{**focal,"article":{**ARTICLE,"id":"1000"}}}).encode()
+
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            scheduler=Scheduler(lib,get=get,clock=lambda:NOW)
+            scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="available",
+                admission_default="auto_save",settings={"accounts":[{"author_url":"https://x.com/fixture",
+                    "media":"none","include_thread":False}]}))
+            result=scheduler.poll(LOCAL_OWNER,"reference-twitter")
+            self.assertIsNone(result["error_code"],result.get("error_detail"))
+            self.assertEqual(result["intake_totals"],{"staged":1,"saved":1})
+            stage=Staging(lib)
+            item,=stage.list(LOCAL_OWNER)["items"]
+            self.assertFalse(item["tweet_preview"]["article"]["available"])
+            attempt=ReviewCommand("retry-article",item["candidate_id"],item["revision"],"acquire")
+            def transport(url,**kwargs):
+                self.assertTrue(url.endswith("/i/status/42"),url)
+                return json.dumps({"code":200,"tweet":{**focal,"article":ARTICLE}}).encode()
+            from docsrc.core.io_steps import run_inline
+            ready=run_inline(stage.review_steps(LOCAL_OWNER,attempt,tweet_transport=transport))
+            self.assertEqual(ready.retrieval,"ready")
+            item=stage.show(LOCAL_OWNER,item["candidate_id"])
+            self.assertIn("The article body contains details",item["outputs"][0]["preview"])
+
+    def test_existing_prepared_teaser_can_be_upgraded_in_place(self):
+        from docsrc.core.commands import ReviewCommand
+        from docsrc.core.io_steps import run_inline
+
+        focal=node(42,text=ARTICLE_URL)
+        discovery,=fetch_page("https://x.com/fixture",begin=BEGIN,end=NOW,include_thread=False,
+                             media="none",get=lambda *_:page(focal)).items
+        with open_installation(self.state) as (i,db):
+            stage=Staging(Library(i,db))
+            item=stage.stage(LOCAL_OWNER,IntakeRequest("old-wrapper","reference",AdmissionPolicy.STAGE,discovery.request))
+            acquire=ReviewCommand("old-acquisition",item.candidate_id,item.revision,"acquire")
+            with patch("docsrc.acquisition.x_article.focal_article_id",return_value=None):
+                teaser=stage.review(LOCAL_OWNER,acquire)
+            self.assertTrue(stage.needs_article(stage._row("reference",item.candidate_id)))
+            retry=ReviewCommand("acquire-body",item.candidate_id,teaser.revision,"acquire_article")
+
+            def transport(url,**kwargs):
+                self.assertTrue(url.endswith("/i/status/42"),url)
+                return json.dumps({"code":200,"tweet":{**focal,"article":ARTICLE}}).encode()
+
+            result=run_inline(stage.review_steps(LOCAL_OWNER,retry,tweet_transport=transport))
+            self.assertEqual(result.candidate_id,teaser.candidate_id)
+            current=stage.show(LOCAL_OWNER,result.candidate_id)
+            self.assertEqual(current["outputs"][0]["metadata"]["title"],ARTICLE["title"])
+            self.assertFalse(stage.needs_article(stage._row("reference",item.candidate_id)))
+
+    def test_article_evidence_for_classification_and_attachment_rendering(self):
+        from docsrc.core.admission_classifier import _source_text
+        focal=node(42,text=ARTICLE_URL,article=ARTICLE)
+        request,=fetch_page("https://x.com/fixture",begin=BEGIN,end=NOW,get=lambda *_:page(focal)).items
+        content=_source_text(request.request,request.metadata.record(),4096)
+        self.assertIn("infrastructure spending",content["text"])
+        self.assertEqual(content["title"],ARTICLE["title"])
+        def transport(url,*,media=False,**kwargs):
+            self.assertTrue(media)
+            self.assertIn("pbs.twimg.com/media/",url)
+            return IMAGE
+        from docsrc.acquisition.dispatch import produce
+        saved=produce(request.request,tweet_transport=transport)
+        self.assertEqual(saved.coverage,"full_text")
+        self.assertIn(b"![Article image](docsrc-asset:",saved.markdown)
+        self.assertIn(b"[Data](<https://fixture.example/data>)",saved.markdown)
+        self.assertEqual([asset.data for asset in saved.assets if asset.role=="media"],[IMAGE])
 
     def test_discovery_dates_authors_and_opaque_cursor(self):
         calls=[]

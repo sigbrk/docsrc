@@ -638,7 +638,7 @@ class Handler(BaseHTTPRequestHandler):
                 return False
             # Forward can prepare an unacquired retained timeline before
             # admission. Its I/O suspension must use the same lane as Save.
-            return action in ("poll","acquire","save_tweet","deliver","archive_only","save_and_forward")
+            return action in ("poll","acquire","acquire_article","save_tweet","deliver","archive_only","save_and_forward")
         return False
 
     def _network_lane(self) -> str:
@@ -1497,7 +1497,9 @@ class Handler(BaseHTTPRequestHandler):
             data=staging.read_artifact(actor,match[1],int(q["revision"][0]),"markdown","document.md",collection,
                                        output=int(q["output"][0]))
             from .markdown_preview import markdown_nodes
-            self._json(200,{"nodes":markdown_nodes(data[:65536].decode("utf-8","ignore")),"truncated":len(data)>65536})
+            sources=staging.article_image_sources(staging._row(collection,match[1]),int(q["output"][0])-1)
+            self._json(200,{"nodes":markdown_nodes(data[:65536].decode("utf-8","ignore"),inline_images=sources),
+                            "truncated":len(data)>65536})
             return
         match=re.fullmatch(r"/api/v2/staging/("+HEX+r")/artifact",path)
         if match and not post:
@@ -1514,9 +1516,10 @@ class Handler(BaseHTTPRequestHandler):
                 result=staging.show(actor,match[1],collection)
                 result["auto_acquire"]=capture_acquisition_requested(lib,collection,match[1])
                 from .markdown_preview import markdown_nodes
-                for output in result.get("outputs",[]):
+                for index,output in enumerate(result.get("outputs",[])):
                     if "preview" in output:
-                        output["preview_nodes"]=markdown_nodes(output["preview"])
+                        sources=staging.article_image_sources(staging._row(collection,match[1]),index) if result.get("images") else {}
+                        output["preview_nodes"]=markdown_nodes(output["preview"],inline_images=sources)
                 if result["state"] in {"inbox","filtered"}:
                     result["capture_annotations"]=[dict(r) for r in lib.db.execute("""SELECT c.confidence,c.note,c.rationale FROM capture_requests c
                         JOIN stage_requests r ON (r.actor,r.collection,r.id)=(c.actor,c.collection,c.core_id)

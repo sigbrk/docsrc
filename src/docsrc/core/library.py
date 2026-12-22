@@ -896,9 +896,8 @@ class Library:
                 continue
             seen.add(key)
             image={"role":row["role"],"name":row["name"]}
-            # Browser X Articles use standard Markdown embeds in the note. Bind
-            # each embed to an owned artifact from this exact accepted version.
-            if row["namespace"]=="browser_snapshot" and row["kind"]=="website" and row["role"]=="media":
+            # Bind standard Markdown image embeds only to this version's own media.
+            if row["role"]=="media" and row["namespace"] in ("browser_snapshot","tweet_status"):
                 image["inline_src"]=quote(posixpath.relpath(row["path"],posixpath.dirname(row["note_path"])),safe="/.-_~")
             images.setdefault(row["version_id"],[]).append(image)
         return images

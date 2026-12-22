@@ -216,15 +216,21 @@ def request_fingerprint(request: AcquisitionRequest, profile: str) -> str:
 
 def acquisition_cache_key(request: AcquisitionRequest, profile: str) -> str | None:
     """Reuse exact inputs and native IDs; observation-only metadata is not a processor input."""
-    if profile == "tweet" and any(a.role==TWEET_FALLBACK_ROLE for a in request.observation_assets):
-        # This request can save an unverified snapshot. Keep it out of the
-        # native cache and its deletion fences. Exact requests still replay.
-        return None
+    if profile == "tweet":
+        from .x_article import ARTICLE_OBSERVATION
+
+        if any(a.role==TWEET_FALLBACK_ROLE for a in request.observation_assets):
+            # An unverified snapshot stays out of the native cache.
+            return None
+        # The verified article body affects the produced document. Other
+        # observation-only metadata must preserve existing tweet cache keys.
+        article_evidence=tuple(a for a in request.observation_assets
+                               if (a.role,a.name)==("provider_record",ARTICLE_OBSERVATION))
+        sid=live_status_id(request.locator)
+        return request_fingerprint(replace(request,locator=f"https://x.com/i/status/{sid}",
+                                           observation_assets=article_evidence),profile)
     if profile not in MULTI_PROFILES:
         request=replace(request,observation_assets=())
-    if profile == "tweet":
-        sid = live_status_id(request.locator)
-        return request_fingerprint(replace(request, locator=f"https://x.com/i/status/{sid}"), profile)
     if profile == "publication":
         return request_fingerprint(replace(request, locator=canonical_publication_url(request.locator)), profile)
     if profile == "reddit":
@@ -287,7 +293,7 @@ def produce(request: AcquisitionRequest, *, installation_state: Path | None = No
         try:
             packet = tweet(request.locator,record=record,include_thread=request.tweet_thread,media_mode=request.tweet_media,
                            image_max_bytes=request.tweet_image_max_bytes,video_max_bytes=request.tweet_video_max_bytes,
-                           caption_language=request.tweet_caption_language,
+                           caption_language=request.tweet_caption_language,article_observations=request.observation_assets,
                            **({"media_cache":tweet_media_cache} if tweet_media_cache else {}),
                            **({"request_transport":tweet_transport,"paced_replay":tweet_replay} if tweet_transport is not None else {}))
         except TweetUnavailable:
