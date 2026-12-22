@@ -1700,6 +1700,95 @@ serve(Path(sys.argv[1]),port=0,authentication="required")
         self.assertTrue(bookmarks["items"][0]["bookmarked"])
         self.assertEqual(self.owner_call("GET","/api/v2/navigation-counts")["library"],1)
 
+    def test_capture_bookmark_applies_on_save_and_exact_retry_respects_removal(self):
+        self.start()
+        self.login()
+        draft=envelope("Bookmark from the Firefox popup")
+        draft["items"][0]["bookmark_on_save"]=True
+        receipt=self.capture_call(draft)
+        document,=self.owner_call("POST","/api/v2/library/search",{"bookmarked":True})["items"]
+        self.assertEqual(str(UUID(document["version_id"])),receipt["items"][0]["source_version_id"])
+        self.owner_call("POST","/api/v2/library/"+document["source_id"]+"/bookmark",{"bookmarked":False})
+        self.assertEqual(self.capture_call(draft),receipt)
+        self.assertEqual(self.owner_call("POST","/api/v2/library/search",{"bookmarked":True})["items"],[])
+
+        # A new capture of the same content can mark the existing document.
+        draft["capture_id"]=str(uuid4())
+        duplicate=self.capture_call(draft)
+        self.assertTrue(duplicate["items"][0]["already_saved"])
+        bookmarked,=self.owner_call("POST","/api/v2/library/search",{"bookmarked":True})["items"]
+        self.assertEqual(bookmarked["source_id"],document["source_id"])
+
+    def test_capture_bookmark_recovers_with_a_cached_save_receipt(self):
+        from docsrc.core.models import DocumentIdentity, DocumentMetadata, DocumentPacket, Provenance
+
+        url="https://x.com/fixture/status/42"
+        draft=envelope(sensitivity="public")
+        draft["items"]=[{"item_id":"1","locator":url,"profile_hint":"tweet","capture_intent":"link_only",
+                         "acquisition_policy":"server_if_allowed","handling_intent":"retain"}]
+
+        def produced(request, **options):
+            return DocumentPacket(DocumentIdentity("tweet_status","42"),DocumentMetadata("Fixture",source_url=url),
+                                  b"Verified fixture.\n",(),"partial",Provenance("fixture",datetime.now(timezone.utc)),
+                                  observation_assets=request.observation_assets)
+
+        with open_installation(self.state) as (installed,db):
+            library=Library(installed,db)
+            with patch("docsrc.core.intake.produce",side_effect=produced):
+                previous=submit(library,LOCAL_OWNER,json.dumps(draft).encode())
+            draft["capture_id"]=str(uuid4())
+            draft["items"][0]["bookmark_on_save"]=True
+            raw=json.dumps(draft).encode()
+            with patch("docsrc.core.intake.produce",side_effect=AssertionError("must reuse cached acquisition")), \
+                 patch.object(library,"_finish",side_effect=OSError("interrupted before commit")):
+                with self.assertRaisesRegex(OSError,"interrupted"):
+                    submit(library,LOCAL_OWNER,raw)
+            self.assertEqual(db.execute("SELECT count(*) FROM library_bookmarks").fetchone()[0],0)
+        with open_installation(self.state) as (installed,db):
+            library=Library(installed,db)
+            library.recover()
+            current=submit(library,LOCAL_OWNER,raw)
+            self.assertTrue(current["items"][0]["already_saved"])
+            self.assertEqual(current["items"][0]["source_version_id"],previous["items"][0]["source_version_id"])
+            self.assertEqual(db.execute("SELECT count(*) FROM library_bookmarks").fetchone()[0],1)
+
+    def test_staged_bookmark_intent_settles_on_save_and_is_discarded_on_forward(self):
+        from docsrc.core import transient
+
+        def stage(text):
+            draft=envelope(text,handling="stage")
+            draft["items"][0]["bookmark_on_save"]=True
+            return self.capture_call(draft)
+
+        self.start()
+        self.login()
+        stage("Stage this and bookmark it when saved")
+        self.assertEqual(self.owner_call("POST","/api/v2/library/search",{"bookmarked":True})["items"],[])
+        candidate,=self.owner_call("GET","/api/v2/staging")["items"]
+        route="/api/v2/staging/"+candidate["candidate_id"]+"/actions"
+        self.owner_call("POST",route,{"request_id":"save-staged-bookmark","revision":candidate["revision"],
+                                     "action":"archive_only"})
+        saved,=self.owner_call("POST","/api/v2/library/search",{"bookmarked":True})["items"]
+
+        stage("Stage a second item and forward it")
+        candidate,=self.owner_call("GET","/api/v2/staging")["items"]
+        route="/api/v2/staging/"+candidate["candidate_id"]+"/actions"
+        forwarded=self.owner_call("POST",route,{"request_id":"forward-staged-bookmark","revision":candidate["revision"],
+                                               "action":"deliver"})
+        self.assertEqual(forwarded["status"],"delivery_approved")
+        direct=envelope("Ignore the bookmark flag on direct Forward",handling="forward")
+        direct["items"][0]["bookmark_on_save"]=True
+        self.capture_call(direct)
+        self.stop()
+        with open_installation(self.state) as (installed,db):
+            library=Library(installed,db)
+            versions=db.execute("SELECT version_id FROM delivery_ext_transients").fetchall()
+            self.assertEqual(len(versions),2)
+            for version, in versions:
+                transient.promote(library,LOCAL_OWNER,"reference",version,"save-forward-"+version)
+            rows=db.execute("SELECT document_id FROM library_bookmarks").fetchall()
+            self.assertEqual([r["document_id"] for r in rows],[saved["source_id"]])
+
     def test_capture_replay_exact_bytes_download_and_deletion(self):
         self.start()
         value=envelope("Literal <script>fixture()</script> browser text")

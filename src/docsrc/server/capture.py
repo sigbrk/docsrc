@@ -29,6 +29,7 @@ from docsrc.acquisition.x_article import (EXTRACTOR as X_ARTICLE_EXTRACTOR, MAX_
 from docsrc.acquisition.media_native import YouTubeAcquisitionError, video_id
 from docsrc.acquisition.substack import native_host, post_endpoint, SubstackAccessError
 from docsrc.core.commands import Actor, Conflict, CoreError, IntegrityError, IntakeBlocked, IntakeRequest, ReviewCommand
+from docsrc.core.bookmarks import BOOKMARK_ON_SAVE
 from docsrc.core.collections import select_collection, require_collection_writable, local_installation_actor
 from docsrc.core.delivery import MAX_USER_CONTEXT, normalize_context, version_delivery_state
 from docsrc.core.intake import acquire_steps
@@ -118,6 +119,7 @@ class Item(Strict):
     youtube_audio_fallback: bool=False
     metadata: dict[str,str]=Field(default_factory=dict,max_length=20)
     handling_intent: Literal["retain","stage","forward"]="retain"
+    bookmark_on_save: bool=False
     user_assessment: Assessment | None=None
     observed_at: str | None=Field(default=None,max_length=80)
 
@@ -274,6 +276,7 @@ def capabilities(actor: Actor, *, capture_only: bool) -> dict:
             "acquisition_policies":["none","server_if_allowed"],"retrieval_profiles":profiles[2:],
             "processing_states":["queued","leased","registered","needs_review","needs_reconciliation","failed","dismissed","blocked_clinical"],
             "stage":True,"forward":actor.can_save,"capture_user_context":actor.can_save,
+            "capture_bookmark_on_save":True,
             "capture_lookup":True,"tweet_preview":True,"tweet_captions":caption_tool_available,
             "x_article_capture":True,"x_article_images":True,
             "youtube_audio_fallback":True,"tweet_snapshot_fallback":True,
@@ -417,6 +420,8 @@ def _prepare(capture: Capture,actor: Actor, *, received_at: str) -> tuple[Intake
     else:
         value=AcquisitionRequest(locator,profile="bookmark",tags=tags,observation_assets=(artifact,))
         validate_request(value)
+    if item.bookmark_on_save and item.handling_intent!="forward":
+        value=replace(value, observation_assets=(*value.observation_assets, BOOKMARK_ON_SAVE))
     request=IntakeRequest("capture-"+capture_id,collection,admission,value)
     return request,{"capture_id":capture_id,"client_item_id":item.item_id,"handling":item.handling_intent,
                     "scope":"retrieved" if item.tweet_snapshot_fallback else scope,

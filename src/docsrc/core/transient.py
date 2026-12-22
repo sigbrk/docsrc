@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+from dataclasses import replace
 import json
 import os
 import shutil
 from uuid import uuid4
 
 from .collections import require_collection_writable
+from .bookmarks import BOOKMARK_ON_SAVE
 from .commands import Actor, Conflict, CoreError, IntegrityError, IntakeBlocked
 from .filesystem import checked_dir, fsync_dir, verify, write_new
 from .library import packet_fingerprint
@@ -173,6 +175,9 @@ def admit(library, actor: Actor, collection: str, packet: DocumentPacket, assess
                     record_forward(event["id"])
             return {"document_id":source["id"],"version_id":existing["id"],"status":"duplicate"}
     delivery.require_waiting_capacity(db,collection,assessment,candidate_id)
+    if BOOKMARK_ON_SAVE in packet.observation_assets:
+        packet=replace(packet, observation_assets=tuple(asset for asset in packet.observation_assets
+                                                        if asset != BOOKMARK_ON_SAVE))
     reserved=reserved_source(db,collection,packet.identity)
     document_id=source["id"] if source else reserved[0] if reserved else uuid4().hex
     version=uuid4().hex

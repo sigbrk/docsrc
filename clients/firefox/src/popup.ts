@@ -21,6 +21,10 @@ let lookupTimer: ReturnType<typeof setTimeout> | undefined;
 const captureActions = {retain: 'submit', forward: 'forwardSubmit', stage: 'stageSubmit'} as const;
 const field = (id: string) => $<HTMLInputElement>(id);
 const select = (id: string) => $<HTMLSelectElement>(id);
+const bookmarkOnSave = $<HTMLButtonElement>('bookmarkOnSave');
+function setBookmarkOnSave(marked: boolean) {
+    bookmarkOnSave.setAttribute('aria-pressed', String(marked));
+}
 const pendingActions=new Set<string>();
 const pendingFeedback=new Map<string,string>();
 let pendingSignature='';
@@ -223,6 +227,8 @@ select('destination').addEventListener('change',async()=>{
 function updateConstraints() {
     const mode = val('mode') as Mode;
     const cap = state.capabilities?.destinations.find(d => d.id === val('destination'));
+    bookmarkOnSave.hidden = !state.capabilities?.captureBookmarkOnSave;
+    bookmarkOnSave.disabled = busy || !targetReady || !state.viewBinding || !cap?.handling.includes('retain');
     hide('contentPanel', mode !== 'content' && mode !== 'paired');
     field('url').readOnly = ['auto', 'page', 'selection'].includes(mode) || !!target.linkTarget;
     hide('urlPanel', mode === 'content' || field('url').readOnly);
@@ -364,6 +370,8 @@ async function submitCapture(handling:Handling) {
             destination, mode, sensitivity, acquisition: fetch ? 'server_if_allowed' : 'none',
             note: val('note'), tags: val('tags').split(/[\s,]+/).filter(Boolean),
             confidence: 'unassessed', rationale: '', handling,
+            ...(handling !== 'forward' && caps.captureBookmarkOnSave &&
+                bookmarkOnSave.getAttribute('aria-pressed') === 'true' ? {bookmarkOnSave: true} : {}),
             observation: obs, confirmed: true, ...(!article && tweetMedia ? {tweetMedia} : {}),
             ...(!article && captionLanguage ? {tweetCaptionLanguage: captionLanguage} : {}),
             ...(tweetSnapshotFallback ? {tweetSnapshotFallback} : {}),
@@ -379,6 +387,7 @@ async function submitCapture(handling:Handling) {
         const completed=result.completedCapture===clientKey;
         const receipt=completed&&result.last?.id===clientKey?result.last:undefined;
         clientKey=crypto.randomUUID();
+        setBookmarkOnSave(false);
         lookup=undefined;
         show(result,!!receipt);
         const item=receipt?.items[0];
@@ -398,6 +407,7 @@ async function submitCapture(handling:Handling) {
 }
 for(const handling of HANDLINGS)
     action(captureActions[handling],()=>submitCapture(handling),updateConstraints);
+action('bookmarkOnSave', () => setBookmarkOnSave(bookmarkOnSave.getAttribute('aria-pressed') !== 'true'));
 action('settings', () => browser.runtime.openOptionsPage());
 async function refreshRecent() {
     if (refreshing || !state.connected || !state.recent?.length || (monitorProfile(target.url) && !receiptOnly)) return;
@@ -433,6 +443,7 @@ function refreshRecentOnOpen() {
 action('refresh', refreshRecent);
 action('newCapture', () => {
     clientKey = crypto.randomUUID();
+    setBookmarkOnSave(false);
     for (const id of ['content', 'note', 'tags', 'tweetCaptionLanguage']) {
         const input=field(id);
         input.value=input.defaultValue;

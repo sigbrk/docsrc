@@ -220,6 +220,10 @@ serve(state, 0)
   await page.locator("#mode").selectOption("content");
   await page.locator("#content").fill("Synthetic browser content routed to biology.");
   await page.locator("#note").fill("Private note from Save");
+  const bookmarkOnSave=page.getByRole("button",{name:"Bookmark when saved",exact:true});
+  assert.equal(await bookmarkOnSave.getAttribute("aria-pressed"),"false");
+  await bookmarkOnSave.press("Space");
+  assert.equal(await bookmarkOnSave.getAttribute("aria-pressed"),"true");
   dropReceipt=true;
   await page.getByRole("button",{name:"Save to library",exact:true}).click();
   await page.locator("#notice").filter({hasText:"Check this capture under Pending submissions."}).waitFor();
@@ -234,8 +238,11 @@ serve(state, 0)
   await page.locator("#mode").selectOption("content");
   await page.locator("#content").fill("Forward only from the browser popup.");
   await page.locator("#note").fill("Please analyze this company.");
+  assert.equal(await bookmarkOnSave.getAttribute("aria-pressed"),"false");
+  await bookmarkOnSave.click();
   await page.getByRole("button",{name:"Forward",exact:true}).click();
   await page.locator(".receipt-label").filter({hasText:/^Forward queued$/}).waitFor();
+  assert.deepEqual(biologyCaptures.map(capture=>capture.items[0].bookmark_on_save),[true,undefined]);
   assert.deepEqual(biologyCaptures.map(capture=>capture.context),[
    {tags:[],user_note:"Private note from Save"},{tags:[],user_context:"Please analyze this company."},
   ]);

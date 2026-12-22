@@ -245,6 +245,11 @@
           "title": "Metadata",
           "type": "object"
         },
+        "bookmark_on_save": {
+          "type": "boolean",
+          "default": false,
+          "description": "Bookmark the Library document when saved. Applies to direct Save and later Save from staging."
+        },
         "handling_intent": {
           "default": "retain",
           "enum": [

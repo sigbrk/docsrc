@@ -43,6 +43,9 @@ button{overflow-wrap:anywhere}
 .submit-action{width:100%;margin-top:14px;min-height:40px}
 .capture-actions{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px}
 .capture-actions button{min-height:40px;padding-inline:8px}
+.capture-actions:has(#bookmarkOnSave:not([hidden])){grid-template-columns:minmax(0,1fr) 32px repeat(2,minmax(0,1fr))}
+#bookmarkOnSave:not([hidden]){padding:0;display:grid;place-items:center}
+#bookmarkOnSave[aria-pressed="true"] svg{fill:currentColor}
 #captureDetails .flat-disclosure:first-child{margin-top:0;border:0;padding-top:0}
 #pendingDisclosure{margin:0;border:0;padding:0}
 #monitorStatus:empty,#receiptFeedback:empty{display:none}

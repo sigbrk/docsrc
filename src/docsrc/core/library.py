@@ -15,6 +15,7 @@ from urllib.parse import quote
 from uuid import uuid4
 
 from .collections import storage_key
+from .bookmarks import BOOKMARK_ON_SAVE, mark_bookmark
 from .commands import Actor, Conflict, CoreError, IntegrityError, IntakeBlocked, IntakeRequest, Receipt
 from .filesystem import (
     MAX_ARTIFACT_BYTES, MAX_MANAGED_BYTES, MAX_PACKET_BYTES, checked_dir,
@@ -263,7 +264,8 @@ class Library:
             work.mkdir(mode=0o700)
             fsync_dir(work.parent)
             manifest=[]
-            for index,asset in enumerate(observation_assets):
+            observation = tuple(asset for asset in observation_assets if asset != BOOKMARK_ON_SAVE)
+            for index,asset in enumerate(observation):
                 path,reused=self._asset(collection,owner["kind"],owner["document_id"],asset)
                 manifest.append({"role":asset.role,"name":asset.name,"media_type":asset.media_type,
                                  "path":path,"sha256":asset.digest,"size":len(asset.data)})
@@ -272,7 +274,8 @@ class Library:
             plan={"actor":actor.id,"collection":collection,"request_id":request_id,
                   "version_id":version_id,"previous":None,"duplicate":True,
                   "observed_identity":asdict(identity),"provenance":provenance,
-                  "manifest":[],"observation_manifest":manifest}
+                  "manifest":[],"observation_manifest":manifest,
+                  "bookmark_on_save":BOOKMARK_ON_SAVE in observation_assets}
             # Use the same durable intent as a duplicate with new evidence.
             with self.db:
                 self.db.execute("INSERT INTO requests VALUES (?, ?, ?, ?, 'pending', NULL, ?)",
@@ -576,7 +579,7 @@ class Library:
                              "path": markdown_path, "sha256": sha256(markdown),
                              "size": len(markdown), **({"adopt_existing":True} if adoption is not None else {})})
             contents.append(None if adoption is not None else markdown)
-        prepare(packet.observation_assets, observation_manifest)
+        prepare(tuple(asset for asset in packet.observation_assets if asset != BOOKMARK_ON_SAVE), observation_manifest)
         work = self.installation.work / op
         work.mkdir(mode=0o700)
         fsync_dir(work.parent)
@@ -598,6 +601,7 @@ class Library:
             "tweet_match": tweet_match, "promote_from": promote_from,
             "alias_to_add": alias_to_add, "match_reason": match_reason, "resave_of": resave_of,
             "tag_only": tag_only, "defer_views": defer_views, "delivery_enabled": delivery_enabled,
+            "bookmark_on_save": BOOKMARK_ON_SAVE in packet.observation_assets,
         }
         with self.db:
             self.db.execute("INSERT INTO requests VALUES (?, ?, ?, ?, 'pending', NULL, ?)",
@@ -782,6 +786,9 @@ class Library:
                 self.db.execute("INSERT INTO observation_artifacts VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                                 (*args, entry["role"], entry["name"], entry["media_type"], entry["path"],
                                  entry["sha256"], entry["size"]))
+            if plan.get("bookmark_on_save"):
+                document = self.db.execute("SELECT document_id FROM versions WHERE id=?", (plan["version_id"],)).fetchone()
+                mark_bookmark(self.db, plan["collection"], document["document_id"])
             self.db.execute("DELETE FROM save_intents WHERE id=?", (op,))
         self._cleanup(op)
         if not plan["duplicate"] and not plan.get("defer_views"):

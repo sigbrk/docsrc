@@ -209,8 +209,8 @@ class Catalog:
                 WHERE collection=? AND id=? AND visibility='active'""",(collection,document)).fetchone():
                 raise Conflict("Document is no longer available.")
             if marked:
-                self.db.execute("""INSERT OR IGNORE INTO library_bookmarks VALUES (?,?,?)""",
-                                (collection,document,datetime.now(timezone.utc).isoformat(timespec="microseconds")))
+                from .bookmarks import mark_bookmark
+                mark_bookmark(self.db, collection, document)
             else:
                 self.db.execute("DELETE FROM library_bookmarks WHERE collection=? AND document_id=?",
                                 (collection,document))
