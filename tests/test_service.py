@@ -1701,7 +1701,7 @@ serve(Path(sys.argv[1]),0,authentication="required")
     def test_codex_catalog_is_installation_wide_owner_only(self):
         launcher = """
 import sys
-from docsrc.acquisition import codex_catalog
+from dardatech_platform import codex_catalog
 from docsrc.server.runtime import serve
 from pathlib import Path
 codex_catalog.model_catalog = lambda: {

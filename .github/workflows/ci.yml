@@ -9,10 +9,14 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          submodules: recursive
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - run: python -m pip install -e .
+      - run: python -m pip install -e . uv
+      - run: uv sync --locked
+      - run: uv run --offline --locked python -m dardatech_platform.guidance --check
+      - run: uv run --locked python -m dardatech_platform.conformance
       - run: doc --help
       - name: Compare extracted algorithms against the original ingestor
         run: |
@@ -26,6 +30,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          submodules: recursive
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -143,6 +148,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          submodules: recursive
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
@@ -161,6 +167,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          submodules: recursive
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
@@ -180,13 +187,17 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          submodules: recursive
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-      - run: python -m pip install -e .
+      - run: python -m pip install -e . uv
+      - run: uv sync --locked
+      - run: uv run --offline --locked python -m dardatech_platform.guidance --check
+      - run: uv run --locked python -m dardatech_platform.conformance
       - run: npm install --no-save --package-lock=false playwright@1.51.1
       - run: npx playwright install --with-deps chromium
       - run: node tests/browser_capture.cjs
@@ -213,10 +224,14 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          submodules: recursive
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - run: python -m pip install -e .
+      - run: python -m pip install -e . uv
+      - run: uv sync --locked
+      - run: uv run --offline --locked python -m dardatech_platform.guidance --check
+      - run: uv run --locked python -m dardatech_platform.conformance
       - name: Verify pinned official Codex CLI against synthetic local provider
         shell: bash
         env:

@@ -417,7 +417,7 @@ class YouTubeTest(unittest.TestCase):
             self.assertIn("yt-dlp video metadata output exceeded the 8 MiB limit",error["detail"])
             self.assertIn("DOCSRC_YOUTUBE_METADATA_MAX_MIB above 8",error["next_action"])
             self.assertEqual((error["item_index"],error["item_total"],error["intake_action"]),(1,1,"save"))
-            self.assertIn("docsrc.acquisition.native_io.bounded_stdout:",error["failure_site"])
+            self.assertIn("dardatech_platform.native_io.bounded_stdout:",error["failure_site"])
             self.assertNotIn("private provider diagnostic",json.dumps(failed))
             self.assertTrue(failed["pending_batch"])
             self.assertFalse(lib.list(LOCAL_OWNER))

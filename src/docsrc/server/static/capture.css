@@ -487,17 +487,6 @@ button.connector-error-control[data-tone=neutral]{--danger:var(--muted);--danger
 .model-catalog-help p{margin:0;overflow-wrap:anywhere}
 
 /* Explicit model autocomplete: independent of browser datalist rendering. */
-.model-picker{position:relative;display:flex;flex-direction:column;gap:5px;min-width:0}
-.model-picker-input{display:flex;gap:4px;align-items:stretch;min-width:0}
-.model-picker-input input{flex:1;width:0;min-width:0}
-.model-picker-input button{flex:none;padding:6px 10px}
-.model-options{position:absolute;top:100%;left:0;right:0;z-index:30;max-height:270px;overflow:auto;background:var(--surface);border:1px solid var(--border-strong);border-radius:8px;box-shadow:0 4px 16px #0002;padding:4px}
-.model-option{padding:8px 9px;border-radius:5px;cursor:pointer;overflow-wrap:anywhere}
-.model-option strong,.model-option span{display:block}
-.model-option strong{font-size:13px;font-weight:600}
-.model-option span{font-size:12px}
-.model-option:hover,.model-option[aria-selected=true]{background:var(--accent-soft)}
-.model-option-empty{margin:0;padding:9px;color:var(--muted);font-size:13px}
 
 /* Active library selection uses the same compact controls as staging. */
 .library-bulk{position:sticky;top:var(--dashboard-inset-top);z-index:2;background:var(--surface);border:1px solid var(--border);border-radius:8px;padding:10px 12px;margin:12px 0}
@@ -618,10 +607,6 @@ button.connector-error-control[data-tone=neutral]{--danger:var(--muted);--danger
 .classifier-field,.classifier-settings-grid>label.model-reasoning,.classifier-policy-fields label,.classifier-example label{min-width:0;display:flex;flex-direction:column;align-items:stretch;gap:5px;margin:0;text-align:left}
 .classifier-field :is(input,select,textarea),.classifier-settings-grid select{width:100%;min-width:0}
 label.classifier-check{display:flex;flex-direction:row;align-items:center;justify-content:flex-start;gap:7px;margin:0}
-.choice-slider{display:flex;flex-direction:column;align-items:stretch;gap:4px;min-width:0;margin:0}
-.choice-slider-heading{display:flex;justify-content:space-between;gap:8px;align-items:baseline}
-.choice-slider output{color:var(--text);font-variant-numeric:tabular-nums;white-space:nowrap;font-weight:600}
-.choice-slider input[type=range]{width:100%;accent-color:var(--accent);border:0;background:transparent;padding:0;cursor:pointer;min-height:20px}
 .classifier-policy-editor{grid-column:1/-1;min-width:0;width:100%;display:grid;gap:10px;border-top:1px solid var(--border);padding-top:12px}
 .classifier-policy-editor>p{margin:0}
 .classifier-policy-editor textarea{width:100%;box-sizing:border-box;resize:vertical}

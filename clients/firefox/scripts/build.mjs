@@ -13,7 +13,7 @@ rmSync('dist',{recursive:true,force:true});mkdirSync('dist');
 const result=spawnSync(compiler[0],[...compiler.slice(1),'-p','tsconfig.json'],{stdio:'inherit'});
 if(result.status!==0) process.exit(result.status||1);
 cpSync('static','dist',{recursive:true});
-const sharedUi='../../src/docsrc/server/static/vendor/dardatech-ui';
+const sharedUi='../../src/docsrc/server/static/vendor/dardatech-ui/assets';
 for (const name of ['ui.css','ibm-plex-mono-bold.woff2','ibm-plex-mono-OFL.txt'])
   cpSync(sharedUi+'/'+name,'dist/'+name);
 // Reuse the pinned dashboard meter without importing the rest of the dashboard layout.

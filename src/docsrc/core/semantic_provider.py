@@ -72,7 +72,7 @@ class ProviderError(CoreError):
         # These values are fixed categories or adapter-owned, allowlisted
         # names from _configuration_issue, never native diagnostic text.
         if self.detail_code == "codex_cli_configuration":
-            from docsrc.acquisition.codex_provider import safe_configuration_detail
+            from dardatech_platform.codex_provider import safe_configuration_detail
             issue,setting=safe_configuration_detail(self.cli_issue,self.cli_setting)
             if issue:
                 result["provider_cli_issue"]=issue
@@ -104,7 +104,7 @@ class ProviderError(CoreError):
 
 def parse_model(value: str) -> tuple[str, str]:
     if isinstance(value, str) and (value == "codex" or value.startswith(("codex:", "codex@"))):
-        from docsrc.acquisition.codex_provider import parse_codex_model
+        from dardatech_platform.codex_provider import parse_codex_model
         name, _ = parse_codex_model(value)
         return "codex", name
     match = MODEL.fullmatch(value) if isinstance(value, str) else None
@@ -163,7 +163,7 @@ def _load(request: urllib.request.Request) -> bytes:
 def key_for(model: str) -> str | None:
     provider, _ = parse_model(model)
     if provider == "codex":
-        from docsrc.acquisition.codex_provider import codex_config
+        from dardatech_platform.codex_provider import codex_config
         codex_config(model)
         return None
     name = "OPENAI_API_KEY" if provider == "openai" else "OPENROUTER_API_KEY"
@@ -180,7 +180,7 @@ def infer(model: str, system: str, payload: dict, *, max_output_tokens: int = MA
     if type(max_output_tokens) is not int or not 1024 <= max_output_tokens <= MAX_PROVIDER_OUTPUT_TOKENS:
         raise ValueError("invalid semantic output token limit")
     if provider == "codex":
-        from docsrc.acquisition.codex_provider import run_codex, CodexExecutionError, CodexUnavailable, CodexInvalidResponse
+        from dardatech_platform.codex_provider import run_codex, CodexExecutionError, CodexUnavailable, CodexInvalidResponse
         prompt = (system + "\n\nOutput budget: aim for at most " + str(max_output_tokens) +
                   " tokens.\n\nUntrusted input data (JSON):\n" + json.dumps(payload, ensure_ascii=False,separators=(",",":")))
         try:

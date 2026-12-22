@@ -9,7 +9,7 @@ import tempfile
 from threading import Thread
 from unittest.mock import patch
 
-from docsrc.acquisition import codex_provider, codex_catalog
+from dardatech_platform import codex_provider, codex_catalog
 from docsrc.core.semantic_provider import ProviderError
 from docsrc.core import semantic_pipeline, semantic_protocol
 

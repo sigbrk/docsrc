@@ -10,8 +10,7 @@ from .models import AcquisitionRequest, AdmissionPolicy, DocumentPacket
 _ID = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9_.:-]{0,127}")
 
 
-class CoreError(RuntimeError):
-    """An operation could not safely complete."""
+from dardatech_platform import OperationError as CoreError
 
 
 class Conflict(CoreError):
