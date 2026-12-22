@@ -3567,8 +3567,18 @@ field("dashboard-content").addEventListener("keydown",event=>{
     const target=document.activeElement;
     if(target===previous||!target?.matches("#dashboard-content :focus-visible")||target.closest("dialog"))return;
     const {top,bottom}=target.getBoundingClientRect(),style=getComputedStyle(target);
-    if(top<parseFloat(style.scrollMarginBlockStart)||bottom>window.innerHeight-parseFloat(style.scrollMarginBlockEnd)){
-      target.scrollIntoView({block:"nearest",inline:"nearest",behavior:"instant"});
+    const inset=parseFloat(style.scrollMarginBlockStart);
+    if(top<inset||bottom>window.innerHeight-parseFloat(style.scrollMarginBlockEnd)){
+      // Older Chromium considers the field visible even when sticky tabs cover it.
+      target.scrollIntoView({block:top<inset&&target.closest("[data-index-view]")?"start":"nearest",inline:"nearest",behavior:"instant"});
+    }
+    if(target.closest("[data-index-view]")){
+      // A resize can wrap the tabs after the first frame. Use the rendered edge.
+      requestAnimationFrame(()=>{
+        if(document.activeElement!==target)return;
+        const delta=target.getBoundingClientRect().top-visibleViewportTop();
+        if(delta<0)window.scrollBy({top:Math.floor(delta),behavior:"instant"});
+      });
     }
   });
 });
