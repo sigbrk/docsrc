@@ -259,6 +259,74 @@ async function assertLibraryWebsiteFilters(page) {
   }
 }
 
+async function assertShortcutSettings(page){
+  const nav=page.getByRole("navigation",{name:"Dashboard sections"});
+  await nav.getByRole("button",{name:"Settings",exact:true}).click();
+  await settingsTab(page,"Shortcuts");
+  const editor=page.locator(".shortcut-settings-card"),next=editor.getByRole("textbox",{name:"Next item",exact:true});
+  assert.equal(await next.inputValue(),"Shift+Down");
+  await next.press("Shift+ArrowUp");
+  await editor.getByRole("status").filter({hasText:"already assigned to Previous item"}).waitFor();
+  assert.equal(await next.inputValue(),"Shift+Down");
+  await next.press("Shift+n");
+  assert.equal(await next.inputValue(),"Shift+n");
+  await editor.getByRole("button",{name:"Clear Previous item",exact:true}).click();
+  const previous=editor.getByRole("textbox",{name:"Previous item",exact:true});
+  assert.equal(await previous.inputValue(),"");
+  await editor.getByRole("textbox",{name:"Show keyboard shortcuts",exact:true}).press("Shift+h");
+  await page.reload();
+  await next.waitFor();
+  assert.equal(await next.inputValue(),"Shift+n");
+  assert.equal(await previous.inputValue(),"");
+  await page.locator("#settings-page h2").focus();
+  await page.keyboard.press("Shift+h");
+  const help=page.getByRole("dialog",{name:"Keyboard shortcuts",exact:true});
+  await help.getByText("Shift+n",{exact:true}).waitFor();
+  await help.getByRole("button",{name:"Edit shortcuts",exact:true}).click();
+  await editor.getByRole("button",{name:"Restore default shortcuts",exact:true}).click();
+  assert.equal(await next.inputValue(),"Shift+Down");
+  assert.equal(await previous.inputValue(),"Shift+Up");
+  await nav.getByRole("button",{name:"Overview",exact:true}).click();
+}
+
+async function assertRapidActivityPeriods(page){
+  const nav=page.getByRole("navigation",{name:"Dashboard sections"});
+  for(const [section,panel,endpoint,initial] of [
+    ["Overview",'[data-scroll-key="overview-intake"]',"overview","24h"],
+    ["Connectors","#connector-collection-status","connectors/activity","Lifetime"],
+    ["Indexing","#index-activity","index/activity","24h"],
+  ]){
+    if(section!=="Overview")await nav.getByRole("button",{name:section,exact:true}).click();
+    const periods=page.locator(panel).getByRole("group",{name:"Activity period"});
+    const pick=name=>periods.getByRole("button",{name,exact:true});
+    await pick(initial).waitFor();
+    const path="**/collections/reference/"+endpoint+"?days=7";
+    let release,count=0;
+    const gate=new Promise(resolve=>{release=resolve;});
+    await page.route(path,async route=>{count++;await gate;await route.continue();});
+    try{
+      const slow=page.waitForResponse(response=>response.url().endsWith("/"+endpoint+"?days=7"));
+      await pick("7d").click();
+      assert.equal(await pick("7d").getAttribute("aria-busy"),"true");
+      assert.equal(await pick(initial).getAttribute("aria-pressed"),"true");
+      await pick("7d").click();
+      await pick("30d").click();
+      assert.equal(await pick("7d").getAttribute("aria-busy"),null);
+      await periods.locator('button[aria-pressed="true"]').filter({hasText:"30d"}).waitFor();
+      assert.equal(count,1,"repeated clicks share the pending request");
+      release();
+      await (await slow).finished();
+      await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
+      assert.equal(await pick("30d").getAttribute("aria-pressed"),"true","an older response cannot replace the requested period");
+      await pick(initial).click();
+      await periods.locator('button[aria-pressed="true"]').filter({hasText:initial}).waitFor();
+    }finally{
+      release();await page.unroute(path);
+    }
+  }
+  await nav.getByRole("button",{name:"Overview",exact:true}).click();
+}
+
 async function assertForwardReader(page){
   const ids=["a","b","c","d"].map(char=>char.repeat(32));
   const [first,second,third,forwarded]=ids;
@@ -310,9 +378,9 @@ async function assertForwardReader(page){
     assert.equal(await stage.getAttribute("data-reading"),"split");
     await page.keyboard.press("j");
     assert.equal(await active(),first,"Vimium can keep plain j/k");
-    await page.keyboard.press("Alt+j");
+    await page.keyboard.press("Shift+ArrowDown");
     assert.equal(await active(),second);
-    await page.keyboard.press("Alt+k");
+    await page.keyboard.press("Shift+ArrowUp");
     assert.equal(await active(),first);
     await page.keyboard.press("f");
     await waitUntil(()=>requests.length===1,"first forward is in flight");
@@ -334,7 +402,7 @@ async function assertForwardReader(page){
     await strip.waitFor({state:"hidden"});
     await row(first).waitFor({state:"detached"});
     assert.equal(await active(),third);
-    await page.keyboard.press("Alt+j");
+    await page.keyboard.press("Shift+ArrowDown");
     await row(forwarded).getByRole("button",{name:"Set aside",exact:true}).waitFor();
     assert.equal(await row(forwarded).getByRole("button",{name:"Don't save",exact:true}).count(),0);
     await mode.selectOption("feed");
@@ -682,7 +750,7 @@ async function checkAppearance(page){
   await page.getByRole("button",{name:"Settings",exact:true}).click();
   await settingsTab(page,"Appearance");
   const theme=page.getByLabel("Appearance",{exact:true});
-  const styles=()=>page.evaluate(()=>["html","#settings-page h2","#show-keys","#appearance p"].map(selector=>{
+  const styles=()=>page.evaluate(()=>["html","#settings-page h2","#theme-select","#appearance p"].map(selector=>{
     const {fontSize,fontFamily}=getComputedStyle(document.querySelector(selector));
     return [fontSize,fontFamily];
   }));
@@ -1003,6 +1071,13 @@ async function assertArchiveHttpInspector(page,publication){
     if(process.argv.includes("--library-website")){
       assert.deepEqual(errors,[]);
       console.log("Chromium Library website filters passed");
+      return;
+    }
+    await assertShortcutSettings(page);
+    await assertRapidActivityPeriods(page);
+    if(process.argv.includes("--activity-shortcuts")){
+      assert.deepEqual(errors,[]);
+      console.log("Chromium activity periods and customizable shortcuts passed");
       return;
     }
     await assertForwardReader(page);

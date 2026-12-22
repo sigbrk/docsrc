@@ -12,6 +12,48 @@ const desk=(()=>{
     try{localStorage.setItem(key,JSON.stringify(value));return true;}catch{return false;}
   }
   const preference=name=>read(scoped(name),"");
+  const shortcutStorage="docsrc-shortcuts";
+  const shortcutActions={
+    commands:["Commands and search","c"],search:["Search this page","/"],
+    next:["Next item","Shift+ArrowDown"],previous:["Previous item","Shift+ArrowUp"],
+    fullscreen:["Toggle fullscreen reader","Space","Enter"],exit:["Exit fullscreen or close navigation","Escape"],
+    original:["Open original in a new tab","o"],select:["Select item","x"],save:["Save to Library","s"],
+    forward:["Forward item","f"],setAside:["Set aside in Staging or delete in Library","d"],
+    bookmark:["Toggle Library bookmark","b"],undo:["Undo latest available action","u"],help:["Show keyboard shortcuts","?"]
+  };
+  const defaults=()=>Object.fromEntries(Object.entries(shortcutActions).map(([action,[, ...keys]])=>[action,keys]));
+  function loadShortcuts(){
+    const saved=read(shortcutStorage),bindings=defaults();
+    for(const [action,keys] of Object.entries(bindings)){
+      const stored=saved?.[action];
+      if(!Array.isArray(stored))continue;
+      keys.forEach((_,slot)=>{
+        const key=stored[slot];
+        if(key===null||typeof key==="string"&&key.length>0&&key.length<=60)keys[slot]=key;
+      });
+    }
+    const all=Object.values(bindings).flat().filter(Boolean);
+    return new Set(all).size===all.length?bindings:defaults();
+  }
+  let shortcutsByAction=loadShortcuts();
+  const shortcutLabel=key=>key?.replaceAll("Arrow","").replace("Control+","Ctrl+")||"";
+  function updateShortcutControl(control){
+    const keys=shortcutsByAction[control.dataset.deskShortcut].filter(Boolean);
+    if(keys.length)control.setAttribute("aria-keyshortcuts",keys.join(" "));
+    else control.removeAttribute("aria-keyshortcuts");
+    const hint=control.querySelector("kbd");
+    if(hint){
+      hint.textContent=shortcutLabel(keys[0]);hint.hidden=!keys.length;
+    }
+    const title=control.dataset.shortcutTitle;
+    if(title)control.title=keys.length?title+" ("+keys.map(shortcutLabel).join(" / ")+")":title;
+  }
+  function shortcutControl(control,action,title){
+    control.dataset.deskShortcut=action;
+    if(title)control.dataset.shortcutTitle=title;
+    updateShortcutControl(control);
+    return control;
+  }
   const recent=new Map();
   function dialog(title,kind=""){
     const panel=field("desk-dialog"),body=field("desk-content");
@@ -111,6 +153,7 @@ const desk=(()=>{
     }
     add("General",card("scheduled-poll-notifications"),card("settings-source-grouping"),card("author-signal-form"),card("gpt-subscription-form"));
     add("Appearance",field("appearance"));
+    add("Shortcuts",shortcutSettings());
     add("Collections",card("settings-collections-title"),field("collection-menu"));
     add("Acquisition",card("tag-form"));
     add("Staging",card("staging-limits"));
@@ -205,13 +248,12 @@ const desk=(()=>{
     const reader=el(container,"div","desk-reader"),bar=el(reader,"div","desk-bar");
     const count=el(bar,"span","reader-count muted");
     const space=el(bar,"span","desk-fill");
-    const prev=icon(bar,"Previous item (Alt+K)","↑",()=>move(q,-1));prev.setAttribute("aria-keyshortcuts","Alt+K");
-    const next=icon(bar,"Next item (Alt+J)","↓",()=>move(q,1));next.setAttribute("aria-keyshortcuts","Alt+J");
+    const prev=shortcutControl(icon(bar,"Previous item","↑",()=>move(q,-1)),"previous","Previous item");
+    const next=shortcutControl(icon(bar,"Next item","↓",()=>move(q,1)),"next","Next item");
     const info=button(bar,"",()=>details(q),"quiet");
     info.setAttribute("aria-label","Details");info.title="Details";
     el(info,"span","details-label","Details");el(info,"span","details-icon","ⓘ");
-    const fullscreen=button(bar,"",()=>toggleReader(q),"quiet desk-icon");
-    fullscreen.setAttribute("aria-keyshortcuts","Space Enter");
+    const fullscreen=shortcutControl(button(bar,"",()=>toggleReader(q),"quiet desk-icon"),"fullscreen");
     reader.append(panel);
     const q=queues[prefix]={prefix,stage,page,panel,mode,tools,container,list,rows,sentinel,reader,bar,heading,count,space,prev,next,info,fullscreen,
       items:[],key:null,full:false,loaded:false,positions:new Map(),rowCache:new WeakMap(),seen:new Set()};
@@ -737,16 +779,59 @@ const desk=(()=>{
     return rect.top<innerHeight&&rect.bottom>0;
   }
   function latestUndo(){return document.querySelector("#undo-latest:enabled");}
-  const keys=[["c","Commands and search"],["/","Search this page"],["Alt+J / Alt+K","Next / previous item"],
-    ["Space or Enter","Toggle fullscreen reader"],["Esc","Exit fullscreen or close"],["o","Open original in a new tab"],["x","Select item"],["s","Save to Library"],["f","Forward in Staging or Library"],
-    ["d","Set aside in Staging or delete in Library"],["b","Toggle Library bookmark"],["u","Undo latest available action"],["?","Keyboard shortcuts"]];
+  function shortcutSettings(){
+    const card=document.createElement("section");card.className="card shortcut-settings-card";
+    append(card,"h3","Keyboard shortcuts");
+    const instructions=quietText(card,"Focus a field and press a shortcut. Use Clear to disable a binding. Browser and extension shortcuts may take priority.");
+    instructions.id="shortcut-instructions";
+    const grid=el(card,"div","shortcut-bindings"),inputs=[];
+    const status=quietText(card,"");status.id="shortcut-status";status.setAttribute("role","status");
+    function render(){
+      for(const {action,slot,input,clear} of inputs){
+        input.value=shortcutLabel(shortcutsByAction[action][slot]);
+        clear.disabled=!input.value;
+      }
+      for(const control of document.querySelectorAll("[data-desk-shortcut]"))updateShortcutControl(control);
+    }
+    function save(bindings){
+      const stored=write(shortcutStorage,bindings);
+      shortcutsByAction=bindings;
+      status.textContent=stored?"Shortcuts updated.":"Shortcuts updated for this tab. Browser storage is unavailable.";
+      render();
+    }
+    function set(action,slot,key){
+      const conflict=key&&Object.keys(shortcutsByAction).find(other=>
+        shortcutsByAction[other].some((value,index)=>value===key&&(action!==other||slot!==index)));
+      if(conflict){status.textContent=shortcutLabel(key)+" is already assigned to "+shortcutActions[conflict][0]+".";return;}
+      const keys=[...shortcutsByAction[action]];keys[slot]=key;
+      save({...shortcutsByAction,[action]:keys});
+    }
+    for(const [action,[label,...keys]] of Object.entries(shortcutActions))keys.forEach((_,slot)=>{
+      const row=el(grid,"div","shortcut-binding");
+      const name=slot?label+" (alternate)":label;
+      const input=append(append(row,"label",name),"input","");
+      input.readOnly=true;input.placeholder="Unassigned";input.setAttribute("aria-describedby",instructions.id);
+      input.addEventListener("keydown",event=>{
+        const key=DardaUI.shortcutFromEvent(event);
+        if(!key||event.repeat)return;
+        event.preventDefault();event.stopPropagation();set(action,slot,key);
+      });
+      const clear=button(row,"Clear",()=>{input.focus();set(action,slot,null);},"quiet");
+      clear.setAttribute("aria-label","Clear "+name);
+      inputs.push({action,slot,input,clear});
+    });
+    button(card,"Restore default shortcuts",()=>save(defaults()),"quiet");
+    window.addEventListener("storage",event=>{if(event.key===shortcutStorage){shortcutsByAction=loadShortcuts();render();}});
+    render();return card;
+  }
   function shortcuts(){
     const body=dialog("Keyboard shortcuts");
-    for(const [key,text] of keys){
+    for(const [action,[label]] of Object.entries(shortcutActions)){
       const line=el(body,"div","shortcut-line");
-      append(line,"span",text);append(line,"kbd",key);
+      append(line,"span",label);append(line,"kbd",shortcutsByAction[action].filter(Boolean).map(shortcutLabel).join(" / ")||"Unassigned");
     }
     quietText(body,"Shortcuts pause in form fields and dialogs. Undo is available for 30 seconds per action. Select the count beside Undo to choose an action.");
+    button(body,"Edit shortcuts",()=>{field("desk-dialog").close();return showPage("settings-page",{tab:"Shortcuts"});},"quiet");
   }
   function commandList(input=""){
     const commands=[];
@@ -811,48 +896,49 @@ const desk=(()=>{
     field("commands").onclick=()=>{input.value="";DardaUI.openDialog(modal);render();input.focus();};
   }
   function keydown(event){
-    const altLetter=event.key.toLowerCase();
-    // Option can produce a printable character instead of J or K on macOS.
-    const step=event.altKey&&!event.shiftKey?(({j:1,k:-1})[altLetter]||({KeyJ:1,KeyK:-1})[event.code]):0;
-    if(event.defaultPrevented||event.isComposing||event.altKey&&!step||event.repeat&&!step||!selectedCollection||
+    if(event.defaultPrevented||event.isComposing||!selectedCollection||
         sessionSuspended||field("dashboard").hidden||document.querySelector("dialog[open]"))return;
-    const key=event.key;
-    if(key==="Escape"&&event.target.matches("#library-keyword,#stage-keyword,#find-setting,#connector-source-finder")){
+    if(event.key==="Escape"&&event.target.matches("#library-keyword,#stage-keyword,#find-setting,#connector-source-finder")){
       event.target.blur();return;
     }
     if(event.target.isContentEditable||event.target.closest("input,textarea,select,[contenteditable=true],[role=textbox]"))return;
-    if(event.ctrlKey||event.metaKey||event.shiftKey&&key!=="?")return;
+    const key=DardaUI.shortcutFromEvent(event);
+    if(!key)return;
+    const action=Object.keys(shortcutsByAction).find(name=>shortcutsByAction[name].includes(key));
+    if(!action)return;
+    const step=action==="next"?1:action==="previous"?-1:0;
+    if(event.repeat&&!step)return;
     const q=currentQueue(),item=active(q);
     if(step){
       if(q?.loaded&&item){event.preventDefault();void move(q,step);}
       return;
     }
     let run;
-    if(key==="c")run=()=>field("commands").click();
-    if(key==="?")run=shortcuts;
-    if(key==="Escape"&&field("section-picker").getAttribute("aria-expanded")==="true")run=()=>field("section-picker").click();
-    if(key==="u"&&latestUndo())run=()=>latestUndo().click();
-    if(key==="/"){
+    if(action==="commands")run=()=>field("commands").click();
+    if(action==="help")run=shortcuts;
+    if(action==="exit"&&field("section-picker").getAttribute("aria-expanded")==="true")run=()=>field("section-picker").click();
+    if(action==="undo"&&latestUndo())run=()=>latestUndo().click();
+    if(action==="search"){
       const target=[...field(activePage).querySelectorAll('input[type=search]')].find(visible);
       run=()=>target?target.focus():field("commands").click();
     }
     if(q?.loaded&&item&&!q.panel.closest("[inert]")){
-      if(key==="Escape"&&q.full)run=()=>toggleReader(q);
-      if((key==="Enter"||key===" ")&&(!event.target.closest("button,a,summary,[role=button]")||event.target.matches(".open-item")))
+      if(action==="exit"&&q.full)run=()=>toggleReader(q);
+      if(action==="fullscreen"&&(!["Space","Enter"].includes(key)||
+          !event.target.closest("button,a,summary,[role=button]")||event.target.matches(".open-item")))
         run=()=>{
           if(event.target.matches(".open-item"))choose(q,q.items.find(({row})=>row.contains(event.target)));
           toggleReader(q);
         };
-      if(key==="x"&&item.check)run=()=>item.check.click();
+      if(action==="select"&&item.check)run=()=>item.check.click();
       // Never perform a disposition on an item hidden behind the mobile list.
       if(readable(q,item.card)){
-        if(key==="o"){
+        if(action==="original"){
           const source=originalLink(item.card);
           if(source)run=()=>source.click();
         }
-        const action=key==="b"?item.card.querySelector(".library-bookmark"):
-          [...item.card.querySelectorAll("footer button[aria-keyshortcuts]")].find(b=>b.getAttribute("aria-keyshortcuts")===key);
-        if(visible(action)&&!action.disabled)run=()=>action.click();
+        const control=item.card.querySelector(`[data-desk-shortcut="${action}"]`);
+        if(visible(control)&&!control.disabled)run=()=>control.click();
       }
     }
     if(run){event.preventDefault();void run();}
@@ -1163,7 +1249,8 @@ const desk=(()=>{
     field("server-host").textContent=location.host;
     rail(read("docsrc-rail",false));
     field("rail").onclick=()=>{const value=field("dashboard").dataset.rail!=="true";rail(value);write("docsrc-rail",value);};
-    field("show-keys").onclick=shortcuts;
+    shortcutControl(field("commands"),"commands","Commands and search");
+    shortcutControl(field("undo-latest"),"undo");
     field("activity").onclick=activityView;
 
     for(const name of ["stage","library"])setupQueue(name);
@@ -1210,6 +1297,6 @@ const desk=(()=>{
     const {state}=currentProvider();
     if(state&&state.mode!=="sources")params.set("section",state.mode);
   }
-  return {mount,leave,navigate,collection,stageSubject,advanceStage,cancelStageAdvance,libraryDeleteSubject,returnOnUndo,saved,parse,suggestions,route,settingsView,activity,overviewStatus,
+  return {mount,leave,navigate,collection,stageSubject,advanceStage,cancelStageAdvance,libraryDeleteSubject,returnOnUndo,saved,parse,suggestions,route,settingsView,activity,overviewStatus,shortcutControl,
     inboxCount,restoreProvider,inspectedSource,restoreSource,rememberOrder,loading,loaded,queueChanged,ready,openItem,provider,providerState,showSource,sortTable,directory,setDirectory,preference};
 })();

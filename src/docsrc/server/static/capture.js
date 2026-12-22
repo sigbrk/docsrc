@@ -1124,8 +1124,16 @@ function renderOverviewChart(parent,pulse,key,title,series,unit,{compact=false,c
 }
 function activityPeriods(header,selected,onPeriod,includeLifetime=false){
   const periods=append(header,"div","");periods.className="dashboard-tabs overview-periods";periods.setAttribute("role","group");periods.setAttribute("aria-label","Activity period");
+  let pending=null;
   for(const days of includeLifetime?[1,7,30,"lifetime"]:[1,7,30]){
-    const control=button(periods,days==="lifetime"?"Lifetime":days===1?"24h":days+"d",()=>onPeriod(days));
+    const control=button(periods,days==="lifetime"?"Lifetime":days===1?"24h":days+"d",async()=>{
+      if(pending?.button===control)return;
+      pending?.button.removeAttribute("aria-busy");
+      const request={button:control};pending=request;
+      control.setAttribute("aria-busy","true");
+      try{await onPeriod(days);}
+      finally{if(pending===request){pending=null;control.removeAttribute("aria-busy");}}
+    },"period-choice");
     control.setAttribute("aria-pressed",String(days===selected));control.dataset.overviewFocus="period-"+days;
   }
 }
@@ -7691,11 +7699,10 @@ function showStagedImages(parent,item,output){
     image=>endpoint+"?"+new URLSearchParams({revision:String(item.revision),image:image.id}),
     image=>call(endpoint,{revision:item.revision,image:image.id}));
 }
-function stageShortcut(control,key){
-  control.setAttribute("aria-keyshortcuts",key);
+function stageShortcut(control,action){
   const hint=append(control,"kbd","");
-  hint.dataset.key=key;
   hint.setAttribute("aria-hidden","true");
+  desk.shortcutControl(control,action);
 }
 async function loadStageCard(card){
   card.state="loading";
@@ -7824,7 +7831,7 @@ async function loadStageCard(card){
     if(ready){
       const primary=append(actions,"div","");primary.className="stage-action-group";
       const save=button(primary,"Save",()=>runStageAction(card,item,"archive_only","Save",requestId(),canSaveTweet(item)?"none":null,null),"primary");
-      stageShortcut(save,"s");
+      stageShortcut(save,"save");
       save.title="Save to the library without initiating delivery. Existing deliveries are unaffected.";
       if(canSaveTweet(item)&&tweetHasMedia(item)){
         const media=button(primary,"Save + media",()=>runStageAction(card,item,"archive_only","Save + media",requestId(),"all",null));
@@ -7832,7 +7839,7 @@ async function loadStageCard(card){
       }
       if(!item.forwarding_approved){
         const forward=button(primary,"Forward",()=>runStageAction(card,item,"deliver","Forward",requestId()));
-        stageShortcut(forward,"f");
+        stageShortcut(forward,"forward");
         forward.title="Queue for matching consumers without archiving and complete the review. Subscription filters and expiry apply.";
         const both=button(primary,"Save & forward",()=>runStageAction(card,item,"save_and_forward","Save & forward",requestId(),null,null));
         both.title="Save to the library and queue for matching consumers using the source's configured acquisition settings.";
@@ -7851,7 +7858,7 @@ async function loadStageCard(card){
       const secondary=append(actions,"div","");secondary.className="stage-action-group stage-action-secondary";
       if(item.state==="inbox"){
         const aside=button(secondary,"Set aside",()=>runStageAction(card,item,"filter","Set aside",requestId()));
-        stageShortcut(aside,"d");
+        stageShortcut(aside,"setAside");
         aside.title="Keep privately in Staging → Set aside. Restore to Inbox later.";
       }
       button(item.state==="filtered"?secondary:metadata,"Discard",()=>runStageAction(card,item,"discard","Discard",requestId()),"danger");
@@ -8980,6 +8987,7 @@ function libraryBookmarkControl(heading,row){
       throw error;
     }finally{control.disabled=false;}
   },"library-bookmark");
+  desk.shortcutControl(control,"bookmark");
   const svg=document.createElementNS("http://www.w3.org/2000/svg","svg");
   svg.setAttribute("viewBox","0 0 20 20");svg.setAttribute("aria-hidden","true");
   const path=document.createElementNS(svg.namespaceURI,"path");
@@ -9033,8 +9041,8 @@ function renderLibraryCard(row,origin,historical=false){
   }
   const footer=append(section,"footer","");footer.className="toolbar source-card-footer";
   if(!historical){
-    button(footer,"Forward",()=>openLibraryForward([row]),"library-card-action").setAttribute("aria-keyshortcuts","f");
-    button(footer,"Delete",()=>deletionPlan(row),"danger library-card-action").setAttribute("aria-keyshortcuts","d");
+    desk.shortcutControl(button(footer,"Forward",()=>openLibraryForward([row]),"library-card-action"),"forward");
+    desk.shortcutControl(button(footer,"Delete",()=>deletionPlan(row),"danger library-card-action"),"setAside");
     button(footer,"Correct metadata",()=>metadataForm(row),"library-card-action");
     button(footer,"Reindex",()=>openReindex([{source_id:row.source_id,version_id:row.version_id,title:row.metadata.title}]),"library-card-action");
   }

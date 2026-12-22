@@ -376,6 +376,18 @@
     if (!textarea.placeholder) textarea.placeholder = " ";
   }
 
+  function shortcutFromEvent(event) {
+    const {key} = event;
+    if (event.isComposing || !key || ["Alt", "AltGraph", "Control", "Meta", "Shift", "CapsLock", "NumLock",
+      "ScrollLock", "Fn", "Tab", "Dead", "Process", "Unidentified"].includes(key)) return null;
+    const letter = key.toLowerCase() !== key.toUpperCase();
+    // Use the typed symbol for shortcuts such as ?, which already imply Shift.
+    const shift = event.shiftKey && (key.length > 1 || key === " " || letter);
+    const name = key === " " ? "Space" : key === "+" ? "Plus" : letter && key.length === 1 ? key.toLowerCase() : key;
+    return [event.ctrlKey && "Control", event.altKey && "Alt", event.metaKey && "Meta", shift && "Shift", name]
+      .filter(Boolean).join("+");
+  }
+
   function captureViewScroll(root, {selector, key, inset = 0}) {
     const y = window.scrollY;
     const anchors = y ? [...root.querySelectorAll(selector)].map(element => {
@@ -401,5 +413,5 @@
     window.scrollTo({top, behavior:"instant"});
   }
 
-  window.DardaUI = Object.freeze({bindTableSort, bindSplitPane, setReaderFullscreen, mountAppearance, bindSectionPicker, bindDisclosure, bindSearchSuggestions, openDialog, closeDialogs, createMeter, updateMeter, fitTextarea, captureViewScroll, restoreViewScroll});
+  window.DardaUI = Object.freeze({bindTableSort, bindSplitPane, setReaderFullscreen, mountAppearance, bindSectionPicker, bindDisclosure, bindSearchSuggestions, openDialog, closeDialogs, createMeter, updateMeter, fitTextarea, shortcutFromEvent, captureViewScroll, restoreViewScroll});
 })();

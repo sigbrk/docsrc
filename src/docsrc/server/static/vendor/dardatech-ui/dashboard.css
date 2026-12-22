@@ -498,6 +498,13 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:480px;overflow-y:auto
 :root.workbench :is(th,.desk-label){font:500 11.5px/1.45 var(--desk-ui);color:var(--muted);text-transform:uppercase;letter-spacing:.065em}
 :root.workbench kbd{font:11px var(--desk-ui);border:1px solid currentColor;opacity:.78;padding:1px 4px;border-radius:3px}
 .desk-tools{display:flex;flex-wrap:wrap;align-items:center;gap:6px}
+.dashboard-tabs button.period-choice[aria-busy=true]{color:var(--accent);text-decoration:underline;text-underline-offset:.25em;cursor:progress}
+.shortcut-settings-card{grid-column:1/-1}
+.shortcut-bindings{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,16rem),1fr));gap:12px 18px;margin-block:14px}
+.shortcut-binding{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:end;gap:6px}
+.shortcut-binding label{display:grid;align-content:end;gap:4px}
+.shortcut-binding :is(input,button){min-height:40px}
+.shortcut-binding input{width:100%}
 .desk-fill{flex:1;min-width:0}
 .desk-split{display:grid;grid-template-columns:minmax(240px,var(--list-width,41%)) 0 minmax(0,1fr);min-width:0;min-height:0;isolation:isolate}
 .desk-list,.desk-reader{min-width:0;min-height:0;overflow:auto;overscroll-behavior:contain;scrollbar-width:thin}
