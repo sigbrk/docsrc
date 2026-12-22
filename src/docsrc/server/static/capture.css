@@ -1129,7 +1129,8 @@ select option:disabled{color:var(--muted)}
 #dashboard .reading-queue .source-card-footer :is(button,a){margin:0;font-size:12.5px}
 #dashboard .reading-queue .stage-action-group{gap:6px}
 #dashboard .reading-queue .stage-action-secondary{margin-left:auto}
-#dashboard .reading-queue .stage-action-group kbd{margin-left:6px;font-size:11px;text-transform:uppercase}
+#dashboard .reading-queue .stage-action-group kbd{margin-left:6px;font-size:11px}
+#dashboard .reading-queue .stage-action-group kbd::after{content:attr(data-key);text-transform:uppercase}
 @media(max-width:780px){#dashboard .stage-action-group kbd{display:none}}
 @media(min-width:781px){#dashboard[data-rail=true] .sidebar .desk-wide{display:none}}
 

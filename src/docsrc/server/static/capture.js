@@ -7701,6 +7701,7 @@ function showStagedImages(parent,item,output){
 }
 function stageShortcut(control,action){
   const hint=append(control,"kbd","");
+  hint.dataset.key="";
   hint.setAttribute("aria-hidden","true");
   desk.shortcutControl(control,action);
 }
