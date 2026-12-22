@@ -730,14 +730,41 @@ kbd.shortcut-hint[data-key]::after{content:attr(data-key);text-transform:upperca
   /* Some consumers have hard-coded radii on nested controls and status badges. */
   & :where(.dashboard-shell,.dashboard-dialog,dialog) :where(*), & dialog{border-radius:0!important}
   & :is(.dashboard-shell,.dashboard-dialog) :is(h1,h2,h3,h4){letter-spacing:0}
-  & :is(.page-heading h1,.page-heading h2,.dashboard-page>h2,.brand strong){color:var(--info)}
-  & :is(.panel-heading,.panel-stat-section) :is(h2,h3,h4){color:var(--good)}
-  & .card>.panel-heading{background:color-mix(in srgb,var(--good) 12%,var(--bg))}
-  & .card>.panel-heading :is(h2,h3,h4){
-    background:var(--good);color:var(--bg);padding-inline:1ch;
+  /* Color the row that owns the heading, including the space between its
+     title and actions. Keep document headings outside the dashboard hierarchy. */
+  --console-page:var(--info);
+  --console-section:color-mix(in srgb,var(--text) 82%,var(--bg));
+  --console-subsection:var(--info-soft);
+  --console-table:var(--good);
+  & .dashboard-shell{--workspace-gutter:1ch;--workspace-content-padding:0 1ch calc(2 * var(--console-line))}
+  & .workspace-content{max-width:none}
+  & :is(.brand strong,.nav-group,.metric-label,.desk-label,.meter-heading){color:var(--info)}
+  & :is(.page-heading,.reader-heading,.dashboard-page>h2:not(.screen-reader-status),.section-navigation){
+    background:var(--console-page);color:var(--bg);padding-inline:1ch;
   }
-  & :is(.nav-group,.metric-label,.desk-label,.meter-heading){color:var(--info)}
-  & .dashboard-shell{--workspace-gutter:2ch;--workspace-content-padding:var(--console-line) var(--workspace-gutter) calc(2 * var(--console-line))}
+  & :is(.page-heading,.dashboard-page>h2:not(.screen-reader-status),.section-navigation){margin-inline:-1ch}
+  & .section-navigation{margin-block-start:0;padding-block:0;border-block:0}
+  & :is(.panel-heading,.section-heading,.card>h2,.card>h3,.card>.status-title:has(>h3),.settings-group>h3,.console-section){
+    background:var(--console-section);color:var(--bg);padding-inline:1ch;
+  }
+  & :is(.panel-heading,.section-heading,.card>.status-title):has(>h4,>.status-title>h4),
+  & :is(.card>h4,.panel-stat-section>h4,.console-subsection){
+    background:var(--console-subsection);color:var(--text);padding-inline:1ch;
+  }
+  & :is(.page-heading,.reader-heading,.section-navigation,.panel-heading,.section-heading,.console-section,.console-subsection){
+    & :is(h1,h2,h3,h4,h5){color:inherit;margin-block:0}
+    & :is(.status-title,.muted):not([data-stale=true]){color:inherit}
+    & :is(button.quiet,a.action-link:not(.primary),.dashboard-tabs button):not(:hover,[aria-pressed=true],[aria-selected=true]){
+      background:var(--surface);color:var(--text);
+    }
+  }
+  & .card>.status-title>:is(h3,h4){margin:0;color:inherit}
+  & :is(.reader-heading,.page-heading,.section-navigation) :is(button.primary,[aria-pressed=true],[aria-selected=true]){
+    outline-color:var(--accent-ink);
+  }
+  & :is(.page-heading,.reader-heading,.panel-heading,.section-heading,.section-navigation) :is(button,select,input,a.action-link){
+    min-height:var(--console-control);padding-block:0;border-block:0;
+  }
   & :is(.sidebar,.desk-reader,.desk-bar,.topbar){background:var(--bg)}
   & :is(.card,.rows>section,.health-banner,.metric-card){
     background:var(--bg);border:0;padding:0;box-shadow:none;
@@ -758,9 +785,9 @@ kbd.shortcut-hint[data-key]::after{content:attr(data-key);text-transform:upperca
   & kbd{background:var(--accent);color:var(--accent-ink);border:0;opacity:1;padding:0}
 
   & :is(.desk-grid,.table-scroll) thead th{
-    background:var(--good);color:var(--bg);border-color:var(--good);letter-spacing:0;
+    background:var(--console-table);color:var(--bg);border-color:var(--console-table);letter-spacing:0;
   }
-  & :is(.desk-grid,.table-scroll) thead th[aria-sort]{background:var(--accent);color:var(--accent-ink)}
+  & thead th[aria-sort] button.table-sort span{background:var(--accent);color:var(--accent-ink);font-weight:700}
   & thead th button.table-sort, & thead th button.table-sort:hover:enabled{
     background:transparent;color:inherit;border-color:color-mix(in srgb,currentColor 45%,transparent);
   }
@@ -799,7 +826,7 @@ kbd.shortcut-hint[data-key]::after{content:attr(data-key);text-transform:upperca
   @media(max-width:780px){
     font-size:100%;
     --console-control:calc(2 * var(--console-line));
-    & .workspace-content{padding:var(--console-line) 1ch calc(4 * var(--console-line))}
+    & .workspace-content{padding:0 1ch calc(4 * var(--console-line))}
     & .nav-group{margin:0}
     & .sidebar{border-block:0;padding-inline:1ch}
     & .dashboard-shortcuts{gap:0;padding:0 0 env(safe-area-inset-bottom,0px)}

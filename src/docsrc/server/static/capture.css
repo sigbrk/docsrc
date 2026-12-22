@@ -1206,6 +1206,19 @@ html:has(.source-inspector[open]){overflow:hidden}
 /* The shared Console layout supplies the shell, tables, meters and controls.
    These insets belong to Docsrc's overview, source inspector and queue reader. */
 :root[data-dashboard-layout="console"]{
+  & .settings-grid>.card>h4:first-child, & .source-directory-group>h3{
+    background:var(--console-section);color:var(--bg);padding-inline:1ch;
+  }
+  & .source-directory-group>h3>.muted{color:inherit}
+  & #source-directory-list .source-directory-card>.panel-heading,
+  & :is(.overview-chart-heading,.settings-group>h4,.paused-authors>h4,.timeline-reliability>.status-title),
+  & :is(.connector-activity,.connector-activity-detail,.connector-archive-errors,.poll-history,.connector-window-summary)>h5{
+    background:var(--console-subsection);color:var(--text);padding-inline:1ch;
+  }
+  & .overview-chart-heading :is(h4,.muted){color:inherit}
+  & #dashboard .reader-content{padding-inline:0}
+  & #dashboard .reading-queue[data-layout=feed] .rows{max-width:none;margin:var(--console-line) 1ch}
+  & #dashboard :is(#stage-view-description,#stage-selection,#stage-classification-progress,#library-bulk,#bulk){padding-inline:1ch}
   & #overview, & #dashboard .overview-grid, & #connector-list .connector-group{gap:var(--console-line) 1ch}
   & #dashboard .overview-jumps{gap:0 1ch}
   & #dashboard .overview-jumps button{padding:0 1ch;gap:0;align-content:start}
@@ -1252,7 +1265,10 @@ html:has(.source-inspector[open]){overflow:hidden}
   & .reading-queue .desk-row{padding:0 1ch;gap:1ch;border:0;min-height:calc(2 * var(--console-line))}
   & .reading-queue .item-meta{gap:1ch}
   & #dashboard .reading-queue .desk-row[aria-current=true] :is(.open-item,strong,small,a){color:var(--accent-ink)}
-  & :is(.connector-scheduler-status,.watched-author){padding:0 1ch}
+  & .watched-author{padding:0 1ch}
+  & #connector-overview .connector-scheduler-status, & #connector-list .connector-group>.card{padding:0;border:0}
+  & #connector-list .connector-header-card>.panel-heading{flex-basis:100%}
+  & #connector-list .connector-header-card{gap:0 1ch}
   & #dashboard .desk-grid :is(td,th){padding-block:0}
   & #dashboard .overview-connector-table td p{margin:0}
   & #dashboard .side-tools{gap:0;margin:var(--console-line) 0}

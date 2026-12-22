@@ -802,7 +802,10 @@ async function checkAppearance(page){
   assert.match(consoleStyles[0][1],/JetBrainsMono/);
   for(const style of consoleStyles) assert.deepEqual(style,consoleStyles[0]);
   await page.locator('#dashboard-nav [data-panel="staging-page"]').click();
-  const viewTab=page.locator("#staging-page .reader-heading .dashboard-tabs button").first();
+  const staging=page.locator("#staging-page");
+  const viewTab=staging.locator(".reader-heading .dashboard-tabs button").first();
+  const readingLayout=staging.locator(".reader-heading select");
+  const savedLayout=await readingLayout.inputValue();
   for(const [width,height] of [[1280,900],[390,844]]){
     await page.setViewportSize({width,height});
     await viewTab.waitFor();
@@ -810,6 +813,13 @@ async function checkAppearance(page){
       line:parseFloat(getComputedStyle(el).lineHeight),height:el.getBoundingClientRect().height
     }));
     assert.equal(cell.height,cell.line*(width===390?2:1));
+    await readingLayout.selectOption("feed");
+    const offsets=await staging.evaluate(panel=>{
+      const left=selector=>panel.querySelector(selector).getBoundingClientRect().left;
+      return [left(".reader-heading h2"),left("#stage-keyword"),left("#results")];
+    });
+    assert.ok(Math.max(...offsets)-Math.min(...offsets)<1,"Feed title, search, and results share a left edge");
+    await readingLayout.selectOption(savedLayout);
   }
   await page.setViewportSize({width:1280,height:900});
   await page.locator('#dashboard-nav [data-panel="settings-page"]').click();
