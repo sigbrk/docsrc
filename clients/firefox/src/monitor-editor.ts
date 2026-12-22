@@ -1,4 +1,4 @@
-import { type Account, type DiscoveryContext, type Example, type Monitoring, type PollTier, type Rubric, monitorProfile } from './monitoring.js';
+import { type Account, type DiscoveryContext, type Example, type Monitoring, type PollTier, type ResearchPriority, type Rubric, monitorProfile, researchPriorities } from './monitoring.js';
 import { $, call, hide, text, type ViewState } from './ui.js';
 import type { Target } from './contracts.js';
 
@@ -104,16 +104,20 @@ function renderForm(m:Monitoring,form:HTMLFormElement,onSave:(account:Account)=>
     const formEpoch=epoch;
     const a=m.account,p=a.policy,r=p?.classifier??{};
     const combined=[...new Set([a.monitoring_reason,r.research_interests].map(s=>s?.trim()).filter(Boolean))].join('\n\n');
+    const researchPriority=a.research_priority===undefined?null:optionField(form,'Research priority',
+        Object.entries(researchPriorities),a.research_priority??'standard');
+    if(researchPriority)researchPriority.title='Shared across this source’s connectors and included in new delivery events.';
     const reason=textarea(form,'Monitoring reason (used by classifier)',combined,2048);
     reason.placeholder='Why this author matters to this collection';
     reason.title='Shared by all platforms linked to this source.';
     let sourceIdentity=a.source_identity??null;
-    if(!m.monitored&&m.source_choices?.length){
+    if(!m.monitored&&!sourceIdentity&&m.source_choices?.length){
         const choices:Choice[]=[['','New source'],...m.source_choices.map(s=>[s.id,s.name+(s.endpoints.length?' — '+s.endpoints[0]:'')] as Choice)];
-        const source=optionField(form,'Source identity',choices,sourceIdentity?.id??'');
-        form.insertBefore(source.parentElement!,reason.parentElement!);
+        const source=optionField(form,'Source identity',choices,'');
+        form.insertBefore(source.parentElement!,(researchPriority??reason).parentElement!);
         source.onchange=()=>{const selected=m.source_choices!.find(s=>s.id===source.value);
             sourceIdentity=selected?{id:selected.id,revision:selected.revision}:null;
+            if(researchPriority)researchPriority.value=selected?.research_priority??'standard';
             reason.value=selected?.monitoring_reason??'';reason.dispatchEvent(new Event('input'));};
     }
     const validateReason=()=>reason.setCustomValidity(reason.value.length>2048?'Shorten the monitoring reason to 2,048 characters.':'');
@@ -193,6 +197,7 @@ function renderForm(m:Monitoring,form:HTMLFormElement,onSave:(account:Account)=>
             }
             const account:Account={...a,admission:null,enabled:enabled.checked,priority:tier.value==='high',
                 ...(a.poll_tier===undefined?{}:{poll_tier:tier.value as PollTier}),monitoring_reason:reason.value,source_identity:sourceIdentity,
+                ...(researchPriority?{research_priority:researchPriority.value as ResearchPriority}:{}),
                 discovery_context:readOrigin(),media:optional(media.value),include_replies:replies.value!=='disabled',reply_criteria:preferred,include_thread:thread.checked,
                 poll_interval_seconds:poll.value?Math.round(Number(poll.value)*60):null,
                 image_max_bytes:Math.round(Number(image.value)*1048576),video_max_bytes:Math.round(Number(video.value)*1048576),

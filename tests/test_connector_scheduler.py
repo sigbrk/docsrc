@@ -562,6 +562,44 @@ class SchedulerTest(unittest.TestCase):
             with self.assertRaises(CoreError):
                 scheduler.monitoring_author(trusted,"other","twitter","Second")
 
+    def test_author_monitoring_edits_shared_research_priority_without_rescheduling(self):
+        with open_installation(self.state) as (i,db):
+            scheduler=Scheduler(Library(i,db),clock=self.clock)
+
+            def inspect(handle):
+                return scheduler.monitoring_author(LOCAL_OWNER,"reference","twitter",handle)
+
+            def save(view,handle,**changes):
+                return scheduler.save_monitoring_author(LOCAL_OWNER,"reference","twitter",handle,
+                    generation=view["generation"],revision=view["revision"],account={**view["account"],**changes})
+
+            first=save(inspect("First"),"First",research_priority="high")
+            self.assertEqual(first["account"]["research_priority"],"high")
+            self.assertFalse(first["account"]["priority"])
+            second=inspect("Second")
+            source=second["source_choices"][0]
+            self.assertEqual(source["research_priority"],"high")
+            linked=save(second,"Second",source_identity={"id":source["id"],"revision":source["revision"]})
+            self.assertEqual(linked["account"]["research_priority"],"high")
+
+            first=inspect("First")
+            changed=save(first,"First",research_priority="experimental")
+            self.assertEqual(changed["revision"],first["revision"])
+            self.assertEqual(inspect("Second")["account"]["research_priority"],"experimental")
+            with self.assertRaisesRegex(Conflict,"shared research priority changed"):
+                save(first,"First",research_priority="standard")
+
+            active=scheduler.list(LOCAL_OWNER)[0]
+            definition=ScheduleDefinition.model_validate(active["definition"])
+            definition.settings["accounts"]=[a for a in definition.settings["accounts"]
+                                             if a["author_url"]==linked["account"]["author_url"]]
+            scheduler.configure(LOCAL_OWNER,definition,expected_revision=active["revision"])
+            removed=inspect("First")
+            self.assertFalse(removed["monitored"])
+            self.assertEqual(removed["account"]["source_identity"],changed["account"]["source_identity"])
+            self.assertEqual(removed["account"]["research_priority"],"experimental")
+            self.assertEqual(save(removed,"First")["account"]["research_priority"],"experimental")
+
     def test_configuration_edits_during_discovery_keep_the_active_batch_frozen(self):
         with open_installation(self.state) as (i,db):
             lib=Library(i,db)

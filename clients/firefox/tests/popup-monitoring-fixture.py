@@ -15,7 +15,7 @@ view={"schema":"AuthorMonitoring/v1","kind":"twitter","collection":"reference","
       "account":{"author_url":"https://x.com/Example","enabled":True,"priority":False,"monitoring_reason":"Original reason","reply_criteria":"selective",
                  "discovery_context":{"note":"Initial endorsement","url":"","post":None,"excerpt":"Useful observation","include_excerpt":True},
                  "policy":{"admission":None,"archive":"all","delivery_enabled":None,"classifier":{"relevance_boundaries":"Ignore jokes"}},
-                 "poll_tier":None,
+                 "poll_tier":None,"research_priority":"high",
                  "media":None,"include_thread":True,"include_replies":True,"initial_mode":"from_now","backfill_days":None,
                  "poll_interval_seconds":None,"image_max_bytes":8388608,"video_max_bytes":26214400},
       "parent_policy":{"admission":"automatic","archive":"relevant_and_durable","delivery_enabled":True},
@@ -33,10 +33,14 @@ def send(message):
         if not view["monitored"]:
             assert message["revision"] is None and message["generation"] is None
             assert message["account"]["poll_tier"]=="low" and message["account"]["priority"] is False
+            assert message["account"]["source_identity"]=={"id":"1"*32,"revision":2}
+            assert message["account"]["research_priority"]=="experimental"
             assert message["account"]["initial_mode"]=="backfill"
             return {"ok":True,"value":{**view,"monitored":True,"generation":"0"*32,"revision":1,"account":message["account"]}}
         assert message["revision"]==3 and message["viewBinding"]=="binding"
         assert message["account"]["monitoring_reason"]=="New reason"
+        assert message["account"]["research_priority"]=="experimental"
+        assert message["account"]["poll_tier"]=="standard"
         assert message["account"]["reply_criteria"]=="normal"
         assert message["account"]["discovery_context"]==view["account"]["discovery_context"]
         assert message["account"]["policy"]["classifier"]["relevance_boundaries"]=="Ignore jokes"
@@ -75,6 +79,11 @@ with sync_playwright() as pw:
     expect(page.locator("#monitorBadge")).to_have_text("Monitoring")
     expect(page.locator("#capturePanel")).to_be_hidden()
     expect(page.locator("#receiptPanel")).to_be_hidden()
+    priority=page.get_by_label("Research priority",exact=True)
+    expect(priority).to_be_visible()
+    expect(priority).to_have_value("high")
+    assert priority.locator("option").all_text_contents()==["High","Standard","Experimental"]
+    priority.select_option("experimental")
     assert page.locator("#sourcePaths,#confidence,#rationale").count()==0
     assert page.locator("#sourcePanel").inner_text().count("@Example")==1
     assert page.locator("#sourcePanel").inner_text().count("https://x.com/Example")==1
@@ -99,14 +108,26 @@ with sync_playwright() as pw:
     expect(page.locator("#monitorStatus")).to_contain_text("Changes will apply after the current poll")
     expect(page.locator("#capturePanel")).to_be_hidden()
     expect(page.locator("#monitorForm")).to_be_visible()
+    expect(priority).to_have_value("experimental")
     assert [m["type"] for m in messages].count("saveAuthor")==1
     # A newly discovered profile opens its setup form directly, even at narrow width.
-    view.update(monitored=False,queued=False,generation=None,revision=None)
+    view.update(monitored=False,queued=False,generation=None,revision=None,
+        source_choices=[{"id":"1"*32,"revision":2,"name":"Linked source","monitoring_reason":"Shared reason",
+                         "research_priority":"experimental","aliases":[],"endpoints":[]}])
     view["account"]["initial_mode"]="from_now"
+    view["account"]["research_priority"]=None
     fresh=open_popup(315)
     expect(fresh.get_by_role("button",name="Monitor author",exact=True)).to_be_visible()
     expect(fresh.get_by_label("Start collecting")).to_be_visible()
     expect(fresh.locator("#capturePanel")).to_be_hidden()
+    source=fresh.get_by_label("Source identity",exact=True)
+    fresh_priority=fresh.get_by_label("Research priority",exact=True)
+    expect(fresh_priority).to_have_value("standard")
+    source.select_option("1"*32)
+    expect(fresh_priority).to_have_value("experimental")
+    source.select_option("")
+    expect(fresh_priority).to_have_value("standard")
+    source.select_option("1"*32)
     fresh.get_by_label("Start collecting").select_option("backfill")
     expect(fresh.get_by_label("Backfill days")).to_be_visible()
     expect(fresh.get_by_label("Polling tier",exact=True)).to_be_visible()

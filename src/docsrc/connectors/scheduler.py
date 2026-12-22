@@ -986,8 +986,10 @@ class Scheduler:
         view=adapter.inspect(definition,handle,settings.defaults)
         row_source=directory.endpoint_source(self.db,collection,kind,canonical_author("https://x.com/"+handle))
         if row_source:
-            view["account"].update(monitoring_reason=row_source["monitoring_reason"],source_identity={"id":row_source["id"],"revision":row_source["revision"]})
-        if not view["monitored"]:
+            view["account"].update(monitoring_reason=row_source["monitoring_reason"],
+                research_priority=row_source["research_priority"],
+                source_identity={"id":row_source["id"],"revision":row_source["revision"]})
+        if not view["monitored"] and row_source is None:
             view["source_choices"]=directory.source_choices(self.db,collection)
         return {"schema":"AuthorMonitoring/v1","kind":kind,"collection":collection,
                 "generation":row["generation"] if row else None,"revision":rev,"queued":queued,

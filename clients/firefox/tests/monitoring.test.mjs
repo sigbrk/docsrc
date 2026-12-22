@@ -37,4 +37,9 @@ test('Monitoring refuses mismatched identity or collection',()=>{
     assert.equal(monitoringResult(response,p,'reference'),response);
     assert.throws(()=>monitoringResult(response,p,'other'),/mismatched/);
     assert.throws(()=>monitoringResult({...response,account:{...response.account,author_url:'https://x.com/Other'}},p,'reference'),/mismatched/);
+    const withPriority={...response,account:{...response.account,research_priority:'experimental'},
+        source_choices:[{id:'a'.repeat(32),revision:1,name:'Source',monitoring_reason:'',aliases:[],endpoints:[],research_priority:'high'}]};
+    assert.equal(monitoringResult(withPriority,p,'reference'),withPriority);
+    assert.throws(()=>monitoringResult({...withPriority,account:{...withPriority.account,research_priority:'low'}},p,'reference'),/Invalid/);
+    assert.throws(()=>monitoringResult({...withPriority,source_choices:[{...withPriority.source_choices[0],research_priority:'low'}]},p,'reference'),/Invalid/);
 });

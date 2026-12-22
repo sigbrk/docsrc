@@ -28,6 +28,8 @@ On an X author profile (including replies and media tabs), open Docsrc to go dir
 
 When following a new X author, choose High, Standard or Low under **Polling tier**. Standard is the default.
 
+Set **Research priority** to High, Standard or Experimental in author monitoring. A new source starts at Standard. Linking an existing source loads its shared priority, and any edit applies to all its endpoints.
+
 Tags autocomplete from the selected collection when the tag field is focused. Choose a suggestion by mouse or arrow keys and Enter, or enter your own comma-separated tag paths. Trusted access suggests existing library tags, semantic topic paths and defined vocabulary; scoped capture tokens receive only explicitly defined vocabulary. Selected tags are manual tags, not semantic classifier assignments.
 
 ## Distribution and verification
