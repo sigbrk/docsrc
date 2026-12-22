@@ -966,25 +966,31 @@ async function assertConsumerDeliveryControls(page,cli,root,origin){
   const stagedFile=path.join(root,"live-staging-delivery.md");
   fs.writeFileSync(stagedFile,"# Staging delivery fixture\n\nAn acknowledgment should update this candidate while its card is open.\n");
   const staged=cli(...collection,"stage",stagedFile);
-  await page.evaluate(async ({candidate_id})=>{
+  const approved=await page.evaluate(async ({candidate_id})=>{
     const path="/api/v2/staging/"+candidate_id;
     let item=await call(path);
     if(item.retrieval!=="ready"){
       await call(path+"/actions",{action:"acquire",request_id:requestId(),revision:item.revision});
       item=await call(path);
     }
-    await call(path+"/actions",{action:"deliver",request_id:requestId(),revision:item.revision});
+    const receipt=await call(path+"/actions",{action:"deliver",request_id:requestId(),revision:item.revision});
+    return {status:receipt.status,delivery:(await call(path)).delivery};
   },staged);
-  await page.evaluate(()=>showPage("staging-page",{route:new URLSearchParams({stage:"all","stage-sort":"newest"})}));
-  await page.locator("#staging-page .reader-heading select").selectOption("feed");
-  const stagedCard=page.locator('#results [data-candidate="'+staged.candidate_id+'"]');
-  await stagedCard.getByText("Delivery pending",{exact:true}).waitFor();
+  assert.equal(approved.status,"delivery_approved");
+  assert.ok(approved.delivery?.pending,"The staged offer is pending: "+JSON.stringify(approved.delivery));
+  const stagePage=await page.context().newPage();
+  await stagePage.goto(origin+"/#collection=reference&page=staging-page&stage=all&stage-sort=newest");
+  await stagePage.locator("#staging-page .reader-heading select").selectOption("feed");
+  const stagedCard=stagePage.locator('#results [data-candidate="'+staged.candidate_id+'"]');
+  await stagedCard.getByText(/^Delivery pending(?: \(\d+\))?$/).waitFor();
+  await stagedCard.scrollIntoViewIfNeeded();
   await stagedCard.evaluate(el=>el.dataset.fixtureOpen="true");
   const stagedOffer=await pull();
   assert.ok(stagedOffer.event);
   await acknowledge(stagedOffer,"9".repeat(32));
-  await stagedCard.getByText("Delivered",{exact:true}).waitFor({timeout:12000});
+  await stagedCard.getByText(/^Delivered(?: \(\d+\/\d+\))?$/).waitFor({timeout:12000});
   assert.equal(await stagedCard.getAttribute("data-fixture-open"),"true");
+  await stagePage.close();
   await page.getByRole("button",{name:"Consumers",exact:true}).click();
 
   const feed=page.locator('#consumer-list>section[data-subscription-id="'+sub.id+'"]');
