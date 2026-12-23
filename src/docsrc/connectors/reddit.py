@@ -28,9 +28,6 @@ PROFILE_PREFIXES = frozenset({"u", "user"})
 PROFILE_TABS = frozenset({"overview", "submitted", "posts", "comments", "about"})
 SUBREDDIT = re.compile(r"[A-Za-z0-9_]{1,64}")
 UNAVAILABLE = {"[deleted]", "[removed]", "[unavailable]"}
-POST_FIELDS = "id,author,created_utc,subreddit,title,selftext,over_18,url"
-COMMENT_FIELDS = "id,author,created_utc,subreddit,body,link_id,parent_id"
-PARENT_FIELDS = "id,author,subreddit,title,selftext,over_18"
 STREAMS = ("posts", "comments")
 
 
@@ -123,6 +120,9 @@ def _invalid() -> ProviderResponseError:
 
 
 def _records(context: PollContext, path: str, params: dict, limit: int, byte_limit: int) -> tuple[list[dict], int]:
+    # Restriction markers (quarantine, subreddit_type, removed_by_category)
+    # are not selectable Arctic Shift fields. Request unprojected records so
+    # filtering can see any markers the archive supplies. Keep the byte budget.
     raw = context.fetch(f"https://{HOST}/api/{path}?{urlencode(params)}", byte_limit, HOST)
     try:
         value = json.loads(raw)
@@ -280,7 +280,7 @@ class RedditConnector:
         limit = min(config.page_size, context.limits.items + 1)
         username = account.author_url.rsplit("/", 1)[-1]
         params = {"author": username, "sort": "asc", "limit": limit, "after": lower - 1,
-                  "before": end, "fields": POST_FIELDS if stream == "posts" else COMMENT_FIELDS}
+                  "before": end}
         if stream == "posts":
             params["over_18"] = "false"
         records, size = _records(context, stream + "/search", params, limit, context.limits.bytes)
@@ -320,7 +320,7 @@ class RedditConnector:
                 remaining = context.limits.bytes - size
                 if context.limits.requests < 2 or remaining < 1:
                     raise PollBudgetExceeded("Reddit comment discovery requires a parent post lookup")
-                parents, _ = _records(context, "posts/ids", {"ids": ",".join(sorted(links)), "fields": PARENT_FIELDS},
+                parents, _ = _records(context, "posts/ids", {"ids": ",".join(sorted(links))},
                                       len(links), remaining)
                 public = {}
                 seen_parents: set[str] = set()

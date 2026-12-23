@@ -58,6 +58,16 @@ class ArcticShiftFixture:
             records = self.posts if path == "/api/posts/search" else self.comments
             data = [row for row in records if int(query["after"]) < row["created_utc"] < int(query["before"])]
             data = sorted(data, key=lambda row: row["created_utc"])[:int(query["limit"])]
+        # Arctic Shift's selectable-fields option projects the response, so a
+        # fixture must not leak restriction metadata omitted by the request.
+        if "fields" in query:
+            common = {"author", "author_fullname", "author_flair_text", "created_utc", "distinguished",
+                      "id", "retrieved_on", "subreddit", "subreddit_id", "score"}
+            selectable = ({"body", "link_id", "parent_id"} if path == "/api/comments/search" else
+                          {"crosspost_parent", "link_flair_text", "num_comments", "over_18", "post_hint",
+                           "selftext", "spoiler", "title", "url"})
+            fields = set(query["fields"].split(",")) & (common | selectable)
+            data = [{key: value for key, value in row.items() if key in fields} for row in data]
         raw = json.dumps({"data": data}).encode()
         assert len(raw) <= size
         return raw
@@ -100,6 +110,27 @@ class RedditDiscoveryTest(unittest.TestCase):
         self.assertEqual([d.provider_item_id for d in poll(provider).items], ["t3_public"])
         self.assertEqual([d.provider_item_id for d in poll(provider, content="comments").items], ["t1_public"])
         self.assertEqual(provider.calls[-1][1]["ids"], "missing,public,secret")
+
+    def test_restriction_markers_survive_search_and_parent_lookup(self):
+        for restriction in (
+            {"quarantine": True},
+            {"subreddit_type": "private"},
+            {"subreddit_type": "premium_only"},
+            {"removed_by_category": "moderator"},
+        ):
+            with self.subTest(restriction=restriction):
+                provider = ArcticShiftFixture(
+                    posts=[post("public"), post("restricted", **restriction)],
+                    comments=[
+                        comment("public", link_id="t3_public", parent_id="t3_public"),
+                        comment("badcomment", link_id="t3_public", parent_id="t3_public", **restriction),
+                        comment("badparent", link_id="t3_restricted", parent_id="t3_restricted"),
+                    ],
+                    parents=[post("public"), post("restricted", **restriction)],
+                )
+                self.assertEqual([d.provider_item_id for d in poll(provider).items], ["t3_public"])
+                self.assertEqual([d.provider_item_id for d in poll(provider, content="comments").items], ["t1_public"])
+                self.assertEqual(provider.calls[-1][1]["ids"], "public,restricted")
 
     def test_invalid_author_bad_response_and_empty_list_are_distinct(self):
         for payload in (b"not json", b'{"error":"Timeout","data":[]}', b'{"data":{}}'):
