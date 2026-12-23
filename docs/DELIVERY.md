@@ -34,8 +34,9 @@ not erase independently retained downstream copies. Use a new subscription
 name for a new authorization, or delete the old feed to free its name.
 
 **Delete feed** permanently removes the subscription, its credential, queue
-and per-feed acknowledgment history. The dashboard gives a 30-second Undo
-window. Saved documents and copies already held by the consumer remain available
+and per-feed acknowledgment history. The dashboard uses the browser's Undo
+timeout from **Settings → General → Undo**, which defaults to 30 seconds.
+Saved documents and copies already held by the consumer remain available
 under their respective ownership. CLI equivalent:
 
     doc --collection biology consumers delete SUBSCRIPTION_ID --revision N --confirm SUBSCRIPTION_ID

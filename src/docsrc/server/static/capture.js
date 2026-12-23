@@ -308,7 +308,7 @@ function scrollNotifications(event){
 
 // Defer irreversible actions; the original fenced request is sent only
 // after the undo window. Pending server mutations survive reloads.
-const UNDO_MS=30000,undoActions=new Map();
+const undoActions=new Map();
 function undoScope(){return browserSession?.installation+"|"+selectedCollection;}
 function undoPending(key){return [...undoActions.values()].some(a=>a.scope===undoScope()&&a.keys.includes(key));}
 function syncUndoRows(){
@@ -380,9 +380,9 @@ function registerUndo(label,keys,cancel,reverse,{id,deadline,order=++undoSequenc
   syncUndoControls();
   return action;
 }
-function deferDestructive(label,keys,run,refresh=async()=>{},options={}){
+function deferDestructive(label,keys,run,refresh,options){
   if(keys.some(undoPending))throw Error("This item already has a pending action.");
-  const {deadline=Date.now()+UNDO_MS,id=requestId(),persisted=false,onFinish=()=>{},onUndo=()=>{}}=options;
+  const {deadline,id,persisted=false,onFinish=()=>{},onUndo=()=>{}}=options;
   const scope=undoScope();
   const finish=(forget=true)=>preserveViewport(()=>{
     clearTimeout(timer);undoActions.delete(id);if(forget)onFinish();action.row.remove();syncUndoControls();syncUndoRows();
@@ -404,8 +404,8 @@ function deferDestructive(label,keys,run,refresh=async()=>{},options={}){
   syncUndoRows();
   if(deadline>Date.now())announce(label+". Press u to cancel.");
 }
-function offerUndo(label,undo,options={}){
-  const {deadline=Date.now()+UNDO_MS,id=requestId(),persisted=false,onFinish=()=>{}}=options;
+function offerUndo(label,undo,options){
+  const {deadline,id,persisted=false,onFinish=()=>{}}=options;
   const finish=(forget=true)=>{
     clearTimeout(timer);undoActions.delete(id);if(forget)onFinish();action.row.remove();syncUndoControls();
   };
@@ -7612,7 +7612,8 @@ function restorePendingActions(){
 window.addEventListener("pageshow",()=>{if(browserSession&&!sessionSuspended&&selectedCollection)restorePendingActions();});
 function queuePendingAction(label,keys,kind,data,{undo=false,subject,order=++undoSequence}={}){
   if(keys.some(undoPending))throw Error("This item already has a pending action.");
-  const job={id:requestId(),scope:undoScope(),deadline:Date.now()+UNDO_MS,label,keys,kind,data,undo,subject,order};
+  const deadline=Date.now()+desk.undoSeconds()*1000;
+  const job={id:requestId(),scope:undoScope(),deadline,label,keys,kind,data,undo,subject,order};
   writePendingActions([...readPendingActions(),job]);schedulePendingAction(job);
 }
 function queueRequest(label,keys,path,body,page,success,options){

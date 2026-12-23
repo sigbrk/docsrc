@@ -627,6 +627,47 @@ def check_transfer_storage(page):
     expect(expiry).to_have_attribute("aria-valuetext","No expiry")
 
 
+def check_undo_settings(page, origin):
+    nav = lambda name: page.locator(f'#dashboard-nav [data-panel="{name}-page"]').click()
+    history = page.locator("#undo-actions .undo-action")
+    slider = page.get_by_role("slider",name="Undo timeout")
+    def pending():
+        return page.evaluate("readPendingActions().map(({id,deadline,undo})=>({id,deadline,undo,remaining:deadline-Date.now()}))")
+
+    page.clock.install()
+    page.goto(origin)
+    nav("library")
+    page.locator("#library-page .desk-row button.open-item").first.click()
+    page.keyboard.press("d")
+    expect(history).to_have_count(1)
+    original, = pending()
+    assert not original["undo"] and 20000 < original["remaining"] <= 30000
+
+    nav("settings")
+    expect(slider).to_have_attribute("aria-valuetext","30 seconds")
+    slider.press("Home")
+    expect(slider).to_have_attribute("aria-valuetext","5 seconds")
+    page.get_by_role("button",name="Save undo timeout").click()
+    expect(page.locator("#routine-status")).to_have_text("Undo timeout saved.")
+    page.reload()
+    expect(slider).to_have_attribute("aria-valuetext","5 seconds")
+    expect(history).to_have_count(1)
+    assert pending()[0]["deadline"] == original["deadline"]
+
+    nav("staging")
+    page.locator("#staging-page .desk-row button.open-item").first.click()
+    page.keyboard.press("d")
+    expect(history).to_have_count(2)
+    first, second = pending()
+    assert first["id"] == original["id"] and second["undo"]
+    assert 0 < second["remaining"] <= 5000
+    page.clock.fast_forward(5500)
+    expect(history).to_have_count(1)
+    assert pending()[0]["id"] == original["id"]
+    page.locator("#undo-latest").click()
+    expect(history).to_have_count(0)
+
+
 with tempfile.TemporaryDirectory() as tmp:
     state = Path(tmp)/"state"
     initialize(state,Path(tmp)/"notes")
@@ -689,6 +730,9 @@ with tempfile.TemporaryDirectory() as tmp:
             check(page)
             check_library_refresh(browser.new_page(viewport={"width":1280,"height":850}),browser,origin)
             check_reader_tab_headers(page)
+            undo_page = browser.new_page(viewport={"width":1280,"height":850})
+            undo_page.route("**/*",lambda route: route.continue_() if route.request.url.startswith(origin) else route.abort())
+            check_undo_settings(undo_page,origin)
             browser.close()
             print("Workbench browser checks passed")
     finally:

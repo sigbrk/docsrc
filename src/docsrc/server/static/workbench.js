@@ -12,6 +12,12 @@ const desk=(()=>{
     try{localStorage.setItem(key,JSON.stringify(value));return true;}catch{return false;}
   }
   const preference=name=>read(scoped(name),"");
+  const undoTimeoutStorage="docsrc-undo-seconds";
+  const defaultUndoSeconds=30,minUndoSeconds=5,maxUndoSeconds=300;
+  function undoSeconds(){
+    const seconds=read(undoTimeoutStorage);
+    return Number.isInteger(seconds)&&seconds>=minUndoSeconds&&seconds<=maxUndoSeconds?seconds:defaultUndoSeconds;
+  }
   const shortcutStorage="docsrc-shortcuts";
   const shortcutActions={
     commands:["Commands and search","c"],search:["Search this page","/"],
@@ -136,6 +142,21 @@ const desk=(()=>{
     }
     if(group==="Storage")void loadServerTransferStorage();
   }
+  function undoSettings(){
+    const card=document.createElement("section");card.className="card";
+    append(card,"h4","Undo");
+    quietText(card,"Applies to new actions in this browser.");
+    const form=append(card,"form","");form.className="form-grid";
+    const slider=DardaUI.choiceSlider(form,"Undo timeout",
+      [...DardaUI.powersOfTwo(minUndoSeconds,maxUndoSeconds),10,15,defaultUndoSeconds,60,120],undoSeconds(),
+      seconds=>seconds+" sec",seconds=>seconds+" seconds");
+    const save=append(form,"button","Save undo timeout");save.type="submit";
+    form.onsubmit=report(()=>{
+      if(!write(undoTimeoutStorage,slider.read()))throw Error("Could not save the undo timeout in this browser.");
+      announce("Undo timeout saved.");
+    });
+    return card;
+  }
   function setupSettings(){
     const panel=field("settings-page"),grid=el(panel,"div","settings-grid card-grid");
     function add(name,...cards){
@@ -155,7 +176,7 @@ const desk=(()=>{
       });
       return root;
     }
-    add("General",card("scheduled-poll-notifications"),card("settings-source-grouping"),card("author-signal-form"),card("gpt-subscription-form"));
+    add("General",undoSettings(),card("scheduled-poll-notifications"),card("settings-source-grouping"),card("author-signal-form"),card("gpt-subscription-form"));
     add("Appearance",field("appearance"));
     add("Shortcuts",shortcutSettings());
     add("Collections",card("settings-collections-title"),field("collection-menu"));
@@ -852,7 +873,7 @@ const desk=(()=>{
       const line=el(body,"div","shortcut-line");
       append(line,"span",label);append(line,"kbd",shortcutsByAction[action].filter(Boolean).map(shortcutLabel).join(" / ")||"Unassigned");
     }
-    quietText(body,"Shortcuts pause in form fields and dialogs. Undo is available for 30 seconds per action. Select the count beside Undo to choose an action.");
+    quietText(body,"Shortcuts pause in form fields and dialogs. New actions can be undone for "+undoSeconds()+" seconds. Select the count beside Undo to choose an action.");
     button(body,"Edit shortcuts",()=>{field("desk-dialog").close();return showPage("settings-page",{tab:"Shortcuts"});},"quiet");
   }
   function commandList(input=""){
@@ -1327,6 +1348,6 @@ const desk=(()=>{
     const {state}=currentProvider();
     if(state&&state.mode!=="sources")params.set("section",state.mode);
   }
-  return {mount,leave,navigate,collection,stageSubject,advanceStage,cancelStageAdvance,libraryDeleteSubject,returnOnUndo,saved,parse,suggestions,route,settingsView,activity,overviewStatus,shortcutControl,
+  return {mount,leave,navigate,collection,stageSubject,advanceStage,cancelStageAdvance,libraryDeleteSubject,returnOnUndo,saved,parse,suggestions,route,settingsView,activity,overviewStatus,shortcutControl,undoSeconds,
     inboxCount,restoreProvider,inspectedSource,restoreSource,rememberOrder,loading,loaded,queueChanged,ready,openItem,provider,providerState,showSource,sortTable,directory,setDirectory,preference};
 })();
