@@ -1015,6 +1015,7 @@ class Scheduler:
             view["source_choices"]=directory.source_choices(self.db,collection)
         return {"schema":"AuthorMonitoring/v1","kind":kind,"collection":collection,
                 "generation":row["generation"] if row else None,"revision":rev,"queued":queued,
+                "classifier_enabled":settings.enabled,
                 "connector_enabled":bool(row["enabled"]) if row else None,**view}
 
     def save_monitoring_author(self,actor: Actor,collection: str,kind: str,handle: str,

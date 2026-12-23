@@ -3287,6 +3287,7 @@ const archiveChoices=[
   ["relevant_and_durable","Archive relevant material worth keeping long-term","Keep material with lasting reference value."],
   ["none","Never archive automatically","Explicit owner archival is still possible."]
 ];
+const classifierDisabledNotice="Admission classifier is off for this collection. Items that need classification go to Staging. Enable it in Classifier settings.";
 const rubricFields=[["research_interests","Research interests"],["relevance_boundaries","Relevance boundaries"],
   ["archival_criteria","Archival criteria"],["time_sensitivity_criteria","Time-sensitivity criteria"]];
 const monitoringReasonLabel="Monitoring reason (used by classifier)";
@@ -3456,6 +3457,8 @@ function classifierPolicyEditor(parent,value,parentPolicy,{baseline=false,prefix
   archive.parentElement.classList.add("classifier-archive-field");
   help(archive,"Choose what is worth saving permanently. Archive everything skips admission inference, including relevance and time-sensitivity labels. Never archive automatically still permits delivery and manual archival.");
   const description=quietText(panel,"");
+  const classifierNotice=baseline?null:quietText(panel,classifierDisabledNotice);
+  if(classifierNotice){classifierNotice.classList.add("warning-text");classifierNotice.setAttribute("role","status");}
   const rubric=value.classifier||{},editors=[];
   // A collection/connector can supply inherited criteria to a selective
   // child even when its own default bypasses classification.
@@ -3548,6 +3551,7 @@ function classifierPolicyEditor(parent,value,parentPolicy,{baseline=false,prefix
         " ("+inheritanceScope(key)+")";
     const selectedArchive=archive.value||inherited.archive;
     description.textContent=archiveChoices.find(([k])=>k===selectedArchive)?.[2]||"";
+    if(classifierNotice)classifierNotice.hidden=selectedArchive==="all"||connectorClassifier?.config?.enabled!==false;
     syncCriteriaVisibility();
   }
   // A newly entered connector override also updates its author's inherited
@@ -7299,7 +7303,8 @@ function sourcePreferenceState(status,target){
     if(!source||!["enabled","include_replies","reply_criteria"].includes(field))throw Error("Unsupported source preference.");
     return {...definition,settings:{...settings,accounts:settings.accounts.map(a=>a===source?{...a,[field]:value}:a)}};
   }
-  return {item,target,definition,source,stats,policy,label,scope,raw,effective,updated};
+  return {item,target,definition,source,stats,policy,label,scope,raw,effective,updated,
+    classifierEnabled:status.classifier.config.enabled};
 }
 function closeSourceMenu({focus=false}={}){
   const open=activeSourceMenu;if(!open)return;
@@ -7429,6 +7434,7 @@ function renderSourceMenu(open,states,selected=states.length===1?0:null){
     b.disabled=disabled||sourcePreferenceBusy;if(title)b.title=title;return b;
   };
   const archive=group("Archival",archiveChoices.find(([key])=>key===state.policy.archive)?.[1]);
+  if(state.classifierEnabled===false)quietText(archive,classifierDisabledNotice).classList.add("warning-text");
   if(state.policy.archive!=="relevant_and_durable")
     action(archive,archiveChoices.find(([key])=>key==="relevant_and_durable")[1],"archive","relevant_and_durable");
   if(state.policy.archive!=="none")action(archive,archiveChoices.find(([key])=>key==="none")[1],"archive","none");

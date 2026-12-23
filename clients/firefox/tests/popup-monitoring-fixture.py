@@ -11,7 +11,7 @@ state={"connected":True,"activeProfile":"fixture","viewBinding":"binding",
        "options":{"destination":"reference","authentication":"trusted","base":"http://127.0.0.1:8765"},
        "capabilities":{"authorMonitoring":True,"destinations":[{"id":"reference","label":"Reference","handling":["retain"]}]}}
 view={"schema":"AuthorMonitoring/v1","kind":"twitter","collection":"reference","generation":"0"*32,"revision":3,
-      "queued":False,"monitored":True,"connector_enabled":True,
+      "queued":False,"monitored":True,"connector_enabled":True,"classifier_enabled":False,
       "account":{"author_url":"https://x.com/Example","enabled":True,"priority":False,"monitoring_reason":"Original reason","reply_criteria":"selective",
                  "discovery_context":{"note":"Initial endorsement","url":"","post":None,"excerpt":"Useful observation","include_excerpt":True},
                  "policy":{"admission":None,"archive":"all","delivery_enabled":None,"classifier":{"relevance_boundaries":"Ignore jokes"}},
@@ -113,9 +113,12 @@ with sync_playwright() as pw:
     if os.environ.get("DOCSRC_POPUP_SCREENSHOT"):
         page.screenshot(path=os.environ["DOCSRC_POPUP_SCREENSHOT"],full_page=True)
     expect(page.locator(".monitor-criteria")).to_be_hidden()
+    warning=page.get_by_text("Admission classifier is off for this collection.",exact=False)
+    expect(warning).to_be_hidden()
     replies=page.get_by_role("group",name="Replies",exact=True)
     assert replies.locator("label").all_text_contents()==["Yes","No"]
     page.get_by_role("group",name="Archive policy",exact=True).locator("input[value=relevant_and_durable]").check()
+    expect(warning).to_be_visible()
     assert replies.locator("label").all_text_contents()==["Selective","Normal","Disabled"]
     expect(replies.get_by_role("radio",name="Selective",exact=True)).to_be_checked()
     replies.get_by_role("radio",name="Normal",exact=True).check()
@@ -139,6 +142,7 @@ with sync_playwright() as pw:
     view["account"]["include_thread"]=False
     page=open_popup()
     expect(page.locator("#monitorStatus")).to_contain_text("Server settings changed")
+    expect(page.get_by_text("Admission classifier is off for this collection.",exact=False)).to_be_visible()
     expect(page.get_by_label("Monitoring reason (used by classifier)")).to_have_value("New reason")
     expect(page.get_by_label("Discovery note",exact=True)).to_have_value("Draft discovery note")
     expect(page.get_by_role("radio",name="Experimental",exact=True)).to_be_checked()

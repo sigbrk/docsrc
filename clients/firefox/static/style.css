@@ -79,6 +79,7 @@ label.check input{margin:0}
 #monitorForm .checks{display:flex;flex-wrap:wrap;align-items:center;gap:0 12px;margin:8px 0}
 #monitorForm .checks .check{margin:4px 0}
 #monitorForm .hint{margin:4px 0}
+#monitorForm .monitor-classifier-warning{color:var(--warn)}
 #dashboard{width:100%}
 #removeProfile{margin-top:8px}
 @media(max-width:340px){

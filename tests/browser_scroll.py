@@ -229,6 +229,13 @@ with sync_playwright() as pw:
     reply_mode.select_option("normal")
     archive.select_option("relevant_and_durable")
     assert reply_mode.input_value()=="selective"
+    classifier_warning=add_author.get_by_text("Admission classifier is off for this collection.",exact=False)
+    assert not classifier_warning.is_visible()
+    page.evaluate("()=>{connectorClassifier.config.enabled=false;refreshInheritedEditors();}")
+    assert classifier_warning.is_visible()
+    archive.select_option("all")
+    assert not classifier_warning.is_visible()
+    page.evaluate("()=>{connectorClassifier.config.enabled=true;refreshInheritedEditors();}")
     assert connector.get_by_role("button",name="Close add author",exact=True).first.is_enabled()
     connector.get_by_role("button",name="Close add author",exact=True).first.click()
     assert not connector.locator(".connector-inline-editor").count()
@@ -1240,6 +1247,7 @@ with sync_playwright() as pw:
     menu=staging.locator(".source-preference-popover")
     trigger.click()
     menu.get_by_text("@Fixture0",exact=True).wait_for()
+    assert menu.get_by_text("Admission classifier is off for this collection.",exact=False).is_visible()
     assert menu.get_by_text("1 / 10 (10%)",exact=True).is_visible()
     assert menu.get_by_role("button",name="Use selective replies",exact=True).count()==0
     assert menu.get_by_role("button",name="Use normal replies",exact=True).count()==0

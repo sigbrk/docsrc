@@ -652,6 +652,7 @@ serve(state,0,authentication="required")
             status,view=request("GET",route,headers)
             self.assertEqual(status,200)
             self.assertFalse(view["monitored"])
+            self.assertFalse(view["classifier_enabled"])
             view["account"].update(initial_mode="backfill",backfill_days=365)
             body={"revision":view["revision"],"generation":view["generation"],"account":view["account"]}
             status,saved=request("POST",route,headers,body)

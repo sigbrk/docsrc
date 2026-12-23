@@ -179,6 +179,8 @@ function renderForm(m:Monitoring,form:HTMLFormElement,storageKey:string,draft:Au
     const policy=formSection(form,'Admission policy');
     const admission=optionField(policy,'Processing',processing,p?.admission??null,labelFor(processing,m.parent_policy.admission));
     const archive=optionField(policy,'Archive policy',archives,p?.archive??null,labelFor(archives,m.parent_policy.archive));
+    const classifierNotice=el('p','Admission classifier is off for this collection. Posts that need classification go to Staging. Enable it in the dashboard’s Classifier settings.','hint monitor-classifier-warning');
+    classifierNotice.setAttribute('role','status');policy.append(classifierNotice);
     const delivery=optionField(policy,'Allow delivery',deliveries,p?.delivery_enabled==null?null:String(p.delivery_enabled),labelFor(deliveries,m.parent_policy.delivery_enabled));
     const criteriaPanel=formSection(form,'Classification criteria');
     const classifiers=el('fieldset');classifiers.className='monitor-criteria';criteriaPanel.append(classifiers);classifiers.append(el('p','Optional additions to collection and connector criteria.','hint'));
@@ -209,6 +211,7 @@ function renderForm(m:Monitoring,form:HTMLFormElement,storageKey:string,draft:Au
     let preferred=a.reply_criteria??'selective',archiveAll:boolean|undefined;
     const updateCriteria=()=>{
         const all=(choiceValue(archive)||m.parent_policy.archive)==='all';
+        classifierNotice.hidden=all||m.classifier_enabled!==false;
         criteriaPanel.hidden=all;classifiers.disabled=all;
         if(archiveAll===all)return;
         const replyValue=choiceValue(replies);
