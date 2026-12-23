@@ -51,7 +51,7 @@ def learn(state: dict, window: dict, start: datetime, end: datetime) -> None:
     model=state.get("posting")
     if model is None:
         model={"posts":[(prior or 0)/24]*24,"exposure":[int(prior is not None)]*24}
-    # Average exponential weight over the interval, so even a 90-day
+    # Average exponential weight over the interval, so even a long
     # backfill has bounded influence and a week of new data can replace it.
     age=log(2)*duration/(7*24)
     decay=exp(-age)

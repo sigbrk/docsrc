@@ -64,7 +64,11 @@ def effective_initial(definition: ScheduleDefinition,account: WatchAccount) -> t
 
 def initial_floor(definition: ScheduleDefinition,account: WatchAccount,created: str) -> datetime:
     mode,days=effective_initial(definition,account)
-    return datetime.fromisoformat(created)-timedelta(days=(days or 0) if mode=="backfill" else 1 if mode=="available" else 0)
+    lookback=(days or 0) if mode=="backfill" else 1 if mode=="available" else 0
+    try:
+        return datetime.fromisoformat(created)-timedelta(days=lookback)
+    except OverflowError as exc:
+        raise ValueError("The requested start date is outside the supported date range. Enter fewer backfill days.") from exc
 
 
 def interval_bounds(config: WatchSettings, account: WatchAccount) -> tuple[int,int]:
@@ -108,6 +112,7 @@ def interval(definition: ScheduleDefinition,config: WatchSettings,account: Watch
 
 def new_state(definition: ScheduleDefinition,config: WatchSettings,account: WatchAccount,
               created: str,due: str) -> dict:
+    initial_floor(definition,account,created)
     return {"created_at":created,"cursor":None,"due_at":due,"window_begin":None,
             "window_end":None,"last_completed_end":None,"last_attempt":None,"last_success":None,
             "failure_count":0,"coverage":None,"error_code":None,"counts":{"page":{},"window":None},

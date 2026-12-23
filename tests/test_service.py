@@ -652,11 +652,13 @@ serve(state,0,authentication="required")
             status,view=request("GET",route,headers)
             self.assertEqual(status,200)
             self.assertFalse(view["monitored"])
+            view["account"].update(initial_mode="backfill",backfill_days=365)
             body={"revision":view["revision"],"generation":view["generation"],"account":view["account"]}
             status,saved=request("POST",route,headers,body)
             self.assertEqual(status,200)
             self.assertTrue(saved["monitored"])
             self.assertFalse(saved["connector_enabled"])
+            self.assertEqual(saved["account"]["backfill_days"],365)
             with self.assertRaises(Conflict):
                 request("POST",route,headers,body)
             with self.assertRaises(AuthorizationError):

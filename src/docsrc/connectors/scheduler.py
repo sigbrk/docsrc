@@ -1369,21 +1369,26 @@ class Scheduler:
             overlap = (timedelta(hours=config.overlap_hours) if isinstance(config, RedditSettings)
                        else ts.TIMELINE_OVERLAP if definition.kind=="twitter" else OVERLAP)
             begin,end=_parse(row["last_completed_end"])-overlap,now
+        elif watch:
+            begin,end=ws.initial_floor(definition,account,row["created_at"]),now
         else:
             cutoff=_parse(row["created_at"])
             days=definition.backfill_days if definition.initial_mode=="backfill" else 1 if definition.initial_mode=="available" else 0
             begin,end=cutoff-timedelta(days=days),now
         if end<begin or end>now or (row["last_completed_end"] and now<_parse(row["last_completed_end"])):
             raise CoreError("scheduler clock precedes the established collection window")
-        # A bounded discovery window is fixed through continuation and retries.
-        # Longer downtime catches up one bounded window per successful poll.
-        end=min(end,begin+timedelta(days=90))
+        initial_backfill=not row["last_completed_end"] and (definition.initial_mode=="backfill" or
+            definition.kind=="youtube" and watch and account.backfill_uploads is not None)
+        # Keep open windows fixed through retries. X starts with the full
+        # requested interval so the first pages can include the latest posts.
+        if (not row["window_begin"] and not (definition.kind=="twitter" and initial_backfill)
+                and end-begin>timedelta(days=90)):
+            end=begin+timedelta(days=90)
         deadline=now+timedelta(seconds=definition.budget.seconds)
         epoch=row["lease_epoch"]+1
         if not row["window_begin"]:
             accounting["window"]={"begin":_stamp(begin),"end":_stamp(end),"pages":0,"counts":{},
-                "initial_backfill":not row["last_completed_end"] and (definition.initial_mode=="backfill" or
-                    definition.kind=="youtube" and watch and account.backfill_uploads is not None)}
+                "initial_backfill":initial_backfill}
         elif accounting["window"] is None:
             raise IntegrityError("open connector window lacks accounting")
         if watch:

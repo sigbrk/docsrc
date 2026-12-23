@@ -46,7 +46,7 @@ def send(message):
             assert message["account"]["monitoring_reason"]=="Updated shared reason"
             assert message["account"]["research_priority"]=="experimental"
             assert message["account"]["initial_mode"]=="backfill"
-            assert message["account"]["backfill_days"]==30
+            assert message["account"]["backfill_days"]==365
             return {"ok":True,"value":{**view,"monitored":True,"generation":"0"*32,"revision":1,"account":message["account"]}}
         assert message["revision"]==view["revision"] and message["viewBinding"]=="binding"
         assert message["account"]["monitoring_reason"]=="New reason"
@@ -184,7 +184,7 @@ with sync_playwright() as pw:
     source.select_option(label="Linked source")
     fresh.get_by_role("radio",name="Backfill",exact=True).check()
     expect(fresh.get_by_label("Backfill days")).to_be_visible()
-    fresh.get_by_label("Backfill days").fill("30")
+    fresh.get_by_label("Backfill days").fill("365")
     expect(fresh.get_by_role("group",name="Polling tier",exact=True)).to_be_visible()
     fresh.get_by_role("radio",name="Low",exact=True).check()
     fresh.close()
@@ -192,14 +192,15 @@ with sync_playwright() as pw:
     fresh=open_popup(315)
     expect(fresh.get_by_role("combobox",name="Source identity",exact=True)).to_have_value("1"*32)
     expect(fresh.get_by_role("radio",name="Low",exact=True)).to_be_checked()
-    expect(fresh.get_by_label("Backfill days")).to_have_value("30")
+    expect(fresh.get_by_label("Backfill days")).to_have_value("365")
     expect(fresh.get_by_label("Monitoring reason (used by classifier)")).to_have_value("Updated shared reason")
     submit=fresh.get_by_role("button",name="Monitor author",exact=True)
     fresh.get_by_label("Backfill days").fill("")
     submit.click()
     assert [m["type"] for m in messages].count("saveAuthor")==1
     expect(fresh.get_by_label("Backfill days")).to_be_focused()
-    fresh.get_by_label("Backfill days").fill("30")
+    expect(fresh.locator("#monitorStatus")).to_have_text("Enter a whole number of backfill days, at least 1.")
+    fresh.get_by_label("Backfill days").fill("365")
     fresh.evaluate("window.scrollTo(0, document.documentElement.scrollHeight)")
     expect(submit).to_be_in_viewport()
     assert submit.evaluate("""button => {

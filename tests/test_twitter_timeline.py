@@ -1542,6 +1542,39 @@ class TimelineTest(unittest.TestCase):
             self.assertEqual(result["authors"][1]["intake_totals"],{"staged":60})
             self.assertEqual(result["authors"][1]["rate_per_day"],60)
 
+    def test_long_backfill_covers_recent_and_older_pages_in_one_window(self):
+        now=NOW
+        definition=ScheduleDefinition(kind="twitter",initial_mode="backfill",backfill_days=365,
+            settings={"accounts":[{"author_url":"https://x.com/fixture","media":"none"}]})
+        pages={
+            None:page(node(42),bottom="older"),
+            "older":page(node(41,date=NOW-timedelta(days=180)),node(40,date=NOW-timedelta(days=400))),
+        }
+        def get(url,*_):
+            cursor=parse_qs(urlsplit(url).query).get("cursor",[None])[0]
+            return pages[cursor]
+
+        with open_installation(self.state) as (i,db):
+            scheduler=Scheduler(Library(i,db),clock=lambda:now,get=get)
+            with self.assertRaisesRegex(ValueError,"outside the supported date range"):
+                scheduler.configure(LOCAL_OWNER,definition.model_copy(update={"backfill_days":NOW.toordinal()}))
+            scheduler.configure(LOCAL_OWNER,definition)
+            first=scheduler.poll(LOCAL_OWNER,definition.id)
+            author=first["authors"][0]
+            self.assertEqual(first["counts"]["staged"],1)
+            self.assertEqual(first["coverage"],"continuation")
+            self.assertEqual(datetime.fromisoformat(author["window_begin"]),NOW-timedelta(days=365))
+            self.assertEqual(datetime.fromisoformat(author["window_end"]),NOW)
+
+        now+=timedelta(seconds=DEFAULT_PAGE_GAP_SECONDS)
+        with open_installation(self.state) as (i,db):
+            scheduler=Scheduler(Library(i,db),clock=lambda:now,get=get)
+            final=scheduler.poll(LOCAL_OWNER,definition.id)
+            self.assertEqual(final["coverage"],"provider_window")
+            self.assertEqual(final["counts"]["staged"],1)
+            self.assertEqual(final["authors"][0]["intake_totals"],{"staged":2})
+            self.assertEqual(datetime.fromisoformat(final["authors"][0]["last_completed_end"]),NOW)
+
     def test_reply_preview_retains_exact_parent_without_admitting_ancestors(self):
         from docsrc.core.io_steps import run_inline
         parent=node(40,author="other",replying_to_status="39",replying_to="ancestor")

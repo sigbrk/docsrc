@@ -39,8 +39,9 @@ function box(parent:HTMLElement,name:string,value:boolean,title?:string){
 function textarea(parent:HTMLElement,name:string,value:string,max:number,rows=3) {
     const input=el('textarea','','fit-textarea');input.value=value;input.maxLength=max;input.rows=rows;return name?field(parent,name,input):(parent.append(input),input);
 }
-function number(parent:HTMLElement,name:string,value:number|null,min:number,max:number,step:number|string=1){
-    const input=el('input');input.type='number';input.min=String(min);input.max=String(max);input.step=String(step);
+function number(parent:HTMLElement,name:string,value:number|null,min:number,max?:number,step:number|string=1){
+    const input=el('input');input.type='number';input.min=String(min);input.step=String(step);
+    if(max!==undefined)input.max=String(max);
     input.value=value===null?'':String(value);return field(parent,name,input);
 }
 function optional(s:string){return s.trim()?s:null;}
@@ -197,7 +198,10 @@ function renderForm(m:Monitoring,form:HTMLFormElement,storageKey:string,draft:Au
     initial.disabled=m.monitored;
     const poll=number(timing,'Author poll override (minutes)',a.poll_interval_seconds==null?null:a.poll_interval_seconds/60,m.min_interval_seconds/60,m.max_interval_seconds/60,'any');
     poll.placeholder='Automatic';
-    const days=number(m.monitored?timing:initialFields,'Backfill days',a.backfill_days??m.backfill_days??7,1,90);days.required=true;
+    const days=number(m.monitored?timing:initialFields,'Backfill days',a.backfill_days??m.backfill_days??7,1);days.required=true;
+    const backfillError='Enter a whole number of backfill days, at least 1.';
+    days.oninvalid=()=>setStatus(backfillError);
+    days.oninput=()=>{if($('monitorStatus').textContent===backfillError)setStatus('');};
     const updateDays=()=>{days.parentElement!.hidden=choiceValue(initial)!=='backfill';days.disabled=m.monitored||choiceValue(initial)!=='backfill';};initial.onchange=updateDays;updateDays();
     const mediaFields=el('div');discovery.append(mediaFields);
     const media=optionField(mediaFields,'Download media',mediaOptions,a.media,labelFor(mediaOptions,m.default_media));
@@ -302,6 +306,9 @@ function renderForm(m:Monitoring,form:HTMLFormElement,storageKey:string,draft:Au
                 });
             }
             const tierValue=choiceValue(tier),initialValue=choiceValue(initial),deliveryValue=choiceValue(delivery);
+            const backfillDays=m.monitored?a.backfill_days:initialValue==='backfill'?days.valueAsNumber:null;
+            if(!m.monitored&&backfillDays!==null&&(!Number.isSafeInteger(backfillDays)||backfillDays<1))
+                throw Error(backfillError);
             const account:Account={...a,admission:null,enabled:enabled.checked,priority:tierValue==='high',
                 ...(a.poll_tier===undefined?{}:{poll_tier:tierValue as PollTier}),monitoring_reason:reason.value,source_identity:sourceIdentity,
                 ...(researchPriority?{research_priority:choiceValue(researchPriority) as ResearchPriority}:{}),
@@ -309,7 +316,7 @@ function renderForm(m:Monitoring,form:HTMLFormElement,storageKey:string,draft:Au
                 poll_interval_seconds:poll.value?Math.round(Number(poll.value)*60):null,
                 image_max_bytes:Math.round(Number(image.value)*1048576),video_max_bytes:Math.round(Number(video.value)*1048576),
                 initial_mode:m.monitored?a.initial_mode:initialValue,
-                backfill_days:m.monitored?a.backfill_days:initialValue==='backfill'?Number(days.value):null,
+                backfill_days:backfillDays,
                 policy:{admission:optional(choiceValue(admission)),archive:optional(choiceValue(archive)),delivery_enabled:deliveryValue===''?null:deliveryValue==='true',classifier}};
             form.inert=true;submit.disabled=true;
             submit.textContent='Saving…';await onSave(account);

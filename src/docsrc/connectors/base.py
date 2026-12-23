@@ -82,13 +82,15 @@ class ScheduleDefinition(Config):
     policy: PolicyOverride | None = None
     interval_seconds: int = Field(default=3600, ge=300, le=604800)
     initial_mode: Literal["available", "from_now", "backfill"] = "from_now"
-    backfill_days: int | None = Field(default=None, ge=1, le=90)
+    backfill_days: int | None = Field(default=None, ge=1)
     budget: PollBudget = Field(default_factory=PollBudget)
 
     @model_validator(mode="after")
     def initial_window(self) -> ScheduleDefinition:
         if (self.initial_mode == "backfill") != (self.backfill_days is not None):
             raise ValueError("backfill requires an explicit day count")
+        if self.kind != "twitter" and self.backfill_days is not None and self.backfill_days > 90:
+            raise ValueError("Backfill is limited to 90 days for this connector.")
         return self
 
     def resolve_policy(self,defaults: SourcePolicy) -> SourcePolicy:

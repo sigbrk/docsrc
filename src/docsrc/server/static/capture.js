@@ -6480,7 +6480,7 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
       const initial=control(row,"Author initial collection",mode,
         {choices:[["from_now","From now"],["backfill","Backfill"]]});
       const days=control(row,"Author backfill days",value.backfill_days??(existing?definition.backfill_days:null)??7,
-        {type:"number",min:1,max:90});
+        {type:"number",min:1});
       initial.disabled=existing;
       function updateInitial(){days.parentElement.hidden=initial.value!=="backfill";days.disabled=existing||initial.value!=="backfill";days.required=initial.value==="backfill";}
       initial.onchange=updateInitial;updateInitial();

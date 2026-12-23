@@ -51,7 +51,7 @@ class TwitterAccount(SourceMetadata):
     poll_tier: PollTier | None = None
     discovery_context: AuthorDiscoveryContext | None = None
     initial_mode: Literal["from_now","backfill"] | None = None
-    backfill_days: int | None = Field(default=None,ge=1,le=90)
+    backfill_days: int | None = Field(default=None,ge=1)
     poll_interval_seconds: int | None = Field(default=None,ge=300,le=604800)
 
     @property

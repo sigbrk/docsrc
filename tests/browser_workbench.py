@@ -813,8 +813,8 @@ def check_twitter_initial_collection(page, origin):
     group.locator('button[data-author-add="bottom"]').click()
     assert mode.locator("option").all_text_contents()==["From now","Backfill"]
     mode.select_option("backfill")
-    days.fill("1")
-    expect(days).to_have_value("1")
+    days.fill("365")
+    assert days.evaluate("input => input.checkValidity()")
     editor.get_by_role("button",name="Cancel",exact=True).click()
 
 
