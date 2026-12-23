@@ -137,7 +137,7 @@ A failed export leaves the source frozen. Use `status` to find the transfer ID; 
 
 **Settings → Collections → Create collection** assigns a permanent UUID and uses the entered name as the display name. Docsrc derives the vault folder from that name when available.
 
-In **Settings → Collections**, use the actions beside any collection to open it, rename it, preview a split, or delete it when empty. The server rechecks that a collection has no retained records, settings, credentials, transfer state or vault content before removing it. Use **Shift+C** to search collections, then **Enter** to open the highlighted result. The switcher highlights the most recently used other collection in the tab and is also available from the current collection name.
+In **Settings → Collections**, use the actions beside any collection to open it, rename it, preview a split, or delete it when empty. The server rechecks that a collection has no retained records, settings, credentials, transfer state or vault content before removing it. Press **Shift+C** or click the current collection name to switch directly when there is just one alternative. With more choices, search the switcher and press **Enter** to open the highlighted result. The most recently used other collection in the tab is highlighted by default.
 
 Use **Rename** or run `doc --collection reference collections rename "Research Library"` to edit the display name. `doc collections list` reports IDs and any assigned display names. A single collection can be renamed without supplying `--collection`.
 

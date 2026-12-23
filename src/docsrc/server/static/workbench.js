@@ -965,7 +965,11 @@ const desk=(()=>{
       input.value="";DardaUI.openDialog(modal);render();input.focus();
     }
     field("commands").onclick=()=>open(false);
-    shortcutControl(field("current-collection"),"collections","Switch collection").onclick=()=>open(true);
+    shortcutControl(field("current-collection"),"collections","Switch collection").onclick=report(()=>{
+      const alternatives=collectionChoices().filter(({id})=>id!==selectedCollection);
+      if(alternatives.length===1)return switchCollection(alternatives[0].id);
+      if(alternatives.length>1)open(true);
+    });
   }
   function keydown(event){
     if(event.defaultPrevented||event.isComposing||

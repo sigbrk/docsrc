@@ -6,8 +6,10 @@ const collectionLabel=id=>collectionNames.get(id)||id;
 
 function refreshCollectionLabels(){
   const chip=field("current-collection");
+  const count=browserSession?.collections.length??0;
   chip.textContent=selectedCollection?collectionLabel(selectedCollection):"Choose collection";
-  chip.disabled=(browserSession?.collections.length??0)<2;
+  chip.disabled=count<2;
+  chip.setAttribute("aria-haspopup",count>2||count===2&&!selectedCollection?"dialog":"false");
   chip.setAttribute("aria-label","Switch collection · "+chip.textContent);
   for(const option of field("dest").options)option.textContent=collectionLabel(option.value);
 }

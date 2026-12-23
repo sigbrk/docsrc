@@ -4127,7 +4127,6 @@ async function assertArchiveHttpInspector(page,publication){
     assert.ok(batchFiles.every(file=>fs.existsSync(file)));
     await page.locator("#library-keyword").fill("");
     await page.locator("#current-collection").click();
-    await page.getByRole("option",{name:"reference",exact:true}).click();
     await page.locator("#current-collection").filter({hasText:"reference"}).waitFor();
     await page.getByRole("button",{name:"Library",exact:true}).click();
     await page.locator("#library-results").filter({hasText:"No matching saved documents."}).waitFor();
