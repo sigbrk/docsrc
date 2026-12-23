@@ -155,6 +155,8 @@ doc --installation /private/local-state transfer send-split WORKSPACE_ID user@se
 
 Docsrc copies the verified bundle, imports it into the new root, retires the private prepared copy, and activates the server collection. Repeat the same command after an interrupted handoff. On the server, start Docsrc with `doc --installation /private/docsrc-server/state serve`.
 
+On the source installation, **Settings → Storage → Server transfers** lists local split workspaces, their sizes and timestamps, and the total space used. The source service removes eligible workspaces after 14 days of inactivity by default. Change the expiry there or choose **No expiry**. Cleanup leaves the original vault, standalone splits, and the server collection intact. Workspaces with an unconfirmed server activation are retained so the handoff can be retried. For an older SSH handoff, rerun the same `send-split` command to record successful activation and start the expiry clock.
+
 For a manual handoff, use the ordinary import and activation commands. The transfer manifest lists registry tables by name. `documents` counts captured documents, and `sources` counts monitored publishers, people, and feeds.
 
 ```sh

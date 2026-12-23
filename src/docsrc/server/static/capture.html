@@ -540,6 +540,21 @@
 <button id="obsidian-clear" type="button" class="quiet">Clear Obsidian routing</button></div>
 </form><p id="obsidian-routing-status" class="muted" role="status"></p></section>
 
+<section class="card settings-wide" id="server-transfer-storage">
+<h4>Server transfers</h4>
+<p class="muted">Expiry runs while the source service is online. Transfers awaiting server activation confirmation are kept.</p>
+<form id="server-transfer-retention" class="form-grid">
+<div id="server-transfer-expiry-control" class="settings-wide"></div>
+<div class="toolbar">
+<button id="save-server-transfer-retention" class="primary" type="submit" disabled>Save expiry</button>
+<button id="refresh-server-transfer-storage" class="quiet" type="button">Refresh</button>
+</div>
+</form>
+<p id="server-transfer-storage-status" class="muted" role="status"></p>
+<p id="server-transfer-storage-total" class="muted"></p>
+<div id="server-transfer-workspaces"></div>
+</section>
+
 </div></section>
 <section class="settings-group" aria-labelledby="settings-collection-preferences">
 <h3 id="settings-collection-preferences">Collection preferences</h3>

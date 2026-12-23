@@ -134,6 +134,7 @@ const desk=(()=>{
       control.setAttribute("aria-pressed",String(label===group));
       for(const card of cards)card.hidden=label!==group;
     }
+    if(group==="Storage")void loadServerTransferStorage();
   }
   function setupSettings(){
     const panel=field("settings-page"),grid=el(panel,"div","settings-grid card-grid");
@@ -163,7 +164,7 @@ const desk=(()=>{
     add("Classification",jump("Collection defaults and examples","Open admission classifier","connectors-page","overview"));
     add("Indexing",card("semantic-review-mode-form"));
     add("Delivery",jump("Retention and recovery","Open delivery settings","consumers-page"));
-    add("Storage",card("obsidian-routing"),field("settings"));
+    add("Storage",field("server-transfer-storage"),card("obsidian-routing"),field("settings"));
     add("Credentials",field("settings-installation").parentElement);
     for(const id of ["settings-browser-preferences","settings-collection-preferences"])field(id).parentElement.remove();
     const index=[];

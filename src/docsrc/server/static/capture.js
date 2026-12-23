@@ -34,6 +34,7 @@ field("lan-warning").hidden=location.protocol!=="http:"||["127.0.0.1","localhost
 function scopedPath(path) {
   if(selectedCollection && path.startsWith("/api/v2/") &&
      !path.startsWith("/api/v2/session") && path!=="/api/v2/access" && path!=="/api/v2/models/codex" && path!=="/api/v2/collections" &&
+     path!=="/api/v2/settings/server-transfers" &&
      !path.startsWith("/api/v2/collections/")) {
     return "/api/v2/collections/"+selectedCollection+path.slice("/api/v2".length);
   }
@@ -860,12 +861,12 @@ function collapsible(parent,title) {
   const el=append(parent,"details","");el.className="disclosure";
   append(el,"summary",title);return el;
 }
-function tableRows(parent,label,headers,rows) {
+function tableRows(parent,label,headers,rows,decorate) {
   const wrap=append(parent,"div","");wrap.className="table-scroll";
   wrap.tabIndex=0;
   wrap.setAttribute("role","region");
   wrap.setAttribute("aria-label",label);
-  dataTable(wrap,label,headers,rows);
+  dataTable(wrap,label,headers,rows,decorate);
   return wrap;
 }
 // Keep numeric and timestamp comparisons independent of presentation, including
@@ -1853,6 +1854,60 @@ field("staging-limits").onsubmit=report(async()=>{
     max_bytes:Number(field("max-bytes").value),overflow_policy:field("staging-overflow").value});
   await settings();announce("Staging limits saved.");
 });
+let serverTransferStorageBusy=false,serverTransferRevision,serverTransferExpiry;
+async function loadServerTransferStorage(update){
+  if(serverTransferStorageBusy)return;
+  serverTransferStorageBusy=true;
+  const status=field("server-transfer-storage-status"),save=field("save-server-transfer-retention");
+  const refresh=field("refresh-server-transfer-storage"),endpoint="/api/v2/settings/server-transfers";
+  const settings=field("server-transfer-expiry-control");
+  save.disabled=refresh.disabled=true;
+  if(serverTransferExpiry)serverTransferExpiry.input.disabled=true;
+  status.textContent=update?"Saving expiry…":"Loading server transfers…";
+  try{
+    if(update)await call(endpoint,update);
+    const data=await call(endpoint);
+    if(data.revision!==serverTransferRevision){
+      settings.replaceChildren();
+      serverTransferRevision=data.revision;
+      serverTransferExpiry=choiceSlider(settings,"Expire after inactivity",
+        [null,...powersOfTwo(1,365),7,14,30,60,90,180],data.retention_days,
+        days=>days===null?"No expiry":days===1?"1 day":days+" days");
+    }
+    field("server-transfer-storage-total").textContent="Total workspace size · "+formatBytes(data.total_bytes);
+    const list=field("server-transfer-workspaces");
+    list.replaceChildren();
+    if(data.workspaces.length){
+      const states={activated:"Activated",ready:"Ready to send",preparing:"Preparation incomplete",
+        unconfirmed:"Activation unconfirmed",unavailable:"Unavailable"};
+      const stamp=value=>sortCell(dateStamp(value),value?Date.parse(value):null);
+      tableRows(list,"Server transfer workspaces",["Split","Status","Size","Prepared","Last used","Expires"],
+        data.workspaces.map(item=>[
+          item.display_name||item.workspace,
+          states[item.status],
+          sortCell(formatBytes(item.bytes),item.bytes),
+          stamp(item.prepared_at),
+          stamp(item.last_used_at),
+          item.expires_at?stamp(item.expires_at):"—",
+        ]), (row,index)=>{row.cells[0].title=data.workspaces[index].workspace;});
+    }else quietText(list,"No server transfer workspaces.");
+    status.textContent=update?"Expiry saved.":"";
+  }catch(error){
+    status.textContent=error.message;
+  }finally{
+    serverTransferStorageBusy=false;
+    refresh.disabled=false;
+    save.disabled=!serverTransferExpiry;
+    if(serverTransferExpiry)serverTransferExpiry.input.disabled=false;
+  }
+}
+field("server-transfer-retention").addEventListener("submit",event=>{
+  event.preventDefault();
+  if(serverTransferExpiry)void loadServerTransferStorage({
+    revision:serverTransferRevision,retention_days:serverTransferExpiry.read(),
+  });
+});
+field("refresh-server-transfer-storage").onclick=()=>void loadServerTransferStorage();
 let pathTagEpoch=0;
 const pathTagWrites=new Set();
 function renderPathTags(tags,focusIndex=null){

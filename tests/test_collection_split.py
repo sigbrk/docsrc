@@ -25,7 +25,7 @@ from docsrc.core.collection_transfer import (
 from docsrc.core.collections import collection_name, create_collection, local_collection_actor, rename_collection, select_collection
 from docsrc.core.commands import Conflict, CoreError, IntegrityError, IntakeRequest, LOCAL_OWNER, ReviewCommand, WriterActive
 from docsrc.core.deletion import plan_delete
-from docsrc.core.installation import initialize, open_installation, open_read_snapshot
+from docsrc.core.installation import initialize, open_installation, open_read_snapshot, writer_lock
 from docsrc.core.io_steps import run_inline
 from docsrc.core.library import AdoptedPaths, Library
 from docsrc.core.models import AcquisitionRequest, AdmissionPolicy, Artifact, sha256
@@ -528,6 +528,41 @@ class CollectionSplitTest(unittest.TestCase):
             self.assertEqual(db.execute("SELECT collection FROM stage_candidates WHERE id=?",
                                         (candidate.candidate_id,)).fetchone()[0], new["collection"])
 
+    def test_ready_workspace_expiry_respects_retention_and_active_lock(self):
+        with open_installation(self.state) as (installation, db):
+            library = Library(installation, db)
+            self._save(library, "expiry-fixture")
+            plan = preview(library, LOCAL_OWNER, "reference", new_name="Fixture", server_transfer=True)
+        archive = self._vault_bytes()
+        prepared = server_transfer.prepare(self.state, "reference", confirmed=plan["digest"],
+                                           workspace_id=plan["workspace"], new_name="Fixture")
+        workspace = Path(prepared["bundle"]).parent
+        unrelated = workspace.with_name("unrelated")
+        unrelated.mkdir(mode=0o700)
+        storage = server_transfer.transfer_storage(self.state, self.source.id)
+        item, = storage["workspaces"]
+        self.assertEqual((item["display_name"], item["status"]), ("Fixture", "ready"))
+        self.assertEqual(item["bytes"], storage["total_bytes"])
+        self.assertGreater(item["bytes"], (workspace / "bundle" / "registry.sqlite3").stat().st_size)
+        last_used = datetime.fromisoformat(item["last_used_at"])
+        self.assertEqual(datetime.fromisoformat(item["expires_at"]), last_used + timedelta(days=14))
+        due = (last_used + timedelta(days=2)).timestamp()
+        server_transfer.expire_workspaces(self.state, self.source.id, now=due)
+        self.assertTrue(workspace.is_dir())
+        server_transfer.set_retention(self.state, None, revision=0)
+        server_transfer.expire_workspaces(self.state, self.source.id, now=due + 30 * 86400)
+        self.assertTrue(workspace.is_dir())
+        self.assertIsNone(server_transfer.transfer_storage(self.state, self.source.id)["workspaces"][0]["expires_at"])
+        server_transfer.set_retention(self.state, 1, revision=1)
+        with writer_lock(workspace):
+            server_transfer.expire_workspaces(self.state, self.source.id, now=due)
+            self.assertTrue(workspace.is_dir())
+        server_transfer.expire_workspaces(self.state, self.source.id, now=due)
+        self.assertFalse(workspace.exists())
+        self.assertTrue(unrelated.is_dir())
+        self.assertEqual(server_transfer.transfer_storage(self.state, self.source.id)["total_bytes"], 0)
+        self.assertEqual(self._vault_bytes(), archive)
+
     def test_ssh_cutover_replays_and_resumes_rekeyed_x_connector(self):
         with open_installation(self.state) as (installation, db):
             library = Library(installation, db)
@@ -580,6 +615,12 @@ class CollectionSplitTest(unittest.TestCase):
                     server_transfer.send(*args, remote_doc="/custom path/doc",
                                          copy_progress=lambda copied, total: samples.append((copied, total)))
             manifest_path = Path(prepared["bundle"]) / "manifest.json"
+            item, = server_transfer.transfer_storage(self.state, self.source.id)["workspaces"]
+            self.assertEqual(item["status"], "unconfirmed")
+            self.assertIsNone(item["expires_at"])
+            due = (datetime.fromisoformat(item["last_used_at"]) + timedelta(days=15)).timestamp()
+            server_transfer.expire_workspaces(self.state, self.source.id, now=due)
+            self.assertTrue(manifest_path.is_file())
             manifest = json.loads(manifest_path.read_bytes())
             total = manifest_path.stat().st_size + manifest["registry"]["size"] + sum(f["size"] for f in manifest["files"])
             self.assertEqual(samples[0], (0, total))
@@ -590,6 +631,11 @@ class CollectionSplitTest(unittest.TestCase):
             self.assertEqual(result["status"], "active")
             with self.assertRaisesRegex(Conflict, "different SSH destination or server path"):
                 server_transfer.send(self.state, prepared["workspace"], "fixture-host", self.root / "other")
+        item, = server_transfer.transfer_storage(self.state, self.source.id)["workspaces"]
+        self.assertEqual(item["status"], "activated")
+        due = datetime.fromisoformat(item["expires_at"]).timestamp() + 1
+        server_transfer.expire_workspaces(self.state, self.source.id, now=due)
+        self.assertFalse(manifest_path.exists())
         collection = prepared["collection"]
         with open_installation(target / "state") as (installation, db):
             self.assertTrue((installation.library / note.markdown_path.replace("reference/", "finance-markets/", 1)).is_file())

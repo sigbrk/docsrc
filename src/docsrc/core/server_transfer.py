@@ -1,14 +1,19 @@
 """Prepare a selected collection for the ordinary offline host handoff."""
 from __future__ import annotations
 
+from contextlib import contextmanager
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path, PurePosixPath
 import shlex
 import shutil
+import sqlite3
+import stat
 import subprocess
 import tarfile
 import tempfile
+import time
 from typing import BinaryIO, Callable
 from uuid import UUID, uuid4
 
@@ -28,6 +33,44 @@ from .library import Library
 from .models import fingerprint
 
 
+DEFAULT_RETENTION_DAYS = 14
+MAX_RETENTION_DAYS = 365
+_RETENTION_FILE = "server-transfer-retention.json"
+_SSH_STARTED = "ssh-copy-started"
+_ACTIVATION_CONFIRMED = "activation-confirmed"
+
+
+def _valid_retention(days: int | None) -> bool:
+    return days is None or (type(days) is int and 1 <= days <= MAX_RETENTION_DAYS)
+
+
+def retention_settings(state: Path) -> dict:
+    path = state / _RETENTION_FILE
+    if not os.path.lexists(path):
+        return {"revision": 0, "retention_days": DEFAULT_RETENTION_DAYS}
+    settings = json.loads(read_regular(path, 1024))
+    if (not isinstance(settings, dict) or set(settings) != {"revision", "retention_days"}
+            or type(settings["revision"]) is not int or settings["revision"] < 1
+            or not _valid_retention(settings["retention_days"])):
+        raise IntegrityError("invalid server transfer retention settings")
+    return settings
+
+
+def set_retention(state: Path, days: int | None, *, revision: int) -> dict:
+    """Save installation-local storage policy under the installation writer."""
+    if not _valid_retention(days):
+        raise ValueError("invalid server transfer retention period")
+    if retention_settings(state)["revision"] != revision:
+        raise Conflict("server transfer retention settings changed; refresh and try again")
+    settings = {"revision": revision + 1, "retention_days": days}
+    with tempfile.TemporaryDirectory(prefix=".transfer-settings-", dir=state) as temporary:
+        path = Path(temporary) / _RETENTION_FILE
+        write_new(path, json.dumps(settings).encode())
+        os.replace(path, state / _RETENTION_FILE)
+    fsync_dir(state)
+    return settings
+
+
 def _private_directory(path: Path, *, create: bool = False) -> None:
     checked_dir(path, create=create)
     info = path.lstat()
@@ -36,13 +79,30 @@ def _private_directory(path: Path, *, create: bool = False) -> None:
 
 
 def _workspace(state: Path, workspace_id: str, *, create: bool = False) -> Path:
-    if not (HEX_ID.fullmatch(workspace_id) or DIGEST.fullmatch(workspace_id)):
+    if not _valid_workspace_id(workspace_id):
         raise ValueError("invalid server-transfer workspace ID")
     root = state / SERVER_WORKSPACES
     _private_directory(root, create=create)
     workspace = root / workspace_id
     _private_directory(workspace, create=create)
     return workspace
+
+
+def _valid_workspace_id(value: str) -> bool:
+    return bool(HEX_ID.fullmatch(value) or DIGEST.fullmatch(value))
+
+
+@contextmanager
+def _locked_workspace(workspace: Path, *, record_use: bool = False):
+    before = workspace.lstat()
+    with writer_lock(workspace):
+        if not os.path.samestat(before, workspace.lstat()):
+            raise Conflict("server-transfer workspace changed; retry the command")
+        try:
+            yield
+        finally:
+            if record_use:
+                os.utime(workspace / "instance.lock", None, follow_symlinks=False)
 
 
 def _read_plan(workspace: Path) -> dict:
@@ -60,6 +120,134 @@ def _read_plan(workspace: Path) -> dict:
         raise IntegrityError("invalid saved server-transfer selection")
     validate_collection_id(plan["source_collection"])
     return plan
+
+
+def _workspace_paths(state: Path):
+    root = state / SERVER_WORKSPACES
+    if os.path.lexists(root):
+        _private_directory(root)
+        yield from root.iterdir()
+
+
+def _workspace_times(workspace: Path) -> tuple[float, float]:
+    prepared = (workspace / "selection.json").lstat().st_mtime
+    lock = workspace / "instance.lock"
+    last_used = max(prepared, workspace.lstat().st_mtime, lock.lstat().st_mtime if lock.exists() else 0)
+    return prepared, last_used
+
+
+def _workspace_status(workspace: Path, plan: dict) -> tuple[str | None, str]:
+    split = workspace / "split"
+    bundle_ready = os.path.lexists(workspace / "bundle")
+    protected = any(os.path.lexists(workspace / name) for name in (_SSH_STARTED, "ssh-handoff.json"))
+    confirmed = workspace / _ACTIVATION_CONFIRMED
+    activated = os.path.lexists(confirmed)
+    if activated:
+        read_regular(confirmed, 0)
+    name = None
+    if bundle_ready or os.path.lexists(split / "state"):
+        try:
+            _private_directory(split)
+            with open_read_snapshot(split / "state") as (_, db):
+                collection = plan["collection"]
+                name = collection_name(db, local_collection_actor(db, collection), collection)["display_name"]
+                transfer = _state(db, collection)
+                protected = protected or bool(transfer and transfer["state"] == "retired")
+        except (CoreError, OSError, ValueError, sqlite3.Error):
+            if not (activated or protected):
+                raise
+    if activated:
+        return name, "activated"
+    if protected:
+        return name, "unconfirmed"
+    return name, "ready" if bundle_ready else "preparing"
+
+
+def _workspace_bytes(workspace: Path) -> int:
+    total = 0
+    for folder, _, files in os.walk(workspace, followlinks=False):
+        for name in files:
+            try:
+                info = (Path(folder) / name).lstat()
+            except FileNotFoundError:
+                continue
+            if stat.S_ISREG(info.st_mode):
+                total += info.st_size
+    return total
+
+
+def transfer_storage(state: Path, installation_id: str) -> dict:
+    settings = retention_settings(state)
+    days = settings["retention_days"]
+    items = []
+
+    def timestamp(value: float) -> str:
+        return datetime.fromtimestamp(value, timezone.utc).isoformat()
+
+    for workspace in _workspace_paths(state):
+        if not _valid_workspace_id(workspace.name):
+            continue
+        try:
+            _private_directory(workspace)
+            plan = _read_plan(workspace)
+            if plan["source_installation"] != installation_id:
+                continue
+            prepared, last_used = _workspace_times(workspace)
+        except (CoreError, OSError, ValueError):
+            continue
+        try:
+            name, status = _workspace_status(workspace, plan)
+        except (CoreError, OSError, ValueError, sqlite3.Error):
+            name, status = None, "unavailable"
+        size = _workspace_bytes(workspace)
+        if not workspace.exists():
+            continue
+        expires = timestamp(last_used + days * 86400) if days is not None and status in {
+            "activated", "preparing", "ready",
+        } else None
+        items.append({"workspace": workspace.name, "display_name": name, "status": status,
+                      "bytes": size, "prepared_at": timestamp(prepared), "last_used_at": timestamp(last_used),
+                      "expires_at": expires})
+    items.sort(key=lambda item: (item["prepared_at"], item["workspace"]), reverse=True)
+    return {**settings, "workspaces": items, "total_bytes": sum(item["bytes"] for item in items)}
+
+
+def expire_workspaces(state: Path, installation_id: str, *, now: float | None = None) -> None:
+    """Reclaim expired private copies without taking the installation writer."""
+    if now is None:
+        now = time.time()
+    days = retention_settings(state)["retention_days"]
+    for workspace in _workspace_paths(state):
+        try:
+            if workspace.name.startswith(".expired-") and HEX_ID.fullmatch(workspace.name[9:]):
+                # A previous sweep detached this directory before deleting it.
+                _private_directory(workspace)
+                shutil.rmtree(workspace)
+                fsync_dir(workspace.parent)
+                continue
+            if days is None or not _valid_workspace_id(workspace.name):
+                continue
+            _private_directory(workspace)
+            if now < _workspace_times(workspace)[1] + days * 86400:
+                continue
+            with _locked_workspace(workspace):
+                plan = _read_plan(workspace)
+                if plan["source_installation"] != installation_id:
+                    continue
+                _, status = _workspace_status(workspace, plan)
+                if status not in {"activated", "preparing", "ready"}:
+                    continue
+                current = retention_settings(state)["retention_days"]
+                if current is None or now < _workspace_times(workspace)[1] + current * 86400:
+                    continue
+                expired = workspace.with_name(".expired-" + uuid4().hex)
+                workspace.rename(expired)
+                fsync_dir(expired.parent)
+            shutil.rmtree(expired)
+            fsync_dir(expired.parent)
+        except (CoreError, OSError, ValueError, sqlite3.Error):
+            # Busy, concurrently removed or unreadable workspaces stay safe.
+            continue
 
 
 def prepare(state: Path, collection: str | None, *, confirmed: str, include_native: bool = True,
@@ -88,7 +276,7 @@ def prepare(state: Path, collection: str | None, *, confirmed: str, include_nati
     plan_path = workspace / "selection.json"
     split = workspace / "split"
     bundle = workspace / "bundle"
-    with writer_lock(workspace):
+    with _locked_workspace(workspace, record_use=True):
         if not os.path.lexists(plan_path):
             if name is None:
                 raise ValueError("set an explicit collection name with --new-name")
@@ -154,7 +342,7 @@ def commit(state: Path, workspace_id: str, handoff: dict) -> dict:
     with open_read_snapshot(state) as (installation, _):
         require_migration_ready(installation)
     workspace = _workspace(state, workspace_id)
-    with writer_lock(workspace):
+    with _locked_workspace(workspace, record_use=True):
         plan = _read_plan(workspace)
         if plan["source_installation"] != installation.id:
             raise Conflict("server-transfer workspace belongs to a different installation")
@@ -275,7 +463,7 @@ def send(state: Path, workspace_id: str, destination: str, target: Path, *, remo
     with open_read_snapshot(state) as (installation, _):
         require_migration_ready(installation)
     workspace = _workspace(state, workspace_id)
-    with writer_lock(workspace):
+    with _locked_workspace(workspace, record_use=True):
         plan = _read_plan(workspace)
         if plan["source_installation"] != installation.id:
             raise Conflict("server-transfer workspace belongs to a different installation")
@@ -292,6 +480,8 @@ def send(state: Path, workspace_id: str, destination: str, target: Path, *, remo
                     progress("Copying the verified bundle over SSH")
 
                 def upload(output: BinaryIO) -> None:
+                    if not os.path.lexists(workspace / _SSH_STARTED):
+                        write_new(workspace / _SSH_STARTED, b"")
                     _send_bundle(bundle, manifest, output, copy_progress)
                     if progress is not None:
                         progress("Waiting for server import")
@@ -319,5 +509,7 @@ def send(state: Path, workspace_id: str, destination: str, target: Path, *, remo
                            lambda output: output.write(json.dumps(approval).encode()))
         if result != {"status": "active", "transfer_id": approval["transfer_id"]}:
             raise IntegrityError("server did not confirm activation of this transfer")
+        if not os.path.lexists(workspace / _ACTIVATION_CONFIRMED):
+            write_new(workspace / _ACTIVATION_CONFIRMED, b"")
         return {**result, "collection": plan["collection"], "state": str(target / "state"),
                 "library": str(target / "library")}

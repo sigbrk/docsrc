@@ -31,6 +31,7 @@ from docsrc.core.filesystem import fsync_dir,write_new
 from docsrc.core.installation import open_installation, require_migration_ready
 from docsrc.core.library import Library
 from docsrc.core.io_steps import IO
+from docsrc.core.server_transfer import expire_workspaces
 from .auth import Credentials,Sessions
 from .local import DESCRIPTOR,SOCKET,LocalServer,private_file
 from .http import HttpServer
@@ -282,6 +283,7 @@ def serve(state: Path,port: int=8765, *, lan: str | None=None, authentication: s
             nonlocal stop
             stop=True
         previous={sig:signal.signal(sig,shutdown) for sig in (signal.SIGTERM,signal.SIGINT)}
+        transfer_cleanup=ThreadPoolExecutor(max_workers=1,thread_name_prefix="docsrc-transfer-expiry")
         try:
             http=HttpServer((bind,port),app,dispatch=dispatch)
             local=LocalServer(socket_path,app)
@@ -336,6 +338,8 @@ def serve(state: Path,port: int=8765, *, lan: str | None=None, authentication: s
                 jobs={"recurring":recurring,"capture":lambda:acquire_pending_capture_steps(lib)}
                 next_run=dict.fromkeys(jobs,0.0)
                 running={}
+                next_transfer_cleanup=0.0
+                transfer_cleanup_job=None
                 while not stop:
                     worked=dispatch.run_one()
                     # The existing local CLI command adapter uses process-wide
@@ -352,6 +356,9 @@ def serve(state: Path,port: int=8765, *, lan: str | None=None, authentication: s
                     if stop:
                         break
                     now=time.monotonic()
+                    if now>=next_transfer_cleanup and (transfer_cleanup_job is None or transfer_cleanup_job.done()):
+                        transfer_cleanup_job=transfer_cleanup.submit(expire_workspaces,installation.state,installation.id)
+                        next_transfer_cleanup=now+60
                     for lane,work in jobs.items():
                         job=running.get(lane)
                         if job is not None:
@@ -373,6 +380,7 @@ def serve(state: Path,port: int=8765, *, lan: str | None=None, authentication: s
                         next_semantic=time.monotonic()+1
         finally:
             dispatch.close()
+            transfer_cleanup.shutdown()
             if listener is not None and listener.is_alive():
                 http.shutdown()
                 listener.join()

@@ -13,7 +13,8 @@ from playwright.sync_api import sync_playwright, expect
 
 from docsrc.connectors.base import ScheduleDefinition
 from docsrc.connectors.scheduler import Scheduler
-from docsrc.core import source_directory
+from docsrc.core import server_transfer,source_directory
+from docsrc.core.collection_split import preview
 from docsrc.core.commands import LOCAL_OWNER
 from docsrc.core.installation import initialize, open_installation
 from docsrc.core.library import Library
@@ -605,6 +606,27 @@ def check_library_refresh(page, browser, origin):
     expect(rows.first).to_contain_text("Entry 04")
 
 
+def check_transfer_storage(page):
+    page.locator('#dashboard-nav [data-panel="settings-page"]').click()
+    page.get_by_role("button",name="Storage",exact=True).click()
+    card = page.locator("#server-transfer-storage")
+    row = card.get_by_role("row").filter(has_text="Fixture transfer")
+    expect(row).to_contain_text("Ready to send")
+    expect(row.locator("time")).to_have_count(3)
+    expect(card.locator("#server-transfer-storage-total")).to_have_text(re.compile(r"Total workspace size · [1-9]"))
+    expiry = card.get_by_role("slider",name="Expire after inactivity")
+    expect(expiry).to_have_attribute("aria-valuetext","14 days")
+    expiry.press("Home")
+    expect(expiry).to_have_attribute("aria-valuetext","No expiry")
+    card.get_by_role("button",name="Save expiry").click()
+    status = card.locator("#server-transfer-storage-status")
+    expect(status).to_have_text("Expiry saved.")
+    expect(row.locator("time")).to_have_count(2)
+    card.get_by_role("button",name="Refresh",exact=True).click()
+    expect(status).to_have_text("")
+    expect(expiry).to_have_attribute("aria-valuetext","No expiry")
+
+
 with tempfile.TemporaryDirectory() as tmp:
     state = Path(tmp)/"state"
     initialize(state,Path(tmp)/"notes")
@@ -628,6 +650,16 @@ with tempfile.TemporaryDirectory() as tmp:
         source_directory.edit(db,LOCAL_OWNER,"reference",source_directory.EditInput(
             id=source["id"],revision=source["revision"],name=source["name"],kind=source["kind"],
             aliases=source["aliases"],categories=["Macro","Energy","Equities"]))
+        split=preview(library,LOCAL_OWNER,"reference",new_name="Fixture transfer",server_transfer=True)
+        stale=preview(library,LOCAL_OWNER,"reference",new_name="Expired fixture",server_transfer=True)
+    server_transfer.prepare(state,"reference",new_name="Fixture transfer",confirmed=split["digest"],
+                            workspace_id=split["workspace"])
+    stale_workspace = Path(server_transfer.prepare(
+        state,"reference",new_name="Expired fixture",confirmed=stale["digest"],workspace_id=stale["workspace"],
+    )["bundle"]).parent
+    aged = time.time() - 15 * 86400
+    for path in (stale_workspace, stale_workspace/"selection.json", stale_workspace/"instance.lock"):
+        os.utime(path, (aged, aged))
     service = subprocess.Popen([os.environ.get("DOCSRC_PYTHON",sys.executable),"-m","docsrc",
         "--installation",str(state),"serve","--port","0","--auth","trusted"],stdout=subprocess.DEVNULL)
     try:
@@ -636,6 +668,11 @@ with tempfile.TemporaryDirectory() as tmp:
                 break
             time.sleep(.1)
         origin = json.loads((state/"service.json").read_text())["http_origin"]
+        for _ in range(50):
+            if not stale_workspace.exists():
+                break
+            time.sleep(.1)
+        assert not stale_workspace.exists(), "the service did not expire the aged workspace"
         with sync_playwright() as pw:
             browser = (pw.firefox.launch(executable_path=os.environ["CAPTURE_TEST_FIREFOX"])
                        if os.environ.get("CAPTURE_TEST_FIREFOX") else
@@ -644,6 +681,11 @@ with tempfile.TemporaryDirectory() as tmp:
             page.route("**/*",lambda route: route.continue_() if route.request.url.startswith(origin) else route.abort())
             page.context.route("https://reader.example.org/**",lambda route:route.fulfill(content_type="text/html",body="Post"))
             page.goto(origin)
+            storage = browser.new_page(viewport={"width":1280,"height":850})
+            storage.route("**/*",lambda route: route.continue_() if route.request.url.startswith(origin) else route.abort())
+            storage.goto(origin)
+            check_transfer_storage(storage)
+            storage.close()
             check(page)
             check_library_refresh(browser.new_page(viewport={"width":1280,"height":850}),browser,origin)
             check_reader_tab_headers(page)

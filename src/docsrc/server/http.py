@@ -30,7 +30,7 @@ from docsrc.core.collections import (
 from docsrc.core.deletion import plan_delete,delete,withdraw,withdrawn,plan_batch_delete,delete_batch,MAX_BATCH_SOURCES
 from docsrc.core.staging import AlreadySavedForStaging, Staging
 from docsrc.core.status import status,operations,recover_operations,navigation_counts,library_sequence,connector_http_failure
-from docsrc.core import delivery
+from docsrc.core import delivery,server_transfer
 from docsrc.core.metadata_edit import MetadataEdit,correct_metadata
 from docsrc.connectors.scheduler import Scheduler,MAX_CONFIG_BYTES,PollTierConflict
 from docsrc.connectors.base import ScheduleDefinition
@@ -194,6 +194,11 @@ class RetentionInput(Strict):
     recovery_seconds: int|None=Field(default=None,ge=3600,le=365*86400)
 
 
+class ServerTransferRetentionInput(Strict):
+    revision: int=Field(ge=0)
+    retention_days: int|None=Field(ge=1,le=server_transfer.MAX_RETENTION_DAYS)
+
+
 class WaitingLimitInput(Strict):
     revision: int=Field(ge=0)
     max_items: int=Field(ge=1,le=100000)
@@ -317,7 +322,7 @@ class BookmarkInput(Strict):
 # (including downloads and destructive-operation planning) are not included.
 _METADATA_GET={"/api/v2/capture-tags","/api/v2/access","/api/v2/session","/api/v2/capabilities",
                "/api/v2/collections","/api/v2/name","/api/v2/overview","/api/v2/navigation-counts","/api/v2/operations","/api/v2/models/codex",
-               "/api/v2/settings","/api/v2/sources","/api/v2/sources/profiles","/api/v2/connectors","/api/v2/connectors/status","/api/v2/connectors/activity","/api/v2/connectors/classifier","/api/v2/consumers",
+               "/api/v2/settings","/api/v2/settings/server-transfers","/api/v2/sources","/api/v2/sources/profiles","/api/v2/connectors","/api/v2/connectors/status","/api/v2/connectors/activity","/api/v2/connectors/classifier","/api/v2/consumers",
                "/api/v2/connectors/substack/session-check","/api/v2/consumers/audit","/api/v2/consumers/waiting","/api/v2/library","/api/v2/library/tags","/api/v2/library/suggestions","/api/v2/library/withdrawn","/api/v2/staging","/api/v2/staging/suggestions","/api/v2/staging/examples","/api/v2/staging/classifier-audit",
                "/api/v2/index/status","/api/v2/index/activity","/api/v2/index/topics","/api/v2/index/authors","/api/v2/index/author-review",
                "/api/v2/index/proposals","/api/v2/index/dossiers","/api/v2/index/reviews"}
@@ -840,6 +845,17 @@ class Handler(BaseHTTPRequestHandler):
             return
         if principal.role!="owner":
             raise AuthorizationError("owner access required")
+        if path=="/api/v2/settings/server-transfers" and not scoped and not parsed.query:
+            state=lib.installation.state
+            if post:
+                model=self._model(ServerTransferRetentionInput)
+                data=server_transfer.set_retention(state,model.retention_days,revision=model.revision)
+            else:
+                if hasattr(self,"_snapshot_app"):
+                    lib.db.rollback()  # Release the authorization snapshot before walking files.
+                data=server_transfer.transfer_storage(state,lib.installation.id)
+            self._json(200,data)
+            return
         # Installation-wide model metadata is owner-only, independent of
         # the selected collection, and never sends any source to a provider.
         if path=="/api/v2/models/codex" and not scoped and not post:

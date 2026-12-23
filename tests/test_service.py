@@ -1519,6 +1519,26 @@ serve(Path(sys.argv[1]),0,authentication="required")
         self.assertEqual(saved["definition"]["settings"]["channels"][0]["channel_id"],"UC"+"a"*22)
         self.assertEqual(self.owner_call("GET","/api/v2/connectors")["items"][0]["definition"],saved["definition"])
 
+    def test_server_transfer_expiry_settings_are_installation_wide_and_owner_only(self):
+        self.start()
+        path="/api/v2/settings/server-transfers"
+        self.assertEqual(self.http("GET",path,headers=self.bearer())[0],403)
+        headers=self.login()
+        self.assertEqual(self.owner_call("GET",path),{
+            "revision":0,"retention_days":14,"total_bytes":0,"workspaces":[],
+        })
+        for invalid in (0,366,True,"30"):
+            self.assertEqual(self.http("POST",path,{"revision":0,"retention_days":invalid},headers)[0],422)
+        self.assertEqual(self.owner_call("POST",path,{"revision":0,"retention_days":30}),
+                         {"revision":1,"retention_days":30})
+        self.assertEqual(self.http("POST",path,{"revision":0,"retention_days":None},headers)[0],409)
+        self.assertEqual(self.owner_call("POST",path,{"revision":1,"retention_days":None}),
+                         {"revision":2,"retention_days":None})
+        self.stop()
+        self.start()
+        self.login()
+        self.assertIsNone(self.owner_call("GET",path)["retention_days"])
+
     def test_owner_settings_metadata_and_recovery_controls(self):
         self.start()
         for path in ("/api/v2/settings","/api/v2/operations"):
