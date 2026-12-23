@@ -1093,12 +1093,12 @@ select option:disabled{color:var(--muted)}
 #connector-navigation{display:flex;align-items:center;gap:8px;justify-content:space-between;flex-wrap:wrap}
 #connector-navigation .connector-finder{flex:1 1 230px;max-width:330px}
 #connector-list .connector-group{gap:12px}
-#connector-list .source-inspector{width:min(920px,calc(100% - 24px));padding:clamp(12px,2vw,20px);container:metrics / inline-size}
-#connector-list .source-inspector>.desk-label{margin:0 0 14px;line-height:36px}
-#connector-list .source-inspector>.inspector-error:empty{display:none}
-#connector-list .source-inspector>.inspector-error{position:sticky;top:0;background:var(--surface);padding:8px 44px 8px 0;color:var(--danger);z-index:1}
-#connector-list .source-inspector>.watched-author{border:0;padding:0;background:transparent;scroll-margin:0}
-#connector-list .source-inspector :focus-visible{scroll-margin-block-start:48px}
+#dashboard .source-inspector{width:min(920px,calc(100% - 24px));padding:clamp(12px,2vw,20px);container:metrics / inline-size}
+#dashboard .source-inspector>.desk-label{margin:0 0 14px;line-height:36px}
+#dashboard .source-inspector>.inspector-error:empty{display:none}
+#dashboard .source-inspector>.inspector-error{position:sticky;top:0;background:var(--surface);padding:8px 44px 8px 0;color:var(--danger);z-index:1}
+#dashboard .source-inspector>:is(.watched-author,.source-directory-card){border:0;padding:0;background:transparent;scroll-margin:0}
+#dashboard .source-inspector :focus-visible{scroll-margin-block-start:48px}
 html:has(.source-inspector[open]){overflow:hidden}
 #connector-list .connector-header-card{display:flex;align-items:center;flex-wrap:wrap;gap:8px 16px;padding:12px 14px}
 #connector-list .connector-header-card>.panel-heading{flex:1 1 300px;margin:0}
@@ -1129,6 +1129,9 @@ html:has(.source-inspector[open]){overflow:hidden}
 #dashboard .poll-history section{padding-block:9px;border-top:1px solid var(--border)}
 #dashboard .poll-history>div{max-height:50vh;overflow:auto}
 #dashboard .source-directory-group>h3{display:flex;align-items:center;gap:10px}
+.source-library-table td:first-child{min-width:12ch}
+.source-library-table td:last-child{width:1%;white-space:nowrap}
+.source-library-table td:nth-child(2){white-space:nowrap}
 @media(max-width:780px){
   #dashboard .sidebar:has([aria-expanded=false]#section-picker) .side-tools{display:none}
   #dashboard .sidebar:has([aria-expanded=true]#section-picker){max-height:82dvh;overflow:auto}

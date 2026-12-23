@@ -446,7 +446,7 @@ content = "both"
 The dedicated Sources page organizes watched X and Reddit accounts, YouTube
 channels, RSS/Atom feeds (including newsletters), and PubMed saved searches. Each
 collection-owned identity has an editable name, type, aliases, categories,
-monitoring reason and one or more endpoints. Multiple category memberships
+monitoring reason and optional endpoints. Multiple category memberships
 appear in their respective sections; totals count distinct source identities.
 Set **Research priority** in **Sources → Edit** or in the connector’s source
 settings. **High**, **Standard** (default) and **Experimental** apply to the
@@ -463,7 +463,18 @@ verified binding include the source ID and research priority as documented in
 target's priority. A newly separated source starts at Standard.
 Search offers existing name, alias, account and category autocomplete. Select a category in the Sources table to open the matching group in Details. This clears the text, priority and platform filters and keeps the selected monitoring status. **All sources** is the default. Removing an account or deleting a connector leaves its source entry and historical endpoint links visible as **No longer monitored**. **Configured** narrows the view to currently configured endpoints. Historical mappings preserve document attribution and let a re-added endpoint reuse its source.
 
-Use **Delete source** in the Details view to remove an inactive directory entry. Docsrc checks for configured or pending endpoints and associated saved or withdrawn documents before allowing deletion. The dashboard uses the configured Undo window and checks the source again when the deletion takes effect.
+Click a source name in **Table** to open its details in a floating panel.
+In **Edit**, click category chips to assign or remove them. Enter a new label
+above the chips to add it to the selection, then save.
+
+**From library** lists indexed bylines for the current collection and their
+saved document counts. It shows an X profile link where the library has
+verified post identity evidence. **Add to Sources** reuses an existing source
+only through an exact verified profile or an earlier explicit byline link.
+Rows marked **Byline only** group documents by their indexed byline and carry
+no account attribution. Adding any of these rows leaves monitoring off.
+
+Use **Delete source** from a source’s details to remove an inactive directory entry. Docsrc checks for configured or pending endpoints and associated saved or withdrawn documents before allowing deletion. The dashboard uses the configured Undo window and checks the source again when the deletion takes effect.
 The endpoint row uses its platform icon and verified X profile display name
 and optional public description, queried through FxTwitter v2. Profile data
 is separate from the owner-assigned source name, aliases and monitoring

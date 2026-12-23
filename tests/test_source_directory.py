@@ -47,6 +47,63 @@ class SourceDirectoryTest(unittest.TestCase):
         self.state, self.notes = self.root / "state", self.root / "notes"
         initialize(self.state, self.notes)
 
+    def test_library_bylines_keep_same_named_accounts_separate(self):
+        from dataclasses import replace
+        from datetime import datetime, timezone
+        from docsrc.core.catalog import Catalog
+        from docsrc.core.deletion import withdraw
+        from docsrc.core.models import AdmissionPolicy, Artifact, DocumentIdentity, DocumentMetadata, DocumentPacket, Provenance
+        from test_staging import command, packet
+
+        def tweet(key, handle):
+            identity = {"status_id": key, "author_key": handle, "timestamp_minute": None,
+                        "timestamp_date": None, "text": "Synthetic tweet " + key}
+            return DocumentPacket(DocumentIdentity("tweet_status", key),
+                DocumentMetadata("Tweet", authors=("Shared Byline",), published_at="2026-01-01",
+                                 source_url=f"https://x.com/{handle}/status/{key}"),
+                identity["text"].encode(),
+                (Artifact("tweet_identity", "identity.json", "application/json", json.dumps(identity).encode()),),
+                "partial", Provenance("native-tweet-fetch", datetime.now(timezone.utc)))
+
+        with open_installation(self.state) as (i, db):
+            lib = Library(i, db)
+            scheduler = Scheduler(lib)
+            scheduler.configure(LOCAL_OWNER, X)
+            directory_source = directory.endpoint_source(db, "reference", "twitter", "https://x.com/mixedcase")
+            directory.edit(db, LOCAL_OWNER, "reference", directory.EditInput(
+                id=directory_source["id"], revision=directory_source["revision"], name="Shared Byline",
+                kind="person", aliases=[], categories=[]))
+            doc = packet("shared-byline", "Saved article")
+            doc = replace(doc, metadata=replace(doc.metadata, authors=("Shared Byline",)))
+            saved = lib.save(LOCAL_OWNER, command("shared-article", doc, AdmissionPolicy.AUTO_SAVE))
+            for key, handle in [("101", "mixedcase"), ("102", "another"), ("103", "another")]:
+                lib.save(LOCAL_OWNER, command("tweet-" + key, tweet(key, handle), AdmissionPolicy.AUTO_SAVE))
+            rows = {row["handle"]:row for row in directory.library_authors(db, LOCAL_OWNER, "reference", "Shared Byline")["items"]}
+            self.assertEqual({handle: row["document_count"] for handle,row in rows.items()},
+                             {None:1, "mixedcase":1, "another":2})
+            self.assertEqual(rows["mixedcase"]["source_id"], directory_source["id"])
+            self.assertIsNone(rows[None]["source_id"])
+            self.assertIsNone(rows["another"]["source_id"])
+            select = directory.AddLibraryAuthorInput(author_key=rows[None]["author_key"], verified_handle=False)
+            author = directory.add_library_author(db,LOCAL_OWNER,"reference",select)["source_id"]
+            self.assertNotEqual(author,directory_source["id"])
+            self.assertEqual(directory.add_library_author(db,LOCAL_OWNER,"reference",select)["source_id"],author)
+            second = directory.add_library_author(db,LOCAL_OWNER,"reference",
+                directory.AddLibraryAuthorInput(author_key="another",verified_handle=True))["source_id"]
+            self.assertEqual(directory.endpoint_source(db,"reference","twitter","https://x.com/another")["id"],second)
+            self.assertEqual(len(scheduler.list(LOCAL_OWNER)),1)
+            self.assertEqual(Catalog(lib).search(LOCAL_OWNER,monitored_source=author)["total"],1)
+            withdraw(lib,LOCAL_OWNER,saved.document_id,saved.version_id)
+            with self.assertRaises(directory.SourceDeleteBlocked):
+                directory.delete(db,LOCAL_OWNER,"reference",directory.DeleteInput(id=author,revision=1))
+            create_collection(db,"private",library=i.library)
+            private = local_collection_actor(db,"private")
+            self.assertEqual(directory.library_authors(db,private,"private")["items"],[])
+            with self.assertRaises(Conflict):
+                directory.add_library_author(db,private,"private",select)
+            with self.assertRaises(CoreError):
+                directory.library_authors(db,Actor("reader",frozenset({"reference"})),"reference")
+
     def test_source_shortcuts_scope_merged_accounts_and_retained_receipts(self):
         from dataclasses import replace
         from datetime import datetime, timezone
@@ -387,7 +444,7 @@ class SourceDirectoryTest(unittest.TestCase):
             digest = registry_migration._data_digest(db, tables)
             unaffected_digest=registry_migration._data_digest(db,{k:v for k,v in tables.items() if k not in {"connector_instances","connector_runtime","connector_items"}})
         plan = registry_migration.migrate(state)
-        self.assertEqual((plan["from_version"], plan["to_version"]), (24, 35))
+        self.assertEqual((plan["from_version"], plan["to_version"]), (24, 36))
         result = registry_migration.migrate(state, apply=True)
         with sqlite3.connect(result["backup"]) as db:
             self.assertEqual(registry_migration._data_digest(db, tables), digest)
@@ -505,7 +562,7 @@ class SourceDirectoryTest(unittest.TestCase):
                 ("twitter","https://x.com/mixedcase","merged"),("rss",RSS.settings["endpoint"],"merged"),
                 ("twitter","https://x.com/other","other")])
         result=registry_migration.migrate(state,apply=True)
-        self.assertEqual((result["from_version"],result["to_version"]),(25,35))
+        self.assertEqual((result["from_version"],result["to_version"]),(25,36))
         with open_installation(state) as (_,db):
             items=directory.list_sources(db,LOCAL_OWNER,"reference")["items"]
             merged=next(s for s in items if s["id"]=="merged")

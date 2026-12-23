@@ -2312,7 +2312,9 @@ async function displayDashboardPage(page,{focus=true,captureInput=false,navigate
   else if(page==="staging-page"){await list();}
   else if(page==="library-page")await library();
   else if(page==="index-page"){await indexDashboard(true);if(dashboardVisit===visit)await showIndexTab(activeIndexTab);}
-  else if(page==="sources-page")await loadSourceDirectory();
+  else if(page==="sources-page")await Promise.all([
+    loadSourceDirectory(),field("source-library-view").hidden?null:loadSourceLibrary()
+  ]);
   else if(page==="connectors-page"){
     await connectors();
     if(route&&dashboardVisit===visit&&connectorKinds.length)restoreConnectorRoute(route,tab);
@@ -11337,11 +11339,14 @@ function visibleSourceEndpoints(item,platform=field("source-directory-platform")
   return item.endpoints.filter(ep=>(!platform||ep.platform===platform)&&
     (status==="all"||(status==="tracked"?["monitoring","paused"].includes(ep.status):ep.status===status)));
 }
+function sourceVisible(item,endpoints,platform,status){
+  return endpoints.length>0||!item.endpoints.length&&!platform&&status==="all";
+}
 function updateSourceFinderOptions(){
   const options=new Map();
   for(const item of sourceDirectoryItems){
     const endpoints=visibleSourceEndpoints(item);
-    if(!endpoints.length)continue;
+    if(!sourceVisible(item,endpoints,field("source-directory-platform").value,field("source-directory-status").value))continue;
     for(const label of [sourceDisplayName(item),item.name,sourcePriorities[item.research_priority],...item.aliases,...item.categories,
       ...endpoints.flatMap(ep=>[sourceEndpointName(ep),ep.label,ep.locator,sourceEndpointUrl(ep)])]){
       if(label&&label.length<=256&&!options.has(sourceLabelKey(label)))options.set(sourceLabelKey(label),label);
@@ -11362,7 +11367,7 @@ async function refreshSourceProfiles(epoch,collection,{force=false,renderPending
   const scope=undoScope();
   const current=()=>scope===undoScope()&&epoch===sourceDirectoryEpoch&&collection===selectedCollection&&activePage==="sources-page"&&!sessionSuspended;
   const schedule=options=>{if(current())sourceProfileTimer=setTimeout(()=>void refreshSourceProfiles(epoch,collection,options),2000);};
-  const editing=()=>sourceDirectoryEditor||sourceDirectoryRename||sourceDirectoryBusy;
+  const editing=()=>sourceDirectoryEditor||sourceDirectoryRename||sourceDirectoryBusy||sourceDirectoryInspector();
   const render=()=>preserveViewport(()=>{updateSourceCategoryFilter();renderSourceDirectory();});
   if(!current())return;
   if(editing()){schedule({force,renderPending});return;}
@@ -11378,7 +11383,7 @@ async function refreshSourceProfiles(epoch,collection,{force=false,renderPending
   }catch{/* Cosmetic provider data must not block source management. */}
 }
 async function loadSourceDirectory(){
-  if(sourceDirectoryEditor||sourceDirectoryRename||sourceDirectoryBusy){
+  if(sourceDirectoryEditor||sourceDirectoryRename||sourceDirectoryBusy||sourceDirectoryInspector()){
     sourceDirectoryRefreshPending=true;
     return;
   }
@@ -11392,18 +11397,23 @@ async function loadSourceDirectory(){
     field("source-directory-category").value="";
     field("source-directory-list").replaceChildren();
     field("source-directory-count").textContent="";
+    field("source-library-query").value="";
     sourceDirectoryItems=[];
     sourceCategoryRevisions={};
     updateSourceCategoryFilter();
   }
   const data=await call("/api/v2/sources");
-  if(scope!==undoScope()||epoch!==sourceDirectoryEpoch||collection!==selectedCollection||activePage!=="sources-page"||sourceDirectoryEditor||sourceDirectoryRename)return;
+  if(scope!==undoScope()||epoch!==sourceDirectoryEpoch||collection!==selectedCollection||activePage!=="sources-page")return;
+  if(sourceDirectoryEditor||sourceDirectoryRename||sourceDirectoryInspector()){
+    sourceDirectoryRefreshPending=true;
+    return;
+  }
   sourceDirectoryItems=data.items;sourceCategoryRevisions=data.category_revisions;
   preserveViewport(()=>{updateSourceCategoryFilter();renderSourceDirectory();});
   void refreshSourceProfiles(epoch,collection);
 }
 function refreshSourceDirectoryAfterEdit(){
-  if(sourceDirectoryRefreshPending&&activePage==="sources-page"&&!sourceDirectoryEditor&&!sourceDirectoryRename)
+  if(sourceDirectoryRefreshPending&&activePage==="sources-page"&&!sourceDirectoryEditor&&!sourceDirectoryRename&&!sourceDirectoryInspector())
     void report(loadSourceDirectory)();
 }
 function filterSourceDirectory(){
@@ -11413,6 +11423,7 @@ function filterSourceDirectory(){
 function visitSourceCategory(key){
   if(sourceDirectoryEditor||sourceDirectoryRename||sourceDirectoryBusy)
     throw Error("Save or cancel the current edit before opening a category.");
+  sourceDirectoryInspector()?.close();
   const value="tag:"+key;
   desk.setDirectory("details");
   field("source-directory-grouping").value="category";
@@ -11428,6 +11439,8 @@ async function visitResearchPriority(priority){
   const fromDirectory=activePage==="sources-page";
   if(!fromDirectory)await showPage("sources-page");
   if(activePage!=="sources-page"||sourceDirectoryEditor||sourceDirectoryRename||sourceDirectoryBusy)return;
+  sourceDirectoryInspector()?.close();
+  if(!field("source-library-view").hidden)desk.setDirectory("table");
   field("source-directory-grouping").value="priority";
   field("source-directory-category").value="";
   field("source-directory-priority").value=priority;
@@ -11509,6 +11522,7 @@ function sourceCard(parent,item,groupKey,visibleEndpoints){
       const selection={id:item.id,revision:item.revision};
       await call(path,{...selection,check_only:true});
       if(scope!==undoScope()||activePage!=="sources-page")return;
+      card.closest("dialog")?.close();
       queueRequest("Deleting "+sourceDisplayName(item),[key],path,selection,
         "sources-page","Source removed from the directory.");
     },"danger");
@@ -11519,6 +11533,7 @@ function sourceCard(parent,item,groupKey,visibleEndpoints){
   }
   if(item.monitoring_reason)append(card,"p",item.monitoring_reason).className="monitoring-reason source-directory-reason";
   const accounts=append(card,"div","");accounts.className="source-directory-endpoints";
+  if(!item.endpoints.length)append(accounts,"p","No monitoring endpoints").className="muted";
   for(const endpoint of visibleEndpoints){
     const row=append(accounts,"div","");row.className="source-directory-endpoint";
     const account=append(row,"div","");account.className="source-directory-endpoint-info";
@@ -11556,7 +11571,7 @@ function renderSourceDirectory(){
   // The status filter applies to the endpoint rows as well as the identities.
   const visibleEndpoints=item=>visibleSourceEndpoints(item,platform,status);
   const items=sourceDirectoryItems.filter(item=>{
-    if(!visibleEndpoints(item).length)return false;
+    if(!sourceVisible(item,visibleEndpoints(item),platform,status))return false;
     if(priority&&(item.research_priority||"standard")!==priority)return false;
     if(category==="uncategorized"&&item.categories.length)return false;
     if(category.startsWith("tag:")&&!item.category_keys.some(key=>"tag:"+key===category))return false;
@@ -11576,8 +11591,11 @@ function renderSourceDirectory(){
   field("source-directory-count").textContent=items.length+" "+(items.length===1?"source":"sources")+" · "+
     items.reduce((count,item)=>count+visibleEndpoints(item).filter(ep=>["monitoring","paused"].includes(ep.status)).length,0)+" configured endpoints";
   if(!items.length){
-    append(list,"p",sourceDirectoryItems.length?"No sources match these filters.":"No monitored sources yet. Configure a connector to add sources.").className="muted";
-    if(!sourceDirectoryItems.length)button(list,"Configure connectors",()=>showPage("connectors-page"),"quiet");
+    append(list,"p",sourceDirectoryItems.length?"No sources match these filters.":"No sources yet.").className="muted";
+    if(!sourceDirectoryItems.length){
+      button(list,"Add from library",()=>{desk.setDirectory("library");return loadSourceLibrary();},"quiet");
+      button(list,"Configure connectors",()=>showPage("connectors-page"),"quiet");
+    }
     return;
   }
   desk.directory(list,items,visibleEndpoints);
@@ -11644,9 +11662,111 @@ function renameSourceCategory(label,key){
   input.onblur=()=>{if(!sourceDirectoryBusy&&sourceDirectoryRename?.input===input)close();};
   input.focus({preventScroll:true});input.select();
 }
+function sourceDirectoryInspector(){
+  return field("sources-page").querySelector("dialog.source-inspector[open]");
+}
+let sourceLibraryEpoch=0;
+async function loadSourceLibrary(offset=0,query=field("source-library-query").value){
+  const scope=undoScope(),epoch=++sourceLibraryEpoch;
+  const current=()=>scope===undoScope()&&epoch===sourceLibraryEpoch&&activePage==="sources-page"&&!field("source-library-view").hidden;
+  const status=field("source-library-status"),list=field("source-library-list");
+  const previous=field("source-library-previous"),next=field("source-library-next");
+  status.textContent="Loading authors…";
+  list.replaceChildren();previous.hidden=next.hidden=true;
+  let result;
+  try{
+    result=await call("/api/v2/sources/library-authors?"+new URLSearchParams({query,offset}));
+  }catch(error){
+    if(current())status.textContent=error.message;
+    return;
+  }
+  if(!current())return;
+  if(!result.items.length){
+    if(offset)return loadSourceLibrary(0,query);
+    status.textContent=query?"No bylines match your search.":"No indexed bylines in this collection.";
+    return;
+  }
+  status.textContent="";
+  const scroller=append(list,"div","");scroller.className="table-scroll source-library-table";
+  scroller.tabIndex=0;scroller.setAttribute("role","region");scroller.setAttribute("aria-label","Library authors");
+  const table=append(scroller,"table",""),head=append(append(table,"thead",""),"tr","");
+  for(const label of ["Byline","Documents","Source"]){append(head,"th",label).scope="col";}
+  const body=append(table,"tbody","");
+  for(const entry of result.items){
+    const row=append(body,"tr",""),byline=append(row,"td","");
+    const suffix=entry.handle?" (@"+entry.handle+")":"";
+    const name=suffix&&entry.display.toLowerCase().endsWith(suffix)?entry.display.slice(0,-suffix.length):entry.display;
+    if(!entry.handle||name.toLowerCase()!=="@"+entry.handle)append(byline,"strong",name);
+    const evidence=append(byline,"div","");evidence.className="muted";
+    if(entry.handle)link(evidence,"@"+entry.handle,"https://x.com/"+entry.handle);
+    else evidence.textContent="Byline only";
+    append(row,"td",formatNumber(entry.source_count));
+    const open=append(append(row,"td",""),"button","");
+    open.type="button";open.className="quiet";
+    const update=()=>{
+      open.textContent=entry.source_id?"View source":"Add to Sources";
+      open.setAttribute("aria-label",open.textContent+" · "+entry.display+(entry.handle?"":" · Byline only"));
+      if(entry.source_id)open.setAttribute("aria-haspopup","dialog");
+    };
+    open.onclick=report(async()=>{
+      open.disabled=true;
+      try{
+        if(!entry.source_id){
+          const added=await call("/api/v2/sources/add-library-author",{author_key:entry.author_key,verified_handle:!!entry.handle});
+          if(scope!==undoScope())return;
+          entry.source_id=added.source_id;
+          await loadSourceDirectory();
+          if(current()){update();announce("Author added to Sources.");}
+          return;
+        }
+        let item=sourceDirectoryItems.find(source=>source.id===entry.source_id);
+        if(!item){
+          await loadSourceDirectory();
+          item=sourceDirectoryItems.find(source=>source.id===entry.source_id);
+        }
+        if(!current())return;
+        if(!item){await loadSourceLibrary(offset,query);return;}
+        openSourceDirectoryInspector(item,open);
+      }finally{open.disabled=false;}
+    });
+    update();
+  }
+  for(const [control,target] of [[previous,result.previous_offset],[next,result.next_offset]]){
+    control.hidden=target===null;
+    control.onclick=report(async()=>{
+      await loadSourceLibrary(target,query);
+      if(scope===undoScope())field("source-library-list").querySelector(".table-scroll")?.focus();
+    });
+  }
+}
+field("source-library-search").onsubmit=report(()=>loadSourceLibrary());
+clearableSearch(field("source-library-query"),()=>void loadSourceLibrary());
+function openSourceDirectoryInspector(item,trigger){
+  const panel=append(field("sources-page"),"dialog","");
+  panel.className="source-inspector";
+  panel.setAttribute("aria-label",sourceDisplayName(item)+" source details");
+  append(panel,"p","Source details").className="desk-label";
+  const alert=append(panel,"p","");alert.className="inspector-error";alert.setAttribute("role","alert");
+  sourceCard(panel,item,"inspector",item.endpoints);
+  panel.oncancel=event=>{if(sourceDirectoryBusy)event.preventDefault();};
+  panel.onclose=()=>{
+    if(sourceDirectoryEditor&&panel.contains(sourceDirectoryEditor.panel)){
+      sourceDirectoryEditor=null;
+      setSourceDirectoryEditing(false);
+    }
+    panel.remove();
+    if(activePage!=="sources-page")return;
+    const restore=trigger.isConnected?trigger:field("source-directory-list").querySelector(
+      `.directory-table [data-undo-key="directory:${item.id}"] .source-open`);
+    restore?.focus({preventScroll:true});
+    refreshSourceDirectoryAfterEdit();
+  };
+  DardaUI.openDialog(panel);
+  panel.querySelector(".source-directory-actions button")?.focus({preventScroll:true});
+}
 function setSourceDirectoryEditing(editing,trigger){
   for(const control of field("sources-page").querySelectorAll("button,input,select")){
-    if(!control.closest(".source-directory-editor")&&control!==trigger)control.disabled=editing;
+    if(!control.closest(".source-directory-editor,.dialog-close")&&control!==trigger)control.disabled=editing;
   }
 }
 function sourceEditorField(form,label,control){
@@ -11675,6 +11795,7 @@ async function saveSourceDirectory(action,body){
     if(collection!==selectedCollection||sourceDirectoryEditor!==editor)return;
     sourceDirectoryItems=result.items;sourceCategoryRevisions=result.category_revisions;sourceDirectoryEditor=null;
     preserveViewport(()=>{
+      editor.panel.closest("dialog")?.close();
       setSourceDirectoryEditing(false);updateSourceCategoryFilter();renderSourceDirectory();
     },{closing:editor.panel,returnTo:viewportKey(editor.trigger)});
     announce(action==="edit"?"Source details saved.":action==="merge"?"Sources merged.":"Endpoint separated.");
@@ -11711,17 +11832,17 @@ function openSourceDirectoryEditor(card,item,mode,trigger,endpoint=null){
     sourceEditorField(form,"Monitoring reason (shared by all platforms)",reason).parentElement.classList.add("form-wide");
     const aliases=document.createElement("textarea");aliases.rows=4;aliases.value=item.aliases.join("\n");
     sourceEditorField(form,"Aliases (one per line)",aliases);
-    const categories=document.createElement("textarea");categories.rows=4;categories.value=item.categories.join("\n");
-    sourceEditorField(form,"Categories (one per line)",categories);
-    for(const area of [reason,aliases,categories])DardaUI.fitTextarea(area);
-    const existing=document.createElement("select");
-    existing.replaceChildren(new Option("Choose an existing category…",""),...sourceCategoryOptions().map(([,name])=>new Option(name,name)));
-    sourceEditorField(form,"Add existing category",existing);
-    existing.onchange=()=>{if(existing.value&&!categories.value.split(/\r?\n/).some(c=>sourceLabelKey(c)===sourceLabelKey(existing.value)))
-      categories.value=[categories.value.trim(),existing.value].filter(Boolean).join("\n");existing.value="";};
+    for(const area of [reason,aliases])DardaUI.fitTextarea(area);
+    const categories=DardaUI.mountChoiceChips(append(form,"fieldset",""),{
+      label:"Categories",addLabel:"New category",options:sourceCategoryOptions().map(([,label])=>label),
+      selected:item.categories,key:sourceLabelKey,maxLength:256
+    });
     const lines=value=>value.split(/\r?\n/).map(v=>v.trim()).filter(Boolean);
-    submit=()=>saveSourceDirectory("edit",{id:item.id,revision:item.revision,name:name.value,kind:kind.value,
-      aliases:lines(aliases.value),categories:lines(categories.value),monitoring_reason:reason.value,research_priority:priority.value});
+    submit=()=>{
+      categories.addPending();
+      return saveSourceDirectory("edit",{id:item.id,revision:item.revision,name:name.value,kind:kind.value,
+        aliases:lines(aliases.value),categories:categories.values(),monitoring_reason:reason.value,research_priority:priority.value});
+    };
   }else if(mode==="merge"){
     const select=document.createElement("select");select.required=true;
     select.replaceChildren(new Option("Choose a source…",""),...sourceDirectoryItems.filter(s=>s.id!==item.id)

@@ -15,6 +15,7 @@ from .source_directory import _owner, endpoints
 class SourceFilter:
     handles: tuple[str, ...]
     names: tuple[str, ...]
+    library_bylines: tuple[str, ...]
     watch_locators: tuple[str, ...]
     feed_locators: tuple[str, ...]
     receipt_prefixes: tuple[str, ...]
@@ -51,6 +52,10 @@ class SourceFilter:
                   WHERE t.document_id=s.id AND t.author_key IN (SELECT value FROM json_each(?)))
             OR (c.kind!='tweet' AND EXISTS (SELECT 1 FROM library_authors u
                   WHERE u.document_id=s.id AND u.author_key IN (SELECT value FROM json_each(?))))
+            OR EXISTS (SELECT 1 FROM library_authors u
+                  WHERE u.document_id=s.id AND u.author_key IN (SELECT value FROM json_each(?))
+                  AND NOT EXISTS (SELECT 1 FROM tweet_match_index t
+                      WHERE t.document_id=u.document_id AND t.status_id IS NOT NULL AND t.author_key=u.author_key))
             OR EXISTS (SELECT 1 FROM document_aliases a,json_each(?) p
                        WHERE a.document_id=s.id AND a.collection=s.collection
                        AND a.namespace='substack_post_url' AND instr(a.external_id,p.value)=1)
@@ -60,7 +65,8 @@ class SourceFilter:
                 ({direct} OR EXISTS (SELECT 1 FROM stage_candidates st JOIN stage_requests sr
                   ON (sr.collection,sr.candidate_id)=(st.collection,st.id)
                   WHERE (st.collection,st.promotion_actor,st.promotion_id)=(r.collection,r.actor,q.parent_id)
-                  AND {staged}))))""", [json.dumps(self.handles),json.dumps(self.names),json.dumps(publication_prefixes),collection,*direct_args,*staged_args]
+                  AND {staged}))))""", [json.dumps(self.handles),json.dumps(self.names),json.dumps(self.library_bylines),
+                                        json.dumps(publication_prefixes),collection,*direct_args,*staged_args]
 
     def candidate(self) -> tuple[str, list]:
         receipt, args = self.receipt("sr")
@@ -107,6 +113,13 @@ def load_source_filter(db, actor, collection: str, ident: str) -> SourceFilter:
     # stronger provenance. Do not broaden the filter on that name alone.
     for other in db.execute("SELECT name,aliases FROM sources WHERE collection=? AND id!=?",(collection,ident)):
         names.difference_update(sx_key(value) for value in [other["name"],*json.loads(other["aliases"])])
+    bylines = []
+    for link in db.execute("SELECT author_key,source_id FROM source_library_bylines WHERE collection=?", (collection,)):
+        names.discard(link["author_key"])
+        if link["source_id"] == ident:
+            bylines.append(link["author_key"])
+    if bylines and not linked:
+        names.clear()
     # PubMed is a single-endpoint connector with an immutable discovery
     # scope per generation. Watch connectors have multiple independently keyed accounts.
     actors = []
@@ -114,5 +127,5 @@ def load_source_filter(db, actor, collection: str, ident: str) -> SourceFilter:
         definition=json.loads(r["definition"])
         if definition["kind"] == "pubmed" and any((e.platform,e.locator) in linked for e in endpoints(definition)):
             actors.append("connector-"+r["generation"])
-    return SourceFilter(tuple(handles),tuple(sorted(names)),tuple(watches),tuple(feeds),
+    return SourceFilter(tuple(handles),tuple(sorted(names)),tuple(sorted(bylines)),tuple(watches),tuple(feeds),
                         tuple("poll-"+locator.rsplit("/",1)[-1]+"-" for platform,locator in linked if platform in {"twitter","youtube"}),tuple(actors))

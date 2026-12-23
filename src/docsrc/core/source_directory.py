@@ -15,6 +15,7 @@ from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from docsrc.acquisition.tweet_identity import normalize_twitter_author_key
 from .collections import require_collection_writable
 from .commands import Actor, Conflict, CoreError, IntegrityError
 from .models import ResearchPriority, fingerprint
@@ -22,6 +23,13 @@ from .models import ResearchPriority, fingerprint
 SourceKind = Literal["unknown", "person", "publication", "organization", "search"]
 MAX_LABEL = 256
 MAX_LABELS = 100
+LIBRARY_AUTHOR_PAGE = 50
+LIBRARY_BYLINE_ROWS = """FROM documents s
+    JOIN library_catalog c ON (c.document_id,c.version_id)=(s.id,s.current_version_id)
+    JOIN library_authors u ON u.document_id=s.id
+    LEFT JOIN tweet_match_index t ON t.document_id=s.id AND t.status_id IS NOT NULL
+        AND t.author_key=u.author_key
+    WHERE s.collection=? AND s.visibility='active'"""
 
 
 def label_key(value: str) -> str:
@@ -418,6 +426,69 @@ class Input(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
 
+class AddLibraryAuthorInput(Input):
+    author_key: str = Field(min_length=1, max_length=4096)
+    verified_handle: bool
+
+
+def library_authors(db: sqlite3.Connection, actor: Actor, collection: str,
+                    query: str = "", offset: int = 0) -> dict:
+    _owner(db, actor, collection)
+    if len(query) > MAX_LABEL or not 0 <= offset <= 1_000_000:
+        raise ValueError("invalid library author search")
+    needle = query.strip().casefold()
+    rows = db.execute(f"""WITH bylines AS (
+        SELECT u.author_key, min(u.display) AS display, t.author_key AS handle,
+            count(*) AS document_count
+        {LIBRARY_BYLINE_ROWS}
+        GROUP BY u.author_key,t.author_key
+        HAVING ?='' OR max(instr(lower(u.display),lower(?)))>0
+            OR instr(lower(u.author_key),lower(ltrim(?,'@')))>0
+    )
+    SELECT b.*,coalesce(e.source_id,l.source_id) AS source_id FROM bylines b
+        LEFT JOIN source_endpoints e ON e.collection=? AND e.platform='twitter'
+            AND e.locator='https://x.com/'||b.handle
+        LEFT JOIN source_library_bylines l ON l.collection=? AND l.author_key=b.author_key
+            AND b.handle IS NULL
+        ORDER BY b.document_count DESC,b.display COLLATE NOCASE,b.author_key,b.handle
+        LIMIT ? OFFSET ?""", (collection, needle, needle, needle, collection, collection,
+                              LIBRARY_AUTHOR_PAGE + 1, offset)).fetchall()
+    return {"items": [dict(row) for row in rows[:LIBRARY_AUTHOR_PAGE]],
+            "previous_offset": max(0, offset - LIBRARY_AUTHOR_PAGE) if offset else None,
+            "next_offset": offset + LIBRARY_AUTHOR_PAGE if len(rows) > LIBRARY_AUTHOR_PAGE else None}
+
+
+def add_library_author(db: sqlite3.Connection, actor: Actor, collection: str,
+                       model: AddLibraryAuthorInput) -> dict:
+    _owner(db, actor, collection, write=True)
+    with db:
+        row = db.execute(f"""SELECT u.display {LIBRARY_BYLINE_ROWS}
+            AND u.author_key=? AND (t.author_key IS NOT NULL)=?
+            ORDER BY u.display LIMIT 1""", (collection, model.author_key, model.verified_handle)).fetchone()
+        if row is None:
+            raise Conflict("This byline is no longer in the library. Refresh the list and try again.")
+        if model.verified_handle:
+            handle = normalize_twitter_author_key(model.author_key)
+            if not handle or handle != model.author_key:
+                raise IntegrityError("invalid verified library handle")
+            locator = "https://x.com/" + handle
+            source = endpoint_source(db, collection, "twitter", locator)
+            if source:
+                return {"source_id": source["id"]}
+            ident = _new_source(db, collection, row["display"], "person")
+            db.execute("""INSERT INTO source_endpoints(collection,platform,locator,source_id)
+                          VALUES (?,'twitter',?,?)""", (collection, locator, ident))
+        else:
+            link = db.execute("""SELECT source_id FROM source_library_bylines
+                WHERE collection=? AND author_key=?""", (collection, model.author_key)).fetchone()
+            if link:
+                return {"source_id": link["source_id"]}
+            ident = _new_source(db, collection, row["display"], "unknown")
+            db.execute("""INSERT INTO source_library_bylines(collection,author_key,source_id)
+                          VALUES (?,?,?)""", (collection, model.author_key, ident))
+    return {"source_id": ident}
+
+
 class EditInput(Input):
     id: str = Field(pattern=r"^[0-9a-f]{32}$")
     revision: int = Field(ge=1)
@@ -477,6 +548,7 @@ class SourceDeleteBlocked(Conflict):
 
 
 def _has_documents(db: sqlite3.Connection, actor: Actor, collection: str, ident: str) -> bool:
+    from .author_aliases import project_authors
     from docsrc.export.corpus import sx_key
     from .source_filter import load_source_filter
 
@@ -501,6 +573,14 @@ def _has_documents(db: sqlite3.Connection, actor: Actor, collection: str, ident:
             WHERE s.collection=? AND s.visibility IN ('active','withdrawn')
             AND c.document_id IS NULL AND s.namespace NOT IN ('tweet_status','tweet_screenshot')""", (collection,)):
             if any(sx_key(name) in names for name in json.loads(row["metadata"]).get("authors", [])):
+                return True
+    if source.library_bylines:
+        keys = set(source.library_bylines)
+        for row in db.execute("""SELECT v.metadata,v.kind,t.author_key FROM documents s
+            JOIN versions v ON v.id=s.current_version_id
+            LEFT JOIN tweet_match_index t ON t.document_id=s.id
+            WHERE s.collection=? AND s.visibility='withdrawn' AND t.status_id IS NULL""", (collection,)):
+            if any(key in keys for key, _ in project_authors(json.loads(row["metadata"]),row["kind"],row["author_key"])):
                 return True
     return False
 
@@ -543,6 +623,8 @@ def merge(db: sqlite3.Connection, actor: Actor, collection: str, model: MergeInp
         categories = _labels([*json.loads(target["categories"]), *json.loads(other["categories"])])
         kind = other["kind"] if target["kind"] == "unknown" else target["kind"]
         db.execute("UPDATE source_endpoints SET source_id=? WHERE collection=? AND source_id=?",
+                   (model.target_id, collection, model.other_id))
+        db.execute("UPDATE source_library_bylines SET source_id=? WHERE collection=? AND source_id=?",
                    (model.target_id, collection, model.other_id))
         reason = combine_reasons(target["monitoring_reason"], other["monitoring_reason"])
         db.execute("UPDATE sources SET kind=?,aliases=?,categories=?,monitoring_reason=?,revision=revision+1 WHERE collection=? AND id=?",

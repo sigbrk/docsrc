@@ -93,7 +93,7 @@ class RegistryMigrationTest(unittest.TestCase):
         self.assertEqual(code, 0, err)
         result = json.loads(out)
         self.assertEqual(result["status"], "migrated")
-        self.assertEqual(self.version(), 35)
+        self.assertEqual(self.version(), 36)
         self.assertEqual(self.cli("doctor", "--deep")[0], 0)
         self.assertEqual(migration.migrate(self.state)["status"], "up_to_date")
         self.assertEqual(len(list(self.state.glob("registry-v13-backup-*"))), 1)
@@ -162,7 +162,7 @@ class RegistryMigrationTest(unittest.TestCase):
                 migration.migrate(self.state, apply=True)
         result = migration.migrate(self.state, apply=True)
         self.assertNotEqual(result["plan_digest"], plan["plan_digest"])
-        self.assertEqual(self.version(), 35)
+        self.assertEqual(self.version(), 36)
         with sqlite3.connect(self.path) as db:
             self.assertEqual(db.execute("SELECT tag FROM path_tag_vocabulary WHERE collection='reference'").fetchone()[0], "changed")
 
@@ -224,7 +224,7 @@ class RegistryMigrationTest(unittest.TestCase):
         plan=migration.migrate(state)
         self.assertEqual(plan["from_version"],15)
         result=migration.migrate(state,apply=True)
-        self.assertEqual(result["to_version"],35)
+        self.assertEqual(result["to_version"],36)
         self.assertIn("registry-v15-backup-",result["backup"])
         with open_installation(state) as (_,db):
             self.assertEqual(migration._data_digest(db,tables,renamed=True),before)
@@ -328,7 +328,7 @@ class RegistryMigrationTest(unittest.TestCase):
             tables=migration._tables(db)
             before=migration._data_digest(db,tables)
         result=migration.migrate(state,apply=True)
-        self.assertEqual((result["from_version"],result["to_version"]),(20,35))
+        self.assertEqual((result["from_version"],result["to_version"]),(20,36))
         with open_installation(state) as (_,db):
             self.assertEqual(migration._data_digest(db,tables,renamed=True),before)
             self.assertEqual(db.execute("SELECT count(*) FROM stage_rejected_examples").fetchone()[0],0)
@@ -343,7 +343,7 @@ class RegistryMigrationTest(unittest.TestCase):
             tables=migration._tables(db)
             before=migration._data_digest(db,tables)
         result=migration.migrate(state,apply=True)
-        self.assertEqual((result["from_version"],result["to_version"]),(21,35))
+        self.assertEqual((result["from_version"],result["to_version"]),(21,36))
         with open_installation(state) as (_,db):
             self.assertEqual(migration._data_digest(db,tables,renamed=True),before)
             self.assertEqual(db.execute("SELECT count(*) FROM admission_audit").fetchone()[0],0)
@@ -450,7 +450,7 @@ class RegistryMigrationTest(unittest.TestCase):
             logical_before=migration._data_digest(db,logical)
         plan=migration.migrate(state)
         self.assertEqual(plan["from_version"],23)
-        self.assertEqual(plan["to_version"],35)
+        self.assertEqual(plan["to_version"],36)
         self.assertEqual(plan["leases_requeued"],0)
         result=migration.migrate(state,apply=True)
         with sqlite3.connect(result["backup"]) as backup:
@@ -595,7 +595,7 @@ class RegistryMigrationTest(unittest.TestCase):
             tables.pop("sources")  # v34 adds a column; tested separately in the v33 upgrade.
             before=migration._data_digest(db,tables)
         result=migration.migrate(self.state,apply=True)
-        self.assertEqual((result["from_version"],result["to_version"]),(27,35))
+        self.assertEqual((result["from_version"],result["to_version"]),(27,36))
         with sqlite3.connect(self.path) as db:
             self.assertEqual(migration._data_digest(db,tables),before)
             self.assertEqual(db.execute("SELECT count(*) FROM connector_archives").fetchone()[0],0)
@@ -618,7 +618,7 @@ class RegistryMigrationTest(unittest.TestCase):
             tables = migration._tables(db)
             digest = migration._data_digest(db, tables)
         result = migration.migrate(self.state, apply=True)
-        self.assertEqual((result["from_version"], result["to_version"]), (28, 35))
+        self.assertEqual((result["from_version"], result["to_version"]), (28, 36))
         with open_installation(self.state) as (_, db):
             self.assertEqual(migration._data_digest(db, tables), digest)
             self.assertFalse(db.execute("SELECT 1 FROM collection_names").fetchone())
@@ -639,7 +639,7 @@ class RegistryMigrationTest(unittest.TestCase):
             tables = migration._tables(db)
             digest = migration._data_digest(db, tables)
         result = migration.migrate(self.state, apply=True)
-        self.assertEqual((result["from_version"], result["to_version"]), (29, 35))
+        self.assertEqual((result["from_version"], result["to_version"]), (29, 36))
         with open_installation(self.state) as (_, db):
             from docsrc.core.collections import storage_keys
             self.assertEqual(migration._data_digest(db, tables), digest)
@@ -654,6 +654,20 @@ class RegistryMigrationTest(unittest.TestCase):
 
     def test_polling_v34_ready_page_survives_priority_upgrade(self):
         self.check_ready_upgrade(34,polling=True)
+
+    def test_v35_adds_a_library_byline_table_without_touching_sources(self):
+        from docsrc.core.source_directory import _new_source
+        migration.migrate(self.state,apply=True)
+        with open_installation(self.state) as (_, db), db:
+            _new_source(db, "reference", "Fixture source", "person")
+            before = [tuple(row) for row in db.execute("SELECT * FROM sources")]
+            db.execute("DROP TABLE source_library_bylines")
+            db.execute("PRAGMA user_version=35")
+        report = migration.migrate(self.state,apply=True)
+        self.assertEqual((report["from_version"], report["to_version"]), (35, 36))
+        with open_installation(self.state) as (_, db):
+            self.assertEqual([tuple(row) for row in db.execute("SELECT * FROM sources")], before)
+            self.assertEqual(db.execute("SELECT count(*) FROM source_library_bylines").fetchone()[0], 0)
 
     def check_ready_upgrade(self,version,*,polling=False):
         from docsrc.connectors.base import ScheduleDefinition
@@ -675,17 +689,19 @@ class RegistryMigrationTest(unittest.TestCase):
                 if not polling:
                     self.connector_batches_v33(db)
                     db.execute("UPDATE connector_runtime SET due_at=?",(blocked["authors"][0]["due_at"],))
+                else:
+                    db.execute("DROP TABLE source_library_bylines")
                 if version==33 or polling:
                     db.execute("ALTER TABLE sources DROP COLUMN research_priority")
                 else:
                     db.execute("UPDATE sources SET research_priority='high'")
                 db.execute(f"PRAGMA user_version={version}")
-            old,target=migration._schemas()
-            expected={**target,"sources":old[33]["sources"]} if polling else old[version]
+            old,_=migration._schemas()
+            expected={**old[35],"sources":old[33]["sources"]} if polling else old[version]
             self.assertEqual(migration._objects(db),expected)
             batch=tuple(db.execute("SELECT rowid,* FROM connector_batches").fetchone())
         report=migration.migrate(self.state,apply=True)
-        self.assertEqual((report["from_version"],report["to_version"]),(version,35))
+        self.assertEqual((report["from_version"],report["to_version"]),(version,36))
         with open_installation(self.state) as (i,db):
             self.assertEqual({r[0] for r in db.execute("SELECT research_priority FROM sources")},
                              {"high" if version==34 and not polling else "standard"})
@@ -703,6 +719,7 @@ class RegistryMigrationTest(unittest.TestCase):
 
     @staticmethod
     def connector_batches_v33(db):
+        db.execute("DROP TABLE IF EXISTS source_library_bylines")
         db.execute("ALTER TABLE connector_batches RENAME TO batches_v34")
         db.execute(migration._schemas()[0][33]["connector_batches"][2])
         db.execute("INSERT INTO connector_batches SELECT * FROM batches_v34")
@@ -748,7 +765,7 @@ class RegistryMigrationTest(unittest.TestCase):
             tables=migration._tables(db)
             before=migration._data_digest(db,tables)
         result=migration.migrate(self.state,apply=True)
-        self.assertEqual((result["from_version"],result["to_version"]),(31,35))
+        self.assertEqual((result["from_version"],result["to_version"]),(31,36))
         with sqlite3.connect(self.path) as db:
             self.assertEqual(migration._data_digest(db,tables),before)
             self.assertEqual(db.execute("SELECT count(*) FROM library_bookmarks").fetchone()[0],0)
@@ -774,7 +791,7 @@ class RegistryMigrationTest(unittest.TestCase):
             db.execute("PRAGMA user_version=32")
             self.assertEqual(migration._objects(db),migration._schemas()[0][32])
         report=migration.migrate(self.state,apply=True)
-        self.assertEqual((report["from_version"],report["to_version"]),(32,35))
+        self.assertEqual((report["from_version"],report["to_version"]),(32,36))
         self.assertIn("move delivery links into capture requests and remove the capture_forwards table",report["changes"])
         with open_installation(self.state) as (installed,db):
             lib=Library(installed,db)
@@ -803,7 +820,7 @@ class RegistryMigrationTest(unittest.TestCase):
             db.execute("PRAGMA user_version=30")
             self.assertEqual(migration._objects(db),migration._schemas()[0][30])
         report=migration.migrate(self.state,apply=True)
-        self.assertEqual((report["from_version"],report["to_version"]),(30,35))
+        self.assertEqual((report["from_version"],report["to_version"]),(30,36))
         with open_installation(self.state) as (installed,db):
             library=Library(installed,db)
             actor=local_collection_actor(db,"reference")

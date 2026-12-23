@@ -17,8 +17,8 @@ from .filesystem import fsync_dir
 from .installation import Installation, normalized_root, require_migration_ready, writer_lock
 from .schema import SCHEMA, SCHEMA_VERSION, SOURCE_RESEARCH_PRIORITY_COLUMN
 
-SOURCE_VERSIONS = (13, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34)
-TARGET_VERSION = 35
+SOURCE_VERSIONS = (13, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35)
+TARGET_VERSION = 36
 CAPTURE_LOOKUP_INDEXES = {"versions_capture_url", "delivery_assessments_capture_url"}
 BOOKMARK_OBJECTS = {"library_bookmarks", "library_bookmarks_recent", "consumer_deliveries_event_state"}
 CAPTURE_FORWARD_LINKS_V32 = """CREATE TABLE capture_forwards (
@@ -77,7 +77,8 @@ def _schemas() -> tuple[dict[int, dict], dict]:
         target = _objects(fresh)
     # Reconstruct the exact previous subscription DDL solely for offline
     # upgrades. The ordinary runtime has one subscription table and contract.
-    v34 = dict(target)
+    v35 = {name: obj for name, obj in target.items() if name != "source_library_bylines"}
+    v34 = dict(v35)
     del v34["connector_ready_source"]
     kind,table,sql = v34["connector_batches"]
     v34["connector_batches"] = kind,table,sql.replace("instance_id TEXT NOT NULL","instance_id TEXT PRIMARY KEY").replace(
@@ -149,7 +150,7 @@ def _schemas() -> tuple[dict[int, dict], dict]:
     sql = sql.replace("role IN ('capture','reader') AND collection IS NOT NULL",
                       "role='capture' AND collection IS NOT NULL")
     old["service_credentials"] = kind, table, sql
-    return {13: old, 15: v15, 16: v16, 17: v17, 18: v18, 19: v19, 20: v20, 21: v21, 22: v22, 23: v23, 24: v24, 25: v25, 26: v26, 27: v27, 28: v28, 29: v29, 30: v30, 31: v31, 32: v32, 33: v33, 34: v34}, target
+    return {13: old, 15: v15, 16: v16, 17: v17, 18: v18, 19: v19, 20: v20, 21: v21, 22: v22, 23: v23, 24: v24, 25: v25, 26: v26, 27: v27, 28: v28, 29: v29, 30: v30, 31: v31, 32: v32, 33: v33, 34: v34, 35: v35}, target
 
 
 def _check(db: sqlite3.Connection) -> None:
@@ -637,7 +638,7 @@ def _migrate(db: sqlite3.Connection, state: Path, path: Path, *,
     # Main and the polling branch both shipped a v34, with different
     # changes to v33. Only the two exact historical schemas are accepted.
     actual=_objects(db)
-    polling_v34=version==34 and actual=={**target,"sources":old[33]["sources"]}
+    polling_v34=version==34 and actual=={**old[35],"sources":old[33]["sources"]}
     if not polling_v34 and actual != (target if version == TARGET_VERSION else old[version]):
         raise IntegrityError("registry schema does not match the expected version; refusing migration")
     row = db.execute("SELECT id,library,bound FROM installation WHERE singleton=1").fetchone()
@@ -653,7 +654,7 @@ def _migrate(db: sqlite3.Connection, state: Path, path: Path, *,
     _check(db)
     _quiescent(db, version)
     add_priority=version<34 or polling_v34
-    upgrade_batches=not polling_v34
+    upgrade_batches=version<35 and not polling_v34
     ready_schedules=_ready_schedules(db) if version>=33 and upgrade_batches else []
     tables = _tables(db)
     data_digest = _data_digest(db, tables)
@@ -713,6 +714,7 @@ def _migrate(db: sqlite3.Connection, state: Path, path: Path, *,
         report["changes"].append("add Standard research priority to monitored sources without rewriting delivery events")
     if upgrade_batches:
         report["changes"].append("isolate retained connector batches by watched source")
+    report["changes"].append("store explicit source links for library bylines")
     outstanding=db.execute("SELECT count(*) FROM consumer_deliveries WHERE state='leased'").fetchone()[0] if version<23 else 0
     if outstanding:
         report["changes"].append("return outstanding consumer leases to the pending queue without changing subscriptions")
@@ -780,6 +782,7 @@ def _migrate(db: sqlite3.Connection, state: Path, path: Path, *,
             _merge_capture_delivery_links(db,version,target)
         if add_priority:
             db.execute("ALTER TABLE sources ADD COLUMN "+SOURCE_RESEARCH_PRIORITY_COLUMN)
+        db.execute(target["source_library_bylines"][2])
         # A retained transient was already explicitly approved for delivery.
         # The audit excerpt alone never creates a hold or reconstructs payloads.
         if version < 31:

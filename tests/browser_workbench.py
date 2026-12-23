@@ -606,6 +606,51 @@ def check_library_refresh(page, browser, origin):
     expect(rows.first).to_contain_text("Entry 04")
 
 
+def check_sources_from_library(page, origin):
+    page.goto(origin+"/#collection=reference&page=sources-page")
+    source = page.locator("#sources-page")
+    source.get_by_role("button", name="From library", exact=True).click()
+    authors = source.locator(".source-library-table")
+    author = authors.get_by_role("row").filter(has_text="Fixture Byline")
+    expect(author.get_by_role("cell").nth(1)).to_have_text("2")
+    expect(author).to_contain_text("Byline only")
+    add = author.get_by_role("button", name="Add to Sources")
+    add.click()
+    view = author.get_by_role("button", name="View source")
+    expect(view).to_be_visible()
+    view.click()
+    panel = source.get_by_role("dialog", name="Fixture Byline source details")
+    expect(panel).to_be_visible()
+    expect(panel).to_contain_text("No monitoring endpoints")
+    page.keyboard.press("Escape")
+    expect(panel).to_have_count(0)
+    expect(view).to_be_focused()
+    source.get_by_role("button", name="Table", exact=True).click()
+    table = source.locator(".directory-table")
+    opener = table.get_by_role("button", name="Fixture Byline", exact=True)
+    opener.click()
+    expect(panel).to_be_visible()
+    page.mouse.click(5, 5)
+    expect(panel).to_have_count(0)
+    opener.click()
+    panel.get_by_role("button", name="Close", exact=True).click()
+    expect(panel).to_have_count(0)
+    opener.click()
+    panel.get_by_role("button", name="Edit", exact=True).click()
+    categories = panel.get_by_role("group", name="Categories", exact=True)
+    categories.get_by_role("button", name="Energy", exact=True).click()
+    category = categories.get_by_role("textbox", name="New category")
+    category.fill("Research")
+    category.press("Enter")
+    expect(categories.get_by_role("button", name="Research", exact=True)).to_have_attribute("aria-pressed","true")
+    panel.get_by_role("button", name="Save", exact=True).click()
+    expect(panel).to_have_count(0)
+    row = table.get_by_role("row").filter(has_text="Fixture Byline")
+    expect(row).to_contain_text("Energy")
+    expect(row).to_contain_text("Research")
+    expect(source.get_by_role("button", name="Table", exact=True)).to_have_attribute("aria-pressed","true")
+
+
 def check_inactive_source(page, origin):
     page.set_viewport_size({"width": 1280, "height": 850})
     page.goto(origin+"/#collection=reference&page=overview-page")
@@ -707,6 +752,8 @@ with tempfile.TemporaryDirectory() as tmp:
             doc = packet(f"item{i}", "Paragraph.\n\n"*100, title=f"Entry {i:02d}")
             if i==4:
                 doc = replace(doc,metadata=replace(doc.metadata,published_at="2020-01-02T12:00:00Z"))
+            if i in (1,2):
+                doc = replace(doc,metadata=replace(doc.metadata,authors=(*doc.metadata.authors,"Fixture Byline")))
             if i in (0,34):
                 doc = replace(doc,metadata=replace(doc.metadata,source_url=f"https://reader.example.org/post/{i}"))
             if i < 5:
@@ -759,6 +806,7 @@ with tempfile.TemporaryDirectory() as tmp:
             check(page)
             check_library_refresh(browser.new_page(viewport={"width":1280,"height":850}),browser,origin)
             check_reader_tab_headers(page)
+            check_sources_from_library(page, origin)
             check_inactive_source(page, origin)
             undo_page = browser.new_page(viewport={"width":1280,"height":850})
             undo_page.route("**/*",lambda route: route.continue_() if route.request.url.startswith(origin) else route.abort())

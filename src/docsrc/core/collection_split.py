@@ -181,7 +181,7 @@ def preview(library: Library, actor: Actor, collection: str, *,
 # tables without foreign keys can contain document-scoped data and receipts.
 WHOLE_COLLECTION = {
     "collections", "collection_names", "collection_storage", "collection_lineage", "path_tag_vocabulary", "staging_limits",
-    "sources", "source_endpoints", "connector_instances", "connector_runtime", "connector_items",
+    "sources", "source_endpoints", "source_library_bylines", "connector_instances", "connector_runtime", "connector_items",
     "semantic_taxonomies", "semantic_topics", "semantic_jobs", "semantic_schedules",
     "semantic_taxonomy_proposals", "semantic_review_settings", "semantic_provisional_topics",
     "admission_settings", "admission_runs", "consumer_subscriptions", "delivery_ext_retention", "delivery_waiting_limits",

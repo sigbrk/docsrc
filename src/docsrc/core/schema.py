@@ -1,5 +1,5 @@
 """Initial unified registry schema; no legacy database is opened."""
-SCHEMA_VERSION = 35
+SCHEMA_VERSION = 36
 SOURCE_RESEARCH_PRIORITY_COLUMN = "research_priority TEXT NOT NULL DEFAULT 'standard' CHECK (research_priority IN ('high','standard','experimental'))"
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS installation (
@@ -664,6 +664,13 @@ CREATE TABLE IF NOT EXISTS source_endpoints (
     FOREIGN KEY (collection,source_id) REFERENCES sources(collection,id)
 );
 CREATE INDEX IF NOT EXISTS source_endpoint_owner ON source_endpoints(collection,source_id);
+CREATE TABLE IF NOT EXISTS source_library_bylines (
+    collection TEXT NOT NULL,
+    author_key TEXT NOT NULL,
+    source_id TEXT NOT NULL,
+    PRIMARY KEY (collection,author_key),
+    FOREIGN KEY (collection,source_id) REFERENCES sources(collection,id) ON DELETE CASCADE
+);
 CREATE TABLE IF NOT EXISTS connector_instances (
     id TEXT PRIMARY KEY,
     collection TEXT NOT NULL REFERENCES collections(id),

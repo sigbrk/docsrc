@@ -322,7 +322,7 @@ class BookmarkInput(Strict):
 # (including downloads and destructive-operation planning) are not included.
 _METADATA_GET={"/api/v2/capture-tags","/api/v2/access","/api/v2/session","/api/v2/capabilities",
                "/api/v2/collections","/api/v2/name","/api/v2/overview","/api/v2/navigation-counts","/api/v2/operations","/api/v2/models/codex",
-               "/api/v2/settings","/api/v2/settings/server-transfers","/api/v2/sources","/api/v2/sources/profiles","/api/v2/connectors","/api/v2/connectors/status","/api/v2/connectors/activity","/api/v2/connectors/classifier","/api/v2/consumers",
+               "/api/v2/settings","/api/v2/settings/server-transfers","/api/v2/sources","/api/v2/sources/profiles","/api/v2/sources/library-authors","/api/v2/connectors","/api/v2/connectors/status","/api/v2/connectors/activity","/api/v2/connectors/classifier","/api/v2/consumers",
                "/api/v2/connectors/substack/session-check","/api/v2/consumers/audit","/api/v2/consumers/waiting","/api/v2/library","/api/v2/library/tags","/api/v2/library/suggestions","/api/v2/library/withdrawn","/api/v2/staging","/api/v2/staging/suggestions","/api/v2/staging/examples","/api/v2/staging/classifier-audit",
                "/api/v2/index/status","/api/v2/index/activity","/api/v2/index/topics","/api/v2/index/authors","/api/v2/index/author-review",
                "/api/v2/index/proposals","/api/v2/index/dossiers","/api/v2/index/reviews"}
@@ -896,6 +896,14 @@ class Handler(BaseHTTPRequestHandler):
             from docsrc.core.source_directory import list_sources
             self._json(200, list_sources(lib.db, actor, collection))
             return
+        if path == "/api/v2/sources/library-authors" and not post:
+            from docsrc.core.source_directory import library_authors
+            query = parse_qs(parsed.query, keep_blank_values=True, max_num_fields=2)
+            if set(query) - {"query", "offset"} or any(len(values) != 1 for values in query.values()):
+                raise ValueError("invalid library author search")
+            self._json(200, library_authors(lib.db, actor, collection, query.get("query", [""])[0],
+                                            int(query.get("offset", ["0"])[0])))
+            return
         if path == "/api/v2/sources/profiles" and not post:
             from docsrc.core.source_directory import list_sources
             directory=list_sources(lib.db,actor,collection)
@@ -910,7 +918,8 @@ class Handler(BaseHTTPRequestHandler):
                        "delete": (directory.DeleteInput, directory.delete),
                        "merge": (directory.MergeInput, directory.merge),
                        "separate": (directory.SeparateInput, directory.separate),
-                       "rename-category": (directory.RenameCategoryInput, directory.rename_category)}
+                       "rename-category": (directory.RenameCategoryInput, directory.rename_category),
+                       "add-library-author": (directory.AddLibraryAuthorInput, directory.add_library_author)}
             action = actions.get(path.removeprefix("/api/v2/sources/"))
             if action is None:
                 raise HttpError(404, "unknown source directory route")

@@ -907,7 +907,11 @@ const desk=(()=>{
       }
       matches.push({label:"Find source “"+input+"”",key:"Search",run:async()=>{
         await showPage("sources-page");
-        if(activePage==="sources-page"){field("source-directory-query").value=input;field("source-directory-query").dispatchEvent(new Event("input"));}
+        if(activePage==="sources-page"){
+          if(!field("source-library-view").hidden)setDirectory("table");
+          field("source-directory-query").value=input;
+          field("source-directory-query").dispatchEvent(new Event("input"));
+        }
       }});
     }
     return matches;
@@ -1274,14 +1278,11 @@ const desk=(()=>{
       const row=append(body,"tr",""),endpoints=visibleEndpoints(item);
       row.dataset.undoKey="directory:"+item.id;
       row.toggleAttribute("data-undo-pending",undoPending(row.dataset.undoKey));
-      button(append(row,"td",""),sourceDisplayName(item),()=>{
-        setDirectory("details");
-        const card=[...parent.querySelectorAll(".source-directory-card")].find(c=>c.dataset.scrollKey.startsWith("directory:"+item.id+":"));
-        card?.scrollIntoView({block:"start"});card?.querySelector("button")?.focus({preventScroll:true});
-      },"quiet");
+      const open=button(append(row,"td",""),sourceDisplayName(item),()=>openSourceDirectoryInspector(item,open),"quiet source-open");
+      open.setAttribute("aria-haspopup","dialog");
       const priority=item.research_priority||"standard";
       append(row,"td",sourcePriorities[priority]).dataset.sortValue=priorities.length-priorities.indexOf(priority);
-      append(row,"td",[...new Set(endpoints.map(e=>sourcePlatforms[e.platform]))].join(", "));
+      append(row,"td",[...new Set(endpoints.map(e=>sourcePlatforms[e.platform]))].join(", ")||"—");
       const count=endpoints.filter(e=>e.status==="monitoring").length;
       append(row,"td",formatNumber(count)).dataset.sortValue=count;
       const cell=append(row,"td",item.categories.length?"":"—");
@@ -1292,7 +1293,10 @@ const desk=(()=>{
     sortTable(table,"source-directory");
   }
   function setDirectory(mode){
+    const fromLibrary=mode==="library";
     field("source-directory-list").dataset.mode=mode;
+    for(const id of ["source-directory-filters","source-directory-count","source-directory-list"])field(id).hidden=fromLibrary;
+    field("source-library-view").hidden=!fromLibrary;
     for(const tab of document.querySelectorAll("[data-directory]"))tab.setAttribute("aria-pressed",String(tab.dataset.directory===mode));
     write(scoped("directory"),mode);
   }
@@ -1309,9 +1313,11 @@ const desk=(()=>{
     field("activity").onclick=activityView;
 
     for(const name of ["stage","library"])setupQueue(name);
-    const tabs=el(field("sources-page"),"div","desk-tabs directory-tabs");
-    field("source-directory-count").before(tabs);
-    for(const [key,name] of [["table","Table"],["details","Details"]])button(tabs,name,()=>setDirectory(key)).dataset.directory=key;
+    const tabs=field("source-directory-views");
+    for(const [key,name] of [["table","Table"],["details","Details"],["library","From library"]])button(tabs,name,()=>{
+      setDirectory(key);
+      if(key==="library")return loadSourceLibrary();
+    }).dataset.directory=key;
     setupSettings();setupCommands();document.addEventListener("keydown",keydown);
     window.addEventListener("resize",()=>{const q=currentQueue();if(q?.loaded)layout(q);else placeUndo();});
   }

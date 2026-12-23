@@ -359,6 +359,7 @@
 </section>
 <section id="sources-page" class="dashboard-page" hidden>
 <div class="page-heading"><h2>Sources</h2></div>
+<div id="source-directory-views" class="dashboard-tabs" role="group" aria-label="Source views"></div>
 <div id="source-directory-filters" class="card toolbar filter-form">
 <label>Find a source <input id="source-directory-query" type="search" list="source-directory-options" maxlength="256" placeholder="Name, alias, account, or category…" autocomplete="off"></label><datalist id="source-directory-options"></datalist>
 <label>Group by <select id="source-directory-grouping" aria-label="Group by"><option value="priority">Research priority</option><option value="category">Category</option></select></label>
@@ -369,6 +370,18 @@
 </div>
 <p id="source-directory-count" role="status" class="muted"></p>
 <div id="source-directory-list"></div>
+<section id="source-library-view" hidden aria-label="Authors from the library">
+<form id="source-library-search" class="card toolbar filter-form">
+<label>Find an author <input id="source-library-query" type="search" maxlength="256" placeholder="Byline or handle…" autocomplete="off"></label>
+<button type="submit">Search</button>
+</form>
+<p id="source-library-status" class="muted" role="status"></p>
+<div id="source-library-list"></div>
+<div class="toolbar">
+<button id="source-library-previous" type="button" hidden>Previous authors</button>
+<button id="source-library-next" type="button" hidden>Next authors</button>
+</div>
+</section>
 </section>
 <section id="connectors-page" class="dashboard-page" hidden><div class="page-heading"><div><h2>Source connectors</h2></div><button id="connector-new" class="primary" type="button" disabled>New connector</button></div>
 <div id="connector-navigation" hidden>

@@ -923,6 +923,10 @@ serve(state,0,authentication="required")
 """
         self.start(launcher=launcher)
         self.login()
+        # Keep the scheduler active with a configured connector that makes no network requests.
+        self.owner_call("POST","/api/v2/connectors/configure",{"definition":{
+            "kind":"rss","settings":{"endpoint":"https://example.org/feed"},
+        }})
         (self.state/"test-trigger").touch()
         release=self.state/"test-release"
         self.addCleanup(release.touch)
@@ -935,6 +939,7 @@ serve(state,0,authentication="required")
             self.assertEqual(self.owner_call("GET","/api/v2/collections")["items"],["reference"])
             self.assertEqual(self.owner_call("GET","/api/v2/overview")["documents"],0)
             self.assertEqual(self.owner_call("POST","/api/v2/library/search",{"query":"fixture"})["items"],[])
+            self.assertEqual(self.owner_call("GET","/api/v2/sources/library-authors")["items"],[])
             # The session store is synchronized and authentication is based
             # on committed metadata, even during a blocked writer transaction.
             self.login()

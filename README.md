@@ -147,7 +147,7 @@ The prepared bundle contains a new UUID collection stored in `library/<folder>/`
 
 The split clears a recorded connector lease in the copy after taking the source writer lock. If a connector has an unfinished batch, finish that poll on the source before retrying.
 
-Use the same Docsrc build with registry v35 on both machines. In **2. Transfer to the server**, enter an SSH alias or login and the absolute path of a new server installation. Once preparation reports `ready`, run the copied SSH command **on the source computer**. The terminal shows copy progress in bytes before server import and activation. SSH uses your normal host configuration and host-key verification. If the remote shell cannot find `doc`, run `command -v doc` in a terminal on the server and enter that absolute path in **Remote Docsrc executable** or pass it with `--remote-doc`.
+Use the same Docsrc build with registry v36 on both machines. In **2. Transfer to the server**, enter an SSH alias or login and the absolute path of a new server installation. Once preparation reports `ready`, run the copied SSH command **on the source computer**. The terminal shows copy progress in bytes before server import and activation. SSH uses your normal host configuration and host-key verification. If the remote shell cannot find `doc`, run `command -v doc` in a terminal on the server and enter that absolute path in **Remote Docsrc executable** or pass it with `--remote-doc`.
 
 ```sh
 doc --installation /private/local-state transfer send-split WORKSPACE_ID user@server /private/docsrc-server
