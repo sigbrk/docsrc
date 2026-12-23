@@ -525,9 +525,8 @@ async function assertIndependentStagingActions(page) {
   const first="a".repeat(32),second="b".repeat(32);
   const staging="**/collections/reference/staging";
   const paths=[staging+"?*",staging+"/"+first,staging+"/"+second,staging+"/"+second+"/actions",
-    staging+"/classify-unclassified","**/collections/reference/connectors/classifier"];
-  let release,started=false,settled=false,acquired=false;
-  const gate=new Promise(resolve=>{release=resolve;});
+    staging+"/classification"];
+  let started=false,settled=false,acquired=false,run=null;
   const item=(id,ready=false)=>({candidate_id:id,revision:ready?2:1,state:"inbox",
     retrieval:ready?"ready":"unacquired",unclassified:id===first&&!settled,
     input:{locator:"https://example.org/"+(id===first?"classifying":"unrelated"),profile:"website"}});
@@ -542,14 +541,16 @@ async function assertIndependentStagingActions(page) {
       acquired=true;
       return route.fulfill({json:{status:"staged",revision:2,retrieval:"ready"}});
     });
-    await page.route(paths[4],async route=>{
-      assert.deepEqual(route.request().postDataJSON().items,[{candidate_id:first,revision:1}]);
-      started=true;
-      await gate;
-      settled=true;
-      await route.fulfill({json:{classified:1,skipped:0}});
+    await page.route(paths[4],route=>{
+      if(route.request().method()==="POST"){
+        const body=route.request().postDataJSON();
+        assert.equal(body.reclassify,false);
+        run={id:body.request_id,phase:"running",total:1,processed:0,classified:0,skipped:0,filters:body.filters,
+          active:[first],reasons:{},dispositions:{},reclassify:false,error:null};
+        started=true;
+      }
+      return route.fulfill({json:{run}});
     });
-    await page.route(paths[5],route=>route.fulfill({json:{config:{enabled:true,batch_size:1}}}));
     await page.locator('#dashboard-nav [data-panel="staging-page"]').click();
     await page.locator("#staging-page .reader-heading select").selectOption("feed");
     const row=id=>page.locator('.stage-card[data-candidate="'+id+'"]');
@@ -557,15 +558,16 @@ async function assertIndependentStagingActions(page) {
     await (await openQueueFilters(page,"stage")).click();
     await page.locator("#stage-classify").click();
     await waitUntil(()=>started,"classifier request is in flight");
-    assert.equal(await row(first).locator("footer").evaluate(el=>el.inert),true);
+    await waitUntil(()=>row(first).locator("footer").evaluate(el=>el.inert),"classifying row is locked");
     await row(second).getByRole("checkbox").check();
     await row(second).getByRole("button",{name:"Acquire content",exact:true}).click();
     await waitUntil(()=>acquired,"independent acquisition reaches the server");
     assert.equal(settled,false);
-    release();
+    settled=true;
+    Object.assign(run,{phase:"completed",processed:1,classified:1,active:[]});
+    await page.evaluate(()=>refreshStageClassification());
     await waitUntil(()=>row(first).locator("footer").evaluate(el=>!el.inert),"classifier row is unlocked on settlement");
   } finally {
-    release();
     for(const path of paths)await page.unroute(path);
     await page.getByRole("button",{name:"Overview",exact:true}).click();
   }
@@ -580,7 +582,8 @@ async function assertNotificationDock(page) {
   for(const size of [{width:1280,height:900},{width:390,height:740}]){
     await page.setViewportSize(size);
     const undo=page.locator("#undo-actions button");
-    await page.evaluate(()=>offerUndo("Deleting Tweet by "+("long-handle-".repeat(12)),()=>{}));
+    await page.evaluate(()=>offerUndo("Deleting Tweet by "+("long-handle-".repeat(12)),()=>{},
+      {id:requestId(),deadline:Date.now()+30000}));
     assert.equal(await dock.isHidden(),true);
     await page.locator("#undo-count").click();
     assert.ok(await undo.evaluate(el=>getComputedStyle(el).whiteSpace==="nowrap"&&
@@ -588,7 +591,7 @@ async function assertNotificationDock(page) {
     await undo.click();
     await page.evaluate(()=>{
       field("status").textContent="Fixture notification";
-      offerUndo("Fixture deletion",()=>{});
+      offerUndo("Fixture deletion",()=>{},{id:requestId(),deadline:Date.now()+30000});
       for(let i=0;i<4;i++)progressNotice("dock-"+i,"Fixture operation "+i,{state:"failed",value:2,total:3,detail:"Processing the retained sources."});
     });
     const cards=dock.locator(".operation-notice:not([hidden])");
@@ -1402,7 +1405,8 @@ async function assertArchiveHttpInspector(page,publication){
     assert.equal(await page.locator("#connect").isVisible(),false);
     assert.equal(await page.locator("#reconnect-card").isVisible(),false);
     await settingsTab(page,"Collections");
-    const renameButton=page.getByRole("button",{name:"Rename collection",exact:true});
+    const collections=page.locator("#collections-list");
+    const renameButton=collections.getByRole("button",{name:"Rename",exact:true});
     const renameDialog=page.getByRole("dialog",{name:"Rename collection",exact:true});
     const renameInput=renameDialog.getByLabel("Collection display name");
     const saveName=renameDialog.getByRole("button",{name:"Save name",exact:true});
@@ -1416,7 +1420,7 @@ async function assertArchiveHttpInspector(page,publication){
     await renameInput.fill("reference");
     await saveName.click();
     await renameDialog.waitFor({state:"hidden"});
-    await page.getByRole("button",{name:"Split collection",exact:true}).click();
+    await collections.getByRole("button",{name:"Split",exact:true}).click();
     const split=page.getByRole("dialog",{name:"Split collection",exact:true});
     await split.getByText("Documents in split",{exact:true}).waitFor();
     assert.equal(await split.getByLabel("New folder for the split").isVisible(),false);
@@ -2336,7 +2340,11 @@ async function assertArchiveHttpInspector(page,publication){
     assert.equal(await researchPriority.inputValue(),"standard");
     await researchPriority.selectOption("high");
     await sourceEdit.getByLabel("Aliases (one per line)",{exact:true}).fill("Alt Fixture");
-    await sourceEdit.getByLabel("Categories (one per line)",{exact:true}).fill("Macro\nCrypto");
+    const newCategory=sourceEdit.getByRole("textbox",{name:"New category",exact:true});
+    for(const name of ["Macro","Crypto"]){
+      await newCategory.fill(name);
+      await newCategory.press("Enter");
+    }
     await sourceEdit.getByRole("button",{name:"Save",exact:true}).click();
     await sourceEdit.waitFor({state:"detached"});
     assert.equal(await sourceCard("Fixture analyst").count(),1);

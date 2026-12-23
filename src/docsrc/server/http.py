@@ -252,15 +252,25 @@ class StagedImageInput(ReplyContextInput):
     image: str=Field(pattern=r"^[0-9a-f]{64}$")
 
 
-class StagedClassifierSelection(Strict):
-    candidate_id: str=Field(pattern=r"^[0-9a-f]{32}$")
-    revision: int=Field(ge=1)
+class InboxClassificationFilters(Strict):
+    query: str=Field(default="",max_length=200)
+    author: str=Field(default="",max_length=200)
+    kind: str=Field(default="",max_length=32)
+    tag: str=Field(default="",max_length=512)
+    sort: str=Field(default="newest",max_length=32)
+    monitored_source: str=Field(default="",max_length=128)
 
 
-class StagedClassifierInput(Strict):
-    items: list[StagedClassifierSelection]=Field(min_length=1,max_length=50)
+class InboxClassificationInput(Strict):
+    request_id: UUID4
     reclassify: bool=False
-    classifier_revision: int|None=Field(default=None,ge=0)
+    filters: InboxClassificationFilters=Field(default_factory=InboxClassificationFilters)
+    exclude: list[Annotated[str,Field(pattern=r"^[0-9a-f]{32}$")]]=Field(default_factory=list,max_length=10000)
+
+
+class InboxClassificationControl(Strict):
+    run_id: UUID4
+    action: Literal["pause","resume","end"]
 
 
 class ClassifierCorrectionInput(Strict):
@@ -645,9 +655,9 @@ class Handler(BaseHTTPRequestHandler):
                 except (ValueError,KeyError,IndexError,TypeError,AttributeError):
                     pass
             return True
-        if route=="/api/v2/staging/classify-unclassified":
+        if route in ("/api/v2/staging/classification","/api/v2/staging/classification/actions"):
             self._buffered_body=self._body()
-            return True
+            return False
         if re.fullmatch(r"/api/v2/staging/"+HEX+r"/(?:reply-context|image)",route):
             self._buffered_body=self._body()
             return True
@@ -665,8 +675,6 @@ class Handler(BaseHTTPRequestHandler):
 
     def _network_lane(self) -> str:
         route=unscoped_route(self.path) or ""
-        if route=="/api/v2/staging/classify-unclassified":
-            return "classification"
         if route.startswith("/api/v2/staging/") and route.endswith("/reply-context"):
             return "reply"
         if route.startswith("/api/v2/connectors/") and route.endswith("/actions"):
@@ -1536,12 +1544,19 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(200,delete(lib,actor,source,self._model(DeleteInput).digest,collection))
                 return
         staging=Staging(lib)
-        if path=="/api/v2/staging/classify-unclassified" and post:
-            m=self._model(StagedClassifierInput)
-            result=yield from admission_classifier.classify_staged_steps(lib,actor,collection,
-                [(item.candidate_id,item.revision) for item in m.items],
-                reclassify=m.reclassify,expected_revision=m.classifier_revision)
-            self._json(200,result)
+        if path=="/api/v2/staging/classification" or (post and path=="/api/v2/staging/classification/actions"):
+            jobs=app.inbox_classifications
+            if jobs is None:
+                raise HttpError(503,"Inbox classification requires the running Docsrc service.")
+            if not post:
+                self._json(200,{"run":jobs.status(actor,collection)})
+            elif path.endswith("/actions"):
+                m=self._model(InboxClassificationControl)
+                self._json(200,{"run":jobs.control(actor,collection,str(m.run_id),m.action)})
+            else:
+                m=self._model(InboxClassificationInput)
+                self._json(202,{"run":jobs.start(actor,collection,str(m.request_id),reclassify=m.reclassify,
+                    exclude=set(m.exclude),filters=m.filters.model_dump())})
             return
         if path=="/api/v2/staging/classifier-audit/correct" and post:
             from docsrc.core.admission_corrections import correct_steps

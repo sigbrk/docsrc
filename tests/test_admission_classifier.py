@@ -1912,9 +1912,15 @@ class AdmissionIntegrationTest(unittest.TestCase):
             self.assertEqual(len(classifier.unclassified_candidates(db,"reference")),len(cases)-1)
             self.assertEqual([tuple(r) for r in db.execute("SELECT * FROM admission_decisions WHERE actor LIKE 'connector-%' ORDER BY request_id")],old_decisions)
 
-    def test_explicit_staging_retry_uses_budgets_and_http_io_lane(self):
+    def test_explicit_staging_retry_uses_budgets_and_service_io_lane(self):
         import time
+        from email.message import Message
+        from threading import Event
+        from types import SimpleNamespace
+        from uuid import uuid4
+        from docsrc.core.collections import create_named_collection
         from docsrc.server.http import Handler
+        from docsrc.server.inbox_classification import InboxClassifications
         from docsrc.server.runtime import WriterDispatch
         from docsrc.core.io_steps import run_inline
         with open_installation(self.state) as (i,db):
@@ -1935,27 +1941,66 @@ class AdmissionIntegrationTest(unittest.TestCase):
             self.assertEqual(stage.list(LOCAL_OWNER,query="no matching fixture")["unclassified_total"],0)
             items=[(item["candidate_id"],item["revision"]) for item in candidates]
             classifier.configure(lib,LOCAL_OWNER,"reference",1,config.model_copy(update={
-                "daily_tokens":1000000000,"daily_requests":100000,"max_input_tokens":1048576,"max_output_tokens":65536}))
+                "daily_tokens":1000000000,"daily_requests":100000,"max_input_tokens":1048576,
+                "max_output_tokens":65536,"batch_size":4}))
             self.assertEqual(classifier.status(lib,LOCAL_OWNER,"reference")["config"]["daily_tokens"],1000000000)
+            jobs=InboxClassifications(lib)
             handler=object.__new__(Handler)
-            handler.command="POST";handler.path="/api/v2/collections/reference/staging/classify-unclassified"
-            handler._body=lambda *args:json.dumps({"items":[{"candidate_id":c,"revision":r} for c,r in items]}).encode()
-            self.assertTrue(handler._network_mutation())
-            self.assertEqual(handler._network_lane(),"classification")
+            handler.command="POST";handler.path="/api/v2/collections/reference/staging/classification"
+            handler.headers=Message();handler.headers["Host"]="127.0.0.1:8080"
+            handler.server=SimpleNamespace(authorities={"127.0.0.1:8080"},app=SimpleNamespace(library=lib,inbox_classifications=jobs))
+            handler._auth=lambda:SimpleNamespace(actor=LOCAL_OWNER,role="owner")
+            request_id=str(uuid4())
+            handler._body=lambda *args:json.dumps({"request_id":request_id}).encode()
+            replies=[]
+            handler._json=lambda code,data:replies.append((code,data))
+            self.assertFalse(handler._network_mutation())
+            run_inline(handler._route())
+            self.assertEqual(replies[0][0],202)
+            self.assertEqual(replies[0][1]["run"]["total"],5)
+            self.assertEqual(jobs.start(LOCAL_OWNER,"reference",request_id,reclassify=False,exclude=set(),filters={}),replies[0][1]["run"])
+            other=create_named_collection(db,"Parallel fixture",library=i.library)
+            other_owner=replace(LOCAL_OWNER,collections=frozenset({other}))
+            classifier.configure(lib,other_owner,other,0,config)
+            release=Event()
+            def first_batch():
+                if not release.wait(3):raise RuntimeError("fixture inference did not release")
+                return result(assessment(0),assessment(1,relevance="irrelevant"),
+                    assessment(2,archival="ephemeral"),assessment(3,confidence=.1))
+            last_batch=result({**assessment(0),"archival_value":{"label":"durable","confidence":.1}})
             dispatch=WriterDispatch(db)
             try:
-                future=dispatch.submit(lambda:classifier.classify_staged_steps(lib,LOCAL_OWNER,"reference",items,
-                    provider=lambda *_a,**_k:result(assessment(0),assessment(1,relevance="irrelevant"),
-                        assessment(2,archival="ephemeral"),assessment(3,confidence=.1),
-                        {**assessment(4),"archival_value":{"label":"durable","confidence":.1}})),
-                    network=True,lane=handler._network_lane())
-                deadline=time.monotonic()+5
-                while not future.done() and time.monotonic()<deadline:
-                    if not dispatch.run_one():time.sleep(.01)
-                self.assertTrue(future.done())
-                self.assertEqual(future.result()["classified"],5)
-                self.assertEqual(future.result()["dispositions"],{"promoted":1,"filtered":1,"transient":1,"forwarded_review":1,"staged":1})
+                def finish_batch(future):
+                    deadline=time.monotonic()+5
+                    while not future.done() and time.monotonic()<deadline:
+                        if not dispatch.run_one():time.sleep(.01)
+                    self.assertTrue(future.done())
+                    future.result()
+                with patch.object(classifier,"infer",side_effect=lambda *_a,**_kw:first_batch()) as provider:
+                    future=dispatch.submit(jobs.tick,network=True,lane="classification")
+                    self.assertTrue(dispatch.run_one())
+                    self.assertFalse(future.done())
+                    self.assertEqual(jobs.status(LOCAL_OWNER,"reference")["active"],[candidate for candidate,_ in items[:4]])
+                    self.assertIsNone(jobs.status(other_owner,other))
+                    self.assertEqual(jobs.start(other_owner,other,str(uuid4()),reclassify=False,
+                        exclude=set(),filters={})["phase"],"completed")
+                    self.assertEqual(jobs.control(LOCAL_OWNER,"reference",request_id,"pause")["phase"],"pausing")
+                    release.set()
+                    finish_batch(future)
+                    provider.assert_called_once()
+                paused=jobs.status(LOCAL_OWNER,"reference")
+                self.assertEqual((paused["id"],paused["phase"],paused["processed"],paused["active"]),
+                                 (request_id,"paused",4,[]))
+                self.assertFalse(jobs.has_work())
+                self.assertEqual(jobs.control(LOCAL_OWNER,"reference",request_id,"resume")["phase"],"running")
+                with patch.object(classifier,"infer",return_value=last_batch) as provider:
+                    finish_batch(dispatch.submit(jobs.tick,network=True,lane="classification"))
+                    provider.assert_called_once()
+                finished=jobs.status(LOCAL_OWNER,"reference")
+                self.assertEqual((finished["phase"],finished["classified"]),("completed",5))
+                self.assertEqual(finished["dispositions"],{"promoted":1,"filtered":1,"transient":1,"forwarded_review":1,"staged":1})
             finally:
+                release.set()
                 dispatch.close()
             self.assertEqual([tuple(row) for row in db.execute("SELECT * FROM admission_decisions WHERE actor LIKE 'connector-%' ORDER BY request_id")],original)
             from docsrc.core.status import navigation_counts
@@ -1972,8 +2017,6 @@ class AdmissionIntegrationTest(unittest.TestCase):
             self.assertEqual(navigation_counts(lib,LOCAL_OWNER,pending_discards=pending),
                              {"staging":2,"library":1,"pending_inbox":[current[0]["candidate_id"]]})
             # Exercise the real read-only HTTP dispatcher without binding a socket.
-            from email.message import Message
-            from types import SimpleNamespace
             from docsrc.server.http import snapshot_route
             handler.path="/api/v2/collections/reference/navigation-counts"
             handler.headers=Message()
@@ -1981,6 +2024,7 @@ class AdmissionIntegrationTest(unittest.TestCase):
             handler.server=SimpleNamespace(authorities={"127.0.0.1:8080"},app=SimpleNamespace(library=lib))
             handler._auth=lambda:SimpleNamespace(actor=LOCAL_OWNER,role="owner")
             handler._body=lambda *args:json.dumps({"pending_discards":pending}).encode()
+            del handler._buffered_body
             replies=[]
             handler._json=lambda code,data:replies.append((code,data))
             self.assertTrue(snapshot_route(handler.command,handler.path))
@@ -2003,7 +2047,7 @@ class AdmissionIntegrationTest(unittest.TestCase):
             self.assertEqual(classifier.audit(lib,LOCAL_OWNER,"reference",kind="tweet")["total"],0)
             saved=next(item for item in audit if item["action"]=="saved")
             self.assertTrue(any(opt["action"]=="withdraw_ephemeral" for opt in saved["correction_options"]))
-            self.assertEqual(db.execute("SELECT count(*) FROM admission_runs").fetchone()[0],1)
+            self.assertEqual(db.execute("SELECT count(*) FROM admission_runs").fetchone()[0],2)
             # One decision per original intake, not five budget-failed
             # reviews plus five replacement decisions. Connector and global
             # counters must agree after the backlog has been routed.

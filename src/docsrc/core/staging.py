@@ -1170,6 +1170,21 @@ class Staging:
             if keyword_ok and author_ok:
                 yield row
 
+    def classification_snapshot(self, actor: Actor, collection: str, *, reclassify: bool,
+            exclude: set[str], query: str = "", author: str = "", kind: str = "", tag: str = "",
+            sort: str = "newest", monitored_source: str = "") -> tuple[tuple[str,int],...]:
+        """Bind matching Inbox revisions without building the Staging card payloads."""
+        self._review_permission(actor,collection)
+        if kind and kind not in FILTER_KINDS:
+            raise ValueError("invalid staging kind")
+        from .admission_classifier import classification_candidates
+        from .source_filter import load_source_filter
+        eligible=classification_candidates(self.db,collection)
+        source_filter=load_source_filter(self.db,actor,collection,monitored_source) if monitored_source else None
+        return tuple((row["id"],row["revision"]) for row in self._search_rows(collection,"inbox",query,author,kind,
+                     tag=tag,selection=True,sort=sort,source_filter=source_filter)
+                     if eligible.get(row["id"]) is reclassify and row["id"] not in exclude)
+
     def list(self, actor: Actor, collection: str = "reference", *, state: str = "inbox",
              limit: int = 50, offset: int = 0, query: str = "", author: str = "",
              kind: str = "", tag: str = "", selection: bool = False, sort: str = "newest", monitored_source: str = "") -> dict:

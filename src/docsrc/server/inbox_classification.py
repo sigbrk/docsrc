@@ -1,0 +1,136 @@
+"""Collection-owned Inbox runs on the service's existing classification lane."""
+from __future__ import annotations
+
+from collections import Counter
+from dataclasses import dataclass, field
+import logging
+
+from docsrc.core import admission_classifier
+from docsrc.core.collections import require_collection_writable
+from docsrc.core.commands import ActionConflict, Actor
+from docsrc.core.library import Library
+from docsrc.core.staging import Staging
+from .auth import AuthorizationError
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass
+class InboxRun:
+    id: str
+    collection: str
+    actor: Actor
+    revision: int
+    batch_size: int
+    reclassify: bool
+    items: tuple[tuple[str, int], ...]
+    total: int
+    filters: dict[str, str]
+    phase: str = "running"
+    processed: int = 0
+    classified: int = 0
+    skipped: int = 0
+    active: tuple[str, ...] = ()
+    reasons: Counter[str] = field(default_factory=Counter)
+    dispositions: Counter[str] = field(default_factory=Counter)
+    error: str | None = None
+
+    def view(self) -> dict:
+        return {
+            "id": self.id, "phase": self.phase, "total": self.total, "processed": self.processed,
+            "classified": self.classified, "skipped": self.skipped, "active": list(self.active),
+            "reclassify": self.reclassify, "filters": dict(self.filters), "reasons": dict(self.reasons),
+            "dispositions": dict(self.dispositions), "error": self.error,
+        }
+
+    def finish(self, phase: str) -> None:
+        self.phase = phase
+        self.items = ()
+
+
+class InboxClassifications:
+    """Keep the latest run per collection for the lifetime of the service."""
+
+    def __init__(self, library: Library):
+        self.library = library
+        self.runs: dict[str, InboxRun] = {}
+
+    @staticmethod
+    def _owner(actor: Actor, collection: str) -> None:
+        actor.require(collection, save=True)
+        if not actor.can_review or not actor.can_manage_identity:
+            raise AuthorizationError("Inbox classification requires owner access")
+
+    def status(self, actor: Actor, collection: str) -> dict | None:
+        self._owner(actor, collection)
+        run = self.runs.get(collection)
+        return run.view() if run else None
+
+    def start(self, actor: Actor, collection: str, request_id: str, *, reclassify: bool,
+              exclude: set[str], filters: dict[str, str]) -> dict:
+        self._owner(actor, collection)
+        require_collection_writable(self.library.db, collection)
+        previous = self.runs.get(collection)
+        if previous:
+            if previous.id == request_id:
+                return previous.view()
+            if previous.phase in {"running", "pausing", "paused"}:
+                raise ActionConflict("This collection already has an Inbox classification run. Open Staging to control it.")
+        revision, config = admission_classifier.settings(self.library.db, collection)
+        if not config.enabled or not config.allow_hosted:
+            raise ActionConflict("The admission classifier is off for this collection. Enable it in Classifier settings before starting a run.")
+        items = Staging(self.library).classification_snapshot(
+            actor, collection, reclassify=reclassify, exclude=exclude, **filters)
+        run = InboxRun(request_id, collection, actor, revision, config.batch_size, reclassify, items, len(items), filters)
+        if not items:
+            run.finish("completed")
+        self.runs[collection] = run
+        return run.view()
+
+    def control(self, actor: Actor, collection: str, run_id: str, action: str) -> dict:
+        self._owner(actor, collection)
+        run = self.runs.get(collection)
+        if not run or run.id != run_id:
+            raise ActionConflict("The Inbox classification run changed. Refresh Staging to see its current status.")
+        if action == "pause" and run.phase == "running":
+            run.phase = "pausing" if run.active else "paused"
+        elif action == "resume" and run.phase == "paused":
+            run.phase = "running"
+        elif action == "end" and run.phase == "paused":
+            run.finish("ended")
+        return run.view()
+
+    def has_work(self) -> bool:
+        return any(run.phase == "running" for run in self.runs.values())
+
+    def tick(self):
+        # Rotate collections after each batch so another Inbox gets a turn.
+        run = next((item for item in self.runs.values() if item.phase == "running"), None)
+        if run is None:
+            return
+        self.runs.pop(run.collection)
+        self.runs[run.collection] = run
+        batch = list(run.items[run.processed:run.processed + run.batch_size])
+        run.active = tuple(candidate for candidate, _ in batch)
+        try:
+            result = yield from admission_classifier.classify_staged_steps(
+                self.library, run.actor, run.collection, batch,
+                reclassify=run.reclassify, expected_revision=run.revision)
+            run.classified += result["classified"]
+            run.skipped += result["skipped"]
+            run.processed += len(batch)
+            run.reasons.update(result["reasons"])
+            run.dispositions.update(result["dispositions"])
+            if run.processed == run.total:
+                run.finish("completed")
+            elif run.phase == "pausing":
+                run.phase = "paused"
+        except ActionConflict as exc:
+            run.error = str(exc)
+            run.finish("failed")
+        except Exception as exc:
+            logger.warning("Inbox classification failed (exception=%s)", type(exc).__name__)
+            run.error = "Docsrc could not finish the batch. Refresh Staging and check the service log before starting another run."
+            run.finish("failed")
+        finally:
+            run.active = ()

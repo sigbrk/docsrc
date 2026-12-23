@@ -777,6 +777,7 @@ async function refreshNavigationCounts(force=false){
 }
 setInterval(()=>{
   void refreshNavigationCounts();
+  void refreshStageClassification();
   if(activePage==="consumers-page"&&selectedCollection&&!document.hidden&&!sessionSuspended&&
      !field("consumer-audit-results").hasAttribute("aria-busy"))
     void consumerAudit(consumerAuditOffset,{background:true});
@@ -2046,7 +2047,6 @@ field("tag-form").onsubmit=report(()=>{
   return updatePathTags(tags,false);
 });
 async function canLeaveCollection() {
-  if(stageClassificationBusy())throw Error("Pause reclassification before switching collections.");
   if(libraryBatchBusy||stageBatchCount)throw Error("Finish the batch operation before switching collections.");
   if(pending||captureBusy)throw Error("Resolve the pending capture before switching collections.");
   if(sourceDirectoryBusy)throw Error("Finish saving the source before switching collections.");
@@ -2235,6 +2235,7 @@ async function connected(session) {
     for(const p of reviewPreviews)if(p.state==="error")queueReviewPreview(p);
     for(const card of stageCards.values())if(card.state==="error")card.state="queued";
     restorePendingActions();void pumpReviewPreviews();void pumpStageCards();
+    void refreshStageClassification();
     return;
   }
   const available=session.collections||[];
@@ -2253,6 +2254,7 @@ async function connected(session) {
   field("capture").hidden=!selectedCollection;
   if(selectedCollection) {
     restorePendingActions();
+    void refreshStageClassification();
     const saved=readCollectionView(selectedCollection);
     const resume=saved?.hash===location.hash?saved:null;
     if(resume?.dashboard)dashboardPositions.set(resume.hash,resume.dashboard);
@@ -6971,7 +6973,7 @@ let stageOffset=0,stagePending=false,stageGeneration=0,stageListBusy=false,stage
 const stageActions=new Set();
 const stageBatchProgress=new Map();
 let stageClassification=null;
-const stageClassificationBusy=()=>!!stageClassification&&stageClassification.phase!=="paused";
+let stageClassificationResult=null,stageClassificationRequest=0,stageClassificationChecking=false,stageClassificationSaving=false;
 const stageItemBusy=id=>stageActions.has(id)||!!stageClassification?.active?.has(id);
 let stageView="inbox",stageReadBusy=false;
 let stageApplied={query:"",author:"",kind:"",tag:""},stageSort="newest";
@@ -7037,7 +7039,6 @@ function selectableStage(item){
 }
 function syncStageSelection(){
   desk.queueChanged();
-  if(stageClassification?.phase==="paused"&&stageClassification.scope!==undoScope())stageClassification=null;
   let selectable=false,unselected=false;
   for(const [id,card] of stageCards){
     const check=card.row.querySelector(".stage-select input");
@@ -7064,10 +7065,10 @@ function syncStageSelection(){
   if(!stageListBusy)requestAnimationFrame(maybeLoadMoreStage);
 }
 function clearStageSelection(){stageMatchingSelection=null;selectedStage.clear();syncStageSelection();}
-async function allMatchingStage(background=false){
+async function allMatchingStage(){
   const scope=undoScope(),generation=stageGeneration;
   const data=await call("/api/v2/staging?"+stageQuery({state:stageView,selection:"1"}));
-  if(scope!==undoScope()||!background&&(generation!==stageGeneration||activePage!=="staging-page"))
+  if(scope!==undoScope()||generation!==stageGeneration||activePage!=="staging-page")
     throw Error("Staging filters changed; retry the selection.");
   return data.items.filter(selectableStage);
 }
@@ -7738,7 +7739,7 @@ function auditCard(item){
 }
 async function refreshOpenStage(view,snapshot){
   if(activePage!=="staging-page"||stageView!==view||snapshot===stageSnapshot||
-     stageListBusy||stageSelecting||stageBatchCount||stageActions.size||stageClassificationBusy()||
+     stageListBusy||stageSelecting||stageBatchCount||stageActions.size||
      document.hidden||sessionSuspended||document.querySelector("dialog[open]"))return;
   try{await list(0,true,{background:true});}catch{/* The next count tick retries the current view. */}
 }
@@ -8601,25 +8602,22 @@ field("stage-clear-selection").onclick=()=>{
 };
 field("stage-classify").onclick=report(()=>classifyInbox(false));
 field("stage-reclassify").onclick=report(()=>classifyInbox(true));
-function stageClassificationKey(){return undoScope()+"|"+stageView+"|"+JSON.stringify([stageApplied,stageSourceScope?.id]);}
+function stageClassificationFilters(){
+  return {...stageApplied,sort:stageSort,monitored_source:stageSourceScope?.id||""};
+}
 function syncStageClassification(){
   const action=field("stage-classify"),run=stageClassification;
-  if(run?.scope===undoScope())progressNotice("reclassification","Reclassification",{
-    value:run.processed,total:run.items?.length??null,state:run.phase==="paused"?"paused":"running",
-    detail:run.phase==="paused"?"Paused":run.phase==="pausing"?"Pausing after this batch":
-      run.items?formatNumber(run.classified)+" classified"+(run.skipped?" · "+formatNumber(run.skipped)+" skipped":""):
-      "Finding matching Inbox items…"});
-  const matching=run?.scope===undoScope()&&stageView==="inbox";
+  const matching=!!run&&stageView==="inbox";
   const phase=matching?run.phase:null;
   const reclassify=field("stage-reclassify");
   const showReclassify=stageView==="inbox"&&!matching&&stageReclassifiable>0;
   if(reclassify.hidden===showReclassify)preserveViewport(()=>{reclassify.hidden=!showReclassify;});
-  reclassify.disabled=!showReclassify||stageListBusy||stageClassificationBusy();
+  reclassify.disabled=!showReclassify||stageListBusy||stageClassificationSaving;
   reclassify.title="Reassess matching Inbox items whose saved classifier criteria have changed. Current admission rules and budgets apply.";
   const available=Number.isSafeInteger(stageUnclassified)&&stageUnclassified>0;
   const hidden=stageView!=="inbox"||!matching&&!available;
-  action.disabled=phase==="pausing"||(!phase||phase==="paused")&&stageListBusy||
-    !matching&&(!available||stageClassificationBusy());
+  action.disabled=stageClassificationSaving||phase==="pausing"||(!phase||phase==="paused")&&stageListBusy||
+    !matching&&!available;
   const label=phase==="paused"?"Resume reclassification":phase==="pausing"?"Pausing…":
     phase?"Pause reclassification":"Classify unclassified";
   const count=!phase&&available?formatNumber(stageUnclassified):"";
@@ -8641,110 +8639,89 @@ function syncStageClassification(){
       host.hidden=false;host.replaceChildren();
       const row=meter(host,"Reclassification",0,null,"Finding matching Inbox items…");
       row.querySelector(".meter-heading strong").setAttribute("role","status");
-      button(host,"End reclassification",()=>{
-        if(stageClassification?.phase!=="paused")return;
-        stageClassification=null;removeProgressNotice("reclassification");syncStageSelection();field("status").textContent="Paused reclassification ended.";
-      },"quiet").hidden=true;
+      button(host,"End reclassification",()=>changeStageClassification("end"),"quiet").hidden=true;
     });
   }
   const row=host.querySelector(".meter");
-  row.querySelector(".meter-heading span").textContent=run.key===stageClassificationKey()?
+  row.querySelector(".meter-heading span").textContent=Object.entries(stageClassificationFilters()).every(([key,value])=>run.filters?.[key]===value)?
     "Reclassification":"Reclassification · original filters";
-  const total=run.items?.length??null;
-  const text=total==null?"Finding matching Inbox items…":
-    formatNumber(run.processed)+" / "+formatNumber(total)+" processed · "+
+  const text=formatNumber(run.processed)+" / "+formatNumber(run.total)+" processed · "+
     formatNumber(run.classified)+" classified"+(run.skipped?" · "+formatNumber(run.skipped)+" skipped":"")+
     (phase==="paused"?" · Paused":phase==="pausing"?" · Pausing after current batch":"");
-  updateMeter(row,run.processed,total,text);
+  updateMeter(row,run.processed,run.total,text);
   const end=host.querySelector("button");
   if(end.hidden!==(phase!=="paused"))preserveViewport(()=>{end.hidden=phase!=="paused";});
+  end.disabled=stageClassificationSaving;
 }
-async function classifyInbox(reclassify){
-  if(stageClassificationBusy()){
-    if(stageClassification.scope===undoScope()&&stageClassification.phase!=="pausing"){
-      stageClassification.phase="pausing";syncStageClassification();
-    }
-    return;
-  }
-  if(stageListBusy||stageView!=="inbox")return;
-  let run=stageClassification;
-  if(!(run?.scope===undoScope()&&run.phase==="paused")&&!(reclassify?stageReclassifiable>0:stageUnclassified>0))return;
-  if(run?.scope!==undoScope()||run.phase!=="paused"){
-    run={scope:undoScope(),key:stageClassificationKey(),phase:"running",items:null,reclassify,processed:0,classified:0,skipped:0,reasons:{},dispositions:{}};
-    stageClassification=run;
-  }else run.phase="running";
+const stageClassificationPath="/api/v2/staging/classification";
+function stageClassificationSummary(run){
+  if(!run.total)return run.reclassify?"No previously classified matching Inbox items are available for reclassification.":"No unclassified matching Inbox items.";
+  if(run.reclassify&&run.reasons.classifier_criteria_unchanged===run.total)
+    return "The matching Inbox items already use the saved classifier criteria. Save a change to the criteria before reclassifying them.";
+  const prefix=run.phase==="paused"?"Reclassification paused · "+run.processed+" / "+run.total+" processed. ":
+    run.phase==="ended"?"Reclassification ended. ":run.phase==="failed"?"Inbox classification did not finish. ":"";
+  return prefix+run.classified+" classified · "+run.skipped+" skipped."+(run.error?" "+run.error:"")+
+    Object.entries(run.reasons).map(([reason,count])=>" · "+admissionReason(reason)+" ("+formatNumber(count)+")").join("")+
+    Object.entries(run.dispositions).map(([state,count])=>" · "+({promoted:"Saved",filtered:"Set aside",transient:"Approved for forwarding",forwarded_review:"Approved for forwarding · archival review in Inbox",staged:"Left in review"}[state]||humanLabel(state))+": "+count).join("");
+}
+async function receiveStageClassification(run){
+  const scope=undoScope(),previous=stageClassificationResult;
+  if((!run||progressNotices.has("reclassification"))&&
+     previous?.id===run?.id&&previous?.phase===run?.phase&&previous?.processed===run?.processed&&
+     previous?.active.join()===run?.active.join())return;
+  stageClassificationResult=run;
+  stageClassification=run&&["running","pausing","paused"].includes(run.phase)?{...run,active:new Set(run.active)}:null;
+  if(previous?.id!==run?.id)removeProgressNotice("reclassification");
   syncStageSelection();
-  let reconciled=false,summary=null;
-  try{
-    if(!run.items)run.items=(await allMatchingStage(true)).filter(i=>run.reclassify?i.reclassifiable:i.unclassified);
-    if(!run.items.length){
-      field("status").textContent=run.reclassify?"No previously classified matching Inbox items are available for reclassification.":"No unclassified matching Inbox items.";
-      return;
-    }
-    syncStageClassification();
-    const status=await call("/api/v2/connectors/classifier");
-    if(!status.config?.enabled)throw Error("The admission classifier is off for this collection. Enable it in Classifier settings and classify the remaining items from Staging.");
-    if(run.revision===undefined)run.revision=status.revision;
-    if(run.revision!==status.revision)throw Error("Classifier settings changed. Start a new run from Staging to use the saved criteria.");
-    // Submit a configured batch at a time so real progress and pause work
-    // without breaking model batches or aborting a paid inference.
-    const batchSize=Math.max(1,Math.min(50,status.config.batch_size));
-    if(!Number.isInteger(batchSize))throw Error("Classifier batch size unavailable.");
-    while(run.processed<run.items.length&&run.phase!=="pausing"){
-      if(run.scope!==undoScope()||sessionSuspended)throw Error("Workspace changed or disconnected; retry explicitly.");
-      const items=run.items.slice(run.processed,run.processed+batchSize);
-      const eligible=items.filter(i=>!stageActions.has(i.candidate_id)&&!undoPending("stage:"+i.candidate_id));
-      run.active=new Set(eligible.map(i=>i.candidate_id));
-      syncStageSelection();
-      let result;
-      try{
-        result=eligible.length?await call("/api/v2/staging/classify-unclassified",{
-          reclassify:run.reclassify,classifier_revision:run.revision,
-          items:eligible.map(({candidate_id,revision})=>({candidate_id,revision}))}):
-          {classified:0,skipped:0};
-      }finally{
-        run.active=null;
-      }
-      if(!Number.isSafeInteger(result.classified)||!Number.isSafeInteger(result.skipped)||
-        result.classified<0||result.skipped<0||result.classified+result.skipped!==eligible.length)
-        throw Error("The classifier did not confirm every candidate in the batch.");
-      run.classified+=result.classified;run.skipped+=result.skipped+items.length-eligible.length;
-      run.processed+=items.length;
-      if(eligible.length!==items.length)
-        run.reasons.review_action_pending=(run.reasons.review_action_pending||0)+items.length-eligible.length;
-      for(const [reason,count] of Object.entries(result.reasons||{}))run.reasons[reason]=(run.reasons[reason]||0)+count;
-      for(const [state,count] of Object.entries(result.dispositions||{}))run.dispositions[state]=(run.dispositions[state]||0)+count;
-      syncStageSelection();
-      // Invalidate stale sidebar reads and reconcile the loaded Inbox
-      // range after each committed batch, without resetting scroll/filters.
-      void refreshNavigationCounts(true);
-      reconciled=false;
-      if(activePage==="staging-page"&&stageView==="inbox")
-        try{await list(0,true);reconciled=true;}catch{/* retain the last confirmed view */}
-    }
-    summary=run.classified+" classified · "+run.skipped+" skipped."+
-      Object.entries(run.reasons).map(([reason,count])=>" · "+admissionReason(reason)+" ("+formatNumber(count)+")").join("")+
-      Object.entries(run.dispositions).map(([state,count])=>" · "+({promoted:"Saved",filtered:"Set aside",transient:"Approved for forwarding",forwarded_review:"Approved for forwarding · archival review in Inbox",staged:"Left in review"}[state]||humanLabel(state))+": "+count).join("");
-    if(run.processed<run.items.length){
-      run.phase="paused";
-      summary="Reclassification paused · "+run.processed+" / "+run.items.length+" processed. "+summary;
-    }else if(run.reclassify&&run.reasons.classifier_criteria_unchanged===run.items.length){
-      summary="The matching Inbox items already use the saved classifier criteria. Save a change to the criteria before reclassifying them.";
-    }
-    field("status").textContent=summary;
-  }catch(error){
-    reconciled=false;
-    throw Error("Inbox classification did not finish. "+formatNumber(run.classified)+" classified before the interruption. "+error.message);
-  }finally{
-    if(run.phase!=="paused"){stageClassification=null;removeProgressNotice("reclassification");}
-    // Navigation is allowed throughout; never replace another page's list.
-    if(!reconciled&&activePage==="staging-page"&&stageView==="inbox")
-      try{await list(0,true);}catch{/* keep the last confirmed classifications */}
+  if(!run)return;
+  const settled=!stageClassification||run.phase==="paused";
+  const changed=previous?.id!==run.id||previous.phase!==run.phase;
+  const summary=settled?stageClassificationSummary(run):run.phase==="pausing"?"Pausing after this batch":
+    formatNumber(run.classified)+" classified"+(run.skipped?" · "+formatNumber(run.skipped)+" skipped":"");
+  progressNotice("reclassification","Reclassification",{value:run.processed,total:run.total,scope,
+    state:run.phase==="pausing"?"running":run.phase,detail:summary});
+  if(settled&&changed&&activePage==="staging-page")field("status").textContent=summary;
+  if(previous?.id!==run.id||previous.processed!==run.processed||settled&&changed){
     const counts=await refreshNavigationCounts(true);
-    if(summary&&Number.isSafeInteger(counts?.staging)&&field("status").textContent===summary)
+    if(settled&&changed&&scope===undoScope()&&activePage==="staging-page"&&Number.isSafeInteger(counts?.staging)&&field("status").textContent===summary)
       field("status").textContent=summary+" · Inbox remaining (unfiltered): "+formatNumber(counts.staging);
-    syncStageSelection();
   }
+}
+async function refreshStageClassification(){
+  if(!selectedCollection||sessionSuspended||document.hidden||stageClassificationChecking||stageClassificationSaving)return;
+  const scope=undoScope(),request=++stageClassificationRequest;
+  stageClassificationChecking=true;
+  try{
+    const {run}=await call(stageClassificationPath);
+    if(scope===undoScope()&&request===stageClassificationRequest&&!sessionSuspended)
+      await receiveStageClassification(run);
+  }catch{/* Keep the last confirmed progress and retry on the next status check. */}
+  finally{stageClassificationChecking=false;}
+}
+async function submitStageClassification(path,body){
+  if(stageClassificationSaving)return;
+  const scope=undoScope();
+  stageClassificationRequest++;stageClassificationSaving=true;syncStageSelection();
+  try{
+    const {run}=await call(path,body);
+    if(scope===undoScope()&&!sessionSuspended)await receiveStageClassification(run);
+  }finally{stageClassificationSaving=false;syncStageSelection();}
+}
+function changeStageClassification(action){
+  if(stageClassification)return submitStageClassification(stageClassificationPath+"/actions",{run_id:stageClassification.id,action});
+}
+function classifyInbox(reclassify){
+  if(stageClassificationSaving||stageView!=="inbox")return;
+  const phase=stageClassification?.phase;
+  if(phase==="running")return changeStageClassification("pause");
+  if(phase==="pausing"||stageListBusy)return;
+  if(phase==="paused")return changeStageClassification("resume");
+  if(!(reclassify?stageReclassifiable>0:stageUnclassified>0))return;
+  const exclude=new Set(stageActions);
+  for(const action of undoActions.values())if(action.scope===undoScope())
+    for(const key of action.keys)if(key.startsWith("stage:"))exclude.add(key.slice(6));
+  return submitStageClassification(stageClassificationPath,{request_id:requestId(),reclassify,
+    filters:stageClassificationFilters(),exclude:[...exclude]});
 }
 for(const tab of document.querySelectorAll("[data-stage-view]"))tab.onclick=report(()=>visitDashboardView(async()=>{
   setStageView(tab.dataset.stageView);await list();
@@ -11400,9 +11377,10 @@ async function startDashboard() {
 }
 setInterval(()=>{void checkBrowserSession();},SESSION_CHECK_MS);
 document.addEventListener("visibilitychange",()=>{
-  if(!document.hidden&&["library-page","staging-page"].includes(activePage))void refreshNavigationCounts();
-  if(!document.hidden&&(!browserSession||Date.now()-browserSession.checkedAt>15000))
-    void checkBrowserSession(true);
+  if(document.hidden)return;
+  if(["library-page","staging-page"].includes(activePage))void refreshNavigationCounts();
+  void refreshStageClassification();
+  if(!browserSession||Date.now()-browserSession.checkedAt>15000)void checkBrowserSession(true);
 });
 window.addEventListener("focus",()=>{
   if(browserSession&&Date.now()-browserSession.checkedAt>15000)void checkBrowserSession(true);

@@ -958,28 +958,57 @@ with sync_playwright() as pw:
             outputs:[]}));
           window.fixtureItems=items;
           window.classificationBatchSize=2;window.holdClassification=true;window.classificationRemoves=false;
+          let run=null,snapshot=[];
+          const stagingVersion=()=>JSON.stringify(fixtureItems.map(i=>[i.candidate_id,i.revision,i.classified]));
+          function advanceClassification(){
+            const batch=snapshot.slice(run.processed,run.processed+classificationBatchSize);
+            classificationCalls.push({items:batch,reclassify:run.reclassify});
+            run.active=batch.map(item=>item.candidate_id);
+            function finish(){
+              if(run.reclassify){
+                run.skipped+=batch.length;
+                run.reasons.classifier_criteria_unchanged=run.skipped;
+              }else{
+                run.classified+=batch.length;
+                run.dispositions.promoted=run.classified;
+                fixtureItems=classificationRemoves?fixtureItems.filter(i=>!run.active.includes(i.candidate_id)):
+                  fixtureItems.map(i=>run.active.includes(i.candidate_id)?{...i,classified:true}:i);
+              }
+              run.active=[];
+              run.processed+=batch.length;
+              if(run.processed===run.total)run.phase="completed";
+              else if(run.phase==="pausing")run.phase="paused";
+              else advanceClassification();
+            }
+            if(holdClassification){
+              holdClassification=false;
+              window.releaseClassification=async()=>{finish();await refreshStageClassification();};
+            }else finish();
+          }
           call=async(path,body)=>{
             if(path.includes("/navigation-counts")){
               if(window.failNavCounts)throw Error("Simulated count refresh failure");
               const inbox=fixtureItems.filter(i=>i.state==="inbox").map(i=>i.candidate_id);
               const pending=body?.pending_discards;
-              return {staging:inbox.length,library:0,...(pending?{pending_inbox:inbox.filter(id=>pending.includes(id))}:{})};
+              return {staging:inbox.length,library:0,staging_snapshot:body?.staging_view?stagingVersion():undefined,
+                ...(pending?{pending_inbox:inbox.filter(id=>pending.includes(id))}:{})};
             }
-            if(path.endsWith("/connectors/classifier"))return {revision:7,config:{enabled:true,batch_size:classificationBatchSize}};
             if(path.endsWith("/operations"))return {operations:{},recovery_required:false};
-            if(path.endsWith("/staging/classify-unclassified")){
-              classificationCalls.push(body);
-              if(body.reclassify)return {classified:0,skipped:body.items.length,reasons:{classifier_criteria_unchanged:body.items.length}};
-              if(holdClassification){
-                holdClassification=false;
-                await new Promise(resolve=>window.releaseClassification=resolve);
+            if(path.endsWith("/staging/classification")){
+              if(body){
+                snapshot=fixtureItems.filter(i=>i.state==="inbox"&&!i.forwarding_approved&&!!i.classified===body.reclassify&&
+                  !body.exclude.includes(i.candidate_id)).map(({candidate_id,revision})=>({candidate_id,revision}));
+                run={id:body.request_id,reclassify:body.reclassify,filters:body.filters,total:snapshot.length,
+                  phase:snapshot.length?"running":"completed",processed:0,classified:0,skipped:0,active:[],reasons:{},dispositions:{}};
+                if(snapshot.length)advanceClassification();
               }
-              if(classificationRemoves){
-                fixtureItems=fixtureItems.filter(i=>!body.items.some(q=>q.candidate_id===i.candidate_id));
-              }else{
-                fixtureItems=fixtureItems.map(i=>body.items.some(q=>q.candidate_id===i.candidate_id)?{...i,classified:true}:i);
-              }
-              return {classified:body.items.length,skipped:0,reasons:{},dispositions:{promoted:body.items.length}};
+              return {run:structuredClone(run)};
+            }
+            if(path.endsWith("/staging/classification/actions")){
+              if(body.action==="pause")run.phase=run.active.length?"pausing":"paused";
+              if(body.action==="resume"){run.phase="running";advanceClassification();}
+              if(body.action==="end")run.phase="ended";
+              return {run:structuredClone(run)};
             }
             if(path.endsWith("/classifier-audit/correct")){
               correctionCalls.push(body);
@@ -1000,6 +1029,7 @@ with sync_playwright() as pw:
                 reclassifiable:i.state==="inbox"&&!!i.classified&&!i.forwarding_approved}));
               return {items:params.get("selection")==="1"?all:all.slice(offset,offset+limit),total:all.length,
                 unclassified_total:all.filter(i=>i.unclassified).length,reclassifiable_total:all.filter(i=>i.reclassifiable).length,
+                staging_snapshot:stagingVersion(),
                 capacity:{items:fixtureItems.length,max_items:100,bytes:0,max_bytes:1000},next_offset:offset+limit<fixtureItems.length?offset+limit:null};
             }
             if(path.endsWith("/actions")){
@@ -1096,14 +1126,14 @@ with sync_playwright() as pw:
     assert staging.locator("#stage-classify").is_visible()
     assert staging.locator("#stage-classify .nav-count").inner_text()=="3"
     staging.locator("#stage-classify").click()
-    staging.wait_for_function("classificationCalls.length===1 && stageClassificationBusy()")
+    staging.wait_for_function("classificationCalls.length===1 && stageClassification?.phase==='running'")
     progress=staging.locator("#stage-classification-progress progress")
     assert progress.evaluate("el=>[el.value,el.max]")==[0,3]
     assert staging.locator("#stage-classify").inner_text()=="Pause reclassification"
     # The actual navigation dispatcher must remain usable during paid work.
     staging.locator('[data-panel="operations-page"]').click()
     assert staging.locator("#operations-page").is_visible()
-    assert staging.evaluate("stageClassificationBusy()")
+    assert staging.evaluate("stageClassification?.phase") == "running"
     staging.locator('[data-panel="staging-page"]').click()
     assert staging.locator("#staging-page").is_visible()
     staging.locator("#stage-classify").click()
@@ -1118,7 +1148,7 @@ with sync_playwright() as pw:
     staging.get_by_role("button",name="Inbox",exact=True).click()
     assert staging.locator("#stage-classify").inner_text()=="Resume reclassification"
     staging.locator("#stage-classify").click()
-    staging.wait_for_function("classificationCalls.length===2 && !stageClassificationBusy() && !stageListBusy")
+    staging.wait_for_function("classificationCalls.length===2 && stageClassificationResult?.phase==='completed' && !stageListBusy")
     assert len(staging.evaluate("classificationCalls[0].items"))==2
     assert len(staging.evaluate("classificationCalls[1].items"))==1
     assert staging.evaluate("new Set(classificationCalls.flatMap(b=>b.items.map(i=>i.candidate_id))).size")==3
@@ -1128,7 +1158,7 @@ with sync_playwright() as pw:
     assert staging.locator("#stage-classify").is_hidden()
     staging.get_by_role("button",name="Reclassify Inbox",exact=True).click()
     staging.wait_for_function("field('status').textContent.includes('already use the saved classifier criteria')")
-    assert staging.evaluate("classificationCalls.slice(2).every(body=>body.reclassify && body.classifier_revision===7)")
+    assert staging.evaluate("classificationCalls.slice(2).every(body=>body.reclassify)")
     assert sum(len(batch["items"]) for batch in staging.evaluate("classificationCalls.slice(2)"))==3
     # A shrinking Inbox must still auto-page and its global badge must
     # reconcile after each committed batch (without waiting for the timer).
@@ -1147,7 +1177,7 @@ with sync_playwright() as pw:
     all_matching.uncheck()
     assert staging.locator("#bulk").is_hidden()
     staging.locator("#stage-classify").click()
-    staging.wait_for_function("classificationCalls.length===1 && stageClassificationBusy()")
+    staging.wait_for_function("classificationCalls.length===1 && stageClassification?.phase==='running'")
     # Simulate an external disposition of five earlier rows while a paid
     # batch is in flight. Offset append must rebase the visible range.
     staging.evaluate("fixtureItems.splice(9,5)")
@@ -1156,7 +1186,7 @@ with sync_playwright() as pw:
     staging.locator("#stage-sentinel").scroll_into_view_if_needed()
     staging.wait_for_function("stageLoaded===50 && !stageListBusy")
     assert staging.evaluate("[...stageCards.keys()].every((id,i)=>id===fixtureItems[i].candidate_id)")
-    assert staging.evaluate("stageClassificationBusy()")
+    assert staging.evaluate("stageClassification?.phase") == "running"
     staging.locator("#stage-classify").click()
     staging.evaluate("releaseClassification()")
     staging.wait_for_function("stageClassification?.phase==='paused' && !stageListBusy && stageTotal===42")

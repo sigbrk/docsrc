@@ -686,18 +686,45 @@ def check_collection_management(page, origin):
     page.evaluate("window.scrollTo(0,500)")
     feed_position = page.evaluate("() => desk.captureReaderPosition(navigationHash)")
     assert feed_position["feedOffset"] is not None
+    # A collection switch reloads the document. The returning page must use
+    # the service's run ID and counters instead of starting a second run.
+    classification={}
+    starts=[]
+    def classification_route(route):
+        if route.request.method=="POST":
+            body=route.request.post_data_json
+            starts.append(body["request_id"])
+            classification.update(id=body["request_id"],phase="running",total=4,processed=0,classified=0,
+                                  skipped=0,filters=body["filters"],reclassify=body["reclassify"],
+                                  active=[],reasons={},dispositions={},error=None)
+        route.fulfill(json={"run":classification or None})
+    classification_path="**/collections/reference/staging/classification"
+    page.route(classification_path,classification_route)
+    staging.locator("#stage-classify").click()
+    expect(staging.locator("#stage-classify")).to_have_text("Pause reclassification")
+    page.evaluate("window.scrollTo(0,500)")
+    feed_position = page.evaluate("() => desk.captureReaderPosition(navigationHash)")
     page.locator("body").press("Shift+C")
     expect(chip).to_have_text("Fixture workspace")
     expect(page).to_have_url(re.compile(r"page=settings-page"))
+    assert page.evaluate("stageClassification") is None
+    classification.update(processed=2,classified=2)
     page.locator("body").press("Shift+C")
     expect(chip).to_have_text("reference")
     expect(page).to_have_url(re.compile(r"page=staging-page"))
     expect(mode).to_have_value("feed")
+    expect(staging.locator("#stage-classify")).to_have_text("Pause reclassification")
+    assert page.evaluate("[stageClassification.id, stageClassification.processed]")==[starts[0],2]
     page.wait_for_function("""pos => {
         const card=stageCards.get(pos.key);
         return card?.state==="loaded"&&
           Math.abs(card.row.getBoundingClientRect().top-visibleViewportTop()-pos.feedOffset)<2;
     }""",arg=feed_position)
+    classification.update(phase="completed",processed=4,classified=4)
+    page.evaluate("refreshStageClassification()")
+    expect(page.locator("#status")).to_contain_text("4 classified")
+    assert len(starts)==1
+    page.unroute(classification_path)
 
     mode.select_option("split")
     search=staging.locator("#stage-keyword")

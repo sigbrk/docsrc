@@ -38,6 +38,7 @@ from .local import DESCRIPTOR,SOCKET,LocalServer,private_file
 from .http import HttpServer
 from .capture import acquire_pending_capture_steps
 from .address import listener_address
+from .inbox_classification import InboxClassifications
 from .source_profiles import SourceProfileCache
 
 logger = logging.getLogger(__name__)
@@ -252,6 +253,7 @@ class Application:
     connector_heartbeat: SchedulerHeartbeat=field(default_factory=SchedulerHeartbeat)
     source_profiles: SourceProfileCache=field(default_factory=SourceProfileCache)
     live_polls: LivePolls=field(default_factory=LivePolls)
+    inbox_classifications: InboxClassifications | None = None
 
 
 def serve(state: Path,port: int=8765, *, lan: str | None=None, authentication: str | None=None,
@@ -292,8 +294,10 @@ def serve(state: Path,port: int=8765, *, lan: str | None=None, authentication: s
         recover_interrupted(db)
         semantic_scheduler=SemanticScheduler(lib)
         credentials=Credentials(db)
+        inbox_classifications=InboxClassifications(lib)
         app=Application(lib,credentials,Sessions(credentials,trusted=authentication=="trusted"),
-                        uuid4().hex,secrets.token_urlsafe(32),authentication,semantic_scheduler,live_polls=scheduler.live_polls)
+                        uuid4().hex,secrets.token_urlsafe(32),authentication,semantic_scheduler,
+                        live_polls=scheduler.live_polls,inbox_classifications=inbox_classifications)
         descriptor=installation.state/DESCRIPTOR
         socket_path=installation.state/SOCKET
         for path,is_socket in ((descriptor,False),(socket_path,True)):
@@ -378,7 +382,8 @@ def serve(state: Path,port: int=8765, *, lan: str | None=None, authentication: s
                 next_semantic=0.0
                 # One outstanding job per lane. Browser retrieval can wait
                 # on an unrelated provider without delaying the next poll.
-                jobs={"recurring":recurring,"capture":lambda:acquire_pending_capture_steps(lib)}
+                jobs={"recurring":recurring,"capture":lambda:acquire_pending_capture_steps(lib),
+                      "classification":inbox_classifications.tick}
                 next_run=dict.fromkeys(jobs,0.0)
                 running={}
                 next_transfer_cleanup=0.0
@@ -415,6 +420,8 @@ def serve(state: Path,port: int=8765, *, lan: str | None=None, authentication: s
                                     app.connector_heartbeat.finish(True)
                                 next_run[lane]=now+1
                         elif now>=next_run[lane]:
+                            if lane=="classification" and not inbox_classifications.has_work():
+                                continue
                             try:
                                 running[lane]=dispatch.submit(work,network=True,lane=lane)
                             except Conflict:
