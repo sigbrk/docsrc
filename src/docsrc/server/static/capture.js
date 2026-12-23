@@ -2749,7 +2749,7 @@ async function consumers() {
       });
       const connect=collapsible(row,"Connect an external consumer");connect.classList.add("consumer-disclosure");
       connect.dataset.scrollKey="consumer-connect:"+item.id;connect.open=open.has(connect.dataset.scrollKey);
-      detailList(connect,[["Subscription ID",item.id],["Collection",item.collection],["Installation ID",browserSession?.installation],["Docsrc endpoint",listener]]);
+      detailList(connect,[["Subscription ID",item.id],["Collection ID",item.collection],["Installation ID",browserSession?.installation],["Docsrc endpoint",listener]]);
       const hasToken=append(connect,"p",item.credential_configured?"Consumer token configured.":browserSession?.authentication==="required"?"Consumer token required.":"Trusted access: token optional.");
       const tokenBox=append(connect,"div","");
       const issue=button(connect,item.credential_configured?"Replace consumer token":"Create consumer token",async()=>{
@@ -2761,7 +2761,7 @@ async function consumers() {
           item.credential_configured=true;issue.textContent="Replace consumer token";
           hasToken.textContent="Consumer token configured.";
           tokenBox.replaceChildren();
-          quietText(tokenBox,"Copy this token now and set DOCSRC_CONSUMER_TOKEN in the adapter's environment. It will not be shown again.");
+          quietText(tokenBox,"Copy this token now; it will not be shown again. Store it privately in the receiver. For the Git adapter, set DOCSRC_CONSUMER_TOKEN.");
           copyConsumerValue(tokenBox,"Consumer token",result.token,{secret:true});
           button(tokenBox,"Done",()=>tokenBox.replaceChildren(),"quiet");
         }finally{issue.disabled=false;}
