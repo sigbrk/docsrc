@@ -17,7 +17,11 @@ class Conflict(CoreError):
     """The request conflicts with existing durable state."""
 
 
-class IntakeBlocked(Conflict):
+class ActionConflict(Conflict):
+    """A conflict with a fixed explanation safe to show to the operator."""
+
+
+class IntakeBlocked(ActionConflict):
     """An intake conflict with a client-safe explanation."""
 
 

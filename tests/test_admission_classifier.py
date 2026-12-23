@@ -300,6 +300,7 @@ class AdmissionIntegrationTest(unittest.TestCase):
                                 for item in Staging(lib).list(owner,collection)["items"]))
 
     def test_staging_edit_during_reclassification_only_invalidates_that_candidate(self):
+        from docsrc.core.io_steps import run_inline
         with open_installation(self.state) as (i,db):
             lib=Library(i,db)
             scheduler=self.scheduler(lib,self.adapter(("one","two")))
@@ -319,6 +320,10 @@ class AdmissionIntegrationTest(unittest.TestCase):
             self.assertEqual(done.exception.value["classified"],1)
             self.assertEqual(stage.show(LOCAL_OWNER,first)["state"],"filtered")
             self.assertEqual(db.execute("SELECT count(*) FROM admission_audit").fetchone()[0],1)
+            with patch.object(classifier,"infer") as infer:
+                stale=run_inline(classifier.classify_staged_steps(lib,LOCAL_OWNER,"reference",[(first,revision)]))
+                infer.assert_not_called()
+            self.assertEqual((stale["skipped"],stale["reasons"]),(1,{"candidate_changed":1}))
 
     def test_frozen_inference_receives_all_three_rubric_scopes(self):
         with open_installation(self.state) as (i,db):

@@ -21,7 +21,7 @@ from .admission_policy import (
     BatchJudgments,ClassifierSettings,DIMENSIONS,InvalidJudgmentBatch,Judgment,ResolvedSourcePolicy,disposition,rubric_digest,uncertain,
 )
 from .collections import require_collection_writable
-from .commands import Actor,Conflict,CoreError,IntegrityError
+from .commands import ActionConflict,Actor,Conflict,CoreError,IntegrityError
 from .io_steps import IO
 from .models import AcquisitionRequest,DocumentPacket,DocumentIdentity,fingerprint
 from .retention import identity_digest, request_revoked
@@ -1450,12 +1450,12 @@ def classify_staged_steps(library,actor: Actor,collection: str,items: list[tuple
     staging.recover()
     revision,config=settings(db,collection)
     if not config.enabled or not config.allow_hosted:
-        raise CoreError("Enable the admission classifier before classifying inbox items.")
+        raise ActionConflict("The admission classifier is off for this collection. Enable it in Classifier settings and restart classification from Staging.")
     principal="stage-classifier-"+uuid4().hex
     active=library.active_stage_classifications
     locked=set().union(*active.values()) if active else set()
     if any(candidate in locked for candidate,_ in items):
-        raise Conflict("classification of a selected candidate is already running")
+        raise ActionConflict("Another classification run is processing one or more selected Inbox items. Wait for it to finish, then refresh Staging and classify the remaining items.")
     active[principal]={candidate for candidate,_ in items}
     classified=0; reasons=Counter(); routed=Counter()
     reviewer=Actor(principal,frozenset({collection}),can_save=True,can_stage=True,can_review=True)
@@ -1465,20 +1465,33 @@ def classify_staged_steps(library,actor: Actor,collection: str,items: list[tuple
             for candidate,version in items[start:start+config.batch_size]:
                 try:
                     row=staging._row(collection,candidate)
-                    if (row["revision"]!=version or candidate in library.active_review_acquisitions
-                        or candidate not in unclassified_candidates(db,collection,candidate)):
+                    if row["revision"]!=version or row["state"]!="inbox":
+                        reasons["candidate_changed"]+=1
+                        continue
+                    if candidate in library.active_review_acquisitions:
+                        reasons["acquisition_in_progress"]+=1
+                        continue
+                    if candidate not in unclassified_candidates(db,collection,candidate):
+                        reasons["no_longer_unclassified"]+=1
                         continue
                     resolved=_staged_policy(db,collection,candidate,config)
-                    if resolved is None:continue
+                    if resolved is None:
+                        reasons["source_policy_unavailable"]+=1
+                        continue
                     policy,reason,author,feedback_actor,reply_criteria,discovery_context,source_key=resolved
-                    if policy.archive=="all":continue
+                    if policy.archive=="all":
+                        reasons["archive_all_bypasses_classifier"]+=1
+                        continue
                     loaded=staging._classification_input(row)
-                    if loaded is None:continue
+                    if loaded is None:
+                        reasons["insufficient_evidence"]+=1
+                        continue
                     value,metadata,identity,format=loaded
-                    if identity is None:continue
                     # Native prepared tweet Markdown can include an ancestor
                     # chain. Classify only the verified retained timeline record.
-                    if format=="markdown" and identity.namespace=="tweet_status":continue
+                    if identity is None or (format=="markdown" and identity.namespace=="tweet_status"):
+                        reasons["insufficient_evidence"]+=1
+                        continue
                     require_identity(db,collection,identity)
                     found=library._document(collection,identity)
                     if found:require_active(db,found["id"],collection)
@@ -1501,6 +1514,7 @@ def classify_staged_steps(library,actor: Actor,collection: str,items: list[tuple
                     values[request_id]=value
                     expected[candidate]=version
                 except (CoreError,ValueError,TypeError,UnicodeError):
+                    reasons["staged_input_unavailable"]+=1
                     continue
             def fence():
                 require_collection_writable(db,collection)

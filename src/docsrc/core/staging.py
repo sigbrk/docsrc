@@ -23,7 +23,7 @@ from docsrc.acquisition.tweet import (BROWSER_IMAGES, TweetMediaCache, browser_i
                                      fetch_staged_tweet_image, staged_tweet_image_url)
 from .acquisition_group import create_group, finish_group, group_row
 from .io_steps import IO, run_inline
-from .commands import Actor, Conflict, CoreError, IntegrityError, IntakeRequest, ReviewCommand, StageReceipt
+from .commands import ActionConflict, Actor, Conflict, CoreError, IntegrityError, IntakeRequest, ReviewCommand, StageReceipt
 from .collections import require_collection_writable, validate_collection_id
 from .catalog import FILTER_KINDS, KINDS, FILE_TYPES, classify_metadata
 from .filesystem import artifact_limit, checked_dir, fsync_dir, verify, write_new, read_regular
@@ -1662,18 +1662,18 @@ class Staging:
         binding = fingerprint(asdict(command) if timeline_media is None else {**asdict(command),"timeline_media":timeline_media})
         row = self._row(collection,command.candidate_id)
         if row["id"] in self.library.active_review_acquisitions:
-            raise Conflict("candidate acquisition is still active")
+            raise ActionConflict("Content acquisition is still running for this item. Wait for it to finish, then refresh the item in Staging.")
         prior = self.db.execute("SELECT * FROM review_requests WHERE actor=? AND collection=? AND id=?",args).fetchone()
         if prior:
             if prior["binding"] != binding:
-                raise Conflict("review request ID already binds another action or revision")
+                raise ActionConflict("This request was already used for a different review action or item revision. Refresh the item in Staging and choose the action again.")
             if prior["status"] == "done":
                 return self._receipt(row,command.request_id)
             if prior["status"] == "pending" and prior["action"] == "promote" and row["state"] == "promoting":
                 return self._promote(actor,row,command,timeline_media=timeline_media,record_feedback=record_feedback)
             raise CoreError("review attempt did not complete; inspect the candidate and use a new request ID")
         if self._other_request(args,review=True):
-            raise Conflict("request ID belongs to another intake")
+            raise ActionConflict("This request was already used for another intake. Refresh the item in Staging and choose the action again.")
         expected_revision=command.expected_revision
         if command.action=="promote":
             acquisition=ReviewCommand("promote-thread-"+fingerprint(command.request_id),
@@ -1689,16 +1689,16 @@ class Staging:
                 if acquired.revision!=expected_revision or row["state"]!="inbox" or row["retrieval"]!="ready":
                     raise Conflict("candidate changed during thread acquisition")
         if row["revision"] != expected_revision:
-            raise Conflict("review revision changed; inspect before retrying")
+            raise ActionConflict("This item changed after the review action was requested. Refresh the item in Staging and review it before trying again.")
         retry_article=command.action=="acquire_article"
         if retry_article and not self.needs_article(row):
             raise Conflict("candidate does not have a prepared X Article teaser")
         action = "acquire" if retry_article else command.action
         state = row["state"]
         if state not in {"inbox","filtered"}:
-            raise Conflict("candidate is not available for a new review action")
+            raise ActionConflict("This item is no longer open for review. Refresh Staging to see its latest status.")
         if action == "filter" and state != "inbox" or action == "restore" and state != "filtered":
-            raise Conflict("review action does not match candidate state")
+            raise ActionConflict("This item is no longer in the queue where the action was requested. Refresh Staging to see its latest status.")
         if action in {"acquire","refresh","promote"} and state != "inbox":
             raise Conflict("restore a filtered candidate before acquisition or promotion")
         if action in {"refresh","promote"} and row["retrieval"] != "ready":

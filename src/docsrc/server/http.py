@@ -24,7 +24,7 @@ from docsrc.core.admission_policy import ClassifierSettings
 from docsrc.core.installation import open_read_snapshot
 from docsrc.core.library import Library
 from docsrc.core.io_steps import IO,run_inline
-from docsrc.core.commands import Actor,CoreError,Conflict,IntegrityError,ReviewCommand
+from docsrc.core.commands import ActionConflict,Actor,CoreError,Conflict,IntegrityError,ReviewCommand
 from docsrc.core.collections import (
     COLLECTION_NAME_LIMIT, CollectionDeleteBlocked, collection_inventory, collection_name, collection_names,
     create_named_collection, delete_empty_collection, rename_collection, select_collection,
@@ -1759,8 +1759,11 @@ class Handler(BaseHTTPRequestHandler):
             self._json(409,{"detail":str(exc)},{"X-Docsrc-Error":"already_saved_for_staging"})
         except CaptureConflict as exc:
             self._json(409,{"detail":str(exc)},{"X-Docsrc-Error":exc.code})
+        except ActionConflict as exc:
+            self._json(409,{"detail":str(exc)},{"X-Docsrc-Error":"action_conflict"})
         except Conflict:
-            self._json(409,{"detail":"request or revision conflict; inspect current state"})
+            self._json(409,{"detail":"The request could not be applied to the current workspace state. Reload the affected view before retrying."},
+                       {"X-Docsrc-Error":"workspace_conflict"})
         except (IntegrityError,sqlite3.Error,OSError) as exc:
             self._service_failure(503,exc,"Operation unavailable or interrupted")
         except (ValueError,CoreError):

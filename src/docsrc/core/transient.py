@@ -10,7 +10,7 @@ from uuid import uuid4
 
 from .collections import require_collection_writable
 from .bookmarks import BOOKMARK_ON_SAVE
-from .commands import Actor, Conflict, CoreError, IntegrityError, IntakeBlocked
+from .commands import ActionConflict, Actor, Conflict, CoreError, IntegrityError, IntakeBlocked
 from .filesystem import checked_dir, fsync_dir, verify, write_new
 from .library import packet_fingerprint
 from .models import DocumentPacket, fingerprint
@@ -471,7 +471,7 @@ def _review_ready(library,actor,collection,candidate_id,revision,request_id,*,di
                    (collection,actor.id,request_id)).fetchone()
     if old:
         if old["binding"]!=binding:
-            raise Conflict("independent review ID already bound")
+            raise ActionConflict("This request was already used for a different review action or item revision. Refresh the item in Staging and choose the action again.")
         if old["completed_at"]:
             return read_document_fields(json.loads(old["result"]))
         effective=json.loads(old["assessment"])
@@ -480,8 +480,10 @@ def _review_ready(library,actor,collection,candidate_id,revision,request_id,*,di
         staging=Staging(library)
         row=staging._row(collection,candidate_id)
         is_archived=row["state"]=="promoted" and disposition=="delivery"
-        if row["revision"]!=revision or not (is_archived or row["state"]=="inbox" and row["retrieval"]=="ready"):
-            raise Conflict("acquire and review the current frozen candidate first")
+        if row["revision"]!=revision:
+            raise ActionConflict("This item changed after the review action was requested. Refresh the item in Staging and review it before trying again.")
+        if not (is_archived or row["state"]=="inbox" and row["retrieval"]=="ready"):
+            raise ActionConflict("This item is no longer ready to save or forward. Refresh Staging and check its review and acquisition status.")
         if user_context:
             if is_archived or automatic_approval or db.execute("""SELECT 1 FROM delivery_ext_reviews
                     WHERE collection=? AND candidate_id=? AND disposition='delivery' AND completed_at IS NOT NULL""",
@@ -576,7 +578,7 @@ def _review_ready(library,actor,collection,candidate_id,revision,request_id,*,di
                               status="saved_and_forwarded",save_and_forward=True)
     else:
         if row["revision"]!=revision:
-            raise Conflict("candidate changed before independent delivery approval")
+            raise ActionConflict("This item changed before forwarding approval. Refresh the item in Staging and review it before trying again.")
         if row["state"]=="promoted":
             from . import delivery
             results=[]
@@ -616,7 +618,7 @@ def _review_ready(library,actor,collection,candidate_id,revision,request_id,*,di
                     (stamp,json.dumps(wire_document_fields(result),sort_keys=True),collection,actor.id,request_id))
             return result
         if row["state"]!="inbox" or row["retrieval"]!="ready":
-            raise Conflict("candidate changed before independent delivery approval")
+            raise ActionConflict("This item is no longer ready for forwarding approval. Refresh Staging and check its review and acquisition status.")
         previous=db.execute("""SELECT result FROM delivery_ext_reviews WHERE collection=? AND candidate_id=?
             AND disposition='delivery' AND completed_at IS NOT NULL ORDER BY rowid DESC LIMIT 1""",
             (collection,candidate_id)).fetchone()

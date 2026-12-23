@@ -971,11 +971,16 @@ with sync_playwright() as pw:
               return {classified:body.items.length,skipped:0,reasons:{},dispositions:{promoted:body.items.length}};
             }
             if(path.endsWith("/classifier-audit/correct")){
-              correctionCalls.push(body);return {action:body.action,labels:{relevance:"irrelevant"}};
+              correctionCalls.push(body);
+              if(window.failAuditCorrection)throw Object.assign(Error("The correction target changed. Refresh Classifier audit and choose an available correction."),{code:"action_conflict"});
+              return {action:body.action,labels:{relevance:"irrelevant"}};
             }
             if(path.includes("/classifier-audit?"))return {items:[auditFixture],total:1,retention_days:14,next_offset:null};
             if(path.startsWith("/api/v2/staging/suggestions"))return {authors:["@fixturea","@fixtureb","@fixturec"],kinds:["tweet","publication"],file_types:[".pdf"],available_kinds:["tweet"],available_file_types:[]};
-            if(path.includes("/test-undo")){otherCalls.push(body);return {};}
+            if(path.includes("/test-undo")){
+              if(body.conflict)throw Object.assign(Error("The request could not be applied to the current workspace state."),{code:"workspace_conflict"});
+              otherCalls.push(body);return {};
+            }
             if(path.startsWith("/api/v2/staging?")){
               if(discardCalls.length)throw Error("Simulated list refresh failure");
               const params=new URLSearchParams(path.split("?")[1]);
@@ -1193,10 +1198,23 @@ with sync_playwright() as pw:
     assert staging.evaluate("discardCalls[0].request_id")==queued["data"]["requests"][0]["request_id"]
     # The audit correction and a generic request share the same durable queue.
     staging.get_by_role("button",name="Classifier audit",exact=True).click()
+    staging.evaluate("""()=>queueRequest("Deleting fixture",["fixture:conflict"],"/api/v2/test-undo",{conflict:true},"staging-page","Deleted.")""")
+    staging.clock.fast_forward(31000)
+    staging.wait_for_function("field('status').textContent.includes('Open Staging') && readPendingActions().length===0")
+    assert staging.locator("#status").inner_text().startswith("Deleting fixture · Not confirmed.")
     assert staging.locator("#results .audit-correction-actions button").count()==2
     assert staging.get_by_role("button",name="Irrelevant — Remove from library only · Relevance feedback",exact=True).is_visible()
     assert staging.get_by_role("button",name="Irrelevant — Remove from library & cancel pending delivery · Relevance feedback",exact=True).count()==0
-    staging.get_by_role("button",name="Not worth archiving — Remove from library only · Archival feedback",exact=True).click()
+    correction=staging.get_by_role("button",name="Not worth archiving — Remove from library only · Archival feedback",exact=True)
+    staging.evaluate("window.failAuditCorrection=true")
+    correction.click()
+    staging.clock.fast_forward(31000)
+    staging.wait_for_function("field('status').textContent.includes('Refresh Classifier audit') && readPendingActions().length===0")
+    assert staging.locator("#status").inner_text()==(
+        "Correcting classifier decision · Not worth archiving · Audit correction · Not confirmed. "
+        "The correction target changed. Refresh Classifier audit and choose an available correction.")
+    staging.evaluate("()=>{window.failAuditCorrection=false;correctionCalls=[];}")
+    correction.click()
     staging.evaluate("""()=>queueRequest("Deleting fixture",["fixture:delete"],"/api/v2/test-undo",{digest:"exact"},"","Deleted.")""")
     staging.evaluate("""()=>queueRequest("Restored fixture",[],"/api/v2/test-undo",{revision:2},"","Undone.",{undo:true})""")
     jobs=staging.evaluate("readPendingActions()")

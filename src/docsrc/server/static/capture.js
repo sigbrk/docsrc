@@ -395,6 +395,12 @@ function registerUndo(label,keys,cancel,reverse,{id,deadline,order=++undoSequenc
   syncUndoControls();
   return action;
 }
+function actionFailure(label,error,{subject,area}={}){
+  const heading=subject?.title?label+" · "+subject.title:label;
+  const detail=error.code==="workspace_conflict"&&area?
+    "This request no longer matches the current state. Open "+area+" and check the latest status before trying again.":error.message;
+  return heading+" · Not confirmed. "+detail;
+}
 function deferDestructive(label,keys,run,refresh,options){
   if(keys.some(undoPending))throw Error("This item already has a pending action.");
   const {deadline,id,persisted=false,onFinish=()=>{},onUndo=()=>{}}=options;
@@ -408,7 +414,11 @@ function deferDestructive(label,keys,run,refresh,options){
     if(scope!==undoScope()||sessionSuspended){finish(!persisted);return;}
     action.submitted=true;action.row.remove();syncUndoControls();
     try{await run();}
-    catch(error){field("notice").classList.add("error");field("status").textContent=error.message+" Check current state before retrying.";}
+    catch(error){
+      if(scope===undoScope()&&!sessionSuspended){
+        field("notice").classList.add("error");field("status").textContent=actionFailure(label,error,options);
+      }
+    }
     finally{
       // Keep the row hidden until the authoritative refresh has completed.
       // Unhiding then removing it causes a layout jump above the viewport.
@@ -424,8 +434,10 @@ function offerUndo(label,undo,options){
   const finish=(forget=true)=>{
     clearTimeout(timer);undoActions.delete(id);if(forget)onFinish();action.row.remove();syncUndoControls();
   };
-  const action=registerUndo(label,[],()=>finish(!persisted),()=>{
-    finish();return undo();
+  const action=registerUndo(label,[],()=>finish(!persisted),async()=>{
+    finish();
+    try{await undo();}
+    catch(error){throw Error(actionFailure("Undo · "+label,error,options));}
   },{...options,id,deadline});
   const timer=setTimeout(()=>finish(),Math.max(0,deadline-Date.now()));
   action.forget=finish;
@@ -3584,7 +3596,13 @@ function classificationCounts(parent,classification){
 function admissionReason(code){
   return ({archive_all_bypasses_classifier:"Source policy was Archive everything",
     classifier_disabled:"Admission classifier was disabled for this collection",
-    rubric_not_configured:"No research interests or monitoring reason configured"})[code]||humanLabel(code);
+    rubric_not_configured:"No research interests or monitoring reason configured",
+    candidate_changed:"Item changed or left the Inbox",acquisition_in_progress:"Content acquisition still running",
+    no_longer_unclassified:"Item no longer eligible for classification",
+    review_action_pending:"Another Staging action is pending for the item",
+    source_policy_unavailable:"The monitored source’s current policy is unavailable",
+    insufficient_evidence:"No verified text available for classification",
+    staged_input_unavailable:"Staged content could not be used for classification"})[code]||humanLabel(code);
 }
 function renderConnectorClassifier(value){return preserveViewport(()=>renderConnectorClassifierContent(value));}
 function renderConnectorClassifierContent(value){
@@ -7639,17 +7657,19 @@ function auditCard(item){
     for(const option of item.correction_options){
       const destructive=["withdraw_irrelevant","retract_irrelevant","withdraw_ephemeral"].includes(option.action);
       const body={actor:item.actor,request_id:item.request_id,action:option.action,binding:option.binding};
+      const copy=correctionCopy[option.action]||{label:humanLabel(option.action)};
+      const label="Correcting classifier decision · "+copy.label,subject={title:item.title||title};
       const run=async()=>{
         for(const b of controls.querySelectorAll("button"))b.disabled=true;
         try{await applyAuditCorrection(body);}
+        catch(error){throw Error(actionFailure(label,error,{subject,area:"Classifier audit"}));}
         finally{for(const b of controls.querySelectorAll("button"))b.disabled=false;}
       };
-      const copy=correctionCopy[option.action]||{label:humanLabel(option.action)};
       const effect=option.action==="withdraw_irrelevant"&&option.pending?"Remove from library & cancel pending delivery · Relevance feedback":
         option.action==="retract_irrelevant"&&option.discard_review?(option.pending?"Discard from staging & cancel pending delivery":"Discard from staging"):
         copy.effect;
       const control=button(controls,copy.label,()=>{
-        if(destructive)queuePendingAction("Correcting classifier decision",[row.dataset.undoKey],"audit",body);
+        if(destructive)queuePendingAction(label,[row.dataset.undoKey],"audit",body,{subject});
         else return run();
       },destructive?"danger":"quiet");
       if(effect){
@@ -7952,11 +7972,13 @@ async function executePendingAction(job){
 function schedulePendingAction(job){
   const {id,deadline,keys,label,kind}=job;
   const removesConnector=keys.some(key=>key.startsWith("connector:"));
-  const options={id,deadline,order:job.order,subject:job.subject,persisted:true,onFinish:()=>{
+  const page=({discard:"staging-page",author_remove:"connectors-page",connector_remove:"connectors-page",batch_delete:"library-page"})[kind]||job.data?.page;
+  const area=kind==="audit"?"Classifier audit":({"staging-page":"Staging","library-page":"Library",
+    "settings-page":"Settings","consumers-page":"Consumers","connectors-page":"Connectors","sources-page":"Sources"})[page];
+  const options={id,deadline,order:job.order,subject:job.subject,area,persisted:true,onFinish:()=>{
     forgetPendingAction(id);if(kind==="discard")finishStageDiscardProjection(job);
     if(removesConnector)syncConnectorRemovalProjection();
   }};
-  const page=({discard:"staging-page",author_remove:"connectors-page",connector_remove:"connectors-page",batch_delete:"library-page"})[kind]||job.data?.page;
   const refresh=()=>refreshActionPage(page,{navigation:kind!=="discard"});
   if(job.undo){
     if(deadline<=Date.now()){forgetPendingAction(id);return;}
@@ -7965,7 +7987,13 @@ function schedulePendingAction(job){
       await executePendingAction(job);
       if(job.scope!==undoScope()||sessionSuspended)return;
       if(pending)pending.confirmed=true;
-      await refresh();
+      try{await refresh();}
+      catch(error){
+        if(job.scope===undoScope()&&!sessionSuspended){
+          field("notice").classList.add("error");
+          field("status").textContent="Undo completed for “"+label+"”. Could not refresh "+(area||"the current view")+". "+error.message;
+        }
+      }
     },options);
   }else deferDestructive(label,keys,()=>executePendingAction(job),refresh,{...options,onUndo:()=>{
     if(removesConnector&&job.data.returnTo&&activePage==="connectors-page"&&activeConnectorTab==="overview")
@@ -8593,7 +8621,7 @@ async function classifyUnclassified(){
     if(!run.items.length){field("status").textContent="No unclassified matching Inbox items.";return;}
     syncStageClassification();
     const status=await call("/api/v2/connectors/classifier");
-    if(!status.config?.enabled)throw Error("Enable the admission classifier before classifying inbox items.");
+    if(!status.config?.enabled)throw Error("The admission classifier is off for this collection. Enable it in Classifier settings and classify the remaining items from Staging.");
     // Submit a configured batch at a time so real progress and pause work
     // without breaking model batches or aborting a paid inference.
     const batchSize=Math.max(1,Math.min(50,status.config.batch_size));
@@ -8617,6 +8645,8 @@ async function classifyUnclassified(){
         throw Error("The classifier did not confirm every candidate in the batch.");
       run.classified+=result.classified;run.skipped+=result.skipped+items.length-eligible.length;
       run.processed+=items.length;
+      if(eligible.length!==items.length)
+        run.reasons.review_action_pending=(run.reasons.review_action_pending||0)+items.length-eligible.length;
       for(const [reason,count] of Object.entries(result.reasons||{}))run.reasons[reason]=(run.reasons[reason]||0)+count;
       for(const [state,count] of Object.entries(result.dispositions||{}))run.dispositions[state]=(run.dispositions[state]||0)+count;
       syncStageSelection();
@@ -8628,7 +8658,7 @@ async function classifyUnclassified(){
         try{await list(0,true);reconciled=true;}catch{/* retain the last confirmed view */}
     }
     summary=run.classified+" classified · "+run.skipped+" skipped."+
-      Object.entries(run.reasons).map(([reason,count])=>" · "+humanLabel(reason)+": "+count).join("")+
+      Object.entries(run.reasons).map(([reason,count])=>" · "+admissionReason(reason)+" ("+formatNumber(count)+")").join("")+
       Object.entries(run.dispositions).map(([state,count])=>" · "+({promoted:"Saved",filtered:"Set aside",transient:"Approved for forwarding",forwarded_review:"Approved for forwarding · archival review in Inbox",staged:"Left in review"}[state]||humanLabel(state))+": "+count).join("");
     if(run.processed<run.items.length){
       run.phase="paused";
@@ -8637,7 +8667,7 @@ async function classifyUnclassified(){
     field("status").textContent=summary;
   }catch(error){
     reconciled=false;
-    throw Error(run.classified+" classified before interruption · "+error.message);
+    throw Error("Inbox classification did not finish. "+formatNumber(run.classified)+" classified before the interruption. "+error.message);
   }finally{
     if(run.phase!=="paused"){stageClassification=null;removeProgressNotice("reclassification");}
     // Navigation is allowed throughout; never replace another page's list.

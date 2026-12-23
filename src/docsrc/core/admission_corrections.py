@@ -10,7 +10,7 @@ from datetime import datetime,timedelta,timezone
 import json
 
 from .collections import require_collection_writable
-from .commands import Actor,Conflict,CoreError,ReviewCommand
+from .commands import ActionConflict,Actor,CoreError,ReviewCommand
 from .models import fingerprint
 
 
@@ -123,16 +123,16 @@ def correct_steps(library,actor: Actor,collection: str,principal: str,request: s
     days=settings(db,collection)[1].audit_retention_days
     row=db.execute("""SELECT * FROM admission_audit WHERE collection=? AND actor=? AND request_id=?
         AND acted_at>?""",(collection,principal,request,_stamp(now-timedelta(days=days)))).fetchone()
-    if row is None:raise Conflict("classifier audit entry expired or unavailable")
+    if row is None:raise ActionConflict("This classifier audit entry expired or is no longer available. Refresh Classifier audit.")
     evidence=json.loads(row["evidence"])
     item={**dict(row),**evidence}
     if evidence.get("correction"):
         previous=evidence["correction"]
         if previous["action"]==action and previous.get("binding")==binding:return previous
-        raise Conflict("audit entry already corrected; inspect its current disposition")
+        raise ActionConflict("This entry already has a different correction. Refresh Classifier audit to see the recorded decision.")
     target=_targets(db,collection,item).get(action)
     if target is None or _binding(collection,item,action,target)!=binding:
-        raise Conflict("correction target changed; refresh the audit")
+        raise ActionConflict("The correction target changed. Refresh Classifier audit and choose an available correction.")
     key="audit-"+fingerprint({"collection":collection,"actor":principal,"request":request,"action":action})
     stage=Staging(library)
     labels={"relevance":"relevant"}
@@ -170,7 +170,7 @@ def correct_steps(library,actor: Actor,collection: str,principal: str,request: s
             disposition={"save":"archive_only","forward":"delivery","save_and_forward":"save_and_forward"}[action],
             labels=labels,record_feedback=False)
         if result.get("status") not in {"promoted","delivery_approved","saved_and_forwarded"}:
-            raise Conflict("correction did not reach a completed disposition; inspect staging")
+            raise ActionConflict("The correction started, but its outcome could not be confirmed. Check the item in Staging before retrying.")
     # Feedback is recorded only after a successful lifecycle operation, or
     # an explicitly labeled feedback-only action when custody is unavailable.
     require_collection_writable(db,collection)
@@ -183,5 +183,5 @@ def correct_steps(library,actor: Actor,collection: str,principal: str,request: s
             AND json_extract(evidence,'$.correction') IS NULL""",
             (json.dumps(evidence,ensure_ascii=True,sort_keys=True,separators=(",",":")),collection,principal,request)).rowcount
         if changed!=1:
-            raise Conflict("audit entry changed after correction; inspect its actual disposition")
+            raise ActionConflict("The action ran, but the audit entry changed before the correction could be recorded. Refresh Classifier audit and check the item's current outcome.")
     return correction
