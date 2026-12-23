@@ -3577,6 +3577,11 @@ function classificationCounts(parent,classification){
   section.title="Admission decisions, including retries, not completed archival or staging. See Collection reliability for actual intake.";
   countsRow(section,Object.fromEntries(Object.keys(labels).map(key=>[key,outcomes[key]||0])),labels);
 }
+function admissionReason(code){
+  return ({archive_all_bypasses_classifier:"Source policy was Archive everything",
+    classifier_disabled:"Admission classifier was disabled for this collection",
+    rubric_not_configured:"No research interests or monitoring reason configured"})[code]||humanLabel(code);
+}
 function renderConnectorClassifier(value){return preserveViewport(()=>renderConnectorClassifierContent(value));}
 function renderConnectorClassifierContent(value){
   const revision=connectorClassifier?.revision;
@@ -3596,6 +3601,8 @@ function renderConnectorClassifierContent(value){
   const edit=button(heading,"Classifier settings",()=>classifierEditor(panel));edit.dataset.scrollKey="classifier-settings";edit.disabled=!!connectorEditPanel;
   panelToggleState(edit,false,"Classifier settings","Close settings");
   quietText(panel,policyLine(config.defaults));
+  if(config.enabled&&config.defaults.archive==="all")
+    quietText(panel,"Sources that inherit Archive everything skip classification. Choose a different archive policy to classify them.");
   const usage=connectorClassifier.usage||{},last=connectorClassifier.last_run;
   const facts=[["Model",config.model],["Last run",last?dateStamp(last.started_at):"Never"],
     ["Requests today",formatNumber(usage.requests||0)+" / "+formatNumber(config.daily_requests)],
@@ -3610,6 +3617,9 @@ function renderConnectorClassifierContent(value){
     if(usage.budget_tokens>=config.daily_tokens)budget.classList.add("warning-text");
   }
   if(last?.error_code)quietText(panel,"Last classifier failure: "+humanLabel(last.error_code)).classList.add("warning-text");
+  const reasons=Object.entries(connectorClassifier.reasons||{});
+  if(!last&&reasons.length)
+    quietText(panel,"Skipped classification · "+reasons.map(([reason,count])=>admissionReason(reason)+" ("+formatNumber(count)+")").join(" · "));
   classificationCounts(panel,connectorClassifier);
 }
 function classifierSection(form,title){
@@ -7061,14 +7071,13 @@ function stageKey(item){
 }
 function showAdmissionAssessment(parent,item){
   const value=item.classifications?.[0];
-  if(!value||["classifier_disabled","archive_all_bypasses_classifier"].includes(value.reason))return;
-  renderAdmissionAssessment(parent,value);
+  if(value)renderAdmissionAssessment(parent,value);
 }
 function renderAdmissionAssessment(parent,value){
   const panel=append(parent,"div","");panel.className="stage-classification";
   if(!value.proposed){
     // A missing inference is not three zero-confidence judgments.
-    if(value.reason)quietText(panel,"Not classified · "+humanLabel(value.reason));
+    if(value.reason)quietText(panel,"Not classified · "+admissionReason(value.reason));
     return;
   }
   const dimensions=append(panel,"div","");dimensions.className="assessment-dimensions";

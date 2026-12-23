@@ -104,6 +104,10 @@ with sync_playwright() as pw:
       renderConnectorScheduler({last_check:"2026-12-15T10:00:00Z"});
       renderConnectorClassifier(connectorClassifier);renderConnectors(fixture.items,true);
     }""",fixture)
+    classifier_panel=page.locator("#connector-classifier")
+    page.evaluate("""()=>renderConnectorClassifier({...connectorClassifier,
+      config:{...connectorClassifier.config,enabled:true},reasons:{rubric_not_configured:4}})""")
+    assert classifier_panel.get_by_text("Skipped classification · No research interests or monitoring reason configured (4)",exact=True).is_visible()
     # Connection details identify the stable collection ID, not its display name.
     consumer_collection_id="12345678-1234-4234-8234-123456789abc"
     page.evaluate("""async collectionId=>{
@@ -134,8 +138,8 @@ with sync_playwright() as pw:
         last_run:{started_at:"2026-12-15T10:00:00Z",state:"succeeded"}};
       renderConnectorClassifier(value);
     }""")
-    classifier_panel=page.locator("#connector-classifier")
     assert classifier_panel.locator(".status-title").get_by_text("Enabled",exact=True).is_visible()
+    assert classifier_panel.get_by_text("Sources that inherit Archive everything skip classification.",exact=False).is_visible()
     facts=classifier_panel.locator(".connector-facts")
     assert facts.get_by_text("Input / output tokens today",exact=True).is_visible()
     assert facts.locator("dd").filter(has_text=re.compile(r"^664,311 / 13,514(?:Budget|$)")).is_visible()
@@ -641,12 +645,14 @@ with sync_playwright() as pw:
     page.evaluate("field('status').textContent='Notification'")
     page.locator("#dismiss-status").click()
     unchanged()
-    page.evaluate("offerUndo('Fixture undo',()=>{})")
+    def fixture_undo(label):
+        page.evaluate("label=>offerUndo(label,()=>{},{id:label,deadline:Date.now()+30000})",label)
+    fixture_undo("Fixture undo")
     page.locator("#undo-latest").click()
     unchanged()
-    page.evaluate("offerUndo('First action',()=>{})")
+    fixture_undo("First action")
     page.clock.fast_forward(10000)
-    page.evaluate("offerUndo('Second action',()=>{})")
+    fixture_undo("Second action")
     page.locator("#undo-count").click()
     assert page.locator("#undo-count").inner_text()=="2"
     page.clock.fast_forward(21000)
@@ -671,7 +677,7 @@ with sync_playwright() as pw:
         connectorItems[0].authors=connectorItems[0].authors.filter(a=>!a.author_url.endsWith('/Fixture2'));
         connectorItems[0].definition.settings.accounts=connectorItems[0].definition.settings.accounts.filter(a=>!a.author_url.endsWith('/Fixture2'));
         renderConnectors(connectorItems,true);
-      });
+      },{id:key,deadline:Date.now()+30000});
     }""")
     unchanged()
     page.clock.fast_forward(31000)
@@ -864,6 +870,7 @@ with sync_playwright() as pw:
       const entries=Array.from({length:31},(_,i)=>({
         candidate_id:i.toString(16).padStart(32,"0"),revision:1,state:"inbox",retrieval:"ready",
         created_at:"2026-12-15T10:00:00Z",tweet_preview:{author:"Fixture",handle:"fixture",text:"Post "+i},
+        classifications:i<2?[{reason:i===0?"archive_all_bypasses_classifier":"classifier_disabled",proposed:null}]:[],
         outputs:[]}));
       call=async path=>{
         if(path.startsWith("/api/v2/staging?")){
@@ -880,6 +887,10 @@ with sync_playwright() as pw:
       setStageView("inbox");window.scrollTo(0,0);return list();
     }""")
     assert page.locator("#results .stage-card").count()==25
+    assert set(page.locator("#results .stage-classification").all_inner_texts())=={
+        "Not classified · Source policy was Archive everything",
+        "Not classified · Admission classifier was disabled for this collection",
+    }
     assert page.locator("#stage-match-count").inner_text()=="31 matching results"
     assert "51 / 100 retained items (31 Inbox · 13 set aside · 7 delivery copies)" in page.locator("#staging-capacity").inner_text()
     assert "Evict Set aside first, then Inbox" in page.locator("#staging-capacity").inner_text()
@@ -934,7 +945,8 @@ with sync_playwright() as pw:
             if(path.includes("/navigation-counts")){
               if(window.failNavCounts)throw Error("Simulated count refresh failure");
               const inbox=fixtureItems.filter(i=>i.state==="inbox").map(i=>i.candidate_id);
-              return {staging:inbox.length,library:0,...(body?{pending_inbox:inbox.filter(id=>body.pending_discards.includes(id))}:{})};
+              const pending=body?.pending_discards;
+              return {staging:inbox.length,library:0,...(pending?{pending_inbox:inbox.filter(id=>pending.includes(id))}:{})};
             }
             if(path.endsWith("/connectors/classifier"))return {config:{enabled:true,batch_size:classificationBatchSize}};
             if(path.endsWith("/operations"))return {operations:{},recovery_required:false};

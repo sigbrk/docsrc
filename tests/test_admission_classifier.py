@@ -246,6 +246,59 @@ class AdmissionIntegrationTest(unittest.TestCase):
             finally:
                 poll.close()
 
+    def test_initial_backfill_inherits_new_collection_archive_policy(self):
+        from docsrc.core.collections import create_named_collection
+        from docsrc.core.io_steps import run_inline
+        from test_twitter_timeline import NOW,node,page
+        self.now=NOW
+        payload=page(node(42,text="Synthetic market analysis for the initial backfill."))
+        with open_installation(self.state) as (i,db),patch.object(classifier,"infer",
+                return_value=result(assessment())) as infer:
+            lib=Library(i,db)
+            collection=create_named_collection(db,"Backfill test",library=i.library)
+            owner=replace(LOCAL_OWNER,collections=frozenset({collection}))
+            config=ClassifierSettings(enabled=True,allow_hosted=True)
+            classifier.configure(lib,owner,collection,0,config)
+            scheduler=Scheduler(lib,get=lambda *_:payload,clock=self.clock)
+
+            def backfill(handle,*,archive=None,reason="Track synthetic market analysis"):
+                view=scheduler.monitoring_author(owner,collection,"twitter",handle)
+                account={**view["account"],"initial_mode":"backfill","backfill_days":2,
+                         "media":"none","monitoring_reason":reason,
+                         "policy":{"archive":archive} if archive else None}
+                scheduler.save_monitoring_author(owner,collection,"twitter",handle,
+                    generation=view["generation"],revision=view["revision"],account=account)
+                return scheduler.poll(owner,collection+"-twitter",author_url=account["author_url"])
+
+            self.assertEqual(backfill("fixture")["counts"]["staged"],1)
+            [staged]=Staging(lib).list(owner,collection)["items"]
+            self.assertEqual(staged["classifications"][0]["reason"],"archive_all_bypasses_classifier")
+            self.assertIsNone(classifier.status(lib,owner,collection)["last_run"])
+            infer.assert_not_called()
+
+            self.now+=timedelta(minutes=10)
+            payload=page(node(43,author="second",text="Another synthetic market analysis."))
+            self.assertEqual(backfill("second",archive="relevant_and_durable",reason="")["counts"]["staged"],1)
+            [blocked]=Staging(lib).list(owner,collection,author="@second")["items"]
+            self.assertEqual(blocked["classifications"][0]["reason"],"rubric_not_configured")
+            self.assertIsNone(classifier.status(lib,owner,collection)["last_run"])
+            infer.assert_not_called()
+
+            self.now+=timedelta(minutes=10)
+            payload=page(node(44,author="third",text="Independent synthetic market analysis."))
+            self.assertEqual(backfill("third",archive="relevant_and_durable")["counts"]["staged"],1)
+            infer.assert_called_once()
+            self.assertEqual(classifier.status(lib,owner,collection)["last_run"]["state"],"succeeded")
+
+            classifier.configure(lib,owner,collection,1,ClassifierSettings(enabled=True,allow_hosted=True,batch_size=1,
+                defaults=SourcePolicy(archive="relevant_and_durable",classifier=Rubric(research_interests="Synthetic analysis"))))
+            retry=run_inline(classifier.classify_staged_steps(lib,owner,collection,
+                [(staged["candidate_id"],staged["revision"]),(blocked["candidate_id"],blocked["revision"])]))
+            self.assertEqual(retry["classified"],2)
+            self.assertEqual(infer.call_count,3)
+            self.assertTrue(all(item["classifications"][0]["proposed"]
+                                for item in Staging(lib).list(owner,collection)["items"]))
+
     def test_staging_edit_during_reclassification_only_invalidates_that_candidate(self):
         with open_installation(self.state) as (i,db):
             lib=Library(i,db)
