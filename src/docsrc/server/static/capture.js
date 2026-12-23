@@ -1011,9 +1011,10 @@ function currentActivitySnapshot(snapshot){
   return activitySnapshots.get(snapshot.path)===snapshot&&snapshot.scope===undoScope()&&!sessionSuspended;
 }
 function loadActivitySnapshot(snapshot,force){
-  if(snapshot.loading||!force&&Date.now()-snapshot.at<ACTIVITY_REFRESH_MS)return null;
-  snapshot.loading=true;snapshot.at=Date.now();
-  return (async()=>{
+  if(snapshot.loading)return snapshot.loading;
+  if(!force&&Date.now()-snapshot.at<ACTIVITY_REFRESH_MS)return null;
+  snapshot.at=Date.now();
+  return snapshot.loading=(async()=>{
     try{
       const data=await call(snapshot.path+"?days=all");
       if(!currentActivitySnapshot(snapshot))return false;
@@ -2015,7 +2016,12 @@ async function canLeaveCollection() {
 async function switchCollection(value,{traversal=false}={}) {
   if(value===selectedCollection)return true;
   if(!await canLeaveCollection())return false;
-  if(!traversal)history.pushState(null,"","#"+new URLSearchParams({collection:value}));
+  rememberCollectionView();
+  if(!traversal){
+    const saved=readCollectionView(value);
+    const page=selectedCollection&&navigationHash?activePage:"overview-page";
+    history.pushState(null,"",saved?.hash||"#"+new URLSearchParams({collection:value,page}));
+  }
   location.reload();
   return true;
 }
@@ -2083,6 +2089,7 @@ async function deleteCollection(item){
     await loadCollectionSettings();
     throw error;
   }
+  try{sessionStorage.removeItem(collectionViewKey(item.id));}catch{}
   if(active){
     history.replaceState(null,"","#page=settings-page&settings=Collections");
     location.reload();
@@ -2201,7 +2208,10 @@ async function connected(session) {
   field("capture").hidden=!selectedCollection;
   if(selectedCollection) {
     restorePendingActions();
-    const pageLoad=restoreDashboardRoute(route);
+    const saved=readCollectionView(selectedCollection);
+    const resume=saved?.hash===location.hash?saved:null;
+    if(resume?.dashboard)dashboardPositions.set(resume.hash,resume.dashboard);
+    const pageLoad=restoreDashboardRoute(route,{reader:resume?.reader});
     if(activePage!=="overview-page")void overview(false);
     await pageLoad;
     if(activePage!=="connectors-page")warmConnectors();
@@ -2218,10 +2228,33 @@ field("logout").onclick=report(async()=>{await call("/api/v2/session/logout",{})
 let navigationHash=null,navigationInProgress=null,dashboardVisit=null;
 const dashboardPositions=new Map();
 const dashboardDisclosures="details[data-scroll-key]";
+const collectionViewKey=collection=>"docsrc-collection-view:"+browserSession.installation+":"+collection;
+function readCollectionView(collection){
+  try{
+    const saved=JSON.parse(sessionStorage.getItem(collectionViewKey(collection)));
+    const route=new URLSearchParams(saved?.hash?.slice(1));
+    return route.get("collection")===collection?saved:null;
+  }catch{return null;}
+}
+function rememberCollectionView(){
+  if(!selectedCollection||!browserSession||sessionSuspended||!navigationHash)return;
+  rememberDashboardPosition();
+  try{
+    sessionStorage.setItem(collectionViewKey(selectedCollection),JSON.stringify({
+      hash:navigationHash,dashboard:dashboardPositions.get(navigationHash),reader:desk.captureReaderPosition(navigationHash)
+    }));
+  }catch{/* Navigation also works when browser storage is unavailable. */}
+}
+window.addEventListener("pagehide",()=>{
+  if(location.hash===navigationHash)rememberCollectionView();
+});
 // Restore after the route's data renders, when its anchor can be found again.
 history.scrollRestoration="manual";
 for(const event of ["wheel","touchmove","pointerdown","keydown"]){
-  window.addEventListener(event,()=>{if(dashboardVisit)dashboardVisit.interacted=true;},{capture:true,passive:true});
+  window.addEventListener(event,()=>{
+    if(dashboardVisit)dashboardVisit.interacted=true;
+    desk.cancelFeedRestore();
+  },{capture:true,passive:true});
 }
 function rememberDashboardPosition(){
   const page=field(activePage);
@@ -2268,9 +2301,9 @@ function restoreRouteOption(id,value){
   select.selectedIndex=Math.max(0,index);
   return select.value;
 }
-function restoreDashboardRoute(route){
+function restoreDashboardRoute(route,{reader}={}){
   const requested=route.get("page"),page=requested&&field(requested)?.classList.contains("dashboard-page")?requested:"overview-page";
-  return showPage(page,{focus:false,navigate:"replace",route});
+  return showPage(page,{focus:false,navigate:"replace",route,reader});
 }
 function restoreDashboardParameters(page,route){
   if(page==="library-page"){
@@ -2379,7 +2412,7 @@ function rememberNavigation(mode="push") {
 function showPage(page,options={}){
   if(selectedCollection)return visitDashboardView(()=>displayDashboardPage(page,options),{restore:!options.captureInput});
 }
-async function displayDashboardPage(page,{focus=true,captureInput=false,navigate="push",tab,route}={}) {
+async function displayDashboardPage(page,{focus=true,captureInput=false,navigate="push",tab,route,reader}={}) {
   const visit=dashboardVisit;
   closeSourceMenu();desk.leave();
   if(route){
@@ -2419,6 +2452,7 @@ async function displayDashboardPage(page,{focus=true,captureInput=false,navigate
   }
   field("section-picker").setAttribute("aria-expanded","false");
   desk.navigate(page);
+  if(reader)desk.restoreReaderPosition(navigationHash,reader);
   if(captureInput)window.scrollTo({top:0,behavior:"instant"});
   else restoreDashboardPosition({initial:true});
   if(focus){
@@ -2427,7 +2461,10 @@ async function displayDashboardPage(page,{focus=true,captureInput=false,navigate
     (captureInput&&!field("capture").hidden?field("content"):heading).focus({preventScroll:true});
   }
   void refreshNavigationCounts();
-  if(page==="overview-page")void overview(false,{entry:true});
+  if(page==="overview-page"){
+    const load=overview(false,{entry:true});
+    if(dashboardPositions.has(navigationHash))await load;
+  }
   else if(page==="capture-page")await captures(captureOffset);
   else if(page==="staging-page"){await list();}
   else if(page==="library-page")await library();
@@ -2438,6 +2475,7 @@ async function displayDashboardPage(page,{focus=true,captureInput=false,navigate
   else if(page==="connectors-page"){
     await connectors();
     if(route&&dashboardVisit===visit&&connectorKinds.length)restoreConnectorRoute(route,tab);
+    if(activeConnectorTab==="overview"&&dashboardPositions.has(navigationHash))await refreshConnectorActivity();
   }
   else if(page==="consumers-page")await consumers();
   else if(page==="settings-page"){

@@ -629,6 +629,7 @@ def check_collection_management(page, origin):
     chip = page.locator("#current-collection")
     popup = page.get_by_role("dialog",name="Switch collection")
     expect(chip).to_have_text("Fixture workspace")
+    expect(page).to_have_url(re.compile(r"page=settings-page"))
     for name in ["reference","Fixture workspace"]:
         page.locator("body").press("Shift+C")
         expect(chip).to_have_text(name)
@@ -636,6 +637,49 @@ def check_collection_management(page, origin):
     chip.click()
     expect(chip).to_have_text("reference")
     expect(popup).to_be_hidden()
+
+    page.locator('#dashboard-nav [data-panel="staging-page"]').click()
+    staging = page.locator("#staging-page")
+    mode = staging.get_by_role("combobox",name="Reading layout")
+    mode.select_option("feed")
+    cards = staging.locator(".stage-card")
+    expect(cards.nth(5)).to_be_visible()
+    page.wait_for_function("() => !stageReadBusy")
+    page.evaluate("window.scrollTo(0,500)")
+    feed_position = page.evaluate("() => desk.captureReaderPosition(navigationHash)")
+    assert feed_position["feedOffset"] is not None
+    page.locator("body").press("Shift+C")
+    expect(chip).to_have_text("Fixture workspace")
+    expect(page).to_have_url(re.compile(r"page=settings-page"))
+    page.locator("body").press("Shift+C")
+    expect(chip).to_have_text("reference")
+    expect(page).to_have_url(re.compile(r"page=staging-page"))
+    expect(mode).to_have_value("feed")
+    page.wait_for_function("""pos => {
+        const card=stageCards.get(pos.key);
+        return card?.state==="loaded"&&
+          Math.abs(card.row.getBoundingClientRect().top-visibleViewportTop()-pos.feedOffset)<2;
+    }""",arg=feed_position)
+
+    mode.select_option("split")
+    search=staging.locator("#stage-keyword")
+    search.fill('author:"Fixture Author"')
+    search.press("Enter")
+    expect(page).to_have_url(re.compile(r"stage-author=Fixture\+Author"))
+    rows = staging.locator(".desk-row")
+    rows.nth(8).get_by_role("button",name=re.compile("Read ")).click()
+    selection = staging.locator('.desk-row[aria-current="true"] strong')
+    shown = selection.inner_text()
+    scroll_list = staging.locator(".desk-list")
+    list_scroll = scroll_list.evaluate("list=>{list.scrollTop=250;return list.scrollTop}")
+    assert list_scroll > 0
+    page.locator("body").press("Shift+C")
+    expect(chip).to_have_text("Fixture workspace")
+    page.locator("body").press("Shift+C")
+    expect(chip).to_have_text("reference")
+    expect(page).to_have_url(re.compile(r"stage-author=Fixture\+Author"))
+    expect(selection).to_have_text(shown)
+    assert abs(scroll_list.evaluate("list=>list.scrollTop")-list_scroll)<2
 
     page.evaluate('() => call("/api/v2/collections",{display_name:"Third workspace"})')
     page.reload()

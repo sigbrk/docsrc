@@ -474,8 +474,26 @@ const desk=(()=>{
       feedThrough:feed.length?q.items.indexOf(feed.at(-1)):null});
     if(q.positions.size>80)q.positions.delete(q.positions.keys().next().value);
   }
-  function restoreFeedPosition(entry,position){
+  function restoreFeedPosition(q,entry,position){
+    // Staging cards initially have a short placeholder. Reapply the anchor
+    // when its preview expands to the height it had when the view was saved.
+    const pending=q.stage&&["queued","loading"].includes(stageCards.get(entry.key)?.state);
+    q.feedRestore=pending?position:null;
     window.scrollTo({top:window.scrollY+entry.card.getBoundingClientRect().top-visibleViewportTop()-position.feedOffset,behavior:"instant"});
+  }
+  function captureReaderPosition(route){
+    const q=currentQueue();
+    if(q?.route!==route)return;
+    if(q.resume||q.feedRestore)return q.resume||q.feedRestore;
+    rememberPosition(q);
+    return q.positions.get(route);
+  }
+  function restoreReaderPosition(route,position){
+    currentQueue()?.positions.set(route,position);
+  }
+  function cancelFeedRestore(){
+    const q=currentQueue();
+    if(q)q.feedRestore=null;
   }
   function placeUndo(q){
     const controls=field("undo-controls");
@@ -573,6 +591,13 @@ const desk=(()=>{
   }
   function ready(card){
     const q=currentQueue();
+    if(q?.feedRestore&&q.page.dataset.reading==="feed"&&q.route===location.hash){
+      const position=q.feedRestore,entry=q.items.find(item=>item.key===position.key);
+      if(entry?.card===card)queueMicrotask(()=>{
+        if(currentQueue()===q&&q.feedRestore===position&&q.route===location.hash&&card.isConnected)
+          restoreFeedPosition(q,entry,position);
+      });
+    }
     if(q&&active(q)?.card===card&&q.page.dataset.reading!=="feed"){
       readingText(card,true);
       if(q.restoreOffset){q.panel.scrollTop=q.restoreOffset;q.restoreOffset=0;}
@@ -623,7 +648,7 @@ const desk=(()=>{
     const route=location.hash,changed=q.route!==route,old=active(q),pos=changed?q.positions.get(route):null;
     const index=pos?.index??q.items.indexOf(old);
     const entries=[...q.panel.children].filter(card=>card.matches(".library-card,.stage-card")&&!card.hasAttribute("data-undo-pending")).map(card=>listEntry(q,card));
-    if(changed){q.resume=null;q.forwardAdvance=null;q.returnTo=null;q.full=false;q.route=route;q.page.classList.remove("selecting");q.select.setAttribute("aria-pressed","false");}
+    if(changed){q.resume=null;q.feedRestore=null;q.forwardAdvance=null;q.returnTo=null;q.full=false;q.route=route;q.page.classList.remove("selecting");q.select.setAttribute("aria-pressed","false");}
     const restored=q.returnTo?.confirmed&&entries.find(entry=>entry.key===q.returnTo.key&&(!q.stage||entry.card.documentItem?.state===q.returnTo.state));
     if(restored){
       if(!old&&q.returnTo.focus)q.full=true;
@@ -655,7 +680,7 @@ const desk=(()=>{
       q.restoreOffset=offset;q.panel.scrollTop=offset;
       if(changed)q.list.scrollTop=pos?.list||0;
       if(q.page.dataset.reading!=="feed"&&!(pos&&pos.key===q.key)&&old?.key!==q.key)reveal(q);
-      if(changed&&pos&&pos.key===q.key&&pos.feedOffset!=null)restoreFeedPosition(item,pos);
+      if(changed&&pos&&pos.key===q.key&&pos.feedOffset!=null)restoreFeedPosition(q,item,pos);
       if(changed&&pos&&(pos.feedThrough??index)>=entries.length&&entries.length){
         q.resume=pos;
       }
@@ -668,7 +693,7 @@ const desk=(()=>{
       if(found&&!(q.resume.feedThrough!=null&&hasMore)){
         const pos=q.resume;q.resume=null;q.full=!!pos.full;
         choose(q,found,pos.feedOffset==null);q.restoreOffset=pos.offset;q.panel.scrollTop=pos.offset;
-        if(pos.feedOffset!=null)restoreFeedPosition(found,pos);
+        if(pos.feedOffset!=null)restoreFeedPosition(q,found,pos);
       }else if(hasMore)void more(q);
       else q.resume=null;
     }
@@ -714,7 +739,7 @@ const desk=(()=>{
   }
   function navigate(page){
     for(const q of Object.values(queues)){
-      q.loaded=false;q.resume=null;q.forwardAdvance=null;q.route=null;
+      q.loaded=false;q.resume=null;q.feedRestore=null;q.forwardAdvance=null;q.route=null;
       if(q.page.id===page)q.panel.setAttribute("aria-busy","true");
     }
     placeUndo(currentQueue());
@@ -1389,5 +1414,6 @@ const desk=(()=>{
     if(state&&state.mode!=="sources")params.set("section",state.mode);
   }
   return {mount,leave,navigate,collection,stageSubject,advanceStage,cancelStageAdvance,libraryDeleteSubject,returnOnUndo,saved,parse,suggestions,route,settingsView,activity,overviewStatus,shortcutControl,undoSeconds,
-    inboxCount,restoreProvider,inspectedSource,restoreSource,rememberOrder,loading,loaded,queueChanged,ready,openItem,provider,providerState,showSource,sortTable,directory,setDirectory,preference};
+    inboxCount,restoreProvider,inspectedSource,restoreSource,captureReaderPosition,restoreReaderPosition,cancelFeedRestore,
+    rememberOrder,loading,loaded,queueChanged,ready,openItem,provider,providerState,showSource,sortTable,directory,setDirectory,preference};
 })();
