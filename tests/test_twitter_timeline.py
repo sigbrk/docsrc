@@ -154,6 +154,7 @@ class TimelineTest(unittest.TestCase):
             self.assertIn("The article body contains details",item["outputs"][0]["preview"])
 
     def test_existing_prepared_teaser_can_be_upgraded_in_place(self):
+        from docsrc.core import transient
         from docsrc.core.commands import ReviewCommand
         from docsrc.core.io_steps import run_inline
 
@@ -167,6 +168,9 @@ class TimelineTest(unittest.TestCase):
             with patch("docsrc.acquisition.x_article.focal_article_id",return_value=None):
                 teaser=stage.review(LOCAL_OWNER,acquire)
             self.assertTrue(stage.needs_article(stage._row("reference",item.candidate_id)))
+            with self.assertRaisesRegex(CoreError,"only contains the X Article teaser"):
+                transient.review(stage.library,LOCAL_OWNER,"reference",item.candidate_id,teaser.revision,
+                                 "save-missing-article",disposition="archive_only")
             retry=ReviewCommand("acquire-body",item.candidate_id,teaser.revision,"acquire_article")
 
             def transport(url,**kwargs):
@@ -178,6 +182,52 @@ class TimelineTest(unittest.TestCase):
             current=stage.show(LOCAL_OWNER,result.candidate_id)
             self.assertEqual(current["outputs"][0]["metadata"]["title"],ARTICLE["title"])
             self.assertFalse(stage.needs_article(stage._row("reference",item.candidate_id)))
+
+    def test_review_uses_retained_x_article_without_fetching_status_again(self):
+        from docsrc.acquisition.tweet_timeline import enrich_article_observation
+        from docsrc.core import transient
+        from docsrc.core.commands import ReviewCommand
+
+        with open_installation(self.state) as (installation,db):
+            lib=Library(installation,db)
+            stage=Staging(lib)
+            for sid,disposition,status in [(42,"archive_only","promoted"),(43,"delivery","delivery_approved"),
+                                           (44,"save_and_forward","saved_and_forwarded")]:
+                with self.subTest(disposition=disposition):
+                    focal=node(sid,text=ARTICLE_URL,**({"article":ARTICLE} if sid==42 else {}))
+                    item,=fetch_page("https://x.com/fixture",begin=BEGIN,end=NOW,include_thread=False,
+                                     media="none",get=lambda *_:page(focal)).items
+                    request=enrich_article_observation(item.request,lambda *_:json.dumps(
+                        {"code":200,"tweet":{**focal,"article":ARTICLE}}).encode(),{})
+                    staged=stage.stage(LOCAL_OWNER,IntakeRequest(f"stage-article-{sid}","reference",AdmissionPolicy.STAGE,request))
+                    if sid==44:
+                        # Older service builds could prepare the wrapper even though its body was retained.
+                        with patch("docsrc.acquisition.x_article.focal_article_id",return_value=None):
+                            staged=stage.review(LOCAL_OWNER,ReviewCommand("prepare-wrapper",staged.candidate_id,staged.revision,"acquire"))
+                        self.assertTrue(stage.needs_article(stage._row("reference",staged.candidate_id)))
+                    shown=stage.show(LOCAL_OWNER,staged.candidate_id)
+                    self.assertTrue(shown["tweet_preview"]["article"]["available"])
+                    self.assertIn("infrastructure spending",shown["tweet_preview"]["text"])
+
+                    args=(lib,LOCAL_OWNER,"reference",staged.candidate_id,staged.revision,f"review-article-{sid}")
+                    with patch("docsrc.acquisition.x_article.retrieve_article_status",
+                               side_effect=AssertionError("The text was already retained")) as fetch_status:
+                        result=transient.review(*args,disposition=disposition)
+                        self.assertEqual(result,transient.review(*args,disposition=disposition))
+                        fetch_status.assert_not_called()
+                    self.assertEqual(result["status"],status)
+                    saved=lib._document("reference",DocumentIdentity("tweet_status",str(sid)))
+                    if disposition=="delivery":
+                        self.assertIsNone(saved)
+                        copy=db.execute("SELECT * FROM delivery_ext_transients WHERE version_id=?",
+                                        (result["items"][0]["version_id"],)).fetchone()
+                        markdown=next(entry for entry in transient.manifest(copy) if entry["role"]=="markdown")
+                        self.assertIn(b"infrastructure spending",transient.read(lib,copy,markdown))
+                    else:
+                        self.assertIsNotNone(saved)
+                        self.assertEqual(len(lib.list(LOCAL_OWNER)),1 if sid==42 else 2)
+                        self.assertTrue(all("infrastructure spending" in doc.read_text()
+                                            for doc in self.notes.rglob("*.md")))
 
     def test_article_evidence_for_classification_and_attachment_rendering(self):
         from docsrc.core.admission_classifier import _source_text

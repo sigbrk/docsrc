@@ -1711,10 +1711,10 @@ class Staging:
                     raise Conflict("candidate changed during thread acquisition")
         if row["revision"] != expected_revision:
             raise ActionConflict("This item changed after the review action was requested. Refresh the item in Staging and review it before trying again.")
-        retry_article=command.action=="acquire_article"
-        if retry_article and not self.needs_article(row):
+        retry_article=command.action in {"acquire","acquire_article"} and self.needs_article(row)
+        if command.action=="acquire_article" and not retry_article:
             raise Conflict("candidate does not have a prepared X Article teaser")
-        action = "acquire" if retry_article else command.action
+        action = "acquire" if command.action=="acquire_article" else command.action
         state = row["state"]
         if state not in {"inbox","filtered"}:
             raise ActionConflict("This item is no longer open for review. Refresh Staging to see its latest status.")
@@ -1729,7 +1729,7 @@ class Staging:
                 actor.require(collection,save=True)
                 self.library.require_promotion_fence(collection)
             expand_reply=approved_thread and self.needs_reply_thread(row)
-            reacquire_media=timeline_media=="all" and row["retrieval"]=="ready" and not expand_reply
+            reacquire_media=timeline_media=="all" and row["retrieval"]=="ready" and not (expand_reply or retry_article)
             reacquire=retry_article or expand_reply or reacquire_media
             if not reacquire and row["retrieval"] not in {"unacquired","failed","uncertain"}:
                 raise Conflict("candidate already has a frozen representation")

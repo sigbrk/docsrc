@@ -335,10 +335,11 @@ identity. Its title, text and available image references come from the article.
 Media settings and download limits apply, and article links are preserved.
 Classification uses the body when it fits the configured evidence limit.
 
-Live polling leaves an unavailable article in Staging with **Acquire X Article**
-so one missing body does not hold up the timeline. Use the same action to replace
-an already prepared teaser. Historical archival reports the unavailable article
-and can resume at that item. For an already saved teaser, run
+Staging offers **Save**, **Forward** and **Save & forward** when it has the verified
+article body. These actions prepare the document from the retained text. If the
+body is unavailable, **Acquire X Article** retries retrieval. Live polling can
+continue past that item. Historical archival reports the unavailable article and
+can resume at that item. For an already saved teaser, run
 `doc add --reprocess <status-url>` to acquire a fresh version of the same status.
 
 ### Focal post type and author filters

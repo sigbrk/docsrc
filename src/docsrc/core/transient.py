@@ -414,16 +414,17 @@ def review_steps(library,actor,collection,candidate_id,revision,request_id,*,dis
     elif not previous:
         row=stage._row(collection,candidate_id)
         if row["revision"]==revision and row["state"]=="inbox":
-            if stage.needs_article(row):
-                raise CoreError("Acquire the full X Article before saving or forwarding.")
             directory,plan=stage._payload(row,"input_payload")
-            timeline=(plan["kind"]=="request" and not plan["request"].get("vision_model")
-                      and _timeline_preview(directory,plan["request"],detail=False) is not None)
+            timeline=(_timeline_preview(directory,plan["request"],detail=False)
+                      if plan["kind"]=="request" and not plan["request"].get("vision_model") else None)
             # Closing an already-forwarded review must use the exact packet
             # that was delivered, including approvals from older builds.
             already_forwarded=disposition=="delivery" and db.execute("""SELECT 1 FROM delivery_ext_intakes
                 WHERE collection=? AND candidate_id=? LIMIT 1""",(collection,candidate_id)).fetchone()
-            reacquire=(not already_forwarded and stage.needs_reply_thread(row)
+            upgrade_article=stage.needs_article(row)
+            if upgrade_article and (already_forwarded or not (timeline and timeline.get("article",{}).get("available"))):
+                raise ActionConflict("The prepared copy only contains the X Article teaser. Use Acquire X Article to retrieve the full text before saving or forwarding.")
+            reacquire=(upgrade_article or not already_forwarded and stage.needs_reply_thread(row)
                        or media=="all" and stage.needs_tweet_media(row))
             if media is not None and not timeline:
                 if row["retrieval"]!="ready" or any(

@@ -7277,8 +7277,10 @@ function canSaveTweet(item){
     ["unacquired","ready","failed","uncertain"].includes(item.retrieval);
 }
 function canForwardStage(item){
-  return item.state==="inbox"&&!awaitingAcquisition(item)&&!canAcquireXArticle(item)&&
-    (item.retrieval==="ready"||canSaveTweet(item));
+  if(item.state!=="inbox"||awaitingAcquisition(item))return false;
+  if(canAcquireXArticle(item))
+    return item.tweet_preview.article.available&&["unacquired","ready","failed","uncertain"].includes(item.retrieval);
+  return item.retrieval==="ready"||canSaveTweet(item);
 }
 function forwardingMessage(receipt){
   if(!["delivery_approved","saved_and_forwarded"].includes(receipt.status))throw Error("Forwarding approval not confirmed; inspect the current candidate.");
@@ -8352,6 +8354,7 @@ async function loadStageCard(card){
       return;
     }
     const tweet=preparedXArticle(item)?null:item.tweet_preview||item.reply_preview;
+    const retainedArticle=tweet?.article?.available;
     preserveViewport(()=>{
     panel.replaceChildren();
     if(tweet?.article&&!tweet.article.available)quietText(panel,"X Article body unavailable. Acquire the article to retry.");
@@ -8370,7 +8373,7 @@ async function loadStageCard(card){
       if((tweet.reply_to||tweet.is_reply)&&![...card.titleRow.querySelectorAll(".state-pill")].some(label=>label.textContent==="Reply"))
         badge(card.titleRow,"Reply","neutral");
       // Prepared non-replies use their verified rendered Markdown.
-      if(tweet.reply_to||tweet.is_reply||!item.outputs?.some(output=>output.preview!==undefined))
+      if(retainedArticle||tweet.reply_to||tweet.is_reply||!item.outputs?.some(output=>output.preview!==undefined))
         showTweetPreview(panel,tweet,{detail:true});
     }else if(item.retrieval==="unacquired")quietText(panel,"No acquired content. Acquire it before approval.");
     if(["failed","uncertain"].includes(item.retrieval))quietText(panel,"No verified prepared content. Retry acquisition explicitly if desired.");
@@ -8384,7 +8387,7 @@ async function loadStageCard(card){
       if(output.preview!==undefined){
         const selector={revision:String(item.revision),output:String(i+1)};
         const compactReply=!!(tweet?.reply_to||tweet?.is_reply)&&item.outputs.length===1;
-        if(!compactReply){
+        if(!compactReply&&!retainedArticle){
           const section=append(panel,"div","");section.className="stage-document";
           let nodes=output.preview_nodes,truncated=output.preview_truncated;
           // Keep one reader per output. Expand the bounded initial summary
@@ -8449,7 +8452,8 @@ async function loadStageCard(card){
     const actions=card.footer;
     actions.inert=stageItemBusy(item.candidate_id);
     const ready=canForwardStage(item);
-    const contextEligible=ready&&!item.forwarding_approved&&(item.output_count===1||item.outputs?.length===1||canSaveTweet(item));
+    const contextEligible=ready&&!item.forwarding_approved&&
+      (item.output_count===1||item.outputs?.length===1||canSaveTweet(item)||retainedArticle);
     if(contextEligible||stageUserContext(item))stageContextEditor(panel,item,contextEligible);
     if(ready){
       const primary=append(actions,"div","");primary.className="stage-action-group shortcut-actions";
