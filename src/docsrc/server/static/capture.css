@@ -417,7 +417,7 @@ button.connector-error-control[data-tone=neutral]{--danger:var(--muted);--danger
 .stage-card-header{display:grid;grid-template-columns:26px minmax(0,1fr);align-items:start;gap:12px;padding:16px 18px 0}
 .stage-card-header.no-selection{grid-template-columns:minmax(0,1fr)}
 .stage-select{padding-top:3px;justify-content:center;min-width:26px;cursor:pointer}
-.stage-select input{margin:0;width:18px;height:18px}
+.stage-choice{margin:0;width:18px;height:18px}
 .stage-card-heading{min-width:0}
 .stage-card-heading p{margin:5px 0 0}
 .staged-tweet-preview{margin:0 0 6px;min-width:0;overflow-wrap:anywhere}
@@ -680,7 +680,9 @@ label.classifier-check{display:flex;flex-direction:row;align-items:center;justif
 
 /* Paused memberships stay within the monitored-sources card. */
 .paused-authors{margin:12px 0;border-top:1px solid var(--border);padding-top:6px}
-#stage-selection{margin:0 0 10px}
+#stage-selection{margin:0;padding:7px 14px}
+.stage-match-selection{color:var(--text);cursor:pointer}
+.desk-list #stage-selection{border-bottom:1px solid var(--border)}
 .stage-card-body{border-top:1px solid var(--border);margin-top:12px}
 #stage-view-description:empty{display:none}
 .tweet-timestamp{color:var(--muted);font-size:12px;margin:8px 0 0}
@@ -1025,8 +1027,7 @@ select option:disabled{color:var(--muted)}
 #dashboard .queue-filter-options:has(.search-suggestions:not([hidden])){overflow:visible}
 #stage-view-description:empty{display:none}
 #stage-view-description{margin:0;padding:6px 18px;font-family:var(--desk-prose)}
-#dashboard :is(#stage-selection,#stage-classification-progress,#library-bulk,#bulk){margin:0;padding:7px 18px;max-height:32vh;overflow-y:auto}
-#dashboard #staging-page:not(.selecting):has(#stage-clear-selection:disabled) #stage-selection,
+#dashboard :is(#stage-classification-progress,#library-bulk,#bulk){margin:0;padding:7px 18px;max-height:32vh;overflow-y:auto}
 #dashboard #library-page:not(.selecting) #library-bulk:has(#library-clear-selection:disabled){display:none}
 .reading-queue{flex:1}
 .reading-queue:not([data-layout=split]){display:block}
@@ -1041,7 +1042,7 @@ select option:disabled{color:var(--muted)}
 .reading-queue .item-meta{display:flex;gap:9px;justify-content:space-between;min-width:0}
 .reading-queue .item-meta small:last-child:not(:first-child){flex:none;max-width:50%}
 .reading-queue .desk-row[aria-current=true] strong{color:var(--accent)}
-.dashboard-page:not(.selecting) .desk-row:not(:hover,:focus-within) input:not(:checked){opacity:.4}
+#library-page:not(.selecting) .desk-row:not(:hover,:focus-within) input:not(:checked){opacity:.4}
 .reading-queue:not([data-layout=feed]) .desk-reader{display:flex;flex-direction:column;overflow:hidden}
 .reading-queue[data-layout=feed] .reader-byline{display:none}
 .reader-byline{font-size:12px;color:var(--muted);margin-bottom:8px}
@@ -1082,6 +1083,8 @@ select option:disabled{color:var(--muted)}
 
 #dashboard .reading-queue[data-layout=focus] .rows>.current-item{max-width:920px;margin:auto}
 #dashboard .reading-queue[data-layout=feed] .desk-reader{overflow:visible;background:none}
+#dashboard .reading-queue[data-layout=feed] #stage-selection{max-width:980px;margin-inline:auto;padding-inline:23px}
+@media(max-width:600px){#dashboard .reading-queue[data-layout=feed] #stage-selection{padding-inline:16px}}
 #dashboard .reading-queue[data-layout=feed] .rows>section.current-item{border-color:var(--border-strong)}
 #dashboard .reading-queue[data-layout=feed] .rows{max-width:980px;margin:14px auto}
 #dashboard .dashboard-page[data-reading=feed] :is(.queue-toolbar,.staging-toolbar){padding-inline:0}
@@ -1240,7 +1243,9 @@ html:has(.source-inspector[open]){overflow:hidden}
   & :is(.connector-window-summary>h5>.window-overview,.poll-history>h5>span,.connector-live-polls>.status-title>.poll-freshness){color:inherit}
   & #dashboard .reader-content{padding-inline:0}
   & #dashboard .reading-queue[data-layout=feed] .rows{max-width:none;margin:var(--console-line) 1ch}
-  & #dashboard :is(#stage-view-description,#stage-selection,#stage-classification-progress,#library-bulk,#bulk){padding-inline:1ch}
+  & #dashboard .reading-queue[data-layout=feed] #stage-selection{max-width:none;margin-inline:1ch}
+  & #dashboard :is(#stage-view-description,#stage-classification-progress,#library-bulk,#bulk),
+  & #dashboard .desk-list #stage-selection{padding-inline:1ch}
   & #overview, & #dashboard .overview-grid, & #connector-list .connector-group{gap:var(--console-line) 1ch}
   & #dashboard .overview-jumps{gap:0 1ch}
   & #dashboard .overview-jumps button{padding:0 1ch;gap:0;align-content:start}
@@ -1295,7 +1300,7 @@ html:has(.source-inspector[open]){overflow:hidden}
   & #dashboard .overview-connector-table td p{margin:0}
   & #dashboard .side-tools{gap:0;margin:var(--console-line) 0}
   & #dashboard .side-tools button, & #dashboard .reader-heading select{padding-block:0}
-  & .reading-queue .desk-row input[type=checkbox]{margin:0;width:2ch;height:2ch}
+  & .reading-queue :is(.stage-choice,.desk-row input[type=checkbox]){margin:0;width:2ch;height:2ch}
   @media(min-width:781px){
     & #dashboard .overview-jumps{
       grid-template-columns:repeat(5,minmax(0,round(down,calc((100% - 4ch)/5),1ch)));

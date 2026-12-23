@@ -120,8 +120,8 @@
 <div id="stage-source-scope" class="toolbar source-scope" hidden><span id="stage-source-label" class="muted"></span><button type="button" id="stage-source-clear" class="quiet">Clear source</button></div>
 </form><p id="stage-view-description" class="muted"></p>
 <div id="stage-selection" class="toolbar" role="group" aria-label="Staging batch selection">
-<button type="button" id="stage-select-all">Select all matching</button>
-<button type="button" id="stage-clear-selection" class="quiet">Clear selection</button>
+<label class="stage-match-selection"><input type="checkbox" id="stage-select-all" class="stage-choice">Select all matching</label>
+<button type="button" id="stage-clear-selection" class="quiet" hidden>Clear selection</button>
 <button type="button" id="stage-classify" class="quiet" hidden disabled title="Retry classification of matching unclassified Inbox items using current criteria and inference budgets. Applies the configured automatic admission policy; uncertain and manual-review items stay in review.">Classify unclassified</button>
 </div>
 <div id="stage-classification-progress" hidden></div>

@@ -6943,7 +6943,7 @@ const stageItemBusy=id=>stageActions.has(id)||!!stageClassification?.active?.has
 let stageView="inbox",stageReadBusy=false;
 let stageApplied={query:"",author:"",kind:"",tag:""},stageSort="newest";
 let stageNext=null,stagePaginationFailed=false,stageLoaded=0,stageTotal=null,stageUnclassified=null;
-let stageSnapshot=null;
+let stageSnapshot=null,stageMatchingSelection=null;
 function resetStagePagination(){
   stageNext=null;stageLoaded=0;stageTotal=null;stageUnclassified=null;stagePaginationFailed=false;
   stageSnapshot=null;
@@ -6980,7 +6980,7 @@ function syncStagePagination(){
   }
 }
 async function loadMoreStage(){
-  if(activePage!=="staging-page"||stageListBusy||stageNext===null||stagePaginationFailed||sessionSuspended)return;
+  if(activePage!=="staging-page"||stageListBusy||stageSelecting||stageNext===null||stagePaginationFailed||sessionSuspended)return;
   try{await list(stageNext);}
   catch{stagePaginationFailed=true;syncStagePagination();}
 }
@@ -7005,19 +7005,32 @@ function selectableStage(item){
 function syncStageSelection(){
   desk.queueChanged();
   if(stageClassification?.phase==="paused"&&stageClassification.scope!==undoScope())stageClassification=null;
+  let selectable=false,unselected=false;
   for(const [id,card] of stageCards){
     const check=card.row.querySelector(".stage-select input");
-    if(check){check.checked=selectedStage.has(id);check.disabled=!selectableStage(card.item);}
+    if(check){
+      check.checked=selectedStage.has(id);check.disabled=!selectableStage(card.item);
+      selectable||=!check.disabled;
+      unselected||=!check.disabled&&!check.checked;
+    }
     card.footer.inert=stageItemBusy(id);
   }
-  field("stage-selection").hidden=stageView==="audit";
-  field("stage-select-all").disabled=stageSelecting||stageListBusy;
-  field("stage-clear-selection").disabled=!selectedStage.size;
+  const allLoaded=stageTotal!==null&&stageNext===null;
+  const allMatching=stageMatchingSelection!==null&&stageMatchingSelection.snapshot===stageSnapshot&&
+    stageMatchingSelection.ids.every(id=>selectedStage.has(id));
+  const check=field("stage-select-all"),selection=field("stage-selection");
+  check.checked=selectedStage.size>0&&!unselected&&(allLoaded||allMatching);
+  check.indeterminate=selectedStage.size>0&&!check.checked;
+  check.disabled=stageSelecting||stageListBusy||!selectedStage.size&&!selectable&&stageNext===null;
+  selection.hidden=stageView==="audit"||allLoaded&&!selectable&&!selectedStage.size;
+  selection.setAttribute("aria-busy",String(stageSelecting));
+  field("stage-clear-selection").hidden=!selectedStage.size;
+  field("stage-clear-selection").disabled=stageSelecting;
   syncStageClassification();
   updateBulk();
   if(!stageListBusy)requestAnimationFrame(maybeLoadMoreStage);
 }
-function clearStageSelection(){selectedStage.clear();syncStageSelection();}
+function clearStageSelection(){stageMatchingSelection=null;selectedStage.clear();syncStageSelection();}
 async function allMatchingStage(background=false){
   const scope=undoScope(),generation=stageGeneration;
   const data=await call("/api/v2/staging?"+stageQuery({state:stageView,selection:"1"}));
@@ -7027,12 +7040,17 @@ async function allMatchingStage(background=false){
 }
 async function selectAllStage(){
   if(stageSelecting||stageListBusy)return;
+  const control=field("stage-select-all"),focused=control===document.activeElement;
   stageSelecting=true;syncStageSelection();
   try{
     const items=await allMatchingStage();
     selectedStage.clear();
     for(const item of items)selectedStage.set(item.candidate_id,item);
-  }finally{stageSelecting=false;syncStageSelection();}
+    stageMatchingSelection={snapshot:stageSnapshot,ids:items.map(item=>item.candidate_id)};
+  }finally{
+    stageSelecting=false;syncStageSelection();
+    if(focused&&document.activeElement===document.body&&activePage==="staging-page")control.focus({preventScroll:true});
+  }
 }
 const stageCards=new Map();
 const stageFooterResize=new ResizeObserver(entries=>{
@@ -7062,7 +7080,7 @@ function setStageView(view,{navigate=true}={}){
   if(navigate&&activePage==="staging-page")rememberNavigation();
   if(changed){
     stageGeneration++;stagePending=false;stageOffset=0;
-    selectedStage.clear();stageFooterResize.disconnect();stageCards.clear();syncStageSelection();
+    stageFooterResize.disconnect();stageCards.clear();clearStageSelection();
     field("results").replaceChildren();resetStagePagination();field("staging-capacity").textContent="";
     appliedQueueFilters("stage",[]);
   }
@@ -7514,7 +7532,7 @@ function stageCard(item){
   const head=append(row,"div","");head.className="stage-card-header reader-task-header";
   if(["inbox","filtered"].includes(item.state)&&!awaitingAcquisition(item)){
     const selection=append(head,"label","");selection.className="stage-select";
-    const check=append(selection,"input","");check.type="checkbox";check.checked=selectedStage.has(item.candidate_id);
+    const check=append(selection,"input","");check.type="checkbox";check.className="stage-choice";check.checked=selectedStage.has(item.candidate_id);
     check.onchange=()=>{if(check.checked)selectedStage.set(item.candidate_id,item);else selectedStage.delete(item.candidate_id);syncStageSelection();};
   }else head.classList.add("no-selection");
   const main=append(head,"div","");main.className="stage-card-heading";
@@ -8010,9 +8028,9 @@ function schedulePendingAction(job){
   if(kind==="discard"){
     projectStageDiscards(job);
     for(const {candidate_id:id} of job.data?.requests||job.requests){
-      selectedStage.delete(id);const check=stageCards.get(id)?.row.querySelector(".stage-select input");if(check)check.checked=false;
+      selectedStage.delete(id);
     }
-    updateBulk();
+    syncStageSelection();
   }
 }
 function removeDiscardedCard(id){
@@ -8024,7 +8042,7 @@ function removeDiscardedCard(id){
     selectedStage.delete(id);
     const card=stageCards.get(id);
     if(card){stageFooterResize.unobserve(card.footer);card.row.remove();}
-    stageCards.delete(id);updateBulk();
+    stageCards.delete(id);syncStageSelection();
   });
 }
 function discardLabel(count){return "Discarding "+count+" "+(count===1?"item":"items");}
@@ -8080,9 +8098,7 @@ async function showStageActionFailure(card,item,action,label,error,feedback,mess
     field("status").textContent=label+" not confirmed: "+error.message;
   }
   selectedStage.delete(item.candidate_id);
-  const check=card.row.querySelector(".stage-select input");
-  if(check)check.checked=false;
-  updateBulk();
+  syncStageSelection();
   message.textContent=label+" not confirmed: "+error.message;
   message.classList.add("error-text");
   const current=quietText(feedback,"Checking the current item…");
@@ -8542,7 +8558,10 @@ field("stage-clear-filters").onclick=report(async()=>{
 field("stage-sort").onchange=report(async()=>{
   stageSort=field("stage-sort").value;rememberNavigation();await list();
 });
-field("stage-select-all").onclick=report(selectAllStage);
+field("stage-select-all").onchange=report(()=>{
+  if(field("stage-select-all").checked)return selectAllStage();
+  clearStageSelection();
+});
 field("stage-clear-selection").onclick=()=>{
   clearStageSelection();field("stage-select-all").focus({preventScroll:true});
 };
@@ -8685,7 +8704,7 @@ for(const tab of document.querySelectorAll("[data-stage-view]"))tab.onclick=repo
 field("classifier-audit-days").onchange=report(()=>{rememberNavigation();return list();});
 field("classifier-audit-outcome").onchange=report(()=>{rememberNavigation();return list();});
 setInterval(async()=>{
-  if(activePage!=="staging-page"||!stagePending||stageListBusy||document.hidden||sessionSuspended)return;
+  if(activePage!=="staging-page"||!stagePending||stageListBusy||stageSelecting||document.hidden||sessionSuspended)return;
   try{await list(stageOffset,true);}catch{/* Keep the last committed view; Refresh remains available. */}
 },1500);
 

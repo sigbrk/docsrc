@@ -1004,6 +1004,7 @@ with sync_playwright() as pw:
           restorePendingActions();return Promise.all([refreshSearchSuggestions("stage",selectedCollection),list()]);
         }""")
     prepare_staging()
+    all_matching=staging.get_by_role("checkbox",name="Select all matching",exact=True)
     staging.locator("#results .stage-card").first.get_by_role("button",name="Forward",exact=True).wait_for()
     review=staging.locator("#results .stage-card").first
     review.get_by_role("button",name="Add user context",exact=True).click()
@@ -1037,6 +1038,7 @@ with sync_playwright() as pw:
     assert not first_review.get_by_role("button",name="Save & forward",exact=True).count()
     assert not first_review.get_by_role("button",name="Add user context",exact=True).count()
     first_review.locator(".stage-select input").check()
+    assert all_matching.evaluate("el=>el.indeterminate")
     assert staging.locator("#bulk").get_by_role("button",name="Discard selected",exact=True).is_visible()
     staging.get_by_role("button",name="Clear selection").click()
     staging.evaluate("""async()=>{
@@ -1056,11 +1058,27 @@ with sync_playwright() as pw:
     staging.get_by_role("button",name="Remove author filter: @fixturea",exact=True).click()
     staging.wait_for_function("stageApplied.author===''")
     assert search.input_value()==""
-    staging.locator("#staging-page .reader-heading").get_by_role("button",name="Select",exact=True).click()
-    staging.get_by_role("button",name="Select all matching").click()
+    assert staging.locator("#staging-page .reader-heading").get_by_role("button",name="Select",exact=True).count()==0
+    assert all_matching.evaluate("""el=>{
+      const first=document.querySelector('#results .stage-select input').getBoundingClientRect();
+      const master=el.getBoundingClientRect();
+      return master.bottom<first.top && master.width===first.width && master.height===first.height;
+    }""")
+    all_matching.check()
     staging.wait_for_function("selectedStage.size===3")
     assert staging.locator("#bulk").get_by_text("3 selected",exact=True).is_visible()
-    staging.get_by_role("button",name="Clear selection").click()
+    layout=staging.get_by_role("combobox",name="Reading layout")
+    layout.select_option("list")
+    assert all_matching.is_checked()
+    assert all_matching.evaluate("el=>el.closest('.desk-list')?.querySelector('.reader-rows')===el.closest('#stage-selection').nextElementSibling")
+    assert staging.locator(".desk-list .desk-row input").first.is_checked()
+    all_matching.uncheck()
+    layout.select_option("feed")
+    desktop=staging.viewport_size
+    staging.set_viewport_size({"width":390,"height":844})
+    assert all_matching.is_visible() and not all_matching.is_checked()
+    assert all_matching.evaluate("el=>el.closest('#stage-selection').nextElementSibling.id==='results'")
+    staging.set_viewport_size(desktop)
     assert staging.locator("#bulk").is_hidden()
     assert staging.locator("#stage-classify").is_visible()
     assert staging.locator("#stage-classify .nav-count").inner_text()=="3"
@@ -1082,6 +1100,7 @@ with sync_playwright() as pw:
     assert progress.evaluate("el=>[el.value,el.max]")==[2,3]
     assert staging.evaluate("classificationCalls.length")==1
     staging.get_by_role("button",name="Classifier audit",exact=True).click()
+    assert all_matching.is_hidden()
     assert staging.locator("#stage-classification-progress").is_hidden()
     staging.get_by_role("button",name="Inbox",exact=True).click()
     assert staging.locator("#stage-classify").inner_text()=="Resume reclassification"
@@ -1104,6 +1123,12 @@ with sync_playwright() as pw:
     }""")
     assert staging.locator("#staging-nav-count").inner_text()=="55"
     assert staging.locator("#stage-classify .nav-count").inner_text()=="55"
+    assert staging.evaluate("stageCards.size < fixtureItems.length")
+    all_matching.check()
+    staging.wait_for_function("selectedStage.size===55")
+    assert all_matching.is_checked()
+    all_matching.uncheck()
+    assert staging.locator("#bulk").is_hidden()
     staging.locator("#stage-classify").click()
     staging.wait_for_function("classificationCalls.length===1 && stageClassificationBusy()")
     # Simulate an external disposition of five earlier rows while a paid
