@@ -562,13 +562,14 @@ def recover_interrupted_polls(db: sqlite3.Connection) -> None:
                     SELECT 1 FROM collection_transfers t WHERE t.collection=i.collection))""")
 
 
-def recover_batches(library: Library) -> None:
+def recover_batches(library: Library, *, instance_id: str | None = None, now: datetime | None = None) -> None:
     """Only remove scratch explicitly allocated by a durable intent.
 
-    A writing batch has never admitted an item. A cleanup batch has already
-    checkpointed all items. A ready batch is never deleted by recovery.
+    A writing batch has never admitted an item. A cleanup batch has been
+    checkpointed or explicitly discarded. Recovery leaves ready batches intact.
     """
-    for row in library.db.execute("SELECT * FROM connector_batches WHERE state IN ('writing','cleanup')").fetchall():
+    for row in library.db.execute("""SELECT * FROM connector_batches WHERE state IN ('writing','cleanup')
+        AND (? IS NULL OR instance_id=?)""",(instance_id,instance_id)).fetchall():
         if not re.fullmatch(r"connector-[0-9a-f]{32}",row["work_id"]):
             raise IntegrityError("invalid connector work identity")
         path=library.installation.work/row["work_id"]
@@ -579,6 +580,21 @@ def recover_batches(library: Library) -> None:
         with library.db:
             library.db.execute("DELETE FROM connector_batches WHERE work_id=? AND state=?",
                                (row["work_id"],row["state"]))
+    db=library.db
+    for row in db.execute("""SELECT i.id,json_extract(i.definition,'$.kind') AS kind
+        FROM connector_instances i JOIN connector_runtime r ON r.instance_id=i.id
+        WHERE (CASE WHEN json_valid(r.counts) THEN json_extract(r.counts,'$.deletion_pending') END)=1
+        AND (? IS NULL OR i.id=?)""",
+        (instance_id,instance_id)).fetchall():
+        pacing_at=now or datetime.now(timezone.utc)
+        with db:
+            old_limit=archive.quota_view(db,"twitter",pacing_at)["archive_limit"] if row["kind"]=="twitter" else None
+            db.execute("DELETE FROM connector_archives WHERE instance_id=?",(row["id"],))
+            db.execute("DELETE FROM connector_items WHERE instance_id=?",(row["id"],))
+            db.execute("DELETE FROM connector_runtime WHERE instance_id=?",(row["id"],))
+            db.execute("DELETE FROM connector_instances WHERE id=?",(row["id"],))
+            if old_limit is not None:
+                archive.pacing_changed(db,"twitter",old_limit,pacing_at)
 
 
 class Scheduler:
@@ -836,7 +852,7 @@ class Scheduler:
             batch_error=next((s["error_code"] for s in errors if s["pending_batch"]),None)
             latest=lambda key:max((source[key] for source in watched if source.get(key)),default=None)
             summaries.append({
-                "kind":item["definition"]["kind"],"enabled":item["enabled"],
+                "kind":item["definition"]["kind"],"generation":item["generation"],"enabled":item["enabled"],
                 **({"poll_health":item["poll_health"]} if "poll_health" in item else {}),
                 "monitored":len(watched),"active":len(active),"last_success":latest("last_success"),
                 "last_attempt":latest("last_attempt"),
@@ -940,12 +956,14 @@ class Scheduler:
                     raise Conflict("this collection already has a "+normalized.kind+" connector; edit the existing connector")
                 row=self._row(normalized.id)
                 accounting=_poll_counts(row["counts"])
+                if accounting.get("deletion_pending"):
+                    raise Conflict("connector deletion is awaiting cleanup")
                 pending=accounting.get("pending_configuration")
                 edit_revision=pending["revision"] if pending else row["config_revision"]
                 if expected_revision!=edit_revision:
                     raise Conflict("connector revision changed; inspect before editing")
                 if scope!=row["scope_digest"]:
-                    raise Conflict("connector identity or discovery scope changed; delete the paused connector before recreating it")
+                    raise Conflict("connector identity or discovery scope changed; delete the connector before recreating it")
                 desired=pending["definition"] if pending else json.loads(row["definition"])
                 if update_source_directory:
                     directory.register_definition(self.db,incoming)
@@ -1131,6 +1149,8 @@ class Scheduler:
 
     def _control(self,row,expected_revision: int,*,enabled: bool) -> dict:
         instance_id=row["id"]
+        if _poll_counts(row["counts"]).get("deletion_pending"):
+            raise Conflict("connector deletion is awaiting cleanup")
         if type(expected_revision) is not int or expected_revision!=row["config_revision"]:
             raise Conflict("connector revision changed")
         due=_stamp(self.clock())
@@ -1147,28 +1167,54 @@ class Scheduler:
         self._apply_pending_configuration(instance_id)
         return self._view(self._row(instance_id))
 
-    def delete(self,actor: Actor,instance_id: str,expected_revision: int,generation: str) -> dict:
-        """Remove a settled, paused schedule, never its shared intake records."""
+    def remove_source(self,actor: Actor,instance_id: str,expected_revision: int,generation: str,source: str) -> dict:
+        """Apply a revision-fenced watch-list edit, deleting the final schedule."""
         row=self._row(instance_id)
         self._owner(actor,row["collection"])
-        if (type(expected_revision) is not int or expected_revision!=row["config_revision"]
+        pending=_poll_counts(row["counts"]).get("pending_configuration")
+        revision=pending["revision"] if pending else row["config_revision"]
+        if generation!=row["generation"] or expected_revision!=revision:
+            raise Conflict("connector changed; inspect before removing a monitored source")
+        definition=ScheduleDefinition.model_validate(pending["definition"] if pending else json.loads(row["definition"]))
+        if definition.kind not in ws.WATCH_KINDS:
+            raise ValueError("source removal requires a watch list")
+        key=ws.watch_key(source,definition.kind)
+        settings=ws.settings(definition)
+        accounts=[account for account in settings.accounts if ws.member_key(account)!=key]
+        if len(accounts)==len(settings.accounts):
+            raise Conflict("monitored source changed")
+        if not accounts:
+            return self.delete(actor,instance_id,revision,generation)
+        # Endpoint metadata is directory-owned and survives removal.
+        member_field="feeds" if definition.kind in ws.FEED_KINDS else "channels" if definition.kind=="youtube" else "accounts"
+        updated=settings.model_dump(mode="json")
+        updated[member_field]=[account.model_dump(mode="json") for account in accounts]
+        return self._configure(definition.model_copy(update={"settings":updated}),expected_revision=revision,
+                               update_source_directory=False)
+
+    def delete(self,actor: Actor,instance_id: str,expected_revision: int,generation: str) -> dict:
+        """Fence the schedule immediately and discard only its unsettled input."""
+        row=self._row(instance_id)
+        self._owner(actor,row["collection"])
+        pending=_poll_counts(row["counts"]).get("pending_configuration")
+        if (type(expected_revision) is not int or expected_revision not in
+                {row["config_revision"],pending["revision"] if pending else row["config_revision"]}
                 or generation!=row["generation"]):
             raise Conflict("connector revision or generation changed; inspect before deleting")
-        if row["enabled"] or row["lease_until"] is not None:
-            raise Conflict("pause the connector before deleting")
-        if self.db.execute("SELECT 1 FROM connector_batches WHERE instance_id=?",(instance_id,)).fetchone():
-            raise Conflict("settle or explicitly discard the pending connector batch before deleting")
         # Intake requests, source versions, staging and observation evidence
         # are owned by the library, not the schedule. Do not delete them.
-        pacing_at=self.clock()
-        old_limit=archive.quota_view(self.db,"twitter",pacing_at)["archive_limit"] if json.loads(row["definition"])["kind"]=="twitter" else None
+        now=self.clock()
+        # Keep a durable scratch-cleanup record until its directory is gone.
+        # The writer cannot interleave a poll continuation during these steps.
         with self.db:
-            self.db.execute("DELETE FROM connector_archives WHERE instance_id=?",(instance_id,))
-            self.db.execute("DELETE FROM connector_items WHERE instance_id=?",(instance_id,))
-            self.db.execute("DELETE FROM connector_runtime WHERE instance_id=?",(instance_id,))
-            self.db.execute("DELETE FROM connector_instances WHERE id=?",(instance_id,))
-            if old_limit is not None:
-                archive.pacing_changed(self.db,"twitter",old_limit,pacing_at)
+            self.db.execute("UPDATE connector_instances SET enabled=0 WHERE id=?",(instance_id,))
+            self.db.execute("""UPDATE connector_runtime SET lease_epoch=lease_epoch+1,lease_until=NULL,
+                            counts=json_set(json_remove(counts,'$.pending_configuration','$.lease_configuration_revision'),
+                                            '$.deletion_pending',1)
+                            WHERE instance_id=?""",(instance_id,))
+            self.db.execute("UPDATE connector_batches SET state='cleanup',plan='{}' WHERE instance_id=?",(instance_id,))
+            classifier.cancel_pending(self.db,row["collection"],"connector-"+generation,now,reason="connector_deleted")
+        recover_batches(self.library,instance_id=instance_id,now=now)
         return {"id":instance_id,"deleted":True}
 
     def discard_pending(self,actor: Actor,instance_id: str,expected_revision: int,digest: str) -> dict:
@@ -1365,7 +1411,10 @@ class Scheduler:
                 _poll_counts(row["counts"]).get("lease_configuration_revision")==lease.revision)
 
     def _fence(self,lease: Lease, *, deadline: bool=True) -> None:
-        row=self._row(lease.instance_id)
+        try:
+            row=self._row(lease.instance_id)
+        except CoreError as exc:
+            raise LeaseLost("connector was removed") from exc
         if (row["generation"]!=lease.generation or row["lease_epoch"]!=lease.epoch
                 or not self._lease_revision_matches(row,lease) or row["lease_until"] is None):
             raise LeaseLost("connector lease or configuration changed")
@@ -1389,7 +1438,8 @@ class Scheduler:
 
     def _discovery_io(self,lease: Lease,work: Callable) -> IO:
         self._fence(lease)
-        return IO(lease.live.wrap(work),deadline=time.monotonic()+(lease.deadline-self.clock()).total_seconds())
+        return IO(lease.live.wrap(work),deadline=time.monotonic()+(lease.deadline-self.clock()).total_seconds(),
+                  connector_generation=lease.generation)
 
     def _twitter_observations(self,lease: Lease,result: PollResult,get: Fetcher):
         from docsrc.acquisition.x_article import request_article
@@ -1689,7 +1739,8 @@ class Scheduler:
                 if not removed(entry) and not self._suppressed(collection,entry,load(entry)):
                     eligible.append(entry)
             yield from classifier.assess_steps(self.library,collection,actor.id,plan,eligible,
-                load=load,fence=lambda:self._fence(lease),clock=self.clock,progress=live.classification)
+                load=load,fence=lambda:self._fence(lease),clock=self.clock,progress=live.classification,
+                connector_generation=lease.generation)
         for index,entry in enumerate(plan["items"],1):
             self._fence(lease)
             require_no_deletion(self.db,collection)
@@ -1758,7 +1809,8 @@ class Scheduler:
                                 try:
                                     yield from staging.review_steps(reviewer,ReviewCommand(
                                         "transient-acquire-"+fingerprint(entry["request_id"]),candidate_id,row["revision"],"acquire"),collection,
-                                        approved_thread=True,
+                                        approved_thread=True,before_commit=lambda:self._fence(lease),
+                                        connector_generation=lease.generation,
                                         **({"tweet_transport":self._live_tweet_transport(lease,mutate)}
                                            if lease.definition.kind=="twitter" else {}))
                                 except CoreError:
@@ -1797,7 +1849,7 @@ class Scheduler:
                     else:
                         try:
                             receipt=yield from acquire_steps(self.library,actor,command,before_commit=lambda:self._fence(lease),
-                                allow_staged_revisions=True,
+                                allow_staged_revisions=True,connector_generation=lease.generation,
                                 **({"tweet_transport":self._live_tweet_transport(lease,mutate)}
                                    if lease.definition.kind=="twitter" else {}))
                         except (CoreError, NoCaptionTrack) as exc:
@@ -1960,7 +2012,10 @@ class Scheduler:
                 archive.live_attempt(self.db,"twitter",now,lease.instance_id)
             mutate(commit)
         def failed(_url,error):
-            mutate(lambda:archive.cooldown(self.db,"twitter",self.clock(),error))
+            def commit():
+                self._fence(lease,deadline=False)
+                archive.cooldown(self.db,"twitter",self.clock(),error)
+            mutate(commit)
         def transport(url,*,media=False,retries=2,limit=None):
             return live_http(url,media=media,retries=retries,limit=limit,
                              **({} if media else {"on_attempt":attempt,"on_error":failed}))
@@ -1984,9 +2039,9 @@ class Scheduler:
                 "author_url":lease.author_key,"code":_poll_error_code(error),"detail":_poll_error_detail(error),
                 "phase":"credentials" if isinstance(error,SubstackCookieError) else "discovery"}
             def commit():
+                self._fence(lease,deadline=False)
                 archive.cooldown(self.db,lease.definition.kind,self.clock(),error)
                 with self.db:
-                    self._fence(lease,deadline=False)
                     root=_poll_counts(self._row(lease.instance_id)["counts"])
                     now=self.clock()
                     response=http_failure(error,lease.definition.kind,lease.author_key,"poll",_stamp(now),
@@ -2224,7 +2279,10 @@ class Scheduler:
         except Exception as exc:
             # A post-checkpoint scratch cleanup failure is visible via the
             # pending cleanup row, not a failed or repeated provider poll.
-            row=self._row(instance_id)
+            try:
+                row=self._row(instance_id)
+            except CoreError:
+                raise LeaseLost("connector was removed") from exc
             if row["lease_until"] is None and row["lease_epoch"]==lease.epoch and self._lease_revision_matches(row,lease):
                 return self._view(row)
             return self._fail(lease,exc)

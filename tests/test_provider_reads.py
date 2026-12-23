@@ -15,7 +15,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from docsrc.acquisition import network, provider_read
 from docsrc.connectors.base import ScheduleDefinition
-from docsrc.connectors.scheduler import Scheduler
+from docsrc.connectors.scheduler import LeaseLost, Scheduler
 from docsrc.core.commands import Conflict, LOCAL_OWNER
 from docsrc.core.installation import initialize, open_installation
 from docsrc.core.io_steps import IO
@@ -86,6 +86,47 @@ class ProviderReadTest(unittest.TestCase):
         self.root = Path(temp.name)
         self.markers = self.root / "pids"
         self.markers.mkdir()
+
+    def test_removed_connector_reaps_active_provider_read(self):
+        state=self.root/"state"
+        initialize(state,self.root/"notes")
+        definition=ScheduleDefinition(kind="rss",initial_mode="available",settings={"endpoint":URL})
+        with open_installation(state) as (installation,db):
+            scheduler=Scheduler(Library(installation,db))
+            item=scheduler.configure(LOCAL_OWNER,definition)
+            scheduler.control(LOCAL_OWNER,item["id"],item["revision"],enabled=True)
+            dispatch=WriterDispatch(db)
+            def recurring():
+                return dispatch.submit(lambda:scheduler.run_due_steps(LOCAL_OWNER,mutate=dispatch.mutate),
+                                       network=True,lane="recurring")
+            try:
+                with transport(markers=self.markers):
+                    old=recurring()
+                    drive(dispatch,lambda:len(list(self.markers.iterdir()))==1)
+                    current=scheduler.list(LOCAL_OWNER)[0]
+                    def remove():
+                        removed=scheduler.remove_source(LOCAL_OWNER,current["id"],current["revision"],
+                                                        current["generation"],URL)
+                        dispatch.cancel_connector(current["generation"])
+                        return removed
+                    removed=dispatch.submit(remove)
+                    drive(dispatch,removed.done)
+                    self.assertTrue(removed.result()["deleted"])
+                    self.assertEqual(scheduler.due(),[])
+                    recreated=scheduler.configure(LOCAL_OWNER,definition)
+                    self.assertNotEqual(recreated["generation"],item["generation"])
+                    scheduler.control(LOCAL_OWNER,recreated["id"],recreated["revision"],enabled=True)
+                    drive(dispatch,old.done)
+                    self.assertIsInstance(old.exception(),LeaseLost)
+                    self.assert_reaped(1)
+                with transport(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n"+FEED):
+                    new=recurring()
+                    drive(dispatch,new.done)
+                result,=new.result()
+                self.assertEqual(result["generation"],recreated["generation"])
+                self.assertEqual(result["counts"]["staged"],2)
+            finally:
+                dispatch.close()
 
     def assert_reaped(self, count):
         children = list(self.markers.iterdir())

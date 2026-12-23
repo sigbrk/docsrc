@@ -21,7 +21,7 @@ from docsrc.core.models import AdmissionPolicy
 from docsrc.core.semantic_provider import Inference
 from docsrc.core.staging import Staging
 from docsrc.connectors.base import PollResult, ScheduleDefinition
-from docsrc.connectors.scheduler import Scheduler
+from docsrc.connectors.scheduler import LeaseLost, Scheduler
 from docsrc.cli import main
 import test_connector_scheduler as fixtures
 from test_connector_scheduler import FixtureAdapter, discovery
@@ -205,6 +205,46 @@ class AdmissionIntegrationTest(unittest.TestCase):
             self.assertEqual([row["external_id"] for row in lib.list(LOCAL_OWNER)],["two"])
             self.assertEqual(db.execute("SELECT count(*) FROM admission_decisions").fetchone()[0],1)
             self.assertEqual(db.execute("SELECT count(*) FROM admission_audit").fetchone()[0],1)
+
+    def test_delete_source_during_initial_backfill_cancels_classifier_and_allows_readd(self):
+        from test_twitter_timeline import NOW,node,page
+        self.now=NOW
+        author="https://x.com/fixture"
+        definition=ScheduleDefinition(kind="twitter",settings={"accounts":[
+            {"author_url":author,"initial_mode":"backfill","backfill_days":2,"media":"none"}]})
+        payload=page(node(42,text="Detailed synthetic evidence on trade and demand."))
+        with open_installation(self.state) as (i,db),patch.object(classifier,"infer",
+                return_value=result(assessment(relevance="irrelevant"))) as infer:
+            lib=Library(i,db)
+            self.configured(lib)
+            scheduler=Scheduler(lib,get=lambda *_:payload,clock=self.clock)
+            item=scheduler.configure(LOCAL_OWNER,definition)
+            poll=scheduler.poll_steps(LOCAL_OWNER,item["id"],author_url=author)
+            try:
+                enrich=poll.send(next(poll).work())
+                inference=poll.send(enrich.work())
+                self.assertEqual(inference.connector_generation,item["generation"])
+                response=inference.work()
+                infer.assert_called_once()
+                self.assertEqual(db.execute("SELECT state FROM admission_runs").fetchone()[0],"running")
+                self.assertTrue(scheduler.remove_source(LOCAL_OWNER,item["id"],item["revision"],item["generation"],author)["deleted"])
+                with self.assertRaises(LeaseLost):
+                    poll.send(response)
+                self.assertEqual(tuple(db.execute("SELECT state,error_code FROM admission_runs").fetchone()),
+                                 ("uncertain","connector_deleted"))
+                self.assertEqual(db.execute("SELECT count(*) FROM connector_batches").fetchone()[0],0)
+                self.assertEqual(db.execute("SELECT count(*) FROM admission_audit").fetchone()[0],0)
+                self.assertEqual(list(i.work.iterdir()),[])
+                self.assertEqual(Staging(lib).list(LOCAL_OWNER)["items"],[])
+                self.assertEqual(lib.list(LOCAL_OWNER),[])
+                self.now+=timedelta(minutes=10)
+                recreated=scheduler.configure(LOCAL_OWNER,definition)
+                self.assertNotEqual(recreated["generation"],item["generation"])
+                self.assertTrue(classifier.status(lib,LOCAL_OWNER,"reference")["config"]["enabled"])
+                self.assertEqual(scheduler.poll(LOCAL_OWNER,item["id"],author_url=author)["counts"]["filtered"],1)
+                self.assertEqual(infer.call_count,2)
+            finally:
+                poll.close()
 
     def test_staging_edit_during_reclassification_only_invalidates_that_candidate(self):
         with open_installation(self.state) as (i,db):

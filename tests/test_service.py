@@ -1087,13 +1087,25 @@ serve(state,0,authentication="required")
             time.sleep(.1)
         self.assertFalse(heartbeat["paused"])
         self.assertIsNotNone(heartbeat["last_completed_check"])
+        configured=self.owner_call("POST","/api/v2/connectors/classifier",{
+            "revision":catalogue["classifier"]["revision"],
+            "config":{**catalogue["classifier"]["config"],"enabled":True,"allow_hosted":True}})
         self.owner_call("POST","/api/v2/connectors/"+created["id"]+"/actions",{
-            "revision":created["revision"],"generation":created["generation"],"action":"delete"})
-        snapshot = self.owner_call("GET","/api/v2/connectors/status")["scheduler"]
+            "revision":created["revision"],"generation":created["generation"],
+            "action":"remove_source","author_url":"https://example.org/feed"})
+        status=self.owner_call("GET","/api/v2/connectors/status")
+        self.assertEqual(status["items"],[])
+        self.assertEqual(status["classifier"]["revision"],configured["revision"])
+        self.assertTrue(status["classifier"]["config"]["enabled"])
+        self.assertIsNone(status["classifier"]["last_run"])
+        snapshot=status["scheduler"]
         self.assertTrue(snapshot["paused"])
         self.assertFalse(snapshot["checking"])
         time.sleep(1.1)
         self.assertEqual(self.owner_call("GET","/api/v2/connectors/status")["scheduler"], snapshot)
+        recreated=self.owner_call("POST","/api/v2/connectors/configure",{"definition":definition})
+        self.assertEqual(recreated["id"],created["id"])
+        self.assertNotEqual(recreated["generation"],created["generation"])
 
     def test_browser_youtube_audio_fallback_is_scoped_to_public_video_lookup(self):
         from docsrc.server.capture import Capture, _prepare

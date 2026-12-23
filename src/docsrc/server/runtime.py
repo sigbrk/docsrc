@@ -25,7 +25,7 @@ from docsrc.core.commands import CoreError,Conflict
 from docsrc.acquisition.model_download import model_download_consent
 from docsrc.acquisition.provider_read import ProviderReads
 from docsrc.core.collections import local_installation_actor
-from docsrc.connectors.scheduler import Scheduler,LeaseLost,recover_interrupted_polls
+from docsrc.connectors.scheduler import Scheduler,LeaseLost,recover_batches,recover_interrupted_polls
 from docsrc.connectors.live import LivePolls
 from docsrc.connectors.http_diagnostics import expire_connector_diagnostics
 from docsrc.core.filesystem import fsync_dir,write_new
@@ -114,7 +114,7 @@ class WriterDispatch:
                 future=self.executor.submit(context.run,reads.run,pending.work)
             else:
                 future=self.executor.submit(context.run,pending.work)
-            self.active[lane]=(steps,reply,future,reads)
+            self.active[lane]=(steps,reply,future,reads,pending.connector_generation)
         except StopIteration as done:
             reply.set_result(done.value)
         except BaseException as exc:
@@ -131,6 +131,22 @@ class WriterDispatch:
         except BaseException as exc:
             reply.set_exception(exc)
 
+    def cancel_connector(self,generation):
+        """Reap an active read or detach a fenced worker using the bounded spare."""
+        for lane,(steps,reply,completed,reads,owner) in list(self.active.items()):
+            if owner!=generation or completed.done():
+                continue
+            if reads is not None:
+                reads.cancelled.set()
+                if reads.in_transport.is_set():
+                    continue
+            if completed.cancel() or self.draining is None:
+                if not completed.cancelled():
+                    self.draining=completed
+                interrupted=Future()
+                interrupted.set_exception(LeaseLost("connector was removed"))
+                self.active[lane]=(steps,reply,interrupted,reads,owner)
+
     def run_one(self):
         if self.draining is not None and self.draining.done():
             self.draining=None
@@ -146,7 +162,7 @@ class WriterDispatch:
             self.turns.rotate(-1)
             active=self.active.get(lane)
             if active is not None:
-                steps,reply,completed,reads=active
+                steps,reply,completed,reads,_=active
                 if (reads is not None and reads.deadline is not None
                         and time.monotonic()>=reads.deadline and not completed.done()):
                     # Always cancel the GET, even while another adapter is
@@ -182,7 +198,7 @@ class WriterDispatch:
                     except Empty:
                         break
                     future.set_exception(Conflict("service stopping"))
-        for steps,reply,_,reads in self.active.values():
+        for steps,reply,_,reads,_ in self.active.values():
             if reads is not None:
                 reads.cancelled.set()
             steps.close()
@@ -205,6 +221,8 @@ class SchedulerHeartbeat:
         self._state=(datetime.now(timezone.utc).isoformat(),finished,time.monotonic(),True,error)
 
     def finish(self,failed: bool=False) -> None:
+        if self._paused:
+            return
         started,_,tick,_,_=self._state
         self._state=(started,datetime.now(timezone.utc).isoformat(),tick,False,
                      "scheduler_check_failed" if failed else None)
@@ -263,13 +281,13 @@ def serve(state: Path,port: int=8765, *, lan: str | None=None, authentication: s
         recover_interrupted_polls(db)
         scheduler=Scheduler(lib)
         scheduler.live_polls.restore()
-        # Publish the first connector view after adopting any settled queued
-        # edits. A user can act on the revision shown as soon as the UI opens.
+        # Recover interrupted deletions and adopt settled queued edits before
+        # publishing the first connector view.
         try:
+            recover_batches(lib)
             scheduler.settle_pending_configurations(local_installation_actor(db))
         except (CoreError, OSError, ValueError, sqlite3.Error) as exc:
-            # Keep the dashboard accessible if a queued edit needs recovery.
-            logger.warning("Pending connector configuration needs recovery (exception=%s)",type(exc).__name__)
+            logger.warning("Pending connector work needs recovery (exception=%s)",type(exc).__name__)
         from docsrc.core.semantic_schedule import Scheduler as SemanticScheduler,recover_interrupted
         recover_interrupted(db)
         semantic_scheduler=SemanticScheduler(lib)

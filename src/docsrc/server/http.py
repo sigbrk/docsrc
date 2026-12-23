@@ -279,7 +279,7 @@ class ConnectorConfigInput(Strict):
 
 class ConnectorControlInput(Strict):
     revision: int=Field(ge=1)
-    action: str=Field(pattern=r"^(pause|resume|poll|discard_pending|delete|archive_start|archive_pause|archive_resume|archive_skip|archive_cancel)$")
+    action: str=Field(pattern=r"^(pause|resume|poll|discard_pending|delete|remove_source|archive_start|archive_pause|archive_resume|archive_skip|archive_cancel)$")
     digest: str | None=Field(default=None,pattern=r"^[0-9a-f]{64}$")
     generation: str | None=Field(default=None,pattern=r"^[0-9a-f]{32}$")
     author_url: str | None=Field(default=None,max_length=2048)
@@ -1263,8 +1263,8 @@ class Handler(BaseHTTPRequestHandler):
                                                   m.archive_revision,m.archive_job_id)
                 self._json(200,with_live_polls(result))
                 return
-            if m.author_url is not None and m.action!="poll":
-                raise ValueError("author selector applies only to poll")
+            if m.author_url is not None and m.action not in {"poll","remove_source"}:
+                raise ValueError("source selector applies only to polling or removal")
             if m.archive_revision is not None or m.archive_job_id is not None:
                 raise ValueError("Archive identity applies only to archive actions.")
             if m.action=="poll":
@@ -1276,10 +1276,20 @@ class Handler(BaseHTTPRequestHandler):
                 if m.digest is None:
                     raise ValueError("batch confirmation digest required")
                 result=scheduler.discard_pending(actor,match[1],m.revision,m.digest)
-            elif m.action=="delete":
+            elif m.action in {"delete","remove_source"}:
                 if m.generation is None:
                     raise ValueError("connector generation required for deletion")
-                result=scheduler.delete(actor,match[1],m.revision,m.generation)
+                if m.action=="remove_source":
+                    if not m.author_url:
+                        raise ValueError("source required for removal")
+                    result=scheduler.remove_source(actor,match[1],m.revision,m.generation,m.author_url)
+                else:
+                    result=scheduler.delete(actor,match[1],m.revision,m.generation)
+                if result.get("deleted"):
+                    if self.server.dispatch is not None:
+                        self.server.dispatch.cancel_connector(m.generation)
+                    if not lib.db.execute("SELECT 1 FROM connector_instances LIMIT 1").fetchone():
+                        app.connector_heartbeat.pause()
             else:
                 try:
                     result=scheduler.control(actor,match[1],m.revision,enabled=m.action=="resume",
@@ -1291,7 +1301,7 @@ class Handler(BaseHTTPRequestHandler):
                     else:
                         detail="Connector state changed. The connector status will refresh. Try the action again."
                     raise HttpError(409, detail) from exc
-            self._json(200,result if m.action=="delete" else with_live_polls(result))
+            self._json(200,result if result.get("deleted") else with_live_polls(result))
             return
         if path=="/api/v2/navigation-counts":
             options=self._model(NavigationCountsInput) if post else NavigationCountsInput()

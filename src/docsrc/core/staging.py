@@ -1653,7 +1653,7 @@ class Staging:
 
     def review_steps(self, actor: Actor, command: ReviewCommand, collection: str = "reference", *,
                      timeline_media: str|None=None, record_feedback: bool=True, tweet_transport=None,
-                     approved_thread: bool=False):
+                     approved_thread: bool=False, before_commit=None, connector_generation: str | None=None):
         self._review_permission(actor, collection)
         require_collection_writable(self.db,collection)
         self.recover()
@@ -1786,13 +1786,17 @@ class Staging:
                         result=yield IO(lambda:tuple(complete_tweet_media(p,image_max_bytes=request.tweet_image_max_bytes,
                             video_max_bytes=request.tweet_video_max_bytes,
                             **({"large_media_override":True} if request.large_media_override else {}),
-                            **({"media_cache":media_cache} if media_cache else {})) for p in frozen))
+                            **({"media_cache":media_cache} if media_cache else {})) for p in frozen),
+                            connector_generation=connector_generation)
                     else:
                         result = yield IO(lambda: produce(request, installation_state=self.library.installation.state,
                             **({"tweet_media_cache":media_cache} if media_cache else {}),
-                            **({"tweet_transport":tweet_transport} if profile=="tweet" and tweet_transport is not None else {})))
+                            **({"tweet_transport":tweet_transport} if profile=="tweet" and tweet_transport is not None else {})),
+                            connector_generation=connector_generation)
                 finally:
                     self.library.active_review_acquisitions.discard(row["id"])
+                if before_commit is not None:
+                    before_commit()
                 require_collection_writable(self.db,collection)
                 require_request(self.db,*args)
                 current=self._row(collection,row["id"])

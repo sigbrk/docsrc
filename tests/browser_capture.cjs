@@ -3201,7 +3201,7 @@ async function assertArchiveHttpInspector(page,publication){
         assert.equal(await twitterRow.locator('button[data-author-add="bottom"]').isEnabled(),true);
       }finally{await page.unroute(configurePath);}
       assert.equal(await twitterRow.getByRole("button",{name:"Run once",exact:true}).isDisabled(),true);
-      assert.equal(await twitterRow.getByRole("button",{name:"Delete connector",exact:true}).isDisabled(),true);
+      assert.equal(await twitterRow.getByRole("button",{name:"Delete connector",exact:true}).isEnabled(),true);
       assert.equal(await twitterRow.getByRole("button",{name:"Pause",exact:true}).isEnabled(),true);
       let pausedDuringPoll=false;
       await page.route(pollPath,route=>{
@@ -3264,7 +3264,8 @@ async function assertArchiveHttpInspector(page,publication){
     await page.getByRole("button",{name:"Connectors",exact:true}).click();
     await twitterTab.click();
     await twitterRow.getByRole("button",{name:"Delete connector",exact:true}).click();
-    await page.locator('#undo-actions .undo-action[aria-label="Deleting connector"]').locator("button").waitFor({state:"attached"});
+    await twitterTab.waitFor({state:"detached"});
+    await page.locator("#undo-actions .undo-action[aria-label='Deleting connector']").waitFor({state:"attached"});
     await page.locator("#routine-status").filter({hasText:"Connector deleted."}).waitFor({timeout:45000});
     assert.equal(cli("connectors","list").items.some(x=>x.id==="reference-twitter"),false);
     await page.getByRole("button",{name:"Operations",exact:true}).click();

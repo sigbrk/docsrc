@@ -17,6 +17,7 @@ class IO:
     # Only pure, discardable reads can opt into a writer-side timeout.
     # Timed-out HTTP reads are reaped before reusing the worker.
     deadline: float | None = None
+    connector_generation: str | None = None
 
 
 def run_inline(steps, *, provider_reads: bool = False):

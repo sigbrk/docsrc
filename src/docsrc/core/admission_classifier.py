@@ -985,7 +985,8 @@ def _retained_judgment(proposed: str,snapshot: dict,dimensions: tuple[str,...]) 
 
 def assess_steps(library,collection: str,principal: str,plan: dict,entries: list[dict],*,
                  load: Callable,fence: Callable,clock: Callable,provider=None,
-                 still_current: Callable[[dict],bool] | None=None,progress: Callable | None=None):
+                 still_current: Callable[[dict],bool] | None=None,progress: Callable | None=None,
+                 connector_generation: str | None=None):
     """Assess a bounded page in sub-batches, replaying durable decisions.
 
     A previously attempted but uncommitted inference is never retried
@@ -1238,7 +1239,7 @@ def assess_steps(library,collection: str,principal: str,plan: dict,entries: list
             progress(len(batch))
         try:
             result=yield IO(lambda:(provider or infer)(config.model,SYSTEM,wire,
-                max_output_tokens=config.max_output_tokens,output_schema=schema))
+                max_output_tokens=config.max_output_tokens,output_schema=schema),connector_generation=connector_generation)
             if not isinstance(result,Inference):
                 raise ValueError("invalid inference result")
             if (result.input_tokens is not None and (type(result.input_tokens) is not int or

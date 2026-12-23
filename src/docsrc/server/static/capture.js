@@ -1511,23 +1511,25 @@ function selectOverviewActivityPeriod(days){
   if(snapshot.data)renderOverviewSnapshot(snapshot,{periodOnly:true});
   else return overview();
 }
-function renderOverviewSnapshot(snapshot,{periodOnly=false}={}){
+function renderOverviewSnapshot(snapshot,{periodOnly=false,projectionChanged=false}={}){
   const root=field("overview"),{data,error}=snapshot;
   const sameView=overviewRendered?.snapshot===snapshot;
   const sameData=sameView&&overviewRendered.data===data;
-  if(!periodOnly&&sameData&&overviewRendered.error===error)return;
+  if(!periodOnly&&!projectionChanged&&sameData&&overviewRendered.error===error)return;
   if(!sameView){
     overviewChartSelections.clear();
     delete root.dataset.stale;
     if(data)root.replaceChildren();
   }
   if(!data)renderOverviewShell(root,error);
-  else if(periodOnly||!sameData){
+  else if(periodOnly||projectionChanged||!sameData){
     const period=data.periods[overviewDays],lifetime=data.lifetime_intake;
     const activity=overviewLifetime?{...period,lifetime:lifetime.lifetime,connectors:lifetime.connectors}:period;
-    if(periodOnly)renderOverviewPeriod(root,{...data,activity});
+    const projected=projectConnectorActivity(activity);
+    if(periodOnly)renderOverviewPeriod(root,{...data,activity:projected});
     else{
-      renderOverview({...data,activity});field("overview-updated").replaceChildren(dateStamp(activity.as_of,"Updated "));
+      renderOverview({...data,activity:projected,enabled_connectors:projected.connectors.some(item=>item.enabled)});
+      field("overview-updated").replaceChildren(dateStamp(activity.as_of,"Updated "));
     }
   }
   if(data&&error){
@@ -2846,19 +2848,22 @@ function renderConnectorSchedulerContent(status,stale=false){
   const scroll=panel.querySelector(".scheduler-quota-table")?.scrollLeft||0;
   if(!stale)connectorScheduler=status||null;
   const current=connectorScheduler;
+  const removalPending=connectorItems.length>0&&!visibleConnectors().length;
   panel.hidden=false;panel.replaceChildren();
-  const [state,tone]=stale?["Status unavailable","warn"]:current?.paused?["Paused","neutral"]:!current?.last_check?["Starting","neutral"]:
+  const [state,tone]=removalPending?["Removal pending","neutral"]:stale?["Status unavailable","warn"]:
+    current?.paused?["Paused","neutral"]:!current?.last_check?["Starting","neutral"]:
     current.checking?[current.delayed?"Long-running check":"Checking","warn"]:
     current.error_code?["Check failed","danger"]:current.delayed?["Check delayed","warn"]:["Active","good"];
   const {identity:heading}=panelHeading(panel,"Scheduler");
   badge(heading,state,tone);
-  if(current?.paused)quietText(panel,"No source connectors configured in this collection.");
+  if(removalPending)quietText(panel,"Polling stops when connector deletion takes effect.");
+  else if(current?.paused)quietText(panel,"No source connectors configured in this collection.");
   else connectorFacts(panel,[["Last check",current?.last_check?dateStamp(current.last_check):"Not yet"],
     ["Last completed",current?.last_completed_check?dateStamp(current.last_completed_check):"Not yet"]]);
   if(stale)quietText(panel,"Could not refresh status. Showing last confirmed information.");
   else if(current?.delayed)quietText(panel,"Check delayed by at least 60 seconds; the shared writer may be busy.");
   if(current?.error_code)quietText(panel,"Scheduler check failed. Inspect recovery status.");
-  const quotas=connectorArchiveQuotas.filter(q=>connectorItems.some(i=>i.definition.kind===q.provider));
+  const quotas=connectorArchiveQuotas.filter(q=>visibleConnectors().some(i=>i.definition.kind===q.provider));
   if(!quotas.length)return;
   quietText(panel,"Request counts cover this installation. Live requests have priority. The cutoff pauses archival when live and archive requests together reach it.");
   const now=Date.now();
@@ -2996,7 +3001,7 @@ function syncConnectorProgressNotices(items){
   const seenArchives=new Set();
   const showScheduled=scheduledPollNotificationsEnabled();
   let scheduled=null;
-  for(const item of items){
+  for(const item of visibleConnectors(items)){
     const id="poll:"+item.generation,manual=progressNotices.get(id),phase=item.progress||{};
     const polling=["discovering","admitting"].includes(phase.phase);
     if(polling&&manual?.state==="running"){
@@ -3106,6 +3111,60 @@ async function refreshConnectors({background=false}={}){
     throw error;
   }
 }
+function showConnectorRemoval(generation,scope){
+  if(scope!==undoScope()||sessionSuspended)return;
+  ++connectorStatusLoad;
+  connectorCatalogue=null;
+  connectorItems=connectorItems.filter(item=>item.generation!==generation);
+  removeProgressNotice("poll:"+generation);
+  for(const key of pollTierEdits.keys())if(key.startsWith(generation+":")){
+    pollTierEdits.delete(key);removeProgressNotice("poll-tier:"+key);
+  }
+  const card=[...field("connector-list").children].find(row=>row.dataset.generation===generation);
+  for(const [key,draft] of authorDrafts)if(card?.contains(draft.panel))authorDrafts.delete(key);
+  if(card?.contains(connectorEditPanel))connectorEditPanel=null;
+  card?.remove();
+  syncConnectorProgressNotices(connectorItems);
+  activitySnapshots.delete("/api/v2/overview");
+  activitySnapshots.delete("/api/v2/connectors/activity");
+  delete field("connector-collection-status").dataset.scope;
+  if(activePage==="connectors-page"&&!connectorItems.length)renderConnectorScheduler({paused:true});
+  if(activePage==="overview-page")void overview();
+}
+function visibleConnectors(items=connectorItems){
+  return items.filter(item=>!undoPending("connector:"+item.generation));
+}
+function projectConnectorActivity(pulse){
+  return {...pulse,connectors:visibleConnectors(pulse.connectors)};
+}
+function syncConnectorRemovalProjection(){
+  if(!selectedCollection||sessionSuspended)return;
+  syncConnectorProgressNotices(connectorItems);
+  connectorActivityRendered=null;
+  if(connectorViewScope===undoScope()&&connectorKinds.length){
+    renderConnectorScheduler(connectorScheduler);
+    renderConnectorClassifier(connectorClassifier);
+    renderConnectors(connectorItems,true);
+  }
+  if(activePage==="overview-page")
+    renderOverviewSnapshot(activitySnapshot("/api/v2/overview"),{projectionChanged:true});
+  else if(overviewRendered)overviewRendered={...overviewRendered,data:null};
+}
+function queueConnectorRemoval(item,source=null){
+  const generation=item.generation,provider=item.definition.kind;
+  queuePendingAction("Deleting connector",["connector:"+generation],"connector_remove",{
+    path:scopedPath("/api/v2/connectors/"+item.id+"/actions"),
+    body:{revision:editableConnectorRevision(item),generation,action:source?"remove_source":"delete",
+      ...(source?{author_url:source}:{})},
+    returnTo:activeConnectorTab===provider?provider:null
+  },{subject:{title:connectorProviderName(provider)}});
+}
+function removeWatchMember(item,source,label,key){
+  const members=editableConnectorDefinition(item).settings[watchMemberField(item.definition.kind)];
+  if(members.length===1)return queueConnectorRemoval(item,source);
+  queuePendingAction("Removing "+label,[key],"author_remove",
+    {generation:item.generation,revision:editableConnectorRevision(item),author_url:source});
+}
 function loadConnectorCatalogue(scope){
   if(connectorCatalogue?.scope===scope)return connectorCatalogue.promise;
   const catalogue={scope};
@@ -3156,9 +3215,10 @@ async function connectors() {
   }
   if(activeConnectorTab==="overview")void refreshConnectorActivity(false,{preload:true});
   const current=()=>scope===undoScope()&&!sessionSuspended&&activePage==="connectors-page";
+  const request=loadConnectorCatalogue(scope);
   let data;
   try{
-    data=await loadConnectorCatalogue(scope);
+    data=await request;
   }catch(error){
     if(!current())return;
     panel.replaceChildren();
@@ -3169,6 +3229,7 @@ async function connectors() {
     if(connectorViewScope===scope)panel.removeAttribute("aria-busy");
   }
   if(!current()||connectorKinds.length)return;
+  if(connectorCatalogue?.promise!==request)return connectors();
   connectorCatalogue=null;
   connectorKinds=data.kinds;
   connectorItems=data.items.map(next=>newestConnectorSnapshot(connectorItems.find(item=>item.generation===next.generation),next));
@@ -3485,12 +3546,14 @@ function renderConnectorClassifierContent(value){
   const panel=field("connector-classifier");
   if(!connectorClassifier){panel.hidden=true;return;}
   if(classifierEditPanel?.isConnected)return;
-  const signature=JSON.stringify([connectorClassifier,!!connectorEditPanel]);
+  const hasConnectors=visibleConnectors().length>0,removalPending=connectorItems.length>0&&!hasConnectors;
+  const signature=JSON.stringify([connectorClassifier,!!connectorEditPanel,hasConnectors,removalPending]);
   if(signature===classifierSignature&&!panel.hidden)return;
   classifierSignature=signature;panel.hidden=false;panel.replaceChildren();
   const config=connectorClassifier.config;
   const {header:heading,identity:title}=panelHeading(panel,"Admission classifier");
-  badge(title,config.enabled?"Enabled":"Disabled",config.enabled?"good":"neutral");
+  const state=config.enabled?(hasConnectors?"Enabled":removalPending?"Removal pending":"Paused"):"Disabled";
+  badge(title,state,state==="Enabled"?"good":"neutral");
   const edit=button(heading,"Classifier settings",()=>classifierEditor(panel));edit.dataset.scrollKey="classifier-settings";edit.disabled=!!connectorEditPanel;
   panelToggleState(edit,false,"Classifier settings","Close settings");
   quietText(panel,policyLine(config.defaults));
@@ -3711,7 +3774,7 @@ function connectorProviderName(kind){
 // Tabs are a presentation-only projection over the same live connector cards.
 function connectorTabKey(){return "docsrc-connector-tab:"+undoScope();}
 function configuredConnectorTabs(){
-  const configured=new Set(connectorItems.map(item=>item.definition.kind));
+  const configured=new Set(visibleConnectors().map(item=>item.definition.kind));
   const kinds=["twitter","youtube","rss","substack","pubmed","reddit"].filter(kind=>configured.delete(kind));
   return ["overview",...kinds,...[...configured].sort()];
 }
@@ -3727,7 +3790,7 @@ function applyConnectorTab(){
   }
   if(!list.hidden)list.setAttribute("aria-labelledby","connector-tab-"+activeConnectorTab);
   for(const card of list.querySelectorAll(":scope > .connector-group"))
-    card.hidden=card.dataset.connectorKind!==activeConnectorTab;
+    card.hidden=card.dataset.connectorKind!==activeConnectorTab||undoPending("connector:"+card.dataset.generation);
   if(!overview.hidden&&!document.hidden)void refreshConnectorActivity();
 }
 function selectConnectorTab(kind,{scroll=true,navigate=true}={}){
@@ -3772,7 +3835,7 @@ function renderConnectorNavigation(){
     if(focused)tabs.querySelector('[data-connector-tab="'+activeConnectorTab+'"]')?.focus({preventScroll:true});
   }
   field("connector-navigation").hidden=false;
-  field("connector-source-finder").disabled=!connectorItems.length;
+  field("connector-source-finder").disabled=!visibleConnectors().length;
   applyConnectorTab();
   if(activePage==="connectors-page")rememberNavigation("replace");
   if(!field("connector-source-options").hidden)renderConnectorFinder();
@@ -4778,11 +4841,13 @@ function closeConnectorEditor(){
   },{closing:panel,returnTo});
 }
 function renderConnectors(items,force=false){
+  connectorItems=items;
+  items=visibleConnectors(items);
   const panel=field("connector-list");
   if(activeConnectorTab==="twitter"&&(panel.querySelector(".connector-poll-tier"+pollTierInteraction)||
       !force&&[...pollTierEdits.values()].some(edit=>!edit.error&&edit.scope===undoScope()))){
     // Keep the open native control and optimistic selections in place.
-    connectorItems=items;syncPollingTierControls(panel,items);preserveViewport(()=>syncLivePolls(items));return;
+    syncPollingTierControls(panel,items);preserveViewport(()=>syncLivePolls(items));return;
   }
   return preserveViewport(()=>{
     renderConnectorsContent(items,force);
@@ -5132,6 +5197,7 @@ function selectConnectorActivityPeriod(days){
   return refreshConnectorActivity(false,{selection:true});
 }
 function renderConnectorActivity(pulse){
+  pulse=projectConnectorActivity(pulse);
   const panel=field("connector-collection-status"),health=field("connector-health-summary"),now=Date.parse(pulse.as_of);
   const active=document.activeElement;
   const focus=panel.contains(active)||health.contains(active)?active.dataset.overviewFocus:null;
@@ -5193,7 +5259,7 @@ async function refreshConnectorActivity(force=false,{preload=false,selection=fal
 }
 
 function renderConnectorsContent(items,force=false){
-  connectorItems=items;renderConnectorNavigation();
+  renderConnectorNavigation();
   // Never destroy a live inline form during the 1.5-second status refresh.
   // The last fetched snapshot is rendered as soon as the draft closes.
   if(connectorEditPanel?.isConnected&&connectorEditPanel.querySelector("form")||authorDrafts.size&&!force)return;
@@ -5212,7 +5278,7 @@ function renderConnectorsContent(items,force=false){
   for(const child of [...panel.children]){
     if(child.dataset.generation&&items.some(item=>item.generation===child.dataset.generation))
       groups.set(child.dataset.generation,child);
-    else child.remove();
+    else if(!child.dataset.generation||!undoPending("connector:"+child.dataset.generation))child.remove();
   }
   for(const item of items) {
     const row=groups.get(item.generation)||append(panel,"section","");
@@ -5246,7 +5312,8 @@ function renderConnectorsContent(items,force=false){
       if(busy.has(item.generation)||action==="poll"&&connectorControlsBusy.has(item.generation))return;
       const sweep=action==="poll"&&watchList&&!authorUrl;
       const collection=selectedCollection,load=connectorLoad,installation=browserSession?.installation;
-      const sameWorkspace=()=>selectedCollection===collection&&!sessionSuspended&&browserSession?.installation===installation;
+      const sameWorkspace=()=>selectedCollection===collection&&!sessionSuspended&&browserSession?.installation===installation&&
+        connectorItems.some(current=>current.generation===item.generation);
       const stillHere=()=>sameWorkspace()&&connectorLoad===load&&activePage==="connectors-page";
       const order=a=>twitter?xPollTiers.findIndex(([tier])=>tier===xPollTier(a)):Number(!a.priority);
       const targets=sweep?[...batches,...item.authors.filter(a=>a.enabled&&!a.pending_batch).sort((a,b)=>order(a)-order(b))]:
@@ -5439,8 +5506,7 @@ function renderConnectorsContent(items,force=false){
         filtered.sourceBadges(heading,queued);
         watchEditControl(item,queued,a,authorHeader);
         const tools=panelActions(a);
-        const remove=button(tools,"Remove author",()=>queuePendingAction("Removing @"+queued.author_url.split("/").pop(),[a.dataset.undoKey],"author_remove",{generation:item.generation,revision:editableConnectorRevision(item),author_url:queued.author_url}),"danger");
-        remove.disabled=desired.settings.accounts.length<=1;
+        button(tools,"Remove author",()=>removeWatchMember(item,queued.author_url,connectorHandle(queued),a.dataset.undoKey),"danger");
         reattachWatchEditor(item,queued,a,authorHeader);
       }
       for(const author of orderWatchMembers(filtered.visible,memberOrder)){
@@ -5514,7 +5580,7 @@ function renderConnectorsContent(items,force=false){
         const pause=button(tools,desiredAuthor?.enabled?"Pause author":"Resume author",()=>changeAuthor(author));
         const poll=button(tools,"Poll now",()=>act("poll",null,author.author_url));
         archiveControls(tools,item,author,desiredAuthor);
-        const remove=button(tools,"Remove author",()=>queuePendingAction("Removing @"+author.author_url.split("/").pop(),[a.dataset.undoKey],"author_remove",{generation:item.generation,revision:editableConnectorRevision(item),author_url:author.author_url}),"danger");
+        const remove=button(tools,"Remove author",()=>removeWatchMember(item,author.author_url,connectorHandle(author),a.dataset.undoKey),"danger");
         authorEdit.dataset.unavailable=String(!desiredAuthor);pause.disabled=!desiredAuthor;
         const queuedMessages=[];
         if(!desiredAuthor)queuedMessages.push("Removal queued.");
@@ -5527,8 +5593,7 @@ function renderConnectorsContent(items,force=false){
         }
         poll.disabled=running||localBusy;
         if(poll.disabled)poll.title="A poll or connector action is already in progress.";
-        remove.disabled=!desiredAuthor||desired.settings.accounts.length<=1;
-        remove.title=desired.settings.accounts.length<=1?"Keep at least one watched author.":"";
+        remove.disabled=!desiredAuthor;
         reattachWatchEditor(item,author,a,authorHeader);
       }
       pausedTitle.textContent="Paused authors ("+pausedGroup.children.length+")";
@@ -5579,10 +5644,8 @@ function renderConnectorsContent(items,force=false){
           poll.disabled=running||localBusy;
           archiveControls(tools,item,channel,desiredChannel);
         }
-        const remove=button(tools,"Remove "+memberNoun,()=>queuePendingAction("Removing "+(rss?channel.endpoint:name),[section.dataset.undoKey],"author_remove",
-          {generation:item.generation,revision:editableConnectorRevision(item),author_url:channel.author_url}),"danger");
-        remove.disabled=!desiredChannel||desired.settings[memberField].length<=1;
-        if(remove.disabled&&desiredChannel)remove.title="To remove the last "+memberNoun+", pause and delete the connector.";
+        const remove=button(tools,"Remove "+memberNoun,()=>removeWatchMember(item,channel.author_url,name,section.dataset.undoKey),"danger");
+        remove.disabled=!desiredChannel;
         reattachWatchEditor(item,channel,section,header);
       }
       pausedTitle.textContent="Paused "+memberNoun+"s ("+pausedGroup.children.length+")";
@@ -5598,6 +5661,7 @@ function renderConnectorsContent(items,force=false){
         const {identity:heading}=panelHeading(card,"PubMed query","h4");
         search.sourceBadges(heading,source);
         quietText(card,definition.settings.query);
+        button(panelActions(card),"Remove search",()=>queueConnectorRemoval(item),"danger");
       }
     }
     const control=button(controls,item.enabled?"Pause":"Resume",()=>act(item.enabled?"pause":"resume"));
@@ -5621,12 +5685,7 @@ function renderConnectorsContent(items,force=false){
       discard.disabled=running||localBusy;
       if(discard.disabled)discard.title="Wait for the current action to finish.";
     }
-    const remove=button(controls,"Delete connector",async()=>{
-      queueRequest("Deleting connector",["connector:"+item.generation],"/api/v2/connectors/"+item.id+"/actions",
-        {revision:item.revision,action:"delete",generation:item.generation},"connectors-page","Connector deleted. Saved and staged items retained.");
-    },"danger");
-    remove.disabled=item.enabled||item.pending_batch||!!item.lease_until||localBusy;
-    if(remove.disabled)remove.title="Pause the connector and settle or discard pending work before deleting.";
+    button(controls,"Delete connector",()=>queueConnectorRemoval(item),"danger");
     desk.provider(row,item,members,filtered?.visible);
   }
   if(!items.length)emptyState(panel,"No connectors configured.");
@@ -7775,16 +7834,21 @@ async function executePendingAction(job){
   if(job.kind==="discard")return executeStageDiscard(job);
   if(job.kind==="audit")return applyAuditCorrection(data);
   if(job.kind==="tag_edit")return applyTagEdit(data.input,data.plan,data.route,job.scope);
+  if(job.kind==="connector_remove"){
+    const result=await call(data.path,data.body);
+    if(!result.deleted)throw Error("Connector deletion did not complete.");
+    showConnectorRemoval(data.body.generation,job.scope);
+    if(job.scope===undoScope()&&!sessionSuspended)announce("Connector deleted. Saved and staged items retained.");
+    return;
+  }
   if(job.kind==="author_remove"){
-    const current=(await call("/api/v2/connectors/status")).items.find(i=>i.generation===data.generation);
+    const current=(await call(scopedPath("/api/v2/connectors/status"))).items.find(i=>i.generation===data.generation);
     if(!current||editableConnectorRevision(current)!==data.revision)throw Error("Connector changed. Refresh before removing the monitored source.");
-    const definition=editableConnectorDefinition(current);
-    const key=watchMemberField(definition.kind),subject=humanLabel(watchMemberNoun(definition.kind));
-    if(!isWatchKind(definition.kind))throw Error("Watch list changed.");
-    const accounts=definition.settings[key].filter(a=>isFeedKind(definition.kind)?a.endpoint!==data.author_url:definition.kind==="youtube"?youtubeEndpoint(a).locator!==data.author_url:a.author_url.toLowerCase()!==data.author_url.toLowerCase());
-    if(!accounts.length||accounts.length===definition.settings[key].length)throw Error(subject+" removal target changed.");
-    const saved=await call("/api/v2/connectors/configure",{definition:{...definition,settings:{...definition.settings,[key]:accounts}},revision:data.revision});
-    announce(saved.pending_configuration?subject+" removal queued.":subject+" removed. Collected content retained.");
+    const subject=humanLabel(watchMemberNoun(current.definition.kind));
+    const saved=await call(scopedPath("/api/v2/connectors/"+current.id+"/actions"),{...data,action:"remove_source"});
+    if(saved.deleted)showConnectorRemoval(current.generation,job.scope);
+    if(job.scope===undoScope()&&!sessionSuspended)announce(saved.deleted?"Last source removed and connector deleted.":
+      saved.pending_configuration?subject+" removal queued.":subject+" removed. Collected content retained.");
     return;
   }
   if(job.kind==="batch_delete"){
@@ -7799,15 +7863,19 @@ async function executePendingAction(job){
     return;
   }
   if(job.kind!=="request")throw Error("Unknown pending action.");
-  await call(data.path,data.body);
+  const result=await call(data.path,data.body);
+  if(result?.deleted&&data.body.action==="delete"&&data.body.generation)
+    showConnectorRemoval(data.body.generation,job.scope);
   if(job.scope===undoScope()&&!sessionSuspended)announce(data.success);
 }
 function schedulePendingAction(job){
   const {id,deadline,keys,label,kind}=job;
+  const removesConnector=keys.some(key=>key.startsWith("connector:"));
   const options={id,deadline,order:job.order,subject:job.subject,persisted:true,onFinish:()=>{
     forgetPendingAction(id);if(kind==="discard")finishStageDiscardProjection(job);
+    if(removesConnector)syncConnectorRemovalProjection();
   }};
-  const page=({discard:"staging-page",author_remove:"connectors-page",batch_delete:"library-page"})[kind]||job.data?.page;
+  const page=({discard:"staging-page",author_remove:"connectors-page",connector_remove:"connectors-page",batch_delete:"library-page"})[kind]||job.data?.page;
   const refresh=()=>refreshActionPage(page,{navigation:kind!=="discard"});
   if(job.undo){
     if(deadline<=Date.now()){forgetPendingAction(id);return;}
@@ -7819,10 +7887,17 @@ function schedulePendingAction(job){
       await refresh();
     },options);
   }else deferDestructive(label,keys,()=>executePendingAction(job),refresh,{...options,onUndo:()=>{
+    if(removesConnector&&job.data.returnTo&&activePage==="connectors-page"&&activeConnectorTab==="overview")
+      queueMicrotask(()=>{
+        if(job.scope===undoScope()&&!sessionSuspended&&activePage==="connectors-page"&&
+           activeConnectorTab==="overview"&&configuredConnectorTabs().includes(job.data.returnTo))
+          selectConnectorTab(job.data.returnTo,{scroll:false});
+      });
     if(page!=="library-page")return;
     const pending=desk.returnOnUndo(job.subject,page);
     if(pending)pending.confirmed=true;
   }});
+  if(removesConnector)syncConnectorRemovalProjection();
   if(kind==="discard"){
     projectStageDiscards(job);
     for(const {candidate_id:id} of job.data?.requests||job.requests){

@@ -466,10 +466,10 @@ class ArchiveManager:
                             phase="request"
                             deadline=time.monotonic()+definition.budget.seconds if task.provider_request else None
                             live.step("archive_request" if task.provider_request else "archive_render")
-                            result = yield IO(live.wrap(task.work),deadline=deadline)
+                            result = yield IO(live.wrap(task.work),deadline=deadline,connector_generation=row["generation"])
                         except Exception as error:
                             provider_failure=task.provider_request
-                            if provider_failure:
+                            if provider_failure and self.matches(row):
                                 cooldown(self.db, definition.kind, self.clock(), error)
                             raise
                         if not self.matches(row):
