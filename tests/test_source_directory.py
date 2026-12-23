@@ -191,6 +191,40 @@ class SourceDirectoryTest(unittest.TestCase):
             self.assertEqual(by_name()["example.substack.com"]["categories"], ["Macro", "Research", "Trading"])
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
 
+    def test_delete_only_unmonitored_source_without_saved_documents(self):
+        from dataclasses import replace
+        from docsrc.core.deletion import withdraw
+        from docsrc.core.models import AdmissionPolicy
+        from test_staging import command, packet
+
+        with open_installation(self.state) as (i, db):
+            library = Library(i, db)
+            scheduler = Scheduler(library)
+            configured = scheduler.configure(LOCAL_OWNER, X)
+            author, empty = directory.list_sources(db, LOCAL_OWNER, "reference")["items"]
+            with self.assertRaisesRegex(directory.SourceDeleteBlocked, "configured"):
+                directory.delete(db, LOCAL_OWNER, "reference",
+                                 directory.DeleteInput(id=empty["id"], revision=empty["revision"]))
+            doc = packet("directory-retained", "Saved document")
+            doc = replace(doc, metadata=replace(doc.metadata, authors=(author["name"],)))
+            saved = library.save(LOCAL_OWNER, command("directory-retained", doc, AdmissionPolicy.AUTO_SAVE))
+            scheduler.delete(LOCAL_OWNER, configured["id"], configured["revision"], configured["generation"])
+            for item in directory.list_sources(db, LOCAL_OWNER, "reference")["items"]:
+                self.assertEqual(item["endpoints"][0]["status"], "removed")
+            target = directory.DeleteInput(id=author["id"], revision=author["revision"])
+            with self.assertRaisesRegex(directory.SourceDeleteBlocked, "documents"):
+                directory.delete(db, LOCAL_OWNER, "reference", target)
+            withdraw(library, LOCAL_OWNER, saved.document_id, saved.version_id)
+            with self.assertRaisesRegex(directory.SourceDeleteBlocked, "withdrawn"):
+                directory.delete(db, LOCAL_OWNER, "reference", target)
+            target = directory.DeleteInput(id=empty["id"], revision=empty["revision"])
+            self.assertEqual(directory.delete(db, LOCAL_OWNER, "reference", target.model_copy(update={"check_only":True})),
+                             {"deletable":True})
+            self.assertEqual(len(directory.list_sources(db, LOCAL_OWNER, "reference")["items"]), 2)
+            remaining = directory.delete(db, LOCAL_OWNER, "reference", target)["items"]
+            self.assertEqual([item["id"] for item in remaining], [author["id"]])
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+
     def test_config_edits_scoping_and_transfer_fence(self):
         with open_installation(self.state) as (i, db):
             scheduler = Scheduler(Library(i, db))

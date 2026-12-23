@@ -60,6 +60,10 @@ def parser() -> argparse.ArgumentParser:
     sources = commands.add_parser("sources", help="organize monitored source identities")
     source_actions = sources.add_subparsers(dest="source_action", required=True)
     source_actions.add_parser("list", help="list source identities and monitored endpoints")
+    source_delete = source_actions.add_parser("delete", help="delete a source after removing its connector endpoints")
+    source_delete.add_argument("id")
+    source_delete.add_argument("--revision", required=True, type=int)
+    source_delete.add_argument("--confirm", required=True, metavar="ID", help="repeat the source ID to confirm deletion")
     source_edit = source_actions.add_parser("edit", help="replace a source's name, kind, aliases and categories")
     source_edit.add_argument("id")
     source_edit.add_argument("--revision", required=True, type=int)
@@ -979,6 +983,10 @@ def execute(library: Library, args: argparse.Namespace, *, live_polls=None) -> i
         from .core import source_directory as directory
         if args.source_action=="list":
             result=directory.list_sources(db,actor,args.collection)
+        elif args.source_action=="delete":
+            if args.confirm != args.id:
+                raise ValueError("confirm deletion with the exact source ID")
+            result=directory.delete(db,actor,args.collection,directory.DeleteInput(id=args.id,revision=args.revision))
         elif args.source_action=="edit":
             model=directory.EditInput(id=args.id,revision=args.revision,name=args.name,kind=args.kind,
                                      aliases=args.alias,categories=args.category,monitoring_reason=args.monitoring_reason)

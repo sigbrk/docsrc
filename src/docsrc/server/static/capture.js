@@ -1133,7 +1133,7 @@ function overviewIssues(data,now){
       parts.join(" · "),null,overviewConnectorAction(item.kind),failed||blocked||rateLimited?"danger":"warn",item.kind);
   }
   const classifier=pulse.classifier;
-  if(classifier.enabled&&["failed","uncertain"].includes(classifier.last_run?.state))
+  if(pulse.connectors.length&&classifier.enabled&&["failed","uncertain"].includes(classifier.last_run?.state))
     add("Admission classifier · last run "+classifier.last_run.state,humanLabel(classifier.last_run.error_code||classifier.last_run.state)+" · "+overviewAge(classifier.last_run.started_at,now),"Classifier settings",overviewConnectorAction("overview"),"warn");
   if(index.schedule&&overviewIndexFailures.has(index.schedule.last_status))
     add("Automatic indexing · "+humanLabel(index.schedule.last_status),index.schedule.enabled?"Inspect the indexing schedule.":"Schedule paused; inspect the last result before resuming.","Indexing & research",openIndex,"danger");
@@ -1304,11 +1304,14 @@ function renderCollectionReliability(panel,pulse,chartKey,options){
   }else renderIntakeActivity(panel,pulse,chartKey,options);
 }
 function renderOverviewIntake(parent,pulse,breakdownOpen){
+  if(!pulse.connectors.length)return;
   const {panel,header}=overviewPanel(parent,"intake","Collection reliability");
   panel.classList.add("overview-reliability");
   activityPeriods(header,pulse.lifetime?"lifetime":pulse.days,selectOverviewActivityPeriod,true);
   renderCollectionReliability(panel,pulse,"intake",{breakdownOpen});
-  const classifier=pulse.classifier,footer=append(panel,"div","");footer.className="overview-classifier";
+  const classifier=pulse.classifier;
+  if(!classifier.enabled&&!classifier.last_run)return;
+  const footer=append(panel,"div","");footer.className="overview-classifier";
   const {header:classifierHeader,identity}=panelHeading(footer,"Admission classifier","h4");badge(identity,classifier.enabled?"Enabled":"Disabled",classifier.enabled?"good":"neutral");
   const run=classifier.last_run;
   const facts=[["Last run",run?dateStamp(run.started_at,""," · "+humanLabel(run.state)):"Never"]];
@@ -1322,6 +1325,7 @@ function connectorHealthBadge(identity,pulse,now){
   if(degradation)badge(identity,`${degradation} degraded`,"warn");
 }
 function renderOverviewConnectors(parent,pulse,heartbeat,now){
+  if(!pulse.connectors.length)return;
   const {panel,identity}=overviewPanel(parent,"connectors","Source connectors",["Manage connectors",overviewConnectorAction("overview")]);
   connectorHealthBadge(identity,pulse,now);
   const scheduler=append(panel,"div","");scheduler.className="overview-inline-status";
@@ -1358,8 +1362,10 @@ function renderConnectorHealthTable(panel,pulse,now,openProvider){
   const table=tableRows(panel,"Connector activity",["Connector","Last successful page / next due","Discovered","Accepted"],rows);table.classList.add("overview-connector-table");
 }
 function renderOverviewConsumers(parent,pulse,now){
+  const active=pulse.consumers.filter(c=>c.state!=="revoked");
+  if(!active.length)return;
   const {panel,identity}=overviewPanel(parent,"consumers","Consumer delivery",["Manage consumers",()=>showPage("consumers-page")]);
-  const active=pulse.consumers.filter(c=>c.state!=="revoked"),delayed=active.some(c=>overviewConsumerDelayed(c,now));
+  const delayed=active.some(c=>overviewConsumerDelayed(c,now));
   if(delayed)badge(identity,"Delayed","warn");
   const counts=countsRow(panel,{acknowledged:overviewSum(pulse.buckets,"acknowledged"),pending:active.reduce((n,c)=>n+(c.counts.pending||0),0),leased:active.reduce((n,c)=>n+(c.counts.leased||0),0)},
     {acknowledged:"Acknowledged · "+(pulse.days===1?"24h":pulse.days+"d"),pending:"Pending now",leased:"In progress"});
@@ -1374,7 +1380,6 @@ function renderOverviewConsumers(parent,pulse,now){
     if(overviewConsumerDelayed(consumer,now))pending.classList.add("warning-text");
     quietText(right,formatNumber(consumer.counts.leased||0)+" in progress · "+formatNumber(consumer.acknowledged)+" acknowledged");
   }
-  if(!active.length)emptyState(panel,"No active or paused subscriptions.");
   quietText(panel,"ACKs count subscription receipts, including notices, not unique documents.").classList.add("overview-history-note");
 }
 const indexedActivitySeries=[{key:"index",label:"Completed",value:b=>b.indexed}];
@@ -1411,7 +1416,7 @@ function renderOverviewPeriod(root,data){
   renderOverviewIndex(replacement,index,pulse,now);
   preserveViewport(()=>{
     for(const panel of [...replacement.children]){
-      root.querySelector('[data-scroll-key="'+panel.dataset.scrollKey+'"]').replaceWith(panel);
+      root.querySelector('[data-scroll-key="'+panel.dataset.scrollKey+'"]')?.replaceWith(panel);
     }
     restoreOverviewFocus(root,focus);
   });
@@ -2722,12 +2727,13 @@ function renderConnectorSchedulerContent(status,stale=false){
   if(!stale)connectorScheduler=status||null;
   const current=connectorScheduler;
   panel.hidden=false;panel.replaceChildren();
-  const [state,tone]=stale?["Status unavailable","warn"]:!current?.last_check?["Starting","neutral"]:
+  const [state,tone]=stale?["Status unavailable","warn"]:current?.paused?["Paused","neutral"]:!current?.last_check?["Starting","neutral"]:
     current.checking?[current.delayed?"Long-running check":"Checking","warn"]:
     current.error_code?["Check failed","danger"]:current.delayed?["Check delayed","warn"]:["Active","good"];
   const {identity:heading}=panelHeading(panel,"Scheduler");
   badge(heading,state,tone);
-  connectorFacts(panel,[["Last check",current?.last_check?dateStamp(current.last_check):"Not yet"],
+  if(current?.paused)quietText(panel,"No source connectors configured in this collection.");
+  else connectorFacts(panel,[["Last check",current?.last_check?dateStamp(current.last_check):"Not yet"],
     ["Last completed",current?.last_completed_check?dateStamp(current.last_completed_check):"Not yet"]]);
   if(stale)quietText(panel,"Could not refresh status. Showing last confirmed information.");
   else if(current?.delayed)quietText(panel,"Check delayed by at least 60 seconds; the shared writer may be busy.");
@@ -7625,6 +7631,7 @@ async function refreshActionPage(page,{navigation=true}={}){
   if(page==="settings-page"&&activePage===page)await settings();
   if(page==="consumers-page"&&activePage===page)await consumers();
   if(page==="connectors-page"&&activePage===page)await refreshConnectors();
+  if(page==="sources-page"&&activePage===page)await loadSourceDirectory();
   if(navigation&&["staging-page","library-page"].includes(page))void refreshNavigationCounts();
 }
 async function applyAuditCorrection(body){
@@ -11039,6 +11046,7 @@ void startDashboard();
 // Source identities belong to the collection; connector settings are shown
 // from committed definitions, and never edited by these directory commands.
 let sourceDirectoryItems=[],sourceCategoryRevisions={},sourceDirectoryEditor=null,sourceDirectoryRename=null,sourceDirectoryBusy=false,sourceDirectoryEpoch=0;
+let sourceDirectoryRefreshPending=false;
 const sourcePlatforms={twitter:"X / Twitter",youtube:"YouTube",rss:"RSS / Atom",substack:"Substack",pubmed:"PubMed",reddit:"Reddit"};
 let sourceProfileTimer=null;
 const sourceProfileCaches=new Map();
@@ -11370,7 +11378,11 @@ async function refreshSourceProfiles(epoch,collection,{force=false,renderPending
   }catch{/* Cosmetic provider data must not block source management. */}
 }
 async function loadSourceDirectory(){
-  if(sourceDirectoryEditor||sourceDirectoryRename||sourceDirectoryBusy)return;
+  if(sourceDirectoryEditor||sourceDirectoryRename||sourceDirectoryBusy){
+    sourceDirectoryRefreshPending=true;
+    return;
+  }
+  sourceDirectoryRefreshPending=false;
   clearTimeout(sourceProfileTimer);
   const epoch=++sourceDirectoryEpoch,collection=selectedCollection,scope=undoScope();
   if(sourceGroupingScope!==scope){
@@ -11389,6 +11401,10 @@ async function loadSourceDirectory(){
   sourceDirectoryItems=data.items;sourceCategoryRevisions=data.category_revisions;
   preserveViewport(()=>{updateSourceCategoryFilter();renderSourceDirectory();});
   void refreshSourceProfiles(epoch,collection);
+}
+function refreshSourceDirectoryAfterEdit(){
+  if(sourceDirectoryRefreshPending&&activePage==="sources-page"&&!sourceDirectoryEditor&&!sourceDirectoryRename)
+    void report(loadSourceDirectory)();
 }
 function filterSourceDirectory(){
   if(sourceDirectoryEditor||sourceDirectoryRename||sourceDirectoryBusy)return;
@@ -11416,7 +11432,7 @@ async function visitResearchPriority(priority){
   field("source-directory-category").value="";
   field("source-directory-priority").value=priority;
   field("source-directory-platform").value="";
-  if(!fromDirectory)field("source-directory-status").value="tracked";
+  if(!fromDirectory)field("source-directory-status").value="all";
   const query=field("source-directory-query");query.value="";query.dispatchEvent(new Event("input"));
   field("source-directory-priority").focus({preventScroll:true});
 }
@@ -11471,6 +11487,8 @@ function sourceCategoryButtons(parent,item){
 function sourceCard(parent,item,groupKey,visibleEndpoints){
   const card=append(parent,"section","");card.className="source-directory-card";
   card.dataset.scrollKey="directory:"+item.id+":"+groupKey;
+  card.dataset.undoKey="directory:"+item.id;
+  card.toggleAttribute("data-undo-pending",undoPending(card.dataset.undoKey));
   const heading=append(card,"div","");heading.className="panel-heading";
   const title=append(heading,"div","");title.className="status-title";
   append(title,"h3",sourceDisplayName(item));
@@ -11484,6 +11502,17 @@ function sourceCard(parent,item,groupKey,visibleEndpoints){
   if(sourceDirectoryItems.length>1){
     const merge=button(controls,"Merge",()=>openSourceDirectoryEditor(card,item,"merge",merge),"quiet");
     merge.setAttribute("aria-expanded","false");merge.dataset.scrollKey=card.dataset.scrollKey+":merge";
+  }
+  if(item.endpoints.every(ep=>ep.status==="removed")){
+    const remove=button(controls,"Delete source",async()=>{
+      const scope=undoScope(), key=card.dataset.undoKey, path="/api/v2/sources/delete";
+      const selection={id:item.id,revision:item.revision};
+      await call(path,{...selection,check_only:true});
+      if(scope!==undoScope()||activePage!=="sources-page")return;
+      queueRequest("Deleting "+sourceDisplayName(item),[key],path,selection,
+        "sources-page","Source removed from the directory.");
+    },"danger");
+    remove.title="Available when there are no saved or withdrawn documents for this source";
   }
   if(item.aliases.length){
     const aliases=append(card,"p","Aliases: "+item.aliases.join(" · "));aliases.className="muted source-directory-aliases";
@@ -11524,8 +11553,7 @@ function renderSourceDirectory(){
     status=field("source-directory-status").value,grouping=field("source-directory-grouping").value,
     priority=field("source-directory-priority").value;
   const groups=new Map(),categoryNames=new Map(sourceCategoryOptions());
-  // Filters select the visible endpoint rows as well as identities: a
-  // removed connector must not remain on a configured source card.
+  // The status filter applies to the endpoint rows as well as the identities.
   const visibleEndpoints=item=>visibleSourceEndpoints(item,platform,status);
   const items=sourceDirectoryItems.filter(item=>{
     if(!visibleEndpoints(item).length)return false;
@@ -11586,6 +11614,7 @@ function renameSourceCategory(label,key){
   function close(){
     if(sourceDirectoryBusy)return;
     sourceDirectoryRename=null;input.replaceWith(label);setSourceDirectoryEditing(false);label.focus({preventScroll:true});
+    refreshSourceDirectoryAfterEdit();
   }
   input.onkeydown=async event=>{
     if(!["Enter","Escape"].includes(event.key))return;
@@ -11609,7 +11638,7 @@ function renameSourceCategory(label,key){
       });
       announce("Category renamed.");
     }catch(error){field("notice").classList.add("error");field("status").textContent=error.message;input.disabled=false;input.focus();}
-    finally{sourceDirectoryBusy=false;}
+    finally{sourceDirectoryBusy=false;refreshSourceDirectoryAfterEdit();}
   };
   input.oninput=()=>input.setCustomValidity("");
   input.onblur=()=>{if(!sourceDirectoryBusy&&sourceDirectoryRename?.input===input)close();};
@@ -11632,6 +11661,7 @@ function closeSourceDirectoryEditor(){
     panelToggleState(editor.trigger,false,editor.label,"Close editor");
     editor.panel.remove();setSourceDirectoryEditing(false);
   },{closing:editor.panel,returnTo:viewportKey(editor.trigger)});
+  refreshSourceDirectoryAfterEdit();
 }
 async function saveSourceDirectory(action,body){
   if(sourceDirectoryBusy||!sourceDirectoryEditor)return;
@@ -11651,6 +11681,7 @@ async function saveSourceDirectory(action,body){
   }finally{
     sourceDirectoryBusy=false;
     if(sourceDirectoryEditor===editor)controls.forEach((control,i)=>control.disabled=before[i]);
+    refreshSourceDirectoryAfterEdit();
   }
 }
 function openSourceDirectoryEditor(card,item,mode,trigger,endpoint=null){

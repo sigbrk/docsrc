@@ -435,6 +435,12 @@ class RenameCategoryInput(Input):
     revision: str = Field(pattern=r"^[0-9a-f]{64}$")
 
 
+class DeleteInput(Input):
+    id: str = Field(pattern=r"^[0-9a-f]{32}$")
+    revision: int = Field(ge=1)
+    check_only: bool = False
+
+
 class MergeInput(Input):
     target_id: str = Field(pattern=r"^[0-9a-f]{32}$")
     target_revision: int = Field(ge=1)
@@ -463,6 +469,65 @@ def edit(db: sqlite3.Connection, actor: Actor, collection: str, model: EditInput
             db.execute("""UPDATE sources SET name=?,kind=?,aliases=?,categories=?,monitoring_reason=?,research_priority=?,revision=revision+1
                           WHERE collection=? AND id=?""",
                        (name, model.kind, _encode(aliases), _encode(categories), reason, priority, collection, model.id))
+    return list_sources(db, actor, collection)
+
+
+class SourceDeleteBlocked(Conflict):
+    """An otherwise current source still has dependent records."""
+
+
+def _has_documents(db: sqlite3.Connection, actor: Actor, collection: str, ident: str) -> bool:
+    from docsrc.export.corpus import sx_key
+    from .source_filter import load_source_filter
+
+    source = load_source_filter(db, actor, collection, ident)
+    match, args = source.document(collection)
+    if db.execute(f"""SELECT 1 FROM documents s
+        LEFT JOIN library_catalog c ON c.document_id=s.id
+        WHERE s.collection=? AND s.visibility IN ('active','withdrawn')
+        AND ({match} OR EXISTS (
+            SELECT 1 FROM delivery_events e JOIN delivery_ext_assessments a ON a.event_id=e.id
+            WHERE e.collection=s.collection AND e.document_id=s.id AND e.kind='accepted'
+            AND json_extract(a.assessment,'$.extensions."source_profile/v1".monitored_source_id')=?
+        )) LIMIT 1""", (collection, *args, ident)).fetchone():
+        return True
+    # Withdrawal clears the searchable byline projection. Retained metadata
+    # still has the authors the Library would use if the document were active.
+    if source.names:
+        names = set(source.names)
+        for row in db.execute("""SELECT v.metadata FROM versions v
+            JOIN documents s ON s.current_version_id=v.id
+            LEFT JOIN library_catalog c ON c.document_id=s.id
+            WHERE s.collection=? AND s.visibility IN ('active','withdrawn')
+            AND c.document_id IS NULL AND s.namespace NOT IN ('tweet_status','tweet_screenshot')""", (collection,)):
+            if any(sx_key(name) in names for name in json.loads(row["metadata"]).get("authors", [])):
+                return True
+    return False
+
+
+def delete(db: sqlite3.Connection, actor: Actor, collection: str, model: DeleteInput) -> dict:
+    """Forget a source only when it has neither monitoring nor saved documents."""
+    _owner(db, actor, collection, write=True)
+    with db:
+        _entry(db, collection, model.id, model.revision)
+        bound = {tuple(row) for row in db.execute(
+            "SELECT platform,locator FROM source_endpoints WHERE collection=? AND source_id=?",
+            (collection, model.id),
+        )}
+        for row in db.execute("""SELECT i.definition,r.counts FROM connector_instances i
+            JOIN connector_runtime r ON r.instance_id=i.id WHERE i.collection=?""", (collection,)):
+            definitions = [json.loads(row["definition"])]
+            pending = json.loads(row["counts"]).get("pending_configuration")
+            if pending:
+                definitions.append(pending["definition"])
+            if any((ep.platform, ep.locator) in bound for definition in definitions for ep in endpoints(definition)):
+                raise SourceDeleteBlocked("Remove configured and pending connector endpoints before deleting this source.")
+        if _has_documents(db, actor, collection, model.id):
+            raise SourceDeleteBlocked("This source has saved or withdrawn documents and will stay in the directory.")
+        if model.check_only:
+            return {"deletable": True}
+        db.execute("DELETE FROM source_endpoints WHERE collection=? AND source_id=?", (collection, model.id))
+        db.execute("DELETE FROM sources WHERE collection=? AND id=?", (collection, model.id))
     return list_sources(db, actor, collection)
 
 

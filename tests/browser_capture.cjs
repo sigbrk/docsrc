@@ -1177,6 +1177,10 @@ async function assertArchiveHttpInspector(page,publication){
     }
     if(lan){await page.locator("#lan-warning").waitFor({state:"visible"});assert.equal(await page.evaluate(()=>isSecureContext),false);}
     await page.locator("#overview .overview-jumps").waitFor();
+    if(!positionFixture){
+      assert.equal(await page.locator('[data-scroll-key="overview-intake"],[data-scroll-key="overview-connectors"],[data-scroll-key="overview-consumers"]').count(),0);
+      assert.deepEqual(await page.locator("#overview .overview-jumps .desk-label").allTextContents(),["Inbox","Saved","Review"]);
+    }
     const wordmark=page.locator("#brand-home .brand-wordmark");
     assert.equal(await wordmark.textContent(),"docsrc");
     assert.match(await wordmark.evaluate(el=>getComputedStyle(el).fontFamily),/^"IBM Plex Mono"/);
@@ -1215,6 +1219,10 @@ async function assertArchiveHttpInspector(page,publication){
       return;
     }
     await assertShortcutSettings(page);
+    const activityFixture=path.join(root,"activity-pubmed.json");
+    fs.writeFileSync(activityFixture,JSON.stringify({kind:"pubmed",settings:{query:"Fixture activity"}}));
+    const activityConnector=cli("connectors","configure",activityFixture);
+    await page.evaluate(()=>overview());
     await assertRapidActivityPeriods(page);
     if(process.argv.includes("--activity-shortcuts")){
       assert.deepEqual(errors,[]);
@@ -1240,6 +1248,8 @@ async function assertArchiveHttpInspector(page,publication){
         shortDate(day+1000,now),shortDate(day,now)===absoluteDate(day),shortDate(now+1000,now)===absoluteDate(now+1000)];
     }),["35 sec ago","2 min ago","1 h 35 min ago","23 h 59 min ago",true,true]);
     const updatedOverview=page.locator("#overview-updated time");
+    const activityConsumer=cli("consumers","create","activity-fixture","--backfill","from_now");
+    await page.evaluate(()=>overview());
     await updatedOverview.waitFor();
     assert.ok(await updatedOverview.getAttribute("title"));
     await waitUntil(()=>updatedOverview.textContent().then(text=>/sec ago/.test(text)),"relative timestamp ticks without refreshing the page");
@@ -1296,6 +1306,10 @@ async function assertArchiveHttpInspector(page,publication){
     assert.equal(await intake.locator('.overview-chart-column[aria-pressed="true"]').getAttribute("data-bucket"),"22");
     await recovery.locator("summary").click();
     await page.unroute(overviewActivityPath);
+    cli("consumers","delete",activityConsumer.id,"--revision",String(activityConsumer.revision),"--confirm",activityConsumer.id);
+    cli("connectors","delete",activityConnector.id,"--revision",String(activityConnector.revision),"--confirm",activityConnector.generation);
+    const activitySource=cli("sources","list").items.find(item=>item.endpoints.some(ep=>ep.platform==="pubmed"&&ep.locator==="Fixture activity"));
+    cli("sources","delete",activitySource.id,"--revision",String(activitySource.revision),"--confirm",activitySource.id);
     await page.locator("#overview-capture").press("Enter");
     assert.equal(await page.evaluate(()=>document.activeElement.id),"content");
     await page.getByRole("link",{name:"docsrc overview",exact:true}).click();
@@ -1942,6 +1956,8 @@ async function assertArchiveHttpInspector(page,publication){
     await page.locator('#dashboard-nav [data-panel="sources-page"]').click();
     await page.locator('[data-directory="details"]').click();
     await source.waitFor();
+    await source.getByRole("link",{name:"https://www.youtube.com/@Fixture3",exact:true}).waitFor();
+    await page.locator("#source-directory-status").selectOption("tracked");
     assert.equal(await source.locator(".source-directory-endpoint").count(),1,
       "Removed channel should not remain on a configured identity");
     assert.equal(await source.getByRole("link",{name:"https://www.youtube.com/@Fixture3",exact:true}).count(),0);

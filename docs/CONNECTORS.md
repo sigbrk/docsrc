@@ -461,7 +461,9 @@ classifier thresholds are configured separately. New delivery events with a
 verified binding include the source ID and research priority as documented in
 [Consumer delivery](DELIVERY.md#wire-contract). A merge retains the
 target's priority. A newly separated source starts at Standard.
-Search offers existing name, alias, account and category autocomplete. Select a category in the Sources table to open the matching group in Details. This clears the text, priority and platform filters and keeps the selected monitoring status. The default Configured status hides removed connector endpoints even on sources with other active platforms. Historical mappings remain available under No longer monitored or All sources and preserve document attribution and re-addition.
+Search offers existing name, alias, account and category autocomplete. Select a category in the Sources table to open the matching group in Details. This clears the text, priority and platform filters and keeps the selected monitoring status. **All sources** is the default. Removing an account or deleting a connector leaves its source entry and historical endpoint links visible as **No longer monitored**. **Configured** narrows the view to currently configured endpoints. Historical mappings preserve document attribution and let a re-added endpoint reuse its source.
+
+Use **Delete source** in the Details view to remove an inactive directory entry. Docsrc checks for configured or pending endpoints and associated saved or withdrawn documents before allowing deletion. The dashboard uses the configured Undo window and checks the source again when the deletion takes effect.
 The endpoint row uses its platform icon and verified X profile display name
 and optional public description, queried through FxTwitter v2. Profile data
 is separate from the owner-assigned source name, aliases and monitoring
@@ -521,6 +523,7 @@ Owner CLI (use IDs and revision tokens from `doc sources list`):
 - `doc sources rename-category OLD NEW --revision DIGEST` (the category revision from the listing).
 - `doc sources merge TARGET_ID OTHER_ID --target-revision N --other-revision M`.
 - `doc sources separate ID --revision N twitter https://x.com/HANDLE` (exact endpoint locator).
+- `doc sources delete ID --revision N --confirm ID` removes an inactive source with no associated saved documents.
 
 ### Historical archival (Substack and X / Twitter)
 

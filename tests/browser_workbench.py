@@ -606,6 +606,35 @@ def check_library_refresh(page, browser, origin):
     expect(rows.first).to_contain_text("Entry 04")
 
 
+def check_inactive_source(page, origin):
+    page.set_viewport_size({"width": 1280, "height": 850})
+    page.goto(origin+"/#collection=reference&page=overview-page")
+    expect(page.locator('[data-scroll-key="overview-connectors"]')).to_be_visible()
+    expect(page.locator('[data-scroll-key="overview-consumers"], .overview-classifier')).to_have_count(0)
+    config = page.evaluate("""() => call("/api/v2/connectors/configure", {
+        definition:{kind:"rss",settings:{endpoint:"https://inactive.example/feed"}}
+    })""")
+    page.evaluate("""config => call("/api/v2/connectors/"+config.id+"/actions", {
+        action:"delete",revision:config.revision,generation:config.generation
+    })""", config)
+    page.locator('#dashboard-nav [data-panel="sources-page"]').click()
+    expect(page.locator("#source-directory-status")).to_have_value("all")
+    page.locator('[data-directory="details"]').click()
+    card = page.locator(".source-directory-card").filter(has_text="inactive.example")
+    expect(card.get_by_text("No longer monitored",exact=True)).to_be_visible()
+    expect(card.get_by_role("button",name="Connector settings")).to_have_count(0)
+    remove = card.get_by_role("button",name="Delete source",exact=True)
+    page.clock.install()
+    remove.click()
+    expect(card).to_be_hidden()
+    page.locator("#undo-latest").click()
+    expect(card).to_be_visible()
+    remove.click()
+    expect(card).to_be_hidden()
+    page.clock.fast_forward(31_000)
+    expect(card).to_have_count(0)
+
+
 def check_transfer_storage(page):
     page.locator('#dashboard-nav [data-panel="settings-page"]').click()
     page.get_by_role("button",name="Storage",exact=True).click()
@@ -730,6 +759,7 @@ with tempfile.TemporaryDirectory() as tmp:
             check(page)
             check_library_refresh(browser.new_page(viewport={"width":1280,"height":850}),browser,origin)
             check_reader_tab_headers(page)
+            check_inactive_source(page, origin)
             undo_page = browser.new_page(viewport={"width":1280,"height":850})
             undo_page.route("**/*",lambda route: route.continue_() if route.request.url.startswith(origin) else route.abort())
             check_undo_settings(undo_page,origin)

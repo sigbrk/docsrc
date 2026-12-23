@@ -194,8 +194,10 @@ class SchedulerHeartbeat:
     """Service-local snapshot of actual recurring scheduler checks."""
     def __init__(self):
         self._state=(None,None,None,False,None)
+        self._paused=False
 
     def begin(self) -> None:
+        self._paused=False
         _,finished,_,_,error=self._state
         self._state=(datetime.now(timezone.utc).isoformat(),finished,time.monotonic(),True,error)
 
@@ -204,11 +206,17 @@ class SchedulerHeartbeat:
         self._state=(started,datetime.now(timezone.utc).isoformat(),tick,False,
                      "scheduler_check_failed" if failed else None)
 
-    def view(self) -> dict:
+    def pause(self) -> None:
+        started,finished,_,_,_=self._state
+        self._state=(started,finished,None,False,None)
+        self._paused=True
+
+    def view(self, *, empty_collection: bool = False) -> dict:
         started,finished,tick,checking,error=self._state
-        delayed=tick is not None and time.monotonic()-tick>=60
-        return {"last_check":started,"last_completed_check":finished,"checking":checking,
-                "delayed":delayed,"error_code":error}
+        paused=self._paused or empty_collection
+        delayed=not paused and tick is not None and time.monotonic()-tick>=60
+        return {"last_check":started,"last_completed_check":finished,"checking":checking and not paused,
+                "delayed":delayed,"error_code":None if paused else error,"paused":paused}
 
 
 @dataclass
@@ -315,6 +323,9 @@ def serve(state: Path,port: int=8765, *, lan: str | None=None, authentication: s
                         except (CoreError,OSError,ValueError,sqlite3.Error):
                             pass
                     next_maintenance=time.monotonic()+60
+                if not db.execute("SELECT 1 FROM connector_instances LIMIT 1").fetchone():
+                    app.connector_heartbeat.pause()
+                    return
                 app.connector_heartbeat.begin()
                 failed=True
                 try:

@@ -1044,7 +1044,9 @@ serve(state,0,authentication="required")
         self.assertFalse(reddit["historical_archive"])
         self.assertIn("accounts",reddit["settings_schema"]["properties"])
         heartbeat=self.owner_call("GET","/api/v2/connectors/status")["scheduler"]
-        self.assertEqual(set(heartbeat),{"last_check","last_completed_check","checking","delayed","error_code"})
+        self.assertEqual(set(heartbeat),{"last_check","last_completed_check","checking","delayed","error_code","paused"})
+        self.assertTrue(heartbeat["paused"])
+        self.assertIsNone(heartbeat["last_check"])
         self.assertFalse(heartbeat["delayed"])
         definition={"kind":"rss","settings":{"endpoint":"https://example.org/feed"}}
         created=self.owner_call("POST","/api/v2/connectors/configure",{"definition":definition})
@@ -1061,6 +1063,21 @@ serve(state,0,authentication="required")
         self.assertNotIn("id",created["definition"])
         self.assertNotIn("label",created["definition"])
         self.assertEqual(self.owner_call("GET","/api/v2/connectors")["items"][0]["last_attempt"],None)
+        until = time.monotonic() + 5
+        while time.monotonic() < until:
+            heartbeat = self.owner_call("GET","/api/v2/connectors/status")["scheduler"]
+            if not heartbeat["paused"] and heartbeat["last_completed_check"]:
+                break
+            time.sleep(.1)
+        self.assertFalse(heartbeat["paused"])
+        self.assertIsNotNone(heartbeat["last_completed_check"])
+        self.owner_call("POST","/api/v2/connectors/"+created["id"]+"/actions",{
+            "revision":created["revision"],"generation":created["generation"],"action":"delete"})
+        snapshot = self.owner_call("GET","/api/v2/connectors/status")["scheduler"]
+        self.assertTrue(snapshot["paused"])
+        self.assertFalse(snapshot["checking"])
+        time.sleep(1.1)
+        self.assertEqual(self.owner_call("GET","/api/v2/connectors/status")["scheduler"], snapshot)
 
     def test_browser_youtube_audio_fallback_is_scoped_to_public_video_lookup(self):
         from docsrc.server.capture import Capture, _prepare

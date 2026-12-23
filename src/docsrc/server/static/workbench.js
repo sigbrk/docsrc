@@ -990,14 +990,16 @@ const desk=(()=>{
   function overviewStatus(data,issues,root){
     activitySnapshot={scope:undoScope(),issues};activity();
     const strip=el(root,"div","overview-jumps");
-    const jobs=data.activity.connectors.filter(c=>["discovering","admitting"].includes(c.phase));
-    const pending=data.activity.consumers.reduce((count,c)=>count+(c.counts?.pending||0),0);
+    const connectors=data.activity.connectors;
+    const jobs=connectors.filter(c=>["discovering","admitting"].includes(c.phase));
+    const consumers=data.activity.consumers.filter(c=>c.state!=="revoked");
+    const pending=consumers.reduce((count,c)=>count+(c.counts?.pending||0),0);
     const queue=(page,extra={})=>restoreDashboardRoute(new URLSearchParams({collection:selectedCollection,page,...extra}));
     for(const [label,value,go] of [
       ["Inbox",data.staging.inbox_items,()=>queue("staging-page")],
       ["Saved",data.documents,()=>queue("library-page")],
-      ["Polling",jobs.length,()=>showPage("connectors-page",{tab:jobs[0]?.kind||"overview"})],
-      ["Pending delivery",pending,()=>showPage("consumers-page")],
+      ...(connectors.length?[["Polling",jobs.length,()=>showPage("connectors-page",{tab:jobs[0]?.kind||"overview"})]]:[]),
+      ...(consumers.length?[["Pending delivery",pending,()=>showPage("consumers-page")]]:[]),
       ["Review",data.index.pending_review_documents,()=>showPage("index-page",{tab:"index-review-view"})]
     ]){
       const control=button(strip,"",go,"quiet");
@@ -1270,6 +1272,8 @@ const desk=(()=>{
     const body=append(table,"tbody",""),priorities=Object.keys(sourcePriorities);
     for(const item of items){
       const row=append(body,"tr",""),endpoints=visibleEndpoints(item);
+      row.dataset.undoKey="directory:"+item.id;
+      row.toggleAttribute("data-undo-pending",undoPending(row.dataset.undoKey));
       button(append(row,"td",""),sourceDisplayName(item),()=>{
         setDirectory("details");
         const card=[...parent.querySelectorAll(".source-directory-card")].find(c=>c.dataset.scrollKey.startsWith("directory:"+item.id+":"));

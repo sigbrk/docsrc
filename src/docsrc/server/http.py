@@ -907,6 +907,7 @@ class Handler(BaseHTTPRequestHandler):
         if path.startswith("/api/v2/sources/") and post and not parsed.query:
             from docsrc.core import source_directory as directory
             actions = {"edit": (directory.EditInput, directory.edit),
+                       "delete": (directory.DeleteInput, directory.delete),
                        "merge": (directory.MergeInput, directory.merge),
                        "separate": (directory.SeparateInput, directory.separate),
                        "rename-category": (directory.RenameCategoryInput, directory.rename_category)}
@@ -914,7 +915,11 @@ class Handler(BaseHTTPRequestHandler):
             if action is None:
                 raise HttpError(404, "unknown source directory route")
             model, command = action
-            self._json(200, command(lib.db, actor, collection, self._model(model)))
+            try:
+                result = command(lib.db, actor, collection, self._model(model))
+            except directory.SourceDeleteBlocked as exc:
+                raise HttpError(409, str(exc)) from exc
+            self._json(200, result)
             return
         if path.startswith("/api/v2/index/"):
             from . import semantic as index
@@ -1139,6 +1144,10 @@ class Handler(BaseHTTPRequestHandler):
 
         def connector_items():
             return [with_live_polls(item) for item in scheduler.list(actor)]
+        def connector_heartbeat():
+            configured = lib.db.execute("SELECT 1 FROM connector_instances WHERE collection=? LIMIT 1",
+                                        (collection,)).fetchone()
+            return app.connector_heartbeat.view(empty_collection=configured is None)
         if path=="/api/v2/connectors/substack/session-check" and not post:
             from docsrc.acquisition.substack import check_session_cookie
             from docsrc.connectors.substack import SubstackSettings, publication_feed
@@ -1173,7 +1182,7 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200,{"archive_quotas":[archive.quota_view(lib.db,p,scheduler.clock()) for p in sorted(archive.PROVIDERS)],
                             "items":connector_items(),"kinds":scheduler.catalogue(),"source_choices":source_choices(lib.db,collection),
                             "classifier":admission_classifier.status(lib,actor,collection),
-                            "scheduler":self.app.connector_heartbeat.view()})
+                            "scheduler":connector_heartbeat()})
             return
         if path=="/api/v2/connectors/activity" and not post:
             from docsrc.core.overview import connector_activity, connector_activity_periods
@@ -1191,7 +1200,7 @@ class Handler(BaseHTTPRequestHandler):
             from docsrc.core.source_directory import source_choices
             from docsrc.connectors import archive
             self._json(200,{"archive_quotas":[archive.quota_view(lib.db,p,scheduler.clock()) for p in sorted(archive.PROVIDERS)],
-                            "items":connector_items(),"source_choices":source_choices(lib.db,collection),"scheduler":self.app.connector_heartbeat.view(),
+                            "items":connector_items(),"source_choices":source_choices(lib.db,collection),"scheduler":connector_heartbeat(),
                             "classifier":admission_classifier.status(lib,actor,collection)})
             return
         if path=="/api/v2/connectors/configure" and post:
@@ -1281,7 +1290,7 @@ class Handler(BaseHTTPRequestHandler):
                          manual_run=app.semantic_scheduler.manual_status(actor,collection) if app.semantic_scheduler else None)
             self._json(200,{**health,"scheduler":"enabled" if health["enabled_connectors"] else "idle",
                             "delivery":"configured" if health["consumer_subscriptions"] else "not_configured",
-                            "scheduler_status":app.connector_heartbeat.view(),
+                            "scheduler_status":connector_heartbeat(),
                             **(activity_periods(lib,actor,collection) if days=="all" else
                                {"activity":activity(lib,actor,collection,days=int(days),lifetime_intake="intake" in q)}),
                             "bookmarks":catalog.recent_bookmarks(actor,collection,5),
