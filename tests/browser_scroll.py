@@ -104,6 +104,30 @@ with sync_playwright() as pw:
       renderConnectorScheduler({last_check:"2026-12-15T10:00:00Z"});
       renderConnectorClassifier(connectorClassifier);renderConnectors(fixture.items,true);
     }""",fixture)
+    # Connection details identify the stable collection ID, not its display name.
+    consumer_collection_id="12345678-1234-4234-8234-123456789abc"
+    page.evaluate("""async collectionId=>{
+      const original=call,originalAudit=consumerAudit,originalWaiting=waitingForConsumer;
+      try {
+        call=async path=>{
+          if(path==="/api/v2/consumers") return {
+            items:[{id:"fixture-subscription",name:"Fixture consumer",collection:collectionId,
+              state:"active",backfill:"from_now",filter:"all_admitted",revision:1,
+              max_age_seconds:null,horizon_seconds:null,counts:{},credential_configured:false}]
+          };
+          if(path==="/api/v2/consumers/retention") return {revision:1,grace_seconds:86400,recovery_seconds:null};
+          throw Error("unexpected consumer fixture request");
+        };
+        consumerAudit=async()=>{};
+        waitingForConsumer=async()=>{};
+        await consumers();
+      } finally {
+        call=original;consumerAudit=originalAudit;waitingForConsumer=originalWaiting;
+      }
+    }""",consumer_collection_id)
+    details=page.locator("#consumer-list details").filter(has_text="Connect an external consumer")
+    assert details.locator("dt").all_text_contents()==["Subscription ID","Collection ID","Installation ID","Docsrc endpoint"]
+    assert details.locator("dd").nth(1).text_content()==consumer_collection_id
     page.evaluate("""()=>{
       const value={...connectorClassifier,config:{...connectorClassifier.config,enabled:true},
         usage:{...connectorClassifier.usage,input_tokens:664311,output_tokens:13514,budget_tokens:700000},outcomes:{archive:3,review:7,filter:2},
