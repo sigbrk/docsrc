@@ -10,6 +10,7 @@ from queue import Queue,Empty
 from threading import Thread,Lock,get_ident
 from types import GeneratorType
 import json
+import logging
 import os
 from pathlib import Path
 import secrets
@@ -38,6 +39,8 @@ from .http import HttpServer
 from .capture import acquire_pending_capture_steps
 from .address import listener_address
 from .source_profiles import SourceProfileCache
+
+logger = logging.getLogger(__name__)
 
 
 class WriterDispatch:
@@ -264,9 +267,9 @@ def serve(state: Path,port: int=8765, *, lan: str | None=None, authentication: s
         # edits. A user can act on the revision shown as soon as the UI opens.
         try:
             scheduler.settle_pending_configurations(local_installation_actor(db))
-        except (CoreError, OSError, ValueError, sqlite3.Error):
+        except (CoreError, OSError, ValueError, sqlite3.Error) as exc:
             # Keep the dashboard accessible if a queued edit needs recovery.
-            pass
+            logger.warning("Pending connector configuration needs recovery (exception=%s)",type(exc).__name__)
         from docsrc.core.semantic_schedule import Scheduler as SemanticScheduler,recover_interrupted
         recover_interrupted(db)
         semantic_scheduler=SemanticScheduler(lib)
@@ -303,11 +306,20 @@ def serve(state: Path,port: int=8765, *, lan: str | None=None, authentication: s
                             name="docsrc-http-listener",daemon=True)
             listener.start()
             if lan is not None:
-                print("WARNING: LAN HTTP is unencrypted; use only a trusted private network. Do not forward this port.",flush=True)
+                logger.warning("LAN HTTP is unencrypted; use only a trusted private network")
             if lan is not None and authentication=="trusted":
-                print("WARNING: authentication disabled; every reachable private-network peer is trusted with full library and owner access.",flush=True)
-            print("Docsrc service: "+http.origin+" (authentication: "+authentication+")",flush=True)
+                logger.warning("Every reachable peer has trusted owner access")
+            logger.info("Listening on port %d (authentication=%s)",http.server_port,authentication)
             next_maintenance=0.0
+            failed_lanes: set[str] = set()
+
+            def report_lane(lane: str, error: BaseException | None) -> None:
+                if error is not None and lane not in failed_lanes:
+                    failed_lanes.add(lane)
+                    logger.warning("Background work delayed (lane=%s exception=%s)",lane,type(error).__name__)
+                elif error is None and lane in failed_lanes:
+                    failed_lanes.remove(lane)
+                    logger.info("Background work resumed (lane=%s)",lane)
             def recurring():
                 nonlocal next_maintenance
                 if time.monotonic()>=next_maintenance:
@@ -336,9 +348,11 @@ def serve(state: Path,port: int=8765, *, lan: str | None=None, authentication: s
                     # the I/O worker. The stale continuation is expected to
                     # be fenced, not reported as a scheduler failure.
                     failed=False
-                except (CoreError,OSError,ValueError,sqlite3.Error):
-                    pass
+                except (CoreError,OSError,ValueError,sqlite3.Error) as exc:
+                    report_lane("connector",exc)
                 finally:
+                    if not failed:
+                        report_lane("connector",None)
                     app.connector_heartbeat.finish(failed)
 
             with selectors.DefaultSelector() as selector:
@@ -368,6 +382,8 @@ def serve(state: Path,port: int=8765, *, lan: str | None=None, authentication: s
                         break
                     now=time.monotonic()
                     if now>=next_transfer_cleanup and (transfer_cleanup_job is None or transfer_cleanup_job.done()):
+                        if transfer_cleanup_job is not None:
+                            report_lane("transfer cleanup",transfer_cleanup_job.exception())
                         transfer_cleanup_job=transfer_cleanup.submit(expire_workspaces,installation.state,installation.id)
                         next_transfer_cleanup=now+60
                     for lane,work in jobs.items():
@@ -375,7 +391,9 @@ def serve(state: Path,port: int=8765, *, lan: str | None=None, authentication: s
                         if job is not None:
                             if job.done():
                                 del running[lane]
-                                if job.exception() is not None and lane=="recurring":
+                                error=job.exception()
+                                report_lane(lane,error)
+                                if error is not None and lane=="recurring":
                                     app.connector_heartbeat.finish(True)
                                 next_run[lane]=now+1
                         elif now>=next_run[lane]:
@@ -386,10 +404,14 @@ def serve(state: Path,port: int=8765, *, lan: str | None=None, authentication: s
                     if now>=next_semantic:
                         try:
                             semantic_scheduler.tick()
-                        except (CoreError,OSError,ValueError,sqlite3.Error):
-                            pass
+                        except (CoreError,OSError,ValueError,sqlite3.Error) as exc:
+                            report_lane("semantic",exc)
+                        else:
+                            report_lane("semantic",None)
                         next_semantic=time.monotonic()+1
         finally:
+            if published:
+                logger.info("Stopping service")
             dispatch.close()
             transfer_cleanup.shutdown()
             if listener is not None and listener.is_alive():

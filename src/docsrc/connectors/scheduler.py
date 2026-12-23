@@ -10,6 +10,7 @@ from collections import Counter
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timedelta, timezone
+import logging
 import json
 import os
 import random
@@ -2096,6 +2097,10 @@ class Scheduler:
         if lease.live:
             lease.live.finish("failed",code=code,detail=detail,phase=phase,retained=admitting,due_at=retry_at,
                               failure_count=failures,response_id=response_id,**context)
+        logging.getLogger(__name__).warning(
+            "Connector poll failed (kind=%s reason=%s attempt=%d retry_at=%s)",
+            lease.definition.kind,code,failures,retry_at,
+        )
         self._apply_pending_configuration(lease.instance_id)
         result=self._view(self._row(lease.instance_id))
         result["error_detail"]=detail
