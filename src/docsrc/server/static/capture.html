@@ -52,9 +52,7 @@
 <button type="button" class="quiet" id="commands" title="Commands and search (c)" aria-keyshortcuts="c">Commands <kbd>c</kbd></button>
 <button type="button" class="quiet" id="activity" aria-haspopup="dialog">Activity</button>
 </div>
-<div class="workspace-controls desk-wide" id="workspace-controls"><span id="current-collection" class="collection-chip"></span>
-<label id="collection-picker" hidden>Collection <select id="collection-select" aria-label="Collection"></select></label>
-</div>
+<div class="workspace-controls desk-wide" id="workspace-controls"><button type="button" id="current-collection" class="quiet collection-chip" aria-haspopup="dialog" aria-controls="command-dialog"></button></div>
 <div class="mobile-workspace-controls" id="mobile-workspace-controls"></div>
 <div class="sidebar-footer"><span class="connection-dot"></span><span id="server-host"></span><span id="session-label">Local workspace</span><button id="logout" type="button" class="quiet sidebar-action">Sign out</button></div>
 </aside>
@@ -440,14 +438,11 @@
 <label class="theme-label">Theme <select id="theme-select" aria-label="Appearance"></select></label>
 <label class="theme-label">Layout <select id="layout-select" aria-describedby="layout-help"></select></label>
 <p id="layout-help" class="muted">Console uses compact monospace rows with your selected theme.</p></section>
-<section class="card" aria-labelledby="settings-collections-title">
+<section class="card" id="collection-menu" aria-labelledby="settings-collections-title">
 <div class="panel-heading"><h3 id="settings-collections-title">Collections</h3>
-<div class="toolbar">
-<button type="button" id="collection-rename-open" aria-haspopup="dialog">Rename collection</button>
-<button type="button" id="collection-split-open" aria-haspopup="dialog">Split collection</button>
-</div></div>
-</section>
-<section class="card" id="collection-menu"><h3>Create collection</h3><form id="collection-create"><label>New collection name <input id="collection-create-name" maxlength="128" required></label><button class="primary">Create</button></form>
+<form id="collection-create" class="toolbar"><label>New collection name <input id="collection-create-name" maxlength="128" required></label><button class="primary">Create collection</button></form></div>
+<p id="collections-status" class="muted" role="status" hidden></p>
+<div id="collections-list" class="table-scroll" tabindex="0" role="region" aria-labelledby="settings-collections-title"></div>
 </section>
 <dialog id="collection-rename-dialog" class="dashboard-dialog dashboard-dialog-wide" aria-labelledby="collection-rename-title">
 <h3 id="collection-rename-title">Rename collection</h3>
@@ -608,5 +603,5 @@
 </div></div></section><dialog id="command-dialog" class="dashboard-dialog desk-command" aria-labelledby="command-heading">
 <div class="panel-heading"><h3 id="command-heading">Commands</h3></div>
 <input type="search" role="combobox" aria-autocomplete="list" aria-label="Search commands" aria-controls="command-list" aria-expanded="true" autocomplete="off" placeholder="Go to a page, search or run an action…" id="command-input">
-<div role="listbox" id="command-list" aria-label="Commands"></div></dialog>
+<div role="listbox" id="command-list" aria-label="Commands"></div><p id="command-empty" class="muted" role="status" hidden></p></dialog>
 <dialog id="desk-dialog" class="dashboard-dialog" aria-labelledby="desk-heading"><div class="panel-heading"><h3 id="desk-heading"></h3></div><div id="desk-content"></div></dialog></main><script src="/dashboard.js" defer></script><script src="/workbench.js" defer></script><script src="/capture.js" defer></script></html>

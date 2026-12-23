@@ -1386,7 +1386,7 @@ async function assertArchiveHttpInspector(page,publication){
     await page.keyboard.press("Escape");
     assert.equal(await page.locator("#dashboard-nav").isHidden(),true);
     await page.setViewportSize({width:1280,height:900});
-    assert.equal(await page.locator("#collection-picker").isVisible(),false);
+    assert.equal(await page.locator("#current-collection").isDisabled(),true);
     // Force the client past its renewal deadline, then check renewal with
     // an existing cookie. No actual long sleeps or persistent owner token.
     const csrfBefore=await page.evaluate(()=>csrf);
@@ -3976,10 +3976,8 @@ async function assertArchiveHttpInspector(page,publication){
     await settingsTab(page,"Collections");
     await page.locator("#collection-create-name").fill("Biology");
     await page.locator("#collection-create button").click();
-    await page.locator("#collection-picker").waitFor({state:"visible"});
-    const chosenCollection=page.locator("#collection-select option:checked");
-    await chosenCollection.filter({hasText:"Biology"}).waitFor({state:"attached"});
-    const biology=await chosenCollection.getAttribute("value");
+    await page.locator("#current-collection").filter({hasText:"Biology"}).waitFor();
+    const biology=new URLSearchParams(new URL(page.url()).hash.slice(1)).get("collection");
     assert.match(biology,/^[0-9a-f-]{36}$/);
     assert.equal(new URLSearchParams(new URL(page.url()).hash.slice(1)).get("collection"),biology);
     await page.getByRole("button",{name:"Capture",exact:true}).click();
@@ -4126,8 +4124,9 @@ async function assertArchiveHttpInspector(page,publication){
     assert.equal(cli("--collection",biology,"library","list").length,2);
     assert.ok(batchFiles.every(file=>fs.existsSync(file)));
     await page.locator("#library-keyword").fill("");
-    await page.locator("#collection-select").selectOption("reference");
-    await page.locator('#collection-select option[value="reference"]:checked').waitFor({state:"attached"});
+    await page.locator("#current-collection").click();
+    await page.getByRole("option",{name:"reference",exact:true}).click();
+    await page.locator("#current-collection").filter({hasText:"reference"}).waitFor();
     await page.getByRole("button",{name:"Library",exact:true}).click();
     await page.locator("#library-results").filter({hasText:"No matching saved documents."}).waitFor();
     await page.locator('[data-library-tab="tags"]').click();

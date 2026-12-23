@@ -278,7 +278,7 @@ button.connector-error-control[data-tone=neutral]{--danger:var(--muted);--danger
 @media(max-width:1100px){.build-grid,.review-layout{grid-template-columns:1fr}}
 @media(max-width:780px){
   #content{scroll-margin-top:12px}
-  .mobile-workspace-controls :is(.collection-chip,#collection-picker){max-width:100%}
+  .mobile-workspace-controls .collection-chip{max-width:100%}
   .research-grid,.review-layout{grid-template-columns:1fr}
 }
 @media(max-width:480px){
@@ -951,8 +951,10 @@ select option:disabled{color:var(--muted)}
 #dashboard .side-tools button{display:flex;align-items:center;justify-content:space-between;padding:6px 8px;font-size:12px}
 #dashboard .side-tools .needs-attention{color:var(--warn)}
 #dashboard .workspace-controls{display:block;min-width:0;padding:8px 4px;border-top:1px solid var(--border)}
-#dashboard .workspace-controls :is(label,select,.collection-chip){width:100%;max-width:100%;font-size:12px;overflow-wrap:anywhere}
-#dashboard .collection-chip{display:block;padding:2px 4px;border:0;background:none;color:var(--accent)}
+#dashboard .workspace-controls .collection-chip{width:100%;font-size:12px;text-align:left;overflow-wrap:anywhere}
+#collections-list td:nth-child(4) .toolbar{gap:6px}
+#collections-list td:first-child{min-width:16ch}
+#collections-list details .detail-list{word-break:break-word}
 #dashboard .sidebar-footer{overflow-wrap:anywhere;border:0;padding-top:0}
 #session-label{flex-basis:100%}
 #dashboard #pins .desk-tools{gap:2px}

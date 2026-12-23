@@ -5,18 +5,31 @@ let collectionNames=new Map();
 const collectionLabel=id=>collectionNames.get(id)||id;
 
 function refreshCollectionLabels(){
-  const options=[...field("collection-select").options].filter(option=>option.value);
+  const chip=field("current-collection");
+  chip.textContent=selectedCollection?collectionLabel(selectedCollection):"Choose collection";
+  chip.disabled=(browserSession?.collections.length??0)<2;
+  chip.setAttribute("aria-label","Switch collection · "+chip.textContent);
+  for(const option of field("dest").options)option.textContent=collectionLabel(option.value);
+}
+function collectionHistory(){
+  try{
+    const ids=JSON.parse(sessionStorage.getItem("docsrc-collections:"+browserSession.installation));
+    if(Array.isArray(ids))return ids.filter(id=>browserSession.collections.includes(id));
+  }catch{}
+  return [];
+}
+function collectionChoices(){
+  const ids=browserSession?.collections||[];
+  const ordered=[...new Set([...collectionHistory(),...ids.slice().sort((a,b)=>collectionLabel(a).localeCompare(collectionLabel(b)))])];
   const counts=new Map();
-  for(const option of options){
-    const label=collectionLabel(option.value);
+  for(const id of ids){
+    const label=collectionLabel(id);
     counts.set(label,(counts.get(label)||0)+1);
   }
-  for(const option of options){
-    const label=collectionLabel(option.value);
-    option.textContent=counts.get(label)>1?label+" · "+option.value:label;
-  }
-  field("current-collection").textContent=selectedCollection?collectionLabel(selectedCollection):"No collection";
-  for(const option of field("dest").options)option.textContent=collectionLabel(option.value);
+  return ordered.map(id=>{
+    const name=collectionLabel(id);
+    return {id,label:counts.get(name)>1?name+" · "+id:name};
+  });
 }
 const SESSION_CHECK_MS=5*60*1000;
 let librarySourceScope=null,stageSourceScope=null;
@@ -33,7 +46,7 @@ function requestId() {
 field("lan-warning").hidden=location.protocol!=="http:"||["127.0.0.1","localhost"].includes(location.hostname);
 function scopedPath(path) {
   if(selectedCollection && path.startsWith("/api/v2/") &&
-     !path.startsWith("/api/v2/session") && path!=="/api/v2/access" && path!=="/api/v2/models/codex" && path!=="/api/v2/collections" &&
+     !path.startsWith("/api/v2/session") && path!=="/api/v2/access" && path!=="/api/v2/models/codex" && path.split("?")[0]!=="/api/v2/collections" &&
      path!=="/api/v2/settings/server-transfers" &&
      !path.startsWith("/api/v2/collections/")) {
     return "/api/v2/collections/"+selectedCollection+path.slice("/api/v2".length);
@@ -43,10 +56,10 @@ function scopedPath(path) {
 function sessionDetails(session) {
   csrf=session.csrf;
   collectionNames=new Map(Object.entries(session.collection_names||{}));
-  refreshCollectionLabels();
   browserSession={authentication:session.authentication,mode:session.session_mode,
-    installation:session.installation_id,checkedAt:Date.now(),
+    installation:session.installation_id,collections:session.collections||[],checkedAt:Date.now(),
     expiresAt:Date.now()+Math.max(0,session.expires_in)*1000};
+  refreshCollectionLabels();
   field("logout").hidden=session.session_mode==="trusted";
   field("session-label").textContent=session.session_mode==="trusted"?"Trusted local access":"Owner session";
 }
@@ -560,14 +573,14 @@ async function savedDocumentText(version){
   return value.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n(?:\r?\n)?/,"");
 }
 const {closeDialogs:closeDashboardDialogs,openDialog:showDashboardDialog}=DardaUI;
-function confirmDashboardAction(title,message,accept){
+function confirmDashboardAction(title,message,accept,{destructive=false}={}){
   const dialog=append(document.body,"dialog","");
   dialog.setAttribute("aria-label",title);
   append(dialog,"h3",title);
   append(dialog,"p",message);
   const actions=panelActions(dialog);
   button(actions,"Cancel",()=>dialog.close()).setAttribute("autofocus","");
-  button(actions,accept,()=>dialog.close("confirmed"),"primary");
+  button(actions,accept,()=>dialog.close("confirmed"),destructive?"danger":"primary");
   return new Promise(resolve=>{
     dialog.addEventListener("close",()=>{
       dialog.remove();
@@ -1956,33 +1969,98 @@ field("tag-form").onsubmit=report(()=>{
   const tags=field("tag-input").value.split(/\r?\n/).map(v=>v.trim()).filter(Boolean);
   return updatePathTags(tags,false);
 });
-async function switchCollection(value,{traversal=false}={}) {
-  if(stageClassificationBusy()){
-    field("collection-select").value=selectedCollection||"";
-    throw Error("Pause reclassification before switching collections.");
-  }
-  if(libraryBatchBusy||stageBatchCount){
-    field("collection-select").value=selectedCollection||"";
-    throw Error("Finish the batch operation before switching collections.");
-  }
-  if(pending||captureBusy) {
-    field("collection-select").value=selectedCollection||"";
-    throw Error("Resolve the pending capture before switching collections.");
-  }
-  if(sourceDirectoryBusy){field("collection-select").value=selectedCollection||"";throw Error("Finish saving the source before switching collections.");}
+async function canLeaveCollection() {
+  if(stageClassificationBusy())throw Error("Pause reclassification before switching collections.");
+  if(libraryBatchBusy||stageBatchCount)throw Error("Finish the batch operation before switching collections.");
+  if(pending||captureBusy)throw Error("Resolve the pending capture before switching collections.");
+  if(sourceDirectoryBusy)throw Error("Finish saving the source before switching collections.");
   const sourceEdits=sourceDirectoryEditor||sourceDirectoryRename;
   const connectorEdits=connectorEditPanel?.querySelector("form")?.isConnected||classifierEditPanel?.isConnected||authorDrafts.size;
   if(sourceEdits||connectorEdits){
     const edits=sourceEdits&&connectorEdits?"source directory and connector":sourceEdits?"source directory":"connector";
-    if(!await confirmDashboardAction("Switch collections?","This discards unsaved "+edits+" edits.","Discard edits and switch")){
-      field("collection-select").value=selectedCollection||"";return false;
-    }
+    return confirmDashboardAction("Leave this collection?","This discards unsaved "+edits+" edits.","Discard edits and continue");
   }
+  return true;
+}
+async function switchCollection(value,{traversal=false}={}) {
+  if(value===selectedCollection)return true;
+  if(!await canLeaveCollection())return false;
   if(!traversal)history.pushState(null,"","#"+new URLSearchParams({collection:value}));
   location.reload();
   return true;
 }
-field("collection-select").onchange=report(()=>switchCollection(field("collection-select").value));
+let collectionInventoryEpoch=0;
+async function loadCollectionSettings(){
+  const epoch=++collectionInventoryEpoch,installation=browserSession?.installation;
+  if(!installation||sessionSuspended)return;
+  const status=field("collections-status"),container=field("collections-list");
+  const current=()=>epoch===collectionInventoryEpoch&&installation===browserSession?.installation&&!sessionSuspended;
+  if(!container.hasChildNodes()){
+    status.hidden=false;
+    status.textContent="Loading collections…";
+  }
+  let result;
+  try{
+    result=await call("/api/v2/collections?view=inventory");
+  }catch(error){
+    if(current()){status.hidden=false;status.textContent=error.message;}
+    return;
+  }
+  if(!current())return;
+  browserSession.collections=result.items.map(item=>item.id);
+  collectionNames=new Map(result.items.map(item=>[item.id,item.display_name]));
+  refreshCollectionLabels();
+  const table=document.createElement("table");
+  const head=append(append(table,"thead",""),"tr","");
+  for(const label of ["Collection","Library","Staging inbox","Actions"])append(head,"th",label).scope="col";
+  const body=append(table,"tbody","");
+  const rows=result.items.sort((a,b)=>a.display_name.localeCompare(b.display_name)||a.id.localeCompare(b.id));
+  for(const item of rows){
+    const row=append(body,"tr","");
+    const cell=append(row,"td","");
+    const title=append(cell,"div","");title.className="status-title";
+    append(title,"strong",item.display_name);
+    if(item.id===selectedCollection)badge(title,"Active","info");
+    if(item.transfer_state)badge(title,{frozen:"Transfer frozen",retired:"Retired",incoming:"Awaiting activation"}[item.transfer_state],"warn");
+    const details=append(cell,"details","");
+    append(details,"summary","Details");
+    detailList(details,[["Collection ID",item.id],["Vault folder","library/"+item.vault_folder+"/"]]);
+    if(item.delete_blocker)append(details,"p",item.delete_blocker).className="muted";
+    append(row,"td",formatNumber(item.library));
+    append(row,"td",formatNumber(item.staging));
+    const actions=append(append(row,"td",""),"div","");actions.className="toolbar";
+    const open=button(actions,"Open",()=>switchCollection(item.id),"quiet");
+    open.disabled=item.id===selectedCollection;
+    const rename=button(actions,"Rename",()=>openCollectionRename(item.id),"quiet");
+    const split=button(actions,"Split",()=>openCollectionSplit(item.id),"quiet");
+    rename.disabled=split.disabled=!!item.transfer_state;
+    const remove=button(actions,"Delete",()=>deleteCollection(item),"danger");
+    remove.disabled=!!item.delete_blocker;
+    if(item.delete_blocker)remove.title=item.delete_blocker;
+  }
+  container.replaceChildren(table);
+  status.hidden=true;
+}
+async function deleteCollection(item){
+  const active=item.id===selectedCollection;
+  if(active&&!await canLeaveCollection())return;
+  if(!await confirmDashboardAction("Delete collection?",
+    "Permanently delete the empty collection “"+item.display_name+"” ("+item.id+")?",
+    "Delete collection",{destructive:true}))return;
+  try{
+    await call("/api/v2/collections/"+encodeURIComponent(item.id)+"/delete",{revision:item.revision});
+  }catch(error){
+    await loadCollectionSettings();
+    throw error;
+  }
+  if(active){
+    history.replaceState(null,"","#page=settings-page&settings=Collections");
+    location.reload();
+    return;
+  }
+  await loadCollectionSettings();
+  announce("Collection deleted.");
+}
 let collectionCreateDraft=null;
 field("collection-create").onsubmit=report(async()=>{
   if(pending||captureBusy)throw Error("Resolve the pending capture before creating another collection.");
@@ -1994,6 +2072,7 @@ field("collection-create").onsubmit=report(async()=>{
   try{
     const result=await call("/api/v2/collections",collectionCreateDraft);
     if(await switchCollection(result.id))collectionCreateDraft=null;
+    else await loadCollectionSettings();
   }finally{input.disabled=submit.disabled=false;}
 });
 let renameCollectionDraft=null,renameCollectionEpoch=0,renameCollectionSaving=false;
@@ -2002,12 +2081,12 @@ function collectionRenameControls(ready,saving=false){
   field("collection-rename-name").disabled=!ready;
   field("collection-rename-close").disabled=saving;
 }
-field("collection-rename-open").onclick=async()=>{
+async function openCollectionRename(id){
   const dialog=field("collection-rename-dialog"),input=field("collection-rename-name"),status=field("collection-rename-status");
-  const path=scopedPath("/api/v2/name"),epoch=++renameCollectionEpoch;
+  const path="/api/v2/collections/"+encodeURIComponent(id)+"/name",epoch=++renameCollectionEpoch;
   renameCollectionDraft=null;
   input.value="";
-  field("collection-rename-id").textContent=selectedCollection;
+  field("collection-rename-id").textContent=id;
   status.textContent="Loading collection name…";
   collectionRenameControls(false);
   showDashboardDialog(dialog);
@@ -2023,7 +2102,7 @@ field("collection-rename-open").onclick=async()=>{
   }catch(error){
     if(epoch===renameCollectionEpoch)status.textContent=error.message;
   }
-};
+}
 field("collection-rename-close").onclick=()=>field("collection-rename-dialog").close();
 field("collection-rename-dialog").addEventListener("cancel",event=>{
   if(renameCollectionSaving)event.preventDefault();
@@ -2048,6 +2127,7 @@ field("collection-rename-form").onsubmit=async event=>{
     refreshCollectionLabels();
     field("collection-rename-dialog").close();
     announce("Collection renamed.");
+    void loadCollectionSettings();
   }catch(error){
     if(epoch!==renameCollectionEpoch)return;
     renameCollectionSaving=false;
@@ -2078,12 +2158,10 @@ async function connected(session) {
   const route=new URLSearchParams(location.hash.slice(1));
   const requested=route.get("collection");
   selectedCollection=available.length===1?available[0]:available.includes(requested)?requested:null;
-  const selector=field("collection-select");
-  selector.replaceChildren(new Option("Choose collection",""),...available.map(id=>new Option(id,id)));
-  selector.options[0].disabled=true;
-  selector.value=selectedCollection||"";
-  field("collection-picker").hidden=available.length===1;
-  field("current-collection").hidden=available.length!==1;
+  if(selectedCollection)try{
+    const recent=[...new Set([selectedCollection,...collectionHistory()])];
+    sessionStorage.setItem("docsrc-collections:"+browserSession.installation,JSON.stringify(recent));
+  }catch{}
   field("dashboard-nav").hidden=!selectedCollection;
   field("dashboard-shortcuts").hidden=!selectedCollection;
   field("skip-dashboard").hidden=!selectedCollection;
@@ -2212,7 +2290,7 @@ const followDashboardHistory=report(async()=>{
   const previous=navigationHash,route=new URLSearchParams(hash.slice(1)),collection=route.get("collection");
   navigationInProgress=hash; // A traversal can dispatch both popstate and hashchange.
   try{
-    if(collection&&collection!==selectedCollection&&[...field("collection-select").options].some(option=>option.value===collection)){
+    if(collection&&collection!==selectedCollection&&browserSession.collections.includes(collection)){
       if(await switchCollection(collection,{traversal:true}))return;
       if(location.hash===hash&&navigationHash===previous)history.replaceState(null,"",previous);
       return;
@@ -11883,6 +11961,7 @@ for(const id of ["source-directory-grouping","source-directory-priority","source
   field(id).onchange=()=>{updateSourceFinderOptions();filterSourceDirectory();};
 
 let splitAuthorChoices=[], splitAuthors=new Set(), splitPreview=null, splitPreviewError="", splitTimer, splitEpoch=0;
+let splitCollection=null;
 
 function splitAuthorOptions(){
   const choices=splitAuthorChoices.filter(({key})=>!splitAuthors.has(key));
@@ -11980,7 +12059,7 @@ function queueSplitPreview(){
   preview.setAttribute("aria-busy","true");
   splitTimer=setTimeout(async()=>{
     try{
-      const plan=await call("/api/v2/collection-split/preview",{
+      const plan=await call("/api/v2/collections/"+encodeURIComponent(splitCollection)+"/collection-split/preview",{
         include_native:field("collection-split-native").checked,
         include_legacy:field("collection-split-legacy").checked,
         authors:[...splitAuthors],
@@ -12015,11 +12094,18 @@ function queueSplitPreview(){
   },200);
 }
 
-field("collection-split-open").onclick=()=>{
-  field("collection-split-source").textContent="Source collection · "+collectionLabel(selectedCollection);
+function openCollectionSplit(id){
+  if(id!==splitCollection){
+    splitAuthors.clear();
+    splitAuthorChoices=[];
+    field("collection-split-author").value="";
+    splitAuthorOptions();
+  }
+  splitCollection=id;
+  field("collection-split-source").textContent="Source collection · "+collectionLabel(id);
   showDashboardDialog(field("collection-split-dialog"));
   queueSplitPreview();
-};
+}
 field("collection-split-dialog").addEventListener("close",()=>{
   splitEpoch++;clearTimeout(splitTimer);splitPreview=null;
   field("collection-split-preview").replaceChildren();updateSplitCommand();

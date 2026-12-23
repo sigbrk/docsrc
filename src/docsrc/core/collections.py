@@ -6,14 +6,21 @@ to elevate an HTTP or consumer credential; those require explicit grants.
 from __future__ import annotations
 
 from dataclasses import replace
+import errno
+import os
 from pathlib import Path
 import re
 import sqlite3
+import stat
+from typing import TYPE_CHECKING
 from unicodedata import category, normalize
 from uuid import UUID, uuid4
 
 from .commands import Actor, Conflict, CoreError, IntegrityError, LOCAL_OWNER
-from .filesystem import checked_dir
+from .filesystem import checked_dir, fsync_dir
+
+if TYPE_CHECKING:
+    from .library import Library
 
 _COLLECTION_ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
 
@@ -175,7 +182,128 @@ def local_collection_actor(db: sqlite3.Connection, collection: str) -> Actor:
         raise CoreError("unknown or invalid collection")
     return replace(LOCAL_OWNER, collections=frozenset({collection}))
 
+
 def require_collection_writable(db: sqlite3.Connection, collection: str) -> None:
     """Fail before provider calls, file writes or lifecycle changes."""
-    if db.execute("SELECT 1 FROM collection_transfers WHERE collection=?", (collection,)).fetchone():
+    row = db.execute("""SELECT t.state FROM collections c LEFT JOIN collection_transfers t ON t.collection=c.id
+        WHERE c.id=?""", (collection,)).fetchone()
+    if row is None:
+        raise Conflict("collection no longer exists")
+    if row[0] is not None:
         raise Conflict("collection is read-only during or after transfer")
+
+
+class CollectionDeleteBlocked(Conflict):
+    """A collection has dependent state or changed before deletion."""
+
+
+def _delete_blocker(library: Library, collection: str, keys: dict[str, str], transfer: str | None) -> str | None:
+    from .author_aliases import rule_path
+    from .author_views import _manifest_path
+    from .collection_transfer import DIRECT
+    from .semantic_diagnostics import _path as diagnostics_path
+    from .semantic_schedule import _manual_config_path
+    from .source_preferences import _path as preferences_path
+    from .staging import overflow_policy_path
+
+    if transfer:
+        return "This collection has a transfer record."
+    if len(keys) == 1:
+        return "Keep at least one collection in this installation."
+    named_blockers = {
+        "documents": "This collection has saved or withdrawn documents.",
+        "stage_candidates": "This collection has staging items or history.",
+        "connector_instances": "This collection has configured connectors.",
+        "consumer_subscriptions": "This collection has consumer subscriptions.",
+        "delivery_events": "This collection has delivery history.",
+        "service_credentials": "This collection has capture or reader credentials.",
+    }
+    for table in (*named_blockers, *DIRECT):
+        if table in {"collection_names", "collection_storage"}:
+            continue
+        if library.db.execute(f"SELECT 1 FROM {table} WHERE collection=? LIMIT 1", (collection,)).fetchone():
+            return named_blockers.get(table, "This collection has retained history or settings.")
+
+    state = library.installation.state
+    root = library.installation.library
+    folder = root / keys[collection]
+    for path in (rule_path(state, collection), _manifest_path(library, collection),
+                 diagnostics_path(library, collection), _manual_config_path(state, collection),
+                 preferences_path(library, collection), overflow_policy_path(state, collection),
+                 root / ".docsrc" / "assets" / keys[collection]):
+        if os.path.lexists(path):
+            return "This collection has retained files or settings."
+    try:
+        folder_info = folder.lstat()
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISDIR(folder_info.st_mode):
+        return "The collection's vault path is not a regular folder."
+    with os.scandir(folder) as entries:
+        if next(entries, None) is not None:
+            return "The collection's vault folder still contains files or folders."
+    for key in keys.values():
+        if key == keys[collection]:
+            continue
+        try:
+            if os.path.samestat(folder_info, (root / key).stat()):
+                return "Another collection shares this vault folder."
+        except FileNotFoundError:
+            continue
+    return None
+
+
+def collection_inventory(library: Library, actor: Actor) -> list[dict]:
+    from .collection_transfer import _check_tables
+    from .status import navigation_counts
+
+    db = library.db
+    _check_tables(db)
+    keys = storage_keys(db)
+    transfers = dict(db.execute("SELECT collection,state FROM collection_transfers"))
+    return [{**collection_name(db, actor, ident), **navigation_counts(library, actor, ident),
+             "vault_folder": keys[ident], "transfer_state": transfers.get(ident),
+             "delete_blocker": _delete_blocker(library, ident, keys, transfers.get(ident))}
+            for ident in sorted(actor.collections)]
+
+
+def delete_empty_collection(library: Library, actor: Actor, collection: str, *, revision: int) -> None:
+    from .collection_transfer import _check_tables
+
+    actor.require(collection, save=True)
+    if not actor.can_manage_identity or not actor.can_review:
+        raise CoreError("collection deletion requires an owner")
+    db = library.db
+    removed = False
+    try:
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            _check_tables(db)
+            if collection_name(db, actor, collection)["revision"] != revision:
+                raise CollectionDeleteBlocked("The collection name changed. Refresh the collection list and try again.")
+            keys = storage_keys(db)
+            if collection not in keys:
+                raise CollectionDeleteBlocked("The collection no longer exists.")
+            transfer = db.execute("SELECT state FROM collection_transfers WHERE collection=?", (collection,)).fetchone()
+            if blocker := _delete_blocker(library, collection, keys, transfer[0] if transfer else None):
+                raise CollectionDeleteBlocked(blocker)
+            require_collection_writable(db, collection)
+            for table in ("collection_names", "collection_storage"):
+                db.execute(f"DELETE FROM {table} WHERE collection=?", (collection,))
+            db.execute("DELETE FROM collections WHERE id=?", (collection,))
+            folder = library.installation.library / keys[collection]
+            try:
+                folder.rmdir()
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                if exc.errno in (errno.ENOTEMPTY, errno.EEXIST):
+                    raise CollectionDeleteBlocked("The collection's vault folder now contains files or folders.") from exc
+                raise
+            else:
+                removed = True
+                fsync_dir(folder.parent)
+    except Exception:
+        if removed:
+            checked_dir(folder, create=True)
+        raise

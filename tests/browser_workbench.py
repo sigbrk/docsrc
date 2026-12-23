@@ -606,6 +606,43 @@ def check_library_refresh(page, browser, origin):
     expect(rows.first).to_contain_text("Entry 04")
 
 
+def check_collection_management(page, origin):
+    page.goto(origin+"/#collection=reference&page=settings-page&settings=Collections")
+    table = page.locator("#collections-list")
+    reference = table.get_by_role("row").filter(has_text="reference")
+    expect(reference).to_contain_text("Active")
+    expect(reference.get_by_role("button",name="Delete",exact=True)).to_be_disabled()
+    ident = page.evaluate('() => call("/api/v2/collections",{display_name:"Empty fixture"}).then(r=>r.id)')
+    page.reload()
+    row = table.get_by_role("row").filter(has_text="Empty fixture")
+    row.get_by_role("button",name="Rename",exact=True).click()
+    rename = page.get_by_role("dialog",name="Rename collection")
+    rename.get_by_role("textbox",name="Collection display name").fill("Fixture workspace")
+    rename.get_by_role("button",name="Save name").click()
+    row = table.get_by_role("row").filter(has_text="Fixture workspace")
+    expect(row).to_be_visible()
+    with page.expect_request("**/collections/"+ident+"/collection-split/preview"):
+        row.get_by_role("button",name="Split",exact=True).click()
+    expect(page.locator("#collection-split-source")).to_contain_text("Fixture workspace")
+    page.keyboard.press("Escape")
+    row.get_by_role("button",name="Open",exact=True).click()
+    expect(page.locator("#current-collection")).to_have_text("Fixture workspace")
+    for name in ["reference","Fixture workspace","reference"]:
+        page.locator("body").press("Shift+C")
+        popup = page.get_by_role("dialog",name="Switch collection")
+        expect(popup.get_by_role("option",selected=True)).to_have_text(name)
+        popup.get_by_role("combobox").press("Enter")
+        expect(page.locator("#current-collection")).to_have_text(name)
+    page.locator('#dashboard-nav [data-panel="settings-page"]').click()
+    page.get_by_role("button",name="Collections",exact=True).click()
+    row.get_by_role("button",name="Delete",exact=True).click()
+    confirm = page.get_by_role("dialog",name="Delete collection?")
+    expect(confirm).to_contain_text("Fixture workspace")
+    confirm.get_by_role("button",name="Delete collection",exact=True).click()
+    expect(row).to_have_count(0)
+    expect(page.locator("#current-collection")).to_be_disabled()
+
+
 def check_sources_from_library(page, origin):
     page.goto(origin+"/#collection=reference&page=sources-page")
     source = page.locator("#sources-page")
@@ -811,6 +848,7 @@ with tempfile.TemporaryDirectory() as tmp:
             undo_page = browser.new_page(viewport={"width":1280,"height":850})
             undo_page.route("**/*",lambda route: route.continue_() if route.request.url.startswith(origin) else route.abort())
             check_undo_settings(undo_page,origin)
+            check_collection_management(browser.new_page(viewport={"width":1280,"height":850}),origin)
             browser.close()
             print("Workbench browser checks passed")
     finally:

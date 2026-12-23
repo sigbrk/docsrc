@@ -1673,6 +1673,43 @@ serve(Path(sys.argv[1]),0,authentication="required")
         self.assertEqual(len(json.loads(result.stdout)),1)
         self.assertNotEqual(self.cli("library","list",cwd=self.notes).returncode,0)
 
+    def test_collection_inventory_and_empty_deletion(self):
+        self.start()
+        headers = self.login()
+        inventory = "/api/v2/collections?view=inventory"
+        self.assertEqual(self.http("GET", inventory, headers=self.bearer())[0], 403)
+        self.assertTrue(self.owner_call("GET", inventory)["items"][0]["delete_blocker"])
+        ident = self.owner_call("POST", "/api/v2/collections", {"display_name":"Empty fixture"})["id"]
+        delete = f"/api/v2/collections/{ident}/delete"
+        row = next(row for row in self.owner_call("GET", inventory)["items"] if row["id"] == ident)
+        self.assertEqual((row["display_name"],row["vault_folder"],row["library"],row["staging"]),
+                         ("Empty fixture","empty-fixture",0,0))
+        self.assertIsNone(row["delete_blocker"])
+        self.assertEqual(self.http("POST", delete, {"revision":1},
+                         {"Cookie":self.cookie,"Origin":self.origin})[0], 403)
+        self.assertEqual(self.http("POST", delete, {"revision":0}, headers)[0], 409)
+        extra = self.installation.library / row["vault_folder"] / "external.txt"
+        extra.write_text("Unregistered fixture")
+        code, _, raw = self.http("POST", delete, {"revision":1}, headers)
+        self.assertEqual(code, 409)
+        self.assertIn("vault folder",json.loads(raw)["detail"])
+        self.assertEqual(extra.read_text(),"Unregistered fixture")
+        extra.unlink()
+        self.assertEqual(self.owner_call("POST", delete, {"revision":1})["status"],"deleted")
+        self.assertFalse(extra.parent.exists())
+        self.assertEqual(self.owner_call("GET", "/api/v2/collections")["items"],["reference"])
+        self.assertEqual(self.http("POST","/api/v2/collections/reference/delete",{"revision":0},headers)[0],409)
+
+        retained = self.owner_call("POST", "/api/v2/collections", {"display_name":"Retained fixture"})["id"]
+        note = self.root/"retained.txt"
+        note.write_text("Retained library fixture")
+        result = self.cli("--collection",retained,"add",str(note),"--profile","document")
+        self.assertEqual(result.returncode,0,result.stderr)
+        row = next(row for row in self.owner_call("GET", inventory)["items"] if row["id"] == retained)
+        self.assertEqual(row["library"],1)
+        self.assertIn("saved or withdrawn",row["delete_blocker"])
+        self.assertEqual(self.http("POST",f"/api/v2/collections/{retained}/delete",{"revision":1},headers)[0],409)
+
     def test_scope_sessions_csrf_and_token_revocation(self):
         self.start()
         code,headers,raw=self.http("GET","/api/v2/overview")

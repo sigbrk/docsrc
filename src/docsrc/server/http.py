@@ -25,7 +25,8 @@ from docsrc.core.library import Library
 from docsrc.core.io_steps import IO,run_inline
 from docsrc.core.commands import Actor,CoreError,Conflict,IntegrityError,ReviewCommand
 from docsrc.core.collections import (
-    COLLECTION_NAME_LIMIT, collection_name, collection_names, create_named_collection, rename_collection, select_collection,
+    COLLECTION_NAME_LIMIT, CollectionDeleteBlocked, collection_inventory, collection_name, collection_names,
+    create_named_collection, delete_empty_collection, rename_collection, select_collection,
 )
 from docsrc.core.deletion import plan_delete,delete,withdraw,withdrawn,plan_batch_delete,delete_batch,MAX_BATCH_SOURCES
 from docsrc.core.staging import AlreadySavedForStaging, Staging
@@ -162,6 +163,10 @@ class CollectionInput(Strict):
 
 class CollectionNameInput(Strict):
     display_name: str = Field(min_length=1, max_length=COLLECTION_NAME_LIMIT)
+    revision: int = Field(ge=0)
+
+
+class CollectionDeleteInput(Strict):
     revision: int = Field(ge=0)
 
 
@@ -869,17 +874,29 @@ class Handler(BaseHTTPRequestHandler):
             return
         # Installation-level collection administration is owner-only.
         if path=="/api/v2/collections" and not scoped:
-            if post:
+            if post and not parsed.query:
                 model = self._model(CollectionInput)
                 ident = create_named_collection(lib.db,model.display_name,library=lib.installation.library,
                                                 request_id=model.request_id)
                 self._json(200,{"id":ident})
-            else:
+            elif not post and parsed.query=="view=inventory":
+                self._json(200,{"items":collection_inventory(lib,actor)})
+            elif not post and not parsed.query:
                 names=collection_names(lib.db,actor.collections)
                 self._json(200,{"items":sorted(actor.collections), **({"collection_names": names} if names else {})})
+            else:
+                raise HttpError(404,"unknown collection route")
             return
         collection=select_collection(actor.collections)
         actor=replace(actor,collections=frozenset({collection}))
+        if path == "/api/v2/delete" and scoped and post and not parsed.query:
+            model = self._model(CollectionDeleteInput)
+            try:
+                delete_empty_collection(lib,actor,collection,revision=model.revision)
+            except CollectionDeleteBlocked as exc:
+                raise HttpError(409,str(exc)) from exc
+            self._json(200,{"id":collection,"status":"deleted"})
+            return
         if path == "/api/v2/name" and scoped and not parsed.query:
             if post:
                 model = self._model(CollectionNameInput)
