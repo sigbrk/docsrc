@@ -132,6 +132,24 @@ test('Server-dependent collections, remembered choice per server and explicit fi
  await clean();
 });
 
+test('A new collection reveals display names and keeps the remembered collection ID',async t=>{
+ await clean();
+ const finance='22222222-3333-4444-8888-999999999999';
+ const m=await fixture(t,{trusted:true,collections:[finance]});
+ m.controls.collectionNames={[finance]:'Finance Library'};
+ const before=await connect(m,'Research Server');
+ assert.equal(before.options.destination,finance);
+ m.controls.collections.push('health');
+ const after=await msg('state');
+ assert.deepEqual(after.capabilities.destinations.map(({id,label})=>[id,label]),[[finance,'Finance Library'],['health','health']]);
+ assert.equal(after.profiles[0].label,'Research Server');
+ assert.equal(after.options.destination,finance);
+ assert.equal(after.viewBinding,before.viewBinding);
+ assert.equal((await send(after)).last.destination,finance);
+ assert.equal(m.requests[0].path,'/api/v2/collections/'+finance+'/captures');
+ await clean();
+});
+
 test('One server with several independent scoped capture tokens',async t=>{
  await clean();
  const m=await fixture(t,{collections:['biology','finance','private'],tokens:{

@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import sqlite3
 from unicodedata import category, normalize
+from uuid import UUID, uuid4
 
 from .commands import Actor, Conflict, CoreError, IntegrityError, LOCAL_OWNER
 from .filesystem import checked_dir
@@ -138,6 +139,32 @@ def create_collection(db: sqlite3.Connection, collection: str, *, library: Path 
     with db:
         db.execute("INSERT INTO collections(id) VALUES (?) ON CONFLICT(id) DO NOTHING", (collection,))
     return collection
+
+
+def create_named_collection(db: sqlite3.Connection, display_name: str, *, library: Path,
+                            request_id: UUID | None = None) -> str:
+    """Register a dashboard collection with a stable ID and a separate vault folder."""
+    name = normalize_collection_name(display_name)
+    ident = str(request_id or uuid4())
+    existing = db.execute("""SELECT n.display_name FROM collections c
+        LEFT JOIN collection_names n ON n.collection=c.id WHERE c.id=?""", (ident,)).fetchone()
+    if existing:
+        if existing[0] != name:
+            raise Conflict("This collection ID is already registered under a different name.")
+        return ident
+
+    keys = storage_keys(db)
+    folder = default_vault_folder(name, ident)
+    if folder in keys.values() or (library / folder).exists() or (library / folder).is_symlink():
+        folder = ident
+    if folder in keys.values():
+        raise Conflict("Another collection already owns that managed folder.")
+    checked_dir(library / folder, create=True)
+    with db:
+        db.execute("INSERT INTO collections(id) VALUES (?)", (ident,))
+        db.execute("INSERT INTO collection_names VALUES (?,?,1)", (ident, name))
+        db.execute("INSERT INTO collection_storage VALUES (?,?)", (ident, folder))
+    return ident
 
 
 def local_collection_actor(db: sqlite3.Connection, collection: str) -> Actor:

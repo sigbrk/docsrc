@@ -16,7 +16,7 @@ import time
 from typing import Annotated, Literal
 from urllib.parse import parse_qs,urlsplit
 
-from pydantic import BaseModel,ConfigDict,Field,ValidationError
+from pydantic import BaseModel,ConfigDict,Field,UUID4,ValidationError
 from docsrc.core.catalog import Catalog,Selection
 from docsrc.core import admission_classifier
 from docsrc.core.admission_policy import ClassifierSettings
@@ -25,7 +25,7 @@ from docsrc.core.library import Library
 from docsrc.core.io_steps import IO,run_inline
 from docsrc.core.commands import Actor,CoreError,Conflict,IntegrityError,ReviewCommand
 from docsrc.core.collections import (
-    COLLECTION_NAME_LIMIT, collection_name, collection_names, create_collection, rename_collection, select_collection,
+    COLLECTION_NAME_LIMIT, collection_name, collection_names, create_named_collection, rename_collection, select_collection,
 )
 from docsrc.core.deletion import plan_delete,delete,withdraw,withdrawn,plan_batch_delete,delete_batch,MAX_BATCH_SOURCES
 from docsrc.core.staging import AlreadySavedForStaging, Staging
@@ -156,7 +156,8 @@ class MetadataInput(Strict):
 
 
 class CollectionInput(Strict):
-    id: str=Field(pattern=r"^[a-z0-9][a-z0-9_-]{0,63}$")
+    display_name: str = Field(min_length=1, max_length=COLLECTION_NAME_LIMIT)
+    request_id: UUID4 | None = None
 
 
 class CollectionNameInput(Strict):
@@ -773,7 +774,9 @@ class Handler(BaseHTTPRequestHandler):
             raise AuthorizationError("reader credential is research-only")
         if path=="/api/v2/capabilities" and not post:
             from .auth import TRUSTED_CAPTURE
-            self._json(200,{**capabilities(actor,capture_only=principal.role=="capture"),"installation_id":lib.installation.id,"principal_id":actor.id,
+            names=collection_names(lib.db,actor.collections)
+            self._json(200,{**capabilities(actor,capture_only=principal.role=="capture",names=names),
+                            "installation_id":lib.installation.id,"principal_id":actor.id,
                             "authentication":app.authentication,
                             "author_monitoring":principal.credential_id==TRUSTED_CAPTURE,"capture_tags":True})
             return
@@ -867,7 +870,10 @@ class Handler(BaseHTTPRequestHandler):
         # Installation-level collection administration is owner-only.
         if path=="/api/v2/collections" and not scoped:
             if post:
-                self._json(200,{"id":create_collection(lib.db,self._model(CollectionInput).id,library=lib.installation.library)})
+                model = self._model(CollectionInput)
+                ident = create_named_collection(lib.db,model.display_name,library=lib.installation.library,
+                                                request_id=model.request_id)
+                self._json(200,{"id":ident})
             else:
                 names=collection_names(lib.db,actor.collections)
                 self._json(200,{"items":sorted(actor.collections), **({"collection_names": names} if names else {})})

@@ -1983,10 +1983,18 @@ async function switchCollection(value,{traversal=false}={}) {
   return true;
 }
 field("collection-select").onchange=report(()=>switchCollection(field("collection-select").value));
+let collectionCreateDraft=null;
 field("collection-create").onsubmit=report(async()=>{
   if(pending||captureBusy)throw Error("Resolve the pending capture before creating another collection.");
-  const result=await call("/api/v2/collections",{id:field("collection-id").value});
-  await switchCollection(result.id);
+  const input=field("collection-create-name"),submit=field("collection-create").querySelector("button");
+  if(submit.disabled)return;
+  const name=input.value.trim();
+  if(collectionCreateDraft?.display_name!==name)collectionCreateDraft={display_name:name,request_id:requestId()};
+  input.disabled=submit.disabled=true;
+  try{
+    const result=await call("/api/v2/collections",collectionCreateDraft);
+    if(await switchCollection(result.id))collectionCreateDraft=null;
+  }finally{input.disabled=submit.disabled=false;}
 });
 let renameCollectionDraft=null,renameCollectionEpoch=0,renameCollectionSaving=false;
 function collectionRenameControls(ready,saving=false){

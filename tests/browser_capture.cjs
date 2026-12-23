@@ -3921,10 +3921,14 @@ async function assertArchiveHttpInspector(page,publication){
     // to an explicit URL scope. No existing reference data is retargeted.
     await page.locator('#dashboard-nav [data-panel="settings-page"]').click();
     await settingsTab(page,"Collections");
-    await page.locator("#collection-id").fill("biology");
+    await page.locator("#collection-create-name").fill("Biology");
     await page.locator("#collection-create button").click();
     await page.locator("#collection-picker").waitFor({state:"visible"});
-    await page.locator('#collection-select option[value="biology"]:checked').waitFor({state:"attached"});
+    const chosenCollection=page.locator("#collection-select option:checked");
+    await chosenCollection.filter({hasText:"Biology"}).waitFor({state:"attached"});
+    const biology=await chosenCollection.getAttribute("value");
+    assert.match(biology,/^[0-9a-f-]{36}$/);
+    assert.equal(new URLSearchParams(new URL(page.url()).hash.slice(1)).get("collection"),biology);
     await page.getByRole("button",{name:"Capture",exact:true}).click();
     await page.locator("#content").fill("Biology-only fixture");
     await page.locator("#handling").selectOption("retain");
@@ -3932,9 +3936,9 @@ async function assertArchiveHttpInspector(page,publication){
     await page.locator("#capture-feedback").filter({hasText:"Saved to library"}).waitFor();
     await page.locator("#status").getByRole("button",{name:/Saved to library.*Open in Library/}).click();
     await page.locator("#library-results .rendered-markdown").filter({hasText:"Biology-only fixture"}).waitFor();
-    assert.equal(cli("--collection","biology","library","list").length,1);
+    assert.equal(cli("--collection",biology,"library","list").length,1);
     assert.equal(cli("--collection","reference","library","list").length,0);
-    const countPattern="**/collections/biology/navigation-counts";
+    const countPattern=`**/collections/${biology}/navigation-counts`;
     await page.route(countPattern,route=>route.fulfill({status:200,contentType:"application/json",body:JSON.stringify({library:12400,staging:0})}));
     try{
       await page.locator("#library-nav-count").filter({hasText:"12.4k"}).waitFor();
@@ -3945,16 +3949,16 @@ async function assertArchiveHttpInspector(page,publication){
     // Use a real Markdown document to qualify formatting in the preview.
     const markdownFixture=path.join(root,"preview.md");
     fs.writeFileSync(markdownFixture,"---\ntitle: Markdown preview fixture\n---\n\n**Bold evidence** and *emphasis*.\n\n- First item\n- Second item\n\n> Quoted source\n\n<script>preview_marker()</script>\n\n![Remote image](https://example.invalid/preview.png)\n");
-    cli("--collection","biology","add",markdownFixture,"--profile","document","--tag","markdown-preview-test");
-    const markdownBatch=cli("--collection","biology","index","prepare","--model","codex","--tag","markdown-preview-test","--max-documents","1");
+    cli("--collection",biology,"add",markdownFixture,"--profile","document","--tag","markdown-preview-test");
+    const markdownBatch=cli("--collection",biology,"index","prepare","--model","codex","--tag","markdown-preview-test","--max-documents","1");
     assert.equal(markdownBatch.payload.documents.length,1);
     fs.writeFileSync(responseFile,JSON.stringify({response:{new_topics:[
       {path:"markdown-evidence",label:"Markdown evidence",description:"Fixture scope",aliases:[]}],
       documents:markdownBatch.payload.documents.map(d=>({version_id:d.version_id,topics:["markdown-evidence"],summary:"Synthetic Markdown summary."}))},
       input_tokens:10,output_tokens:10,cost:null}));
-    assert.equal(cli("--collection","biology","index","complete",markdownBatch.batch.id,"--expect-installation",markdownBatch.installation_id,
+    assert.equal(cli("--collection",biology,"index","complete",markdownBatch.batch.id,"--expect-installation",markdownBatch.installation_id,
       "--response",responseFile).state,"succeeded");
-    cli("--collection","biology","index","publish");
+    cli("--collection",biology,"index","publish");
     await page.locator('#dashboard-nav [data-panel="index-page"]').click();
     await page.locator('[data-index-tab="index-review-view"]').click();
     const rendered=page.locator("#semantic-review-documents .rendered-markdown");
@@ -3970,11 +3974,11 @@ async function assertArchiveHttpInspector(page,publication){
     const batchFiles=["First","Second"].map(name=>{
       const file=path.join(root,"batch-"+name.toLowerCase()+".md");
       fs.writeFileSync(file,"---\ntitle: Batch "+name+" fixture\n---\n\nSynthetic "+name+" batch document.\n");
-      cli("--collection","biology","add",file,"--profile","document","--tag",
+      cli("--collection",biology,"add",file,"--profile","document","--tag",
         name==="First"?"batch-delete-fixture/region/europe/hungary":"batch-delete-fixture/region/asia/japan");
       return file;
     });
-    assert.equal(cli("--collection","biology","library","list").length,4);
+    assert.equal(cli("--collection",biology,"library","list").length,4);
     await page.getByRole("button",{name:"Library",exact:true}).click();
     await page.locator("#library-page .reader-heading select").selectOption("feed");
     // The tag browser uses the same real scoped catalog and source cards.
@@ -4038,7 +4042,7 @@ async function assertArchiveHttpInspector(page,publication){
     await page.locator("#routine-status").filter({hasText:"Deleted 1 tag paths. No documents deleted."}).waitFor({timeout:45000});
     assert.equal(await tagTree.getByRole("button",{name:"Select tag updated-batch-fixture/region/asia/japan",exact:true}).count(),0);
     assert.equal(await tagTree.getByRole("button",{name:"Select tag updated-batch-fixture",exact:true}).locator(".library-tag-count").textContent(),"1");
-    assert.equal(cli("--collection","biology","library","list").length,4);
+    assert.equal(cli("--collection",biology,"library","list").length,4);
     await page.locator('[data-library-tab="sources"]').click();
     const libraryFilters=page.locator("#library-filter-options");
     if(await libraryFilters.isHidden())await page.locator("#library-filter-toggle").click();
@@ -4058,7 +4062,7 @@ async function assertArchiveHttpInspector(page,publication){
     await page.getByRole("button",{name:"Delete selected",exact:true}).click();
     const batchUndo=page.locator('#undo-actions .undo-action[aria-label="Deleting 2 documents"]').locator("button");
     await batchUndo.waitFor({state:"attached"});
-    assert.equal(cli("--collection","biology","library","list").length,4);
+    assert.equal(cli("--collection",biology,"library","list").length,4);
     await page.locator("#undo-count").click();
     await batchUndo.click();
     await page.getByLabel("Select loaded documents",{exact:true}).check();
@@ -4066,7 +4070,7 @@ async function assertArchiveHttpInspector(page,publication){
     await batchUndo.waitFor({state:"attached"});
     await page.locator("#routine-status").filter({hasText:"Deleted 2 of 2 selected documents."}).waitFor({timeout:45000});
     await page.locator("#library-results").filter({hasText:"No matching saved documents."}).waitFor();
-    assert.equal(cli("--collection","biology","library","list").length,2);
+    assert.equal(cli("--collection",biology,"library","list").length,2);
     assert.ok(batchFiles.every(file=>fs.existsSync(file)));
     await page.locator("#library-keyword").fill("");
     await page.locator("#collection-select").selectOption("reference");

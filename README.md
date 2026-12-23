@@ -135,6 +135,8 @@ A failed export leaves the source frozen. Use `status` to find the transfer ID; 
 
 ### Rename a collection
 
+**Settings → Collections → Create collection** assigns a permanent UUID and uses the entered name as the display name. Docsrc derives the vault folder from that name when available.
+
 Use **Settings → Collections → Rename collection** or run `doc --collection reference collections rename "Research Library"`. This updates the display name while keeping the collection ID, vault paths, and client bindings. `doc collections list` reports IDs and any assigned display names. A single collection can be renamed without supplying `--collection`.
 
 Collection display names were introduced in registry v29. Upgrade existing installations to the current registry with `doc migrate --apply` while Docsrc is stopped. Finish or abort any transfer in progress first.

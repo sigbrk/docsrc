@@ -304,7 +304,7 @@ class CaptureProgress:
             return {"phase":history[-1] if history else None,"phases":list(history or ())}
 
 
-def capabilities(actor: Actor, *, capture_only: bool) -> dict:
+def capabilities(actor: Actor, *, capture_only: bool, names: dict[str, str] | None = None) -> dict:
     profiles=["explicit_bookmark","browser_snapshot","https_plain_text","https_html","public_focal_post"]
     if shutil.which("pdftotext"):
         profiles.append("https_pdf")
@@ -312,9 +312,10 @@ def capabilities(actor: Actor, *, capture_only: bool) -> dict:
     if caption_tool_available:
         profiles.append("public_caption_track")
     destinations=sorted(actor.collections)
+    names=names or {}
     return {"schema":"CaptureCapabilities/v2","status":"CaptureStatus/v2","protocol_versions":[2],
             "capture_only":capture_only,"destinations":destinations,"destination_profiles":[
-                {"id":c,"kind":"reference","profiles":profiles,"acquisition_policies":["none","server_if_allowed"],
+                {"id":c,"display_name":names.get(c,c),"kind":"reference","profiles":profiles,"acquisition_policies":["none","server_if_allowed"],
                  "sensitivity":["public","unknown","restricted"]} for c in destinations],
             "inputs":["text","explicit_bookmark","browser_snapshot"],
             "acquisition_policies":["none","server_if_allowed"],"retrieval_profiles":profiles[2:],

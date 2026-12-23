@@ -723,11 +723,21 @@ serve(state,0,authentication="required")
         self.cookie=headers["Set-Cookie"].split(";",1)[0]
         self.csrf=json.loads(raw)["csrf"]
         self.assertEqual(len(self.owner_call("GET","/api/v2/library")["items"]),1)
-        self.assertEqual(self.http("POST","/api/v2/collections",{"id":"bad"},{"Cookie":self.cookie,"Origin":self.origin})[0],403)
-        self.assertEqual(self.owner_call("POST","/api/v2/collections",{"id":"biology"})["id"],"biology")
-        body=envelope("Biology fixture",requested_destination="biology")
-        self.assertEqual(self.http("POST","/api/v2/collections/biology/captures",body,pinned)[0],202)
-        self.assertEqual(self.http("GET","/api/v2/collections/biology/captures/"+body["capture_id"],headers=pinned)[0],200)
+        self.assertEqual(self.http("POST","/api/v2/collections",{"display_name":"Biology"},{"Cookie":self.cookie,"Origin":self.origin})[0],403)
+        create={"display_name":"Biology","request_id":str(uuid4())}
+        biology=self.owner_call("POST","/api/v2/collections",create)["id"]
+        self.assertEqual(biology,create["request_id"])
+        self.assertEqual(self.owner_call("POST","/api/v2/collections",create),{"id":biology})
+        self.assertEqual(self.owner_call("GET","/api/v2/collections"),
+                         {"items":sorted([biology,"reference"]),"collection_names":{biology:"Biology"}})
+        caps=json.loads(self.http("GET","/api/v2/capabilities",headers=pinned)[2])
+        self.assertEqual({d["id"]:d["display_name"] for d in caps["destination_profiles"]},
+                         {biology:"Biology","reference":"reference"})
+        body=envelope("Biology fixture",requested_destination=biology)
+        capture_path=f"/api/v2/collections/{biology}/captures"
+        self.assertEqual(self.http("POST",capture_path,body,pinned)[0],202)
+        self.assertEqual(self.http("GET",capture_path+"/"+body["capture_id"],headers=pinned)[0],200)
+        self.assertTrue((self.installation.library/"biology").is_dir())
         self.assertEqual(self.http("GET","/api/v2/collections/reference/captures/"+body["capture_id"],headers=pinned)[0],404)
         self.assertEqual(self.http("GET","/api/v2/capabilities",headers=native|{"Host":"evil.example"})[0],400)
 
@@ -952,15 +962,16 @@ serve(state,0,authentication="required")
             self.assertEqual(json.loads(cli.stdout)["items"],["reference"])
             self.assertLess(time.monotonic()-began,6)
             with ThreadPoolExecutor(max_workers=1) as pool:
-                queued=pool.submit(self.owner_call,"POST","/api/v2/collections",{"id":"new"})
+                queued=pool.submit(self.owner_call,"POST","/api/v2/collections",{"display_name":"New collection"})
                 try:
                     time.sleep(.25)
                     self.assertFalse(queued.done())
                     self.assertEqual(self.owner_call("GET","/api/v2/collections")["items"],["reference"])
                 finally:
                     release.touch()
-                self.assertEqual(queued.result(timeout=10)["id"],"new")
-            self.assertEqual(self.owner_call("GET","/api/v2/collections")["items"],["new","reference"])
+                created=queued.result(timeout=10)["id"]
+            self.assertEqual(UUID(created).version,4)
+            self.assertEqual(self.owner_call("GET","/api/v2/collections")["items"],sorted([created,"reference"]))
         finally:
             release.touch()
 
@@ -1608,8 +1619,13 @@ serve(Path(sys.argv[1]),0,authentication="required")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.owner_call("GET", path),
                          {"id": "reference", "display_name": "Renamed through CLI", "revision": 2})
-        self.assertEqual(json.loads(self.http("GET", "/api/v2/capabilities", headers=self.bearer())[2])["destinations"],
-                         ["reference"])
+        self.owner_call("POST", "/api/v2/collections", {"display_name":"Health Library"})
+        status, _, raw = self.http("GET", "/api/v2/capabilities", headers=self.bearer())
+        self.assertEqual(status, 200)
+        capabilities = json.loads(raw)
+        self.assertEqual(capabilities["destinations"], ["reference"])
+        self.assertEqual([(profile["id"],profile["display_name"]) for profile in capabilities["destination_profiles"]],
+                         [("reference","Renamed through CLI")])
 
     def test_multiple_collections_and_implicit_scoped_capture(self):
         self.start()
@@ -2718,7 +2734,8 @@ serve(state,0,authentication="required")
             self.assertEqual(detail["retrieval"],"acquiring")
             # Neither the worker's live reservation nor a provider wait may
             # block a local mutation or turn acquisition into crash recovery.
-            self.assertEqual(self.owner_call("POST","/api/v2/collections",{"id":"reference"})["id"],"reference")
+            self.assertEqual(self.owner_call("POST","/api/v2/collections/reference/name",
+                             {"display_name":"Reference collection","revision":0})["id"],"reference")
             self.owner_call("POST","/api/v2/collections/reference/operations/recover",{})
             current=self.owner_call("GET","/api/v2/collections/reference/staging/"+item["candidate_id"])
             self.assertEqual(current["retrieval"],"acquiring")
