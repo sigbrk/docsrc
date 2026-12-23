@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 from dataclasses import asdict
 import json
+import logging
 import os
 import re
 from pathlib import Path
@@ -1385,9 +1386,18 @@ def main(argv: list[str] | None = None) -> int:
         if args.command in {"serve","inspect"} and args.collection is not None:
             raise CoreError("this command does not accept --collection")
         if args.command == "serve":
+            from dardatech_platform.service_logging import configure_service_logging
             from .server.runtime import serve
-            serve(args.installation,args.port,lan=args.lan,authentication=args.auth,
-                  auto_download_models=not args.no_auto_download_models)
+            configure_service_logging("docsrc")
+            try:
+                serve(args.installation,args.port,lan=args.lan,authentication=args.auth,
+                      auto_download_models=not args.no_auto_download_models)
+            except Exception as exc:
+                logging.getLogger("docsrc.server").error(
+                    "Service could not continue (requested port %d); check installation and listener",
+                    args.port, exc_info=exc,
+                )
+                return 1
             return 0
         if args.command == "inspect":
             with model_download_consent(lambda: _approve_model_download(args.download_model)):

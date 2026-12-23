@@ -2916,23 +2916,22 @@ class CaptureCoreTest(unittest.TestCase):
                     self.assertEqual(handler._buffered_body,body)
 
     def test_service_failure_logs_safe_reference_without_private_exception_text(self):
-        from contextlib import redirect_stderr
-        import io
+        from dardatech_platform.service_logging import ServiceFormatter
         from docsrc.server.http import Handler
         handler=object.__new__(Handler)
         responses=[]
         handler._json=lambda code,value:responses.append((code,value))
-        stream=io.StringIO()
-        with redirect_stderr(stream):
+        with self.assertLogs("docsrc.server.http","ERROR") as captured:
             try:raise RuntimeError("private fixture credential and content")
             except RuntimeError as exc:handler._service_failure(500,exc,"Internal service error")
+        line=ServiceFormatter("docsrc").format(captured.records[0])
         self.assertEqual(responses[0][0],500)
         self.assertIn("See Operations",responses[0][1]["detail"])
         import re
         reference=re.search(r"error ([a-f0-9]{12})",responses[0][1]["detail"])[1]
-        self.assertIn(reference,stream.getvalue())
-        self.assertIn("RuntimeError",stream.getvalue())
-        self.assertNotIn("private fixture credential",stream.getvalue()+str(responses))
+        self.assertIn(reference,line)
+        self.assertIn("RuntimeError",line)
+        self.assertNotIn("private fixture credential",line+str(responses))
 
     def test_source_markdown_nodes_are_structured_and_inert(self):
         from docsrc.server.markdown_preview import markdown_nodes

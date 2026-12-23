@@ -7,11 +7,11 @@ from http.server import BaseHTTPRequestHandler,HTTPServer
 from socketserver import ThreadingMixIn
 from threading import BoundedSemaphore
 import json
+import logging
 from pathlib import Path
 import re
 import secrets
 import sqlite3
-import sys
 import time
 from typing import Annotated, Literal
 from urllib.parse import parse_qs,urlsplit
@@ -1642,14 +1642,10 @@ class Handler(BaseHTTPRequestHandler):
         # Record locations and the exception type only. Do not log exception
         # strings, request content, paths, credentials or stack locals.
         reference=secrets.token_hex(6)
-        frames=[]
-        cursor=exc.__traceback__
-        while cursor is not None:
-            frame=cursor.tb_frame.f_code
-            frames.append(f"{Path(frame.co_filename).name}:{cursor.tb_lineno}:{frame.co_name}")
-            cursor=cursor.tb_next
-        print(f"Docsrc service error {reference} ({type(exc).__name__}): {' -> '.join(frames[-8:])}",
-              file=sys.stderr,flush=True)
+        logging.getLogger(__name__).log(
+            logging.WARNING if code==503 else logging.ERROR,
+            "HTTP operation failed (status=%d reference=%s)",code,reference,exc_info=exc,
+        )
         self._json(code,{"detail":f"{detail} (error {reference}). See Operations or the service log."})
 
     def _read_snapshot(self) -> bool:
