@@ -52,7 +52,7 @@ class ApprovedReplyThreadTest(unittest.TestCase):
             return json.dumps({"code":200,"status":edited,"thread":[root,parent,edited,followup]}).encode()
 
         scheduler = Scheduler(lib, get=discover, clock=lambda:self.now)
-        item = scheduler.configure(LOCAL_OWNER, ScheduleDefinition(kind="twitter", initial_mode="available",
+        item = scheduler.configure(LOCAL_OWNER, ScheduleDefinition(kind="twitter", initial_mode="backfill", backfill_days=1,
             settings={"accounts":[{"author_url":"https://x.com/fixture",
                                    "include_thread":include_thread,"media":"none"}]}))
         return scheduler,item["id"],calls,retrieve

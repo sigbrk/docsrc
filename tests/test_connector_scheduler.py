@@ -788,7 +788,7 @@ class SchedulerTest(unittest.TestCase):
 
         with open_installation(self.state) as (i,db):
             scheduler=Scheduler(Library(i,db),clock=self.clock,get=blocked)
-            definition=ScheduleDefinition(kind="twitter",initial_mode="available",settings={"priority_author_limit":1,"accounts":[
+            definition=ScheduleDefinition(kind="twitter",initial_mode="backfill",backfill_days=1,settings={"priority_author_limit":1,"accounts":[
                 {"author_url":"https://x.com/"+author} for author in ("first","second","third")]})
             item=scheduler.configure(LOCAL_OWNER,definition)
             dispatch=WriterDispatch(db)

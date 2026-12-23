@@ -117,3 +117,14 @@ class ConnectorTest(unittest.TestCase):
         self.assertEqual(model.feeds[0].endpoint, "https://example.org/feed")
         with self.assertRaises(ValueError):
             Artifact("original", "../escape", "text/plain", b"x")
+
+    def test_x_initial_window_options(self):
+        account={"author_url":"https://x.com/fixture"}
+        current=ScheduleDefinition(kind="twitter",initial_mode="backfill",backfill_days=1,
+                                   settings={"accounts":[account]})
+        _,adapter,_=validate(current)
+        self.assertEqual(adapter.start_modes,("from_now","backfill"))
+        with self.assertRaisesRegex(ValueError,"unsupported connector or initial window"):
+            validate(current.model_copy(update={"initial_mode":"available","backfill_days":None}))
+        with self.assertRaisesRegex(ValueError,"initial_mode"):
+            validate(current.model_copy(update={"settings":{"accounts":[{**account,"initial_mode":"available"}]}}))

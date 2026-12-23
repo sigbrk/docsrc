@@ -17,7 +17,7 @@ from test_twitter_timeline import NOW,node,page
 
 
 def definition(**settings):
-    return ScheduleDefinition(kind="twitter",initial_mode="available",
+    return ScheduleDefinition(kind="twitter",initial_mode="backfill",backfill_days=1,
         settings={"accounts":[{"author_url":"https://x.com/fixture","media":"none"}],**settings})
 
 

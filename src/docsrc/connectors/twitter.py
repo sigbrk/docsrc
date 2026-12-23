@@ -50,7 +50,7 @@ class TwitterAccount(SourceMetadata):
     priority: bool = False
     poll_tier: PollTier | None = None
     discovery_context: AuthorDiscoveryContext | None = None
-    initial_mode: Literal["available","from_now","backfill"] | None = None
+    initial_mode: Literal["from_now","backfill"] | None = None
     backfill_days: int | None = Field(default=None,ge=1,le=90)
     poll_interval_seconds: int | None = Field(default=None,ge=300,le=604800)
 
@@ -121,7 +121,7 @@ class TwitterConnector:
     label="X / Twitter author timelines"
     contract_version=1
     config_model=TwitterSettings
-    start_modes=("available","from_now","backfill")
+    start_modes=("from_now","backfill")
 
     def hosts(self,config: TwitterSettings) -> frozenset[str]:
         return frozenset({HOST})

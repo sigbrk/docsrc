@@ -760,8 +760,8 @@ def check_twitter_initial_collection(page, origin):
     editor=group.locator(".connector-inline-editor")
     mode=editor.get_by_label("Author initial collection",exact=True)
     days=editor.get_by_label("Author backfill days",exact=True)
-    legacy=group.locator('.watched-author[data-author$="/fixture0" i]')
-    legacy.get_by_role("button",name="Edit",exact=True).click()
+    author=group.locator('.watched-author[data-author$="/fixture0" i]')
+    author.get_by_role("button",name="Edit",exact=True).click()
     expect(mode).to_have_value("backfill")
     expect(mode).to_be_disabled()
     expect(days).to_have_value("1")
@@ -771,7 +771,7 @@ def check_twitter_initial_collection(page, origin):
     stored=page.evaluate("""async () => (await call("/api/v2/connectors/status")).items
         .find(item=>item.definition.kind==="twitter").definition.settings.accounts
         .find(account=>account.author_url.toLowerCase().endsWith("/fixture0"))""")
-    assert (stored["initial_mode"],stored["backfill_days"],stored["poll_interval_seconds"])==("available",None,2700)
+    assert (stored["initial_mode"],stored["backfill_days"],stored["poll_interval_seconds"])==("backfill",1,2700)
     group.locator('button[data-author-add="bottom"]').click()
     assert mode.locator("option").all_text_contents()==["From now","Backfill"]
     mode.select_option("backfill")
@@ -962,7 +962,7 @@ with tempfile.TemporaryDirectory() as tmp:
                 stage.stage(LOCAL_OWNER,command(f"stage{i}",doc))
         Scheduler(library).configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",settings={
             "accounts":[{"author_url":f"https://x.com/Fixture{i}", "poll_tier":tier, "research_priority":priority,
-                         **({"initial_mode":"available"} if i==0 else {})}
+                         **({"initial_mode":"backfill","backfill_days":1} if i==0 else {})}
                         for i,(tier,priority) in enumerate([("standard","standard"),("low","experimental"),("high","high")])]}))
         source=source_directory.list_sources(db,LOCAL_OWNER,"reference")["items"][0]
         source_directory.edit(db,LOCAL_OWNER,"reference",source_directory.EditInput(

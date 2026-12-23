@@ -6476,9 +6476,9 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
       const source=connectorSourceControl(row,value,reason,existing,url,"twitter",control);
       const readOrigin=originEditor(row,value.discovery_context,control);
       const mode=value.initial_mode??(existing?definition.initial_mode:null)??"from_now";
-      const initial=control(row,"Author initial collection",mode==="available"?"backfill":mode,
+      const initial=control(row,"Author initial collection",mode,
         {choices:[["from_now","From now"],["backfill","Backfill"]]});
-      const days=control(row,"Author backfill days",mode==="available"?1:value.backfill_days??(existing?definition.backfill_days:null)??7,
+      const days=control(row,"Author backfill days",value.backfill_days??(existing?definition.backfill_days:null)??7,
         {type:"number",min:1,max:90});
       initial.disabled=existing;
       function updateInitial(){days.parentElement.hidden=initial.value!=="backfill";days.disabled=existing||initial.value!=="backfill";days.required=initial.value==="backfill";}

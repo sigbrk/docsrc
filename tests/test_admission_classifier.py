@@ -475,7 +475,7 @@ class AdmissionIntegrationTest(unittest.TestCase):
             return page(node(42,text="New market trends in consumer products."),
                         node(43,text="Different economic indicators."))
         scheduler=Scheduler(lib,get=timeline,clock=self.clock)
-        item=scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="available",
+        item=scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="backfill",backfill_days=1,
             settings={"accounts":[{"author_url":"https://x.com/fixture","include_thread":False,"media":"none"}]}))
         return scheduler,item
 
@@ -790,7 +790,7 @@ class AdmissionIntegrationTest(unittest.TestCase):
         with open_installation(self.state) as (i,db):
             lib=Library(i,db);self.configured(lib)
             scheduler=Scheduler(lib,get=lambda *_:page(focal,parent),clock=self.clock)
-            scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="available",
+            scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="backfill",backfill_days=1,
                 settings={"accounts":[{"author_url":"https://x.com/fixture","media":"none"}]}))
             with patch.object(classifier,"infer",return_value=result(assessment(relevance="irrelevant"))) as infer:
                 self.assertIsNone(scheduler.poll(LOCAL_OWNER,"reference-twitter")["error_code"])
@@ -856,7 +856,7 @@ class AdmissionIntegrationTest(unittest.TestCase):
         with open_installation(self.state) as (i,db):
             lib=Library(i,db);self.configured(lib,delivery_enabled=False)
             scheduler=Scheduler(lib,get=get,clock=self.clock)
-            scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="available",
+            scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="backfill",backfill_days=1,
                 settings={"accounts":[{"author_url":"https://x.com/fixture","media":"none"}]}))
             def judge(_model,system,wire,*args,**kwargs):
                 self.assertIn("If you can only explain why the observed material offers nothing useful, use irrelevant.",system)
@@ -921,7 +921,7 @@ class AdmissionIntegrationTest(unittest.TestCase):
             lib=Library(i,db)
             config=self.configured(lib,daily_tokens=1024)
             scheduler=Scheduler(lib,get=get,clock=self.clock)
-            scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="available",
+            scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="backfill",backfill_days=1,
                 settings={"accounts":[{"author_url":"https://x.com/fixture","media":"none"}]}))
             with patch.object(classifier,"infer") as infer:
                 poll=scheduler.poll(LOCAL_OWNER,"reference-twitter")
@@ -971,7 +971,7 @@ class AdmissionIntegrationTest(unittest.TestCase):
         with open_installation(self.state) as (i,db):
             lib=Library(i,db);self.configured(lib)
             scheduler=Scheduler(lib,get=get,clock=self.clock)
-            definition=ScheduleDefinition(kind="twitter",initial_mode="available",policy=PolicyOverride(admission="review"),
+            definition=ScheduleDefinition(kind="twitter",initial_mode="backfill",backfill_days=1,policy=PolicyOverride(admission="review"),
                 settings={"accounts":[{"author_url":"https://x.com/selective","media":"none"},
                     {"author_url":"https://x.com/normal","media":"none","reply_criteria":"normal"},
                     {"author_url":"https://x.com/disabled","media":"none","include_replies":False}]})
@@ -1003,7 +1003,7 @@ class AdmissionIntegrationTest(unittest.TestCase):
         with open_installation(self.state) as (i,db):
             lib=Library(i,db);self.configured(lib)
             scheduler=Scheduler(lib,get=lambda *_:page(focal,parent),clock=self.clock)
-            status=scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="available",
+            status=scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="backfill",backfill_days=1,
                 settings={"accounts":[{"author_url":"https://x.com/fixture","media":"none"}]}))
             with patch.object(scheduler,"_admit_steps",side_effect=CoreError("synthetic interruption before inference")):
                 stalled=scheduler.poll(LOCAL_OWNER,status["id"])
@@ -1030,7 +1030,7 @@ class AdmissionIntegrationTest(unittest.TestCase):
         with open_installation(self.state) as (i,db):
             lib=Library(i,db);config=self.configured(lib,daily_tokens=1024)
             scheduler=Scheduler(lib,get=lambda *_:page(focal,parent),clock=self.clock)
-            status=scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="available",
+            status=scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="backfill",backfill_days=1,
                 settings={"accounts":[{"author_url":"https://x.com/fixture","media":"none"}]}))
             with patch.object(classifier,"infer") as infer:
                 self.assertEqual(scheduler.poll(LOCAL_OWNER,status["id"])["counts"]["staged"],1)
@@ -1066,7 +1066,7 @@ class AdmissionIntegrationTest(unittest.TestCase):
         with open_installation(self.state) as (i,db):
             lib=Library(i,db);self.configured(lib)
             scheduler=Scheduler(lib,get=lambda *_:page(first,alternate,edited,different),clock=self.clock)
-            scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="available",
+            scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="backfill",backfill_days=1,
                 settings={"accounts":[{"author_url":"https://x.com/fixture","media":"none"}]}))
             with patch.object(classifier,"infer",return_value=result(*(assessment(j,relevance="irrelevant") for j in range(3)))) as infer:
                 poll=scheduler.poll(LOCAL_OWNER,"reference-twitter")
@@ -1094,7 +1094,7 @@ class AdmissionIntegrationTest(unittest.TestCase):
         first=node(42,text="Same meaningful focal statement.")
         pages=iter([page(first,bottom="next"),page({**first,"lang":"und"})])
         scheduler=Scheduler(lib,get=lambda *_:next(pages),clock=self.clock)
-        scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="available",
+        scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="backfill",backfill_days=1,
             settings={"accounts":[{"author_url":"https://x.com/fixture","media":"none"}]}))
         initial=scheduler.poll(LOCAL_OWNER,"reference-twitter")
         self.assertEqual(initial["counts"]["filtered"],1)
@@ -1189,7 +1189,7 @@ class AdmissionIntegrationTest(unittest.TestCase):
         with open_installation(self.state) as (i,db):
             lib=Library(i,db);config=self.configured(lib,daily_tokens=1024)
             scheduler=Scheduler(lib,get=lambda *_:page(first,alternate),clock=self.clock)
-            scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="available",
+            scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="backfill",backfill_days=1,
                 settings={"accounts":[{"author_url":"https://x.com/fixture","media":"none"}]}))
             with patch.object(classifier,"infer") as infer:
                 self.assertEqual(scheduler.poll(LOCAL_OWNER,"reference-twitter")["counts"]["staged"],2)
@@ -1468,7 +1468,7 @@ class AdmissionIntegrationTest(unittest.TestCase):
         with open_installation(self.state) as (i,db):
             lib=Library(i,db);config=self.configured(lib)
             scheduler=Scheduler(lib,get=lambda *_:page(focal),clock=self.clock)
-            scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="available",
+            scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="backfill",backfill_days=1,
                 settings={"accounts":[{"author_url":"https://x.com/fixture","media":"none"}]}))
             with patch.object(classifier,"infer",return_value=result(assessment(confidence=.1))):
                 self.assertIsNone(scheduler.poll(LOCAL_OWNER,"reference-twitter")["error_code"])
@@ -1618,7 +1618,7 @@ class AdmissionIntegrationTest(unittest.TestCase):
             self.assertEqual([e["excerpt"] for e in rss],["First excerpt"])
             self.assertEqual(staging.author_examples(LOCAL_OWNER,"reference",kind="rss",author="B"),[])
             scheduler.get=lambda *_:page(node(123))
-            scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="available",
+            scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="backfill",backfill_days=1,
                 settings={"accounts":[{"author_url":"https://x.com/fixture","media":"none"}]}))
             with patch.object(classifier,"infer",return_value=result(assessment(0,relevance="irrelevant"))):
                 poll=scheduler.poll(LOCAL_OWNER,"reference-twitter")
@@ -1641,7 +1641,7 @@ class AdmissionIntegrationTest(unittest.TestCase):
             short=node(43,text="lol")
             short2=node(44,text="haha")
             scheduler=Scheduler(lib,get=lambda *_:page(focal,short,short2),clock=self.clock)
-            scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="available",
+            scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="backfill",backfill_days=1,
                 settings={"accounts":[{"author_url":"https://x.com/fixture","media":"none"}]}))
             def judge(_model,_system,wire,*args,**kwargs):
                 return result(*(assessment(item["slot"],relevance="irrelevant" if item["source"]["text"]==focal["text"] else "uncertain")

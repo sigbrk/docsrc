@@ -100,7 +100,7 @@ class SchedulerHealthTest(unittest.TestCase):
             scheduler=Scheduler(Library(i,db),get=unavailable,clock=lambda:now)
             for collection,accounts in (("reference",["First"]),("finance",["first","second"])):
                 scheduler.configure(owner,ScheduleDefinition(kind="twitter",collection=collection,
-                    initial_mode="available",settings={"accounts":[{"author_url":"https://x.com/"+x} for x in accounts]}))
+                    initial_mode="backfill",backfill_days=1,settings={"accounts":[{"author_url":"https://x.com/"+x} for x in accounts]}))
             for collection,handle,minutes in (("reference","First",0),("finance","first",1),("finance","second",35)):
                 now=NOW+timedelta(minutes=minutes)
                 failed=scheduler.poll(owner,collection+"-twitter",author_url="https://x.com/"+handle)
@@ -116,7 +116,7 @@ class SchedulerHealthTest(unittest.TestCase):
             raise HTTPError(url,500,"unavailable",None,None)
         with open_installation(self.state) as (i,db):
             scheduler=Scheduler(Library(i,db),get=outage,clock=lambda:now)
-            item=scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="available",
+            item=scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="backfill",backfill_days=1,
                 settings={"accounts":[{"author_url":"https://x.com/fixture","poll_interval_seconds":3600}]}))
             scheduler.control(LOCAL_OWNER,item["id"],item["revision"],enabled=True)
             for minute in (0,5,15,35):

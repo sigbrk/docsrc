@@ -106,7 +106,7 @@ class TimelineTest(unittest.TestCase):
         with open_installation(self.state) as (i,db):
             lib=Library(i,db)
             scheduler=Scheduler(lib,get=get,clock=lambda:NOW)
-            scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="available",
+            scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="backfill",backfill_days=1,
                 admission_default="auto_save",settings={"accounts":[{"author_url":"https://x.com/fixture",
                     "media":"none","include_thread":False}]}))
             result=scheduler.poll(LOCAL_OWNER,"reference-twitter")
@@ -134,7 +134,7 @@ class TimelineTest(unittest.TestCase):
         with open_installation(self.state) as (i,db):
             lib=Library(i,db)
             scheduler=Scheduler(lib,get=get,clock=lambda:NOW)
-            scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="available",
+            scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="backfill",backfill_days=1,
                 admission_default="auto_save",settings={"accounts":[{"author_url":"https://x.com/fixture",
                     "media":"none","include_thread":False}]}))
             result=scheduler.poll(LOCAL_OWNER,"reference-twitter")
@@ -256,7 +256,7 @@ class TimelineTest(unittest.TestCase):
         with open_installation(self.state) as (i,db):
             lib=Library(i,db)
             scheduler=Scheduler(lib,get=lambda *_:page(first,alternate,first,node(43)),clock=lambda:NOW)
-            scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="available",
+            scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="backfill",backfill_days=1,
                 settings={"accounts":[{"author_url":"https://x.com/fixture","media":"none","include_thread":False}]}))
             result=scheduler.poll(LOCAL_OWNER,"reference-twitter")
             self.assertIsNone(result["error_code"])
@@ -303,7 +303,7 @@ class TimelineTest(unittest.TestCase):
             return page(bottom="end")
         with open_installation(self.state) as (i,db):
             scheduler=Scheduler(Library(i,db),get=get,clock=lambda:current[0])
-            scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="available",
+            scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="backfill",backfill_days=1,
                 settings={"accounts":[{"author_url":"https://x.com/fixture","media":"none"}]}))
             first=scheduler.poll(LOCAL_OWNER,"reference-twitter")
             self.assertEqual(first["coverage"],"continuation")
@@ -331,7 +331,7 @@ class TimelineTest(unittest.TestCase):
             return page(node(2,date=NOW-timedelta(days=3)) if exhausted[0] else node(2),bottom="same")
         with open_installation(self.state) as (i,db):
             scheduler=Scheduler(Library(i,db),get=get,clock=lambda:current[0])
-            scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="available",
+            scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="backfill",backfill_days=1,
                 settings={"accounts":[{"author_url":"https://x.com/fixture","media":"none"}]}))
             first=scheduler.poll(LOCAL_OWNER,"reference-twitter")
             self.assertEqual(first["coverage"],"continuation")
@@ -372,7 +372,7 @@ class TimelineTest(unittest.TestCase):
             return page(node(3),bottom=None)
         with open_installation(self.state) as (i,db):
             scheduler=Scheduler(Library(i,db),get=get,clock=lambda:current[0])
-            scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="available",
+            scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="backfill",backfill_days=1,
                 settings={"accounts":[{"author_url":"https://x.com/fixture","media":"none"}]}))
             first=scheduler.poll(LOCAL_OWNER,"reference-twitter")
             begin,end=first["authors"][0]["window_begin"],first["authors"][0]["window_end"]
@@ -413,7 +413,7 @@ class TimelineTest(unittest.TestCase):
             return page(node(1),node(2))
         with open_installation(self.state) as (i,db):
             s=Scheduler(Library(i,db),get=get,clock=lambda:now)
-            item=s.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="available",
+            item=s.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="backfill",backfill_days=1,
                 settings={"accounts":[{"author_url":"https://x.com/fixture","media":"none"}]}))
             first=s.poll(LOCAL_OWNER,item["id"])
             for n in range(3):
@@ -468,7 +468,7 @@ class TimelineTest(unittest.TestCase):
             lib=Library(installation,db)
             scheduler=Scheduler(lib,get=get,clock=lambda:current[0])
             owner=local_installation_actor(db)
-            definition=ScheduleDefinition(kind="twitter",initial_mode="available",
+            definition=ScheduleDefinition(kind="twitter",initial_mode="backfill",backfill_days=1,
                 settings={"accounts":[{"author_url":"https://x.com/Fixture","include_replies":True,
                     "media":"none","include_thread":False}]})
             scheduler.configure(owner,definition)
@@ -503,7 +503,7 @@ class TimelineTest(unittest.TestCase):
             return page(node(42))
         with open_installation(self.state) as (i,db):
             s=Scheduler(Library(i,db),get=get,clock=lambda:now)
-            item=s.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="available",
+            item=s.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="backfill",backfill_days=1,
                 settings={"accounts":[{"author_url":"https://x.com/fixture","admission":"auto_save",
                                        "include_thread":False,"media":"none"}]}))
             failure=HTTPError("https://example.org/private-token",503,"secret body",{},None)
@@ -536,7 +536,7 @@ class TimelineTest(unittest.TestCase):
         for budget in ({"requests":1},{"seconds":5}):
             with self.subTest(budget=budget),open_installation(self.state) as (i,db):
                 s=Scheduler(Library(i,db),get=lambda *_:b'{"code":404}',clock=lambda:NOW)
-                item=s.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="available",budget=budget,
+                item=s.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="backfill",backfill_days=1,budget=budget,
                     settings={"accounts":[{"author_url":"https://x.com/Fixture"}]}))
                 with patch("docsrc.acquisition.tweet_timeline.time.sleep") as sleep:
                     failed=s.poll(LOCAL_OWNER,item["id"])
@@ -712,7 +712,7 @@ class TimelineTest(unittest.TestCase):
         with open_installation(self.state) as (i,db):
             lib=Library(i,db);owner=local_installation_actor(db)
             scheduler=Scheduler(lib,get=get,clock=clock)
-            definition=ScheduleDefinition(kind="twitter",initial_mode="available",settings={"accounts":[
+            definition=ScheduleDefinition(kind="twitter",initial_mode="backfill",backfill_days=1,settings={"accounts":[
                 {"author_url":"https://x.com/first"},{"author_url":"https://x.com/second"}]})
             configured=scheduler.configure(owner,definition)
             self.assertEqual(scheduler.due(),[])
@@ -763,7 +763,7 @@ class TimelineTest(unittest.TestCase):
             lib=Library(i,db)
             owner=local_installation_actor(db)
             scheduler=Scheduler(lib,get=get,clock=lambda:current[0])
-            definition=ScheduleDefinition(kind="twitter",initial_mode="available",settings={"accounts":[
+            definition=ScheduleDefinition(kind="twitter",initial_mode="backfill",backfill_days=1,settings={"accounts":[
                 {"author_url":"https://x.com/Fixture","admission":"auto_save","media":"none","include_thread":False},
                 {"author_url":"https://x.com/second","admission":"stage","media":"videos","video_max_bytes":1024}]})
             scheduler.configure(owner,definition)
@@ -805,7 +805,7 @@ class TimelineTest(unittest.TestCase):
             lib=Library(i,db);owner=local_installation_actor(db)
             scheduler=Scheduler(lib,get=lambda *_:page(node(42,text="Synthetic distinctive focal wording",
                 quote=node(41,author="quoted",text="Quoted separate context"))),clock=lambda:NOW)
-            scheduler.configure(owner,ScheduleDefinition(kind="twitter",initial_mode="available",
+            scheduler.configure(owner,ScheduleDefinition(kind="twitter",initial_mode="backfill",backfill_days=1,
                 settings={"accounts":[{"author_url":"https://x.com/fixture","media":"none"}]}))
             self.assertIsNone(scheduler.poll(owner,"reference-twitter")["error_code"])
             stage=Staging(lib)
@@ -844,7 +844,7 @@ class TimelineTest(unittest.TestCase):
         with open_installation(self.state) as (i,db):
             lib=Library(i,db)
             scheduler=Scheduler(lib,get=lambda *_:page(node(42)),clock=lambda:current[0])
-            original=scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="available",
+            original=scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="backfill",backfill_days=1,
                 settings={"default_media":"none","accounts":[{"author_url":"https://x.com/fixture","include_thread":False},
                     {"author_url":"https://x.com/paused","enabled":False}]}))
             steps=scheduler.poll_steps(LOCAL_OWNER,original["id"],author_url="https://x.com/fixture")
@@ -892,7 +892,7 @@ class TimelineTest(unittest.TestCase):
             return page(node(41 if name=="first" else 42,name))
         with open_installation(self.state) as (i,db):
             scheduler=Scheduler(Library(i,db),clock=lambda:now,get=fetch)
-            item=scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="available",
+            item=scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="backfill",backfill_days=1,
                 settings={"default_media":"none","accounts":[{"author_url":"https://x.com/"+name,
                     "include_thread":False} for name in ("first","second")]}))
             scheduler.control(LOCAL_OWNER,item["id"],item["revision"],enabled=True)
@@ -933,7 +933,7 @@ class TimelineTest(unittest.TestCase):
         with open_installation(self.state) as (i,db):
             lib=Library(i,db)
             scheduler=Scheduler(lib,get=lambda *_:page(node(42)),clock=lambda:current[0])
-            original=scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="available",
+            original=scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="backfill",backfill_days=1,
                 settings={"default_media":"none","accounts":[{"author_url":"https://x.com/fixture","include_thread":False}]}))
             with patch.object(Staging,"stage",side_effect=CoreError("synthetic stalled intake")):
                 failed=scheduler.poll(LOCAL_OWNER,original["id"])
@@ -1001,7 +1001,7 @@ class TimelineTest(unittest.TestCase):
             lib=Library(i,db)
             scheduler=Scheduler(lib,get=lambda *_:page(node(42,date=current[0]-timedelta(seconds=1))),
                                 clock=lambda:current[0])
-            definition=ScheduleDefinition(kind="twitter",initial_mode="available",settings={
+            definition=ScheduleDefinition(kind="twitter",initial_mode="backfill",backfill_days=1,settings={
                 "default_media":"none","accounts":[{"author_url":"https://x.com/Fixture","include_thread":False}]})
             original=scheduler.configure(LOCAL_OWNER,definition)
             steps=scheduler.poll_steps(LOCAL_OWNER,original["id"])
@@ -1057,7 +1057,7 @@ class TimelineTest(unittest.TestCase):
         with open_installation(self.state) as (i,db):
             lib=Library(i,db)
             scheduler=Scheduler(lib,get=get,clock=lambda:current[0])
-            definition=ScheduleDefinition(kind="twitter",initial_mode="available",
+            definition=ScheduleDefinition(kind="twitter",initial_mode="backfill",backfill_days=1,
                 settings={"adaptive_polling":False,"default_media":"none","accounts":[
                     {"author_url":first,"include_thread":False},
                     {"author_url":fixed,"include_thread":False,"media":"none","poll_interval_seconds":900,
@@ -1209,7 +1209,7 @@ class TimelineTest(unittest.TestCase):
             scheduler=Scheduler(Library(i,db),get=get,clock=lambda:current[0])
             for collection,handle in [("reference","bad"),("finance","healthy")]:
                 scheduler.configure(owner,ScheduleDefinition(collection=collection,kind="twitter",
-                    initial_mode="available",settings={"accounts":[{"author_url":"https://x.com/"+handle}]}))
+                    initial_mode="backfill",backfill_days=1,settings={"accounts":[{"author_url":"https://x.com/"+handle}]}))
             for index,seconds in enumerate([DEFAULT_PAGE_GAP_SECONDS,30,60,120,240,300]):
                 instance="reference-twitter" if index%2==0 else "finance-twitter"
                 other="finance-twitter" if index%2==0 else "reference-twitter"
@@ -1268,7 +1268,7 @@ class TimelineTest(unittest.TestCase):
             create_collection(db,"finance",library=i.library)
             owner=local_installation_actor(db)
             scheduler=Scheduler(Library(i,db),get=get,clock=lambda:current[0])
-            definition=ScheduleDefinition(kind="twitter",initial_mode="available",settings={
+            definition=ScheduleDefinition(kind="twitter",initial_mode="backfill",backfill_days=1,settings={
                 "priority_interval_seconds":420,"priority_author_limit":1,"page_gap_seconds":10,
                 "backoff_initial_seconds":15,"backoff_max_seconds":60,
                 "accounts":[{"author_url":"https://x.com/urgent","priority":True}]})
@@ -1288,7 +1288,7 @@ class TimelineTest(unittest.TestCase):
             # A paused second collection still permits manual polling and
             # participates in the installation-wide conservative limits.
             second=scheduler.configure(owner,ScheduleDefinition(collection="finance",kind="twitter",
-                initial_mode="available",settings={"page_gap_seconds":30,"backoff_initial_seconds":45,
+                initial_mode="backfill",backfill_days=1,settings={"page_gap_seconds":30,"backoff_initial_seconds":45,
                     "backoff_max_seconds":120,"accounts":[{"author_url":"https://x.com/second"}]}))
             self.assertEqual(second["provider_schedule"]["page_budget_per_hour"],120)
             self.assertEqual(second["provider_schedule"]["regular_budget_per_hour"],96)
@@ -1318,7 +1318,7 @@ class TimelineTest(unittest.TestCase):
             return page()
         with open_installation(self.state) as (i,db):
             scheduler=Scheduler(Library(i,db),get=get,clock=lambda:current[0])
-            definition=ScheduleDefinition(kind="twitter",initial_mode="available",settings={"accounts":[
+            definition=ScheduleDefinition(kind="twitter",initial_mode="backfill",backfill_days=1,settings={"accounts":[
                 {"author_url":"https://x.com/ordinary"},
                 {"author_url":"https://x.com/urgent","priority":True}]})
             created=scheduler.configure(LOCAL_OWNER,definition)
@@ -1361,7 +1361,7 @@ class TimelineTest(unittest.TestCase):
             create_collection(db,"finance",library=i.library)
             lib=Library(i,db);owner=local_installation_actor(db)
             scheduler=Scheduler(lib,get=get,clock=lambda:current[0])
-            first=ScheduleDefinition(kind="twitter",initial_mode="available",settings={"accounts":[
+            first=ScheduleDefinition(kind="twitter",initial_mode="backfill",backfill_days=1,settings={"accounts":[
                 {"author_url":"https://x.com/bad"},{"author_url":"https://x.com/good","include_thread":False,"media":"none"}]})
             scheduler.configure(owner,first)
             with patch("docsrc.acquisition.tweet_timeline.time.sleep"):
@@ -1413,7 +1413,7 @@ class TimelineTest(unittest.TestCase):
                 "by_post_type":{"post":{"accepted":1,"discovered":1},"reply":{"accepted":0,"discovered":0},"unknown":{"accepted":0,"discovered":0}}})
             self.assertEqual(routed["authors"][1]["acceptance"],routed["acceptance"])
             self.assertEqual(routed["authors"][0]["acceptance"]["accepted"],0)
-            second=ScheduleDefinition(collection="finance",kind="twitter",initial_mode="available",
+            second=ScheduleDefinition(collection="finance",kind="twitter",initial_mode="backfill",backfill_days=1,
                 settings={"accounts":[{"author_url":"https://x.com/limited"}]})
             scheduler.configure(owner,second)
             current[0]+=timedelta(seconds=DEFAULT_PAGE_GAP_SECONDS)
@@ -1455,7 +1455,7 @@ class TimelineTest(unittest.TestCase):
 
         with open_installation(self.state) as (i,db):
             scheduler=Scheduler(Library(i,db),get=get,clock=lambda:current[0])
-            definition=ScheduleDefinition(kind="twitter",initial_mode="available",settings={"min_interval_seconds":300,
+            definition=ScheduleDefinition(kind="twitter",initial_mode="backfill",backfill_days=1,settings={"min_interval_seconds":300,
                 "accounts":[{"author_url":"https://x.com/good","poll_interval_seconds":300},
                             {"author_url":"https://x.com/bad","poll_interval_seconds":300,"priority":True}]})
             item=scheduler.configure(LOCAL_OWNER,definition)
@@ -1607,7 +1607,7 @@ class TimelineTest(unittest.TestCase):
         current=[NOW]
         with open_installation(self.state) as (i,db):
             scheduler=Scheduler(Library(i,db),get=lambda *_:page(node(42),bottom="older"),clock=lambda:current[0])
-            status=scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="available",
+            status=scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="backfill",backfill_days=1,
                 settings={"accounts":[{"author_url":"https://x.com/fixture","media":"none"}]}))
             first=scheduler.poll(LOCAL_OWNER,status["id"])
             self.assertEqual(first["coverage"],"continuation")
@@ -1651,7 +1651,7 @@ class TimelineTest(unittest.TestCase):
                     classifier=Rubric(relevance_boundaries="Ignore unrelated personal updates"))))
             now=[NOW]
             scheduler=Scheduler(lib,get=get,clock=lambda:now[0])
-            scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="available",
+            scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="backfill",backfill_days=1,
                 settings={"accounts":[{"author_url":"https://x.com/fixture","media":"none",
                     "monitoring_reason":"Economic modelling",
                     "policy":{"classifier":{"relevance_boundaries":"Ignore empty replies"}}}]}))

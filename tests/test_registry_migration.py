@@ -514,7 +514,7 @@ class RegistryMigrationTest(unittest.TestCase):
         with open_installation(state) as (i,db):
             lib=Library(i,db)
             sched=Scheduler(lib,get=lambda *_:page(first,second,third),clock=lambda:now)
-            sched.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="available",
+            sched.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="backfill",backfill_days=1,
                 settings={"accounts":[{"author_url":"https://x.com/fixture","media":"none"}]}))
             poll=sched.poll(LOCAL_OWNER,"reference-twitter")
             self.assertIsNone(poll["error_code"],poll)

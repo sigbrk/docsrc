@@ -295,7 +295,7 @@ class ProviderReadTest(unittest.TestCase):
         token="opaque+/=:%&? "+("x"*2100)
         with open_installation(state) as (i,db):
             scheduler=Scheduler(Library(i,db),clock=lambda:now)
-            item=scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="available",
+            item=scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="backfill",backfill_days=1,
                 settings={"page_size":17,"accounts":[{"author_url":"https://x.com/MixedCase"}]}))
             scheduler.control(LOCAL_OWNER,item["id"],item["revision"],enabled=True)
             def poll(response):
@@ -359,7 +359,7 @@ class ProviderReadTest(unittest.TestCase):
         initialize(state,self.root/"notes")
         with open_installation(state) as (i,db):
             s=Scheduler(Library(i,db),clock=lambda:now)
-            item=s.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="available",
+            item=s.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="backfill",backfill_days=1,
                 settings={"accounts":[{"author_url":"https://x.com/Fixture"}]}))
             s.control(LOCAL_OWNER,item["id"],item["revision"],enabled=True)
             with transport(b"HTTP/1.1 429 Limited\r\nRetry-After: 99999999999999999999\r\n\r\n"):
@@ -394,7 +394,7 @@ class ProviderReadTest(unittest.TestCase):
                 with open_installation(state) as (i,db),transport(response,wire=wire),patch("docsrc.acquisition.tweet_timeline.time.sleep"):
                     now=datetime.now(timezone.utc)
                     s=Scheduler(Library(i,db),clock=lambda:now)
-                    item=s.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="available",
+                    item=s.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="backfill",backfill_days=1,
                         settings={"accounts":[{"author_url":"https://x.com/Fixture","include_replies":False}]}))
                     failed=s.poll(LOCAL_OWNER,item["id"])
                     self.assertEqual(failed["error_code"],expected)

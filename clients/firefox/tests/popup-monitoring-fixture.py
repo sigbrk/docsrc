@@ -16,7 +16,7 @@ view={"schema":"AuthorMonitoring/v1","kind":"twitter","collection":"reference","
                  "discovery_context":{"note":"Initial endorsement","url":"","post":None,"excerpt":"Useful observation","include_excerpt":True},
                  "policy":{"admission":None,"archive":"all","delivery_enabled":None,"classifier":{"relevance_boundaries":"Ignore jokes"}},
                  "poll_tier":None,"research_priority":"high",
-                 "media":None,"include_thread":True,"include_replies":True,"initial_mode":"available","backfill_days":None,
+                 "media":None,"include_thread":True,"include_replies":True,"initial_mode":"backfill","backfill_days":1,
                  "poll_interval_seconds":None,"image_max_bytes":8388608,"video_max_bytes":26214400},
       "parent_policy":{"admission":"automatic","archive":"relevant_and_durable","delivery_enabled":True},
       "default_media":"images","min_interval_seconds":900,"max_interval_seconds":5400,"priority_count":0,
@@ -50,8 +50,8 @@ def send(message):
             return {"ok":True,"value":{**view,"monitored":True,"generation":"0"*32,"revision":1,"account":message["account"]}}
         assert message["revision"]==view["revision"] and message["viewBinding"]=="binding"
         assert message["account"]["monitoring_reason"]=="New reason"
-        assert message["account"]["initial_mode"]=="available"
-        assert message["account"]["backfill_days"] is None
+        assert message["account"]["initial_mode"]=="backfill"
+        assert message["account"]["backfill_days"]==1
         assert message["account"]["research_priority"]=="experimental"
         assert message["account"]["poll_tier"]=="standard"
         assert message["account"]["reply_criteria"]=="normal"
@@ -161,7 +161,7 @@ with sync_playwright() as pw:
                              {"id":f"{n:032x}","revision":1,"name":f"Archived source {n}",
                               "monitoring_reason":"","research_priority":"standard","aliases":[],"endpoints":[]}
                              for n in range(2,65)])
-    view["account"]["initial_mode"]="from_now"
+    view["account"].update(initial_mode="from_now",backfill_days=None)
     view["account"]["research_priority"]=None
     fresh=open_popup(315)
     submit=fresh.get_by_role("button",name="Monitor author",exact=True)

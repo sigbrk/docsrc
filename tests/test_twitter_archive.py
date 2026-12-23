@@ -220,7 +220,7 @@ class TwitterHistoryTest(unittest.TestCase):
                 return page(self.focal)
             s=Scheduler(lib,clock=lambda:self.now,get=get)
             item=s.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",interval_seconds=900,
-                initial_mode="available",
+                initial_mode="backfill",backfill_days=1,
                 settings={"adaptive_polling":False,"accounts":[{"author_url":"https://x.com/fixture",
                           "include_replies":False,"include_thread":False,"media":"none"}]}))
             s.control(LOCAL_OWNER,item["id"],item["revision"],enabled=True)
@@ -318,7 +318,7 @@ class TwitterHistoryTest(unittest.TestCase):
             authors=[("fixture","low"),*((f"high{n}","high") for n in range(4)),
                      *((f"standard{n}","standard") for n in range(19)),*((f"low{n}","low") for n in range(4))]
             s=Scheduler(Library(i,db),clock=lambda:self.now,get=get)
-            configured=s.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="available",
+            configured=s.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="backfill",backfill_days=1,
                 settings={"adaptive_polling":False,"min_interval_seconds":300,"max_interval_seconds":900,
                     "accounts":[{"author_url":"https://x.com/"+author,"poll_tier":tier,"media":"none",
                                  "include_thread":False,"include_replies":False} for author,tier in authors]}))
@@ -490,9 +490,12 @@ class TwitterHistoryTest(unittest.TestCase):
                 calls.append("live timeline")
                 return timeline
             s=Scheduler(lib,clock=lambda:self.now,get=discover)
-            item=s.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="available",
+            # Use a live window to check that thread attempts count toward recurring demand.
+            self.now=NOW-timedelta(minutes=2)
+            item=s.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",
                 admission_default="auto_save",settings={"accounts":[{"author_url":"https://x.com/fixture",
                 "include_replies":False,"media":"none"}]}))
+            self.now=NOW
             item=s.control(LOCAL_OWNER,item["id"],item["revision"],enabled=True)
             self.action(s,item,"archive_start")
             def get(url,*args,**kwargs):
