@@ -6437,9 +6437,10 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
       reason.addEventListener("input",validateReason);validateReason();
       const source=connectorSourceControl(row,value,reason,existing,url,"twitter",control);
       const readOrigin=originEditor(row,value.discovery_context,control);
-      const initial=control(row,"Author initial collection",value.initial_mode||(existing?definition.initial_mode:"from_now")||"from_now",
-        {choices:[["from_now","From now"],["backfill","Backfill"],["available","Available recent posts"]]});
-      const days=control(row,"Author backfill days",value.backfill_days??(existing?definition.backfill_days:null)??7,
+      const mode=value.initial_mode??(existing?definition.initial_mode:null)??"from_now";
+      const initial=control(row,"Author initial collection",mode==="available"?"backfill":mode,
+        {choices:[["from_now","From now"],["backfill","Backfill"]]});
+      const days=control(row,"Author backfill days",mode==="available"?1:value.backfill_days??(existing?definition.backfill_days:null)??7,
         {type:"number",min:1,max:90});
       initial.disabled=existing;
       function updateInitial(){days.parentElement.hidden=initial.value!=="backfill";days.disabled=existing||initial.value!=="backfill";days.required=initial.value==="backfill";}
@@ -6524,8 +6525,9 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
         throw Error("Remove and add the author to change its handle.");
       const accounts=sharedOnly?values.accounts:readDrafts().map(e=>({
         // Monitoring state is controlled by the author card's Pause/Resume action.
-        author_url:e.address.value,...e.source(),discovery_context:e.readOrigin(),poll_tier:e.tier.value,priority:e.tier.value==="high",enabled:e.existing?(e.value.enabled??true):true,initial_mode:e.initial.value,
-        backfill_days:e.initial.value==="backfill"?Number(e.days.value):null,
+        author_url:e.address.value,...e.source(),discovery_context:e.readOrigin(),poll_tier:e.tier.value,priority:e.tier.value==="high",enabled:e.existing?(e.value.enabled??true):true,
+        initial_mode:e.existing?(e.value.initial_mode??null):e.initial.value,
+        backfill_days:e.existing?(e.value.backfill_days??null):e.initial.value==="backfill"?Number(e.days.value):null,
         poll_interval_seconds:e.interval.value?Math.round(Number(e.interval.value)*60):null,
         media:e.media.value||null,caption_language:e.captionLanguage.value.trim()||null,image_max_bytes:e.image.read(),video_max_bytes:e.video.read(),
         include_thread:e.thread.checked,include_replies:e.replies.value!=="disabled",

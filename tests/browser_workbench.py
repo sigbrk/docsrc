@@ -708,6 +708,34 @@ def check_sources_from_library(page, origin):
     expect(source.get_by_role("button", name="Table", exact=True)).to_have_attribute("aria-pressed","true")
 
 
+def check_twitter_initial_collection(page, origin):
+    page.goto(origin+"/#collection=reference&page=connectors-page")
+    page.get_by_role("tab",name="X / Twitter").click()
+    group=page.locator('.connector-group[data-connector-kind="twitter"]')
+    group.get_by_role("button",name="Source details",exact=True).click()
+    editor=group.locator(".connector-inline-editor")
+    mode=editor.get_by_label("Author initial collection",exact=True)
+    days=editor.get_by_label("Author backfill days",exact=True)
+    legacy=group.locator('.watched-author[data-author$="/fixture0" i]')
+    legacy.get_by_role("button",name="Edit",exact=True).click()
+    expect(mode).to_have_value("backfill")
+    expect(mode).to_be_disabled()
+    expect(days).to_have_value("1")
+    editor.get_by_label("Author poll override (minutes)",exact=True).fill("45")
+    editor.get_by_role("button",name="Save changes",exact=True).click()
+    expect(editor).to_be_hidden()
+    stored=page.evaluate("""async () => (await call("/api/v2/connectors/status")).items
+        .find(item=>item.definition.kind==="twitter").definition.settings.accounts
+        .find(account=>account.author_url.toLowerCase().endsWith("/fixture0"))""")
+    assert (stored["initial_mode"],stored["backfill_days"],stored["poll_interval_seconds"])==("available",None,2700)
+    group.locator('button[data-author-add="bottom"]').click()
+    assert mode.locator("option").all_text_contents()==["From now","Backfill"]
+    mode.select_option("backfill")
+    days.fill("1")
+    expect(days).to_have_value("1")
+    editor.get_by_role("button",name="Cancel",exact=True).click()
+
+
 def check_inactive_source(page, origin):
     page.set_viewport_size({"width": 1280, "height": 850})
     page.goto(origin+"/#collection=reference&page=overview-page")
@@ -889,7 +917,8 @@ with tempfile.TemporaryDirectory() as tmp:
             else:
                 stage.stage(LOCAL_OWNER,command(f"stage{i}",doc))
         Scheduler(library).configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",settings={
-            "accounts":[{"author_url":f"https://x.com/Fixture{i}", "poll_tier":tier, "research_priority":priority}
+            "accounts":[{"author_url":f"https://x.com/Fixture{i}", "poll_tier":tier, "research_priority":priority,
+                         **({"initial_mode":"available"} if i==0 else {})}
                         for i,(tier,priority) in enumerate([("standard","standard"),("low","experimental"),("high","high")])]}))
         source=source_directory.list_sources(db,LOCAL_OWNER,"reference")["items"][0]
         source_directory.edit(db,LOCAL_OWNER,"reference",source_directory.EditInput(
@@ -938,6 +967,7 @@ with tempfile.TemporaryDirectory() as tmp:
             check_library_refresh(browser.new_page(viewport={"width":1280,"height":850}),browser,origin)
             check_reader_tab_headers(page)
             check_sources_from_library(page, origin)
+            check_twitter_initial_collection(page, origin)
             check_inactive_source(page, origin)
             undo_page = browser.new_page(viewport={"width":1280,"height":850})
             undo_page.route("**/*",lambda route: route.continue_() if route.request.url.startswith(origin) else route.abort())

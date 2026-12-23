@@ -16,7 +16,7 @@ view={"schema":"AuthorMonitoring/v1","kind":"twitter","collection":"reference","
                  "discovery_context":{"note":"Initial endorsement","url":"","post":None,"excerpt":"Useful observation","include_excerpt":True},
                  "policy":{"admission":None,"archive":"all","delivery_enabled":None,"classifier":{"relevance_boundaries":"Ignore jokes"}},
                  "poll_tier":None,"research_priority":"high",
-                 "media":None,"include_thread":True,"include_replies":True,"initial_mode":"from_now","backfill_days":None,
+                 "media":None,"include_thread":True,"include_replies":True,"initial_mode":"available","backfill_days":None,
                  "poll_interval_seconds":None,"image_max_bytes":8388608,"video_max_bytes":26214400},
       "parent_policy":{"admission":"automatic","archive":"relevant_and_durable","delivery_enabled":True},
       "default_media":"images","min_interval_seconds":900,"max_interval_seconds":5400,"priority_count":0,
@@ -50,6 +50,8 @@ def send(message):
             return {"ok":True,"value":{**view,"monitored":True,"generation":"0"*32,"revision":1,"account":message["account"]}}
         assert message["revision"]==view["revision"] and message["viewBinding"]=="binding"
         assert message["account"]["monitoring_reason"]=="New reason"
+        assert message["account"]["initial_mode"]=="available"
+        assert message["account"]["backfill_days"] is None
         assert message["account"]["research_priority"]=="experimental"
         assert message["account"]["poll_tier"]=="standard"
         assert message["account"]["reply_criteria"]=="normal"
@@ -95,6 +97,9 @@ with sync_playwright() as pw:
     expect(page.locator("#capturePanel")).to_be_hidden()
     expect(page.locator("#captureActions")).to_be_hidden()
     expect(page.locator("#receiptPanel")).to_be_hidden()
+    expect(page.get_by_role("radio",name="Backfill",exact=True)).to_be_checked()
+    expect(page.get_by_label("Backfill days",exact=True)).to_have_value("1")
+    expect(page.get_by_label("Backfill days",exact=True)).to_be_disabled()
     priority=page.get_by_role("group",name="Research priority",exact=True)
     expect(priority).to_be_visible()
     expect(priority.get_by_role("radio",name="High",exact=True)).to_be_checked()
@@ -162,7 +167,10 @@ with sync_playwright() as pw:
     submit=fresh.get_by_role("button",name="Monitor author",exact=True)
     expect(submit).to_be_in_viewport()
     assert submit.bounding_box()["y"]<fresh.locator("#destinationPanel").bounding_box()["y"]
-    expect(fresh.get_by_role("group",name="Start collecting",exact=True)).to_be_visible()
+    start=fresh.get_by_role("group",name="Start collecting",exact=True)
+    expect(start).to_be_visible()
+    assert start.get_by_role("radio").count()==2
+    expect(start.get_by_role("radio",name="From now",exact=True)).to_be_checked()
     expect(fresh.locator("#capturePanel")).to_be_hidden()
     source=fresh.get_by_role("combobox",name="Source identity",exact=True)
     expect(source.locator("option")).to_have_count(65)

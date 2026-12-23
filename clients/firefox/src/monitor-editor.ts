@@ -6,7 +6,7 @@ const processing:Choice[]=[['automatic','Automatic — apply policies'],['review
 const archives:Choice[]=[['all','Archive everything'],['all_relevant','Archive relevant material'],['relevant_and_durable','Archive relevant material worth keeping long-term'],['none','Do not archive']];
 const deliveries:Choice[]=[['true','Yes'],['false','No']];
 const mediaOptions:Choice[]=[['none','None'],['images','Images'],['videos','Videos'],['all','Images and videos']];
-const history:Choice[]=[['from_now','From now'],['available','Available recent posts'],['backfill','Backfill']];
+const history:Choice[]=[['from_now','From now'],['backfill','Backfill']];
 const relevance:Choice[]=[['relevant','Relevant'],['irrelevant','Irrelevant'],['uncertain','Uncertain']];
 const archival:Choice[]=[['durable','Worth keeping long-term'],['ephemeral','Temporary'],['uncertain','Uncertain']];
 const sensitivity:Choice[]=[['time_sensitive','Time-sensitive'],['not_time_sensitive','Not time-sensitive'],['uncertain','Uncertain']];
@@ -193,11 +193,12 @@ function renderForm(m:Monitoring,form:HTMLFormElement,storageKey:string,draft:Au
     const tier=optionField(m.monitored?timing:initialFields,'Polling tier',
         [['high','High',atHighLimit],['standard','Standard'],['low','Low',a.poll_tier===undefined]],selectedTier);
     if(atHighLimit)tier.title='Connector High tier limit reached.';
-    const initial=optionField(m.monitored?timing:initialFields,'Start collecting',history,a.initial_mode??m.initial_mode);
+    const startMode=a.initial_mode??m.initial_mode;
+    const initial=optionField(m.monitored?timing:initialFields,'Start collecting',history,startMode==='available'?'backfill':startMode);
     initial.disabled=m.monitored;
     const poll=number(timing,'Author poll override (minutes)',a.poll_interval_seconds==null?null:a.poll_interval_seconds/60,m.min_interval_seconds/60,m.max_interval_seconds/60,'any');
     poll.placeholder='Automatic';
-    const days=number(m.monitored?timing:initialFields,'Backfill days',a.backfill_days??m.backfill_days??7,1,90);days.required=true;
+    const days=number(m.monitored?timing:initialFields,'Backfill days',startMode==='available'?1:a.backfill_days??m.backfill_days??7,1,90);days.required=true;
     const updateDays=()=>{days.parentElement!.hidden=choiceValue(initial)!=='backfill';days.disabled=m.monitored||choiceValue(initial)!=='backfill';};initial.onchange=updateDays;updateDays();
     const mediaFields=el('div');discovery.append(mediaFields);
     const media=optionField(mediaFields,'Download media',mediaOptions,a.media,labelFor(mediaOptions,m.default_media));
@@ -262,7 +263,8 @@ function renderForm(m:Monitoring,form:HTMLFormElement,storageKey:string,draft:Au
         void operation.catch(()=>{if(formEpoch===epoch)setStatus('Firefox couldn’t keep these author edits after the popup closes.');});
     }
     if(draft){
-        const changes=draft.changes;
+        const changes=!m.monitored&&draft.changes.initial==='available'
+            ? {...draft.changes,initial:'backfill',days:'1'} : draft.changes;
         const requestedSource=changes.source;
         let unavailable=!source&&typeof requestedSource==='string'
             && requestedSource!==sourceIdentity?.id&&(requestedSource!==''||!m.monitored);
