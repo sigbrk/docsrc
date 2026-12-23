@@ -227,6 +227,19 @@ def check(page):
     nav("library")
     library = find("#library-page .desk-row")
     expect(library).to_have_count(6)
+    master = find("#library-select-page")
+    heading_actions = find("#library-page .reader-heading")
+    expect(heading_actions.get_by_role("button", name="Select", exact=True)).to_have_count(0)
+    expect(master).to_be_visible()
+    expect(find("#library-bulk")).to_be_hidden()
+    assert master.evaluate("box=>!!box.closest('.desk-list')")
+    library.first.get_by_role("checkbox").check()
+    assert master.evaluate("box=>box.indeterminate")
+    master.check()
+    expect(find("#library-selected-count")).to_have_text("6 selected")
+    find("#library-clear-selection").click()
+    expect(master).not_to_be_checked()
+    expect(find("#library-bulk")).to_be_hidden()
     expect(library.first.locator("strong")).to_have_css("font-weight", "400")
     expect(library.nth(2).locator("strong")).to_have_css("font-weight", "600")
     nav("staging")
@@ -538,6 +551,36 @@ def check(page):
     expect(row.nth(3).locator("strong")).to_have_css("font-weight", "400")
     assert page.evaluate("document.documentElement.scrollWidth<=innerWidth")
     assert not errors, errors
+
+
+def check_library_selection(page, origin):
+    page.goto(origin)
+    find = page.locator
+    find('#dashboard-nav [data-panel="library-page"]').click()
+    layout = find("#library-page .reader-heading select")
+    selection = find("#library-selection")
+    for mode in ("list", "feed"):
+        layout.select_option(mode)
+        expect(selection).to_be_visible()
+        target = "#library-results" if mode == "feed" else ".reader-rows"
+        assert selection.evaluate("(el,target)=>el.nextElementSibling.matches(target)", target)
+
+    find('[data-library-tab="tags"]').click()
+    search = find("#library-tag-search")
+    master = page.get_by_role("checkbox", name="Select matching tag branches", exact=True)
+    root, match, sibling = [page.get_by_role("checkbox", name="Select branch "+path, exact=True)
+                           for path in ("fixture", "fixture/europe", "fixture/asia")]
+    expect(match).to_be_visible()
+    search.fill("europe")
+    master.check()
+    expect(match).to_be_checked()
+    assert root.evaluate("box=>box.indeterminate")
+    search.fill("")
+    expect(sibling).not_to_be_checked()
+    expect(find("#library-tag-selected-count")).to_contain_text("1 branch selected")
+    find("#library-clear-tags").click()
+    expect(master).not_to_be_checked()
+    expect(match).not_to_be_checked()
 
 
 def check_reader_tab_headers(page):
@@ -1019,6 +1062,7 @@ with tempfile.TemporaryDirectory() as tmp:
                 doc = replace(doc,metadata=replace(doc.metadata,published_at="2020-01-02T12:00:00Z"))
             if i in (1,2):
                 doc = replace(doc,metadata=replace(doc.metadata,authors=(*doc.metadata.authors,"Fixture Byline")))
+                doc = replace(doc,metadata=replace(doc.metadata,tags=("fixture/europe" if i==1 else "fixture/asia",)))
             if i in (0,34):
                 doc = replace(doc,metadata=replace(doc.metadata,source_url=f"https://reader.example.org/post/{i}"))
             if i < 5:
@@ -1063,6 +1107,9 @@ with tempfile.TemporaryDirectory() as tmp:
             overview_page = browser.new_page(viewport={"width":1280,"height":850})
             check_overview_cache(overview_page,origin)
             overview_page.close()
+            selection_page = browser.new_page(viewport={"width":1280,"height":850})
+            check_library_selection(selection_page,origin)
+            selection_page.close()
             page = browser.new_page(viewport={"width":1280,"height":850})
             page.route("**/*",lambda route: route.continue_() if route.request.url.startswith(origin) else route.abort())
             page.context.route("https://reader.example.org/**",lambda route:route.fulfill(content_type="text/html",body="Post"))

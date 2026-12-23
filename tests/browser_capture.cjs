@@ -937,6 +937,14 @@ async function assertConsumerDeliveryControls(page,cli,root,origin){
   await card.getByText("Waiting for consumer",{exact:true}).waitFor();
   await page.locator("#status").getByRole("button",{name:"1 held in Consumers → Waiting for consumer.",exact:true}).click();
   await page.waitForFunction(()=>document.activeElement.id==="consumer-waiting-title");
+  const waiting=page.locator("#consumer-waiting-results");
+  const selectWaiting=waiting.getByRole("checkbox",{name:"Select shown forwards",exact:true});
+  const waitingRows=waiting.locator("[data-undo-key] input");
+  await selectWaiting.check();
+  assert.ok(await waitingRows.first().isChecked());
+  assert.ok(await waitingRows.evaluateAll(boxes=>boxes.every(box=>box.checked)));
+  await selectWaiting.uncheck();
+  assert.ok(await waitingRows.evaluateAll(boxes=>boxes.every(box=>!box.checked)));
   await page.evaluate(({source_id})=>openCapturedDocument(source_id,null),saved);
   assert.equal((await pull()).event,null);
   cli(...collection,"consumers","configure",sub.id,"--revision",String(sub.revision),"--filter","all_admitted");
@@ -4080,7 +4088,6 @@ async function assertArchiveHttpInspector(page,publication){
     await page.locator("#library-tag-search").fill("nonexistent-tag");
     await page.locator("#library-tag-status").filter({hasText:"No matching tags."}).waitFor();
     await page.locator("#library-tag-search").fill("");
-    await page.getByRole("button",{name:"Select tags",exact:true}).click();
     await tagTree.getByRole("checkbox",{name:"Select branch batch-delete-fixture",exact:true}).check();
     assert.equal(await tagTree.getByRole("checkbox",{name:"Select branch "+tagPath,exact:true}).isChecked(),true);
     await page.locator("#library-tag-destination").fill("updated-batch-fixture");
@@ -4090,14 +4097,12 @@ async function assertArchiveHttpInspector(page,publication){
     await tagUpdateUndo.waitFor({state:"attached"});
     await page.locator("#undo-count").click();
     await tagUpdateUndo.click();
-    await page.getByRole("button",{name:"Select tags",exact:true}).click();
     await tagTree.getByRole("checkbox",{name:"Select branch batch-delete-fixture",exact:true}).check();
     await page.locator("#library-tag-destination").fill("updated-batch-fixture");
     await page.getByRole("button",{name:"Update selected tag",exact:true}).click();
     await tagUpdateUndo.waitFor({state:"attached"});
     await tagConfirm.getByText(/Updated .* tag paths\. No documents deleted\./).waitFor({timeout:45000});
     await tagTree.getByRole("button",{name:"Select tag updated-batch-fixture/region/europe/hungary",exact:true}).waitFor();
-    await page.getByRole("button",{name:"Select tags",exact:true}).click();
     await tagTree.getByRole("checkbox",{name:"Select branch updated-batch-fixture/region/asia",exact:true}).check();
     await page.getByRole("button",{name:"Delete selected tags",exact:true}).click();
     await page.locator('#undo-actions .undo-action[aria-label="Deleting selected tag branches"]').locator("button").waitFor({state:"attached"});
@@ -4112,7 +4117,7 @@ async function assertArchiveHttpInspector(page,publication){
     await page.locator("#library-filters").getByRole("button",{name:"Search",exact:true}).click();
     await page.locator("#library-results>section").filter({hasText:"Batch First fixture"}).waitFor();
     await page.locator("#library-results>section").filter({hasText:"Batch Second fixture"}).waitFor();
-    await page.locator("#library-page .reader-heading").getByRole("button",{name:"Select",exact:true}).click();
+    assert.equal(await page.locator("#library-page .reader-heading").getByRole("button",{name:"Select",exact:true}).count(),0);
     await page.getByLabel("Select loaded documents",{exact:true}).check();
     assert.equal(await page.locator("#library-selected-count").textContent(),"2 selected");
     await page.getByRole("button",{name:"Reindex selected",exact:true}).click();
@@ -4425,13 +4430,14 @@ async function assertArchiveHttpInspector(page,publication){
       assert.ok(Math.abs((await long.boundingBox()).y-withinExpanded)<3,"an expanded document retains its reading position");
       await page.setViewportSize({width:390,height:740});
       try{
-        await page.locator("#library-page .reader-heading").getByRole("button",{name:"Select",exact:true}).click();
+        await long.locator(".library-select input").check();
         const bulk=page.getByRole("group",{name:"Library batch selection"});
         for(const offset of [240,640]){
           await long.evaluate((el,offset)=>window.scrollTo(0,el.getBoundingClientRect().top+window.scrollY+offset),offset);
           assert.ok(await bulk.evaluate(el=>Math.abs(el.getBoundingClientRect().top)<1),
             "The Library batch toolbar stays at the top on mobile");
         }
+        await bulk.getByRole("button",{name:"Clear selection",exact:true}).click();
       }finally{await page.setViewportSize(desktop);}
       await long.evaluate(el=>window.scrollTo(0,el.getBoundingClientRect().top+window.scrollY+900));
       const collapse=long.getByRole("button",{name:"Collapse",exact:true});

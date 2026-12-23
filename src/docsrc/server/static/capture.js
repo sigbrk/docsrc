@@ -2666,7 +2666,7 @@ async function waitingForConsumer(feeds,offset=0){
   preserveViewport(()=>{
     const sameScope=panel.dataset.waitingScope===scope;
     const previousFeed=sameScope?panel.querySelector("select")?.value:"";
-    const previousItems=new Set(sameScope?[...panel.querySelectorAll("input[type=checkbox]:checked")].map(box=>box.value):[]);
+    const previousItems=new Set(sameScope?[...panel.querySelectorAll("[data-undo-key] input:checked")].map(box=>box.value):[]);
     panel.dataset.waitingScope=scope;
     panel.replaceChildren();
     quietText(panel,data.total?formatNumber(data.total)+" waiting · "+
@@ -2678,7 +2678,6 @@ async function waitingForConsumer(feeds,offset=0){
     if(data.items.length){
       const targets=feeds.filter(item=>item.state!=="revoked");
       const actions=panelActions(panel);
-      const selectAll=button(actions,"Select all shown",()=>{for(const box of boxes)box.checked=true;update();},"quiet");
       const feed=append(actions,"select","");
       feed.setAttribute("aria-label","Destination subscription");
       feed.replaceChildren(new Option(targets.length?"Choose a subscription":"Create a subscription first",""),
@@ -2708,15 +2707,21 @@ async function waitingForConsumer(feeds,offset=0){
         const ids=selected(),pending=ids.some(id=>undoPending("waiting:"+id));
         route.disabled=!feed.value||!ids.length||pending;
         dismiss.disabled=!ids.length||pending;
-        selectAll.disabled=ids.length===boxes.length;
+        selectAll.checked=ids.length===boxes.length;
+        selectAll.indeterminate=ids.length>0&&!selectAll.checked;
       };
+      const selectionRow=append(panel,"div","");selectionRow.className="reader-selection";
+      const selectionLabel=append(selectionRow,"label","");
+      const selectAll=append(selectionLabel,"input","");selectAll.type="checkbox";selectAll.className="reader-checkbox";
+      selectionLabel.append("Select shown forwards");
       const boxes=[];
+      selectAll.onchange=()=>{for(const box of boxes)box.checked=selectAll.checked;update();};
       tableRows(panel,"Waiting forwards",["Document","Approved","Reason held"],data.items.map(row=>{
         const title=row.title||row.source_url||row.version_id;
         const label=document.createElement("label");
         label.dataset.undoKey="waiting:"+row.event_id;
         const checkbox=append(label,"input","");
-        checkbox.type="checkbox";checkbox.value=row.event_id;checkbox.checked=previousItems.has(row.event_id);
+        checkbox.type="checkbox";checkbox.className="reader-checkbox";checkbox.value=row.event_id;checkbox.checked=previousItems.has(row.event_id);
         checkbox.onchange=update;boxes.push(checkbox);
         append(label,"span",title);
         return [label,dateStamp(row.approved_at),row.reason==="no_subscription"?"No subscription":"No matching subscription"];
@@ -7566,7 +7571,7 @@ function stageCard(item){
   const head=append(row,"div","");head.className="stage-card-header reader-task-header";
   if(["inbox","filtered"].includes(item.state)&&!awaitingAcquisition(item)){
     const selection=append(head,"label","");selection.className="stage-select";
-    const check=append(selection,"input","");check.type="checkbox";check.className="stage-choice";check.checked=selectedStage.has(item.candidate_id);
+    const check=append(selection,"input","");check.type="checkbox";check.className="reader-checkbox";check.checked=selectedStage.has(item.candidate_id);
     check.onchange=()=>{if(check.checked)selectedStage.set(item.candidate_id,item);else selectedStage.delete(item.candidate_id);syncStageSelection();};
   }else head.classList.add("no-selection");
   const main=append(head,"div","");main.className="stage-card-heading";
@@ -8810,7 +8815,7 @@ async function commitLibraryAction(path,body,message,undoMetadata){
   }
 }
 function librarySelectionLocked(){
-  return libraryLoading||libraryBatchBusy||libraryTagSelecting;
+  return libraryLoading||libraryBatchBusy||libraryTagBranches.size>0;
 }
 function syncLibrarySelection(){return preserveViewport(()=>syncLibrarySelectionContent());}
 function syncLibrarySelectionContent(){
@@ -8819,7 +8824,9 @@ function syncLibrarySelectionContent(){
   const visible=libraryRows.filter(row=>!undoPending("library:"+row.source_id));
   const selectedHere=visible.filter(row=>librarySelection.has(row.source_id)).length;
   const all=visible.length>0&&selectedHere===visible.length;
-  field("library-bulk").hidden=libraryTagSelecting||activeLibraryTab==="withdrawn"||(!libraryRows.length&&!n);
+  const canSelect=!libraryTagBranches.size&&activeLibraryTab!=="withdrawn";
+  field("library-selection").hidden=!canSelect||!visible.length;
+  field("library-bulk").hidden=!canSelect||!n;
   const master=field("library-select-page");
   master.checked=all;master.indeterminate=selectedHere>0&&!all;
   master.disabled=locked||!visible.length;
@@ -8846,7 +8853,7 @@ function syncLibrarySelectionContent(){
 function clearLibrarySelection(){
   librarySelection.clear();syncLibrarySelection();
 }
-function setLibrarySelected(row,checked){
+function setLibrarySelected(row,checked,{sync=true}={}){
   if(librarySelectionLocked()||undoPending("library:"+row.source_id))return;
   if(checked){
     if(!librarySelection.has(row.source_id)&&librarySelection.size>=MAX_LIBRARY_SELECTION){
@@ -8854,7 +8861,7 @@ function setLibrarySelected(row,checked){
     }
     librarySelection.set(row.source_id,{source_id:row.source_id,version_id:row.version_id,title:row.metadata.title});
   }else librarySelection.delete(row.source_id);
-  syncLibrarySelection();
+  if(sync)syncLibrarySelection();
 }
 function libraryForwardingKey(scope,item){
   return scope+"|"+item.source_id;
@@ -8933,7 +8940,8 @@ field("library-select-page").onchange=report(()=>{
   if(checked&&librarySelection.size+libraryRows.filter(r=>!undoPending("library:"+r.source_id)&&!librarySelection.has(r.source_id)).length>MAX_LIBRARY_SELECTION){
     syncLibrarySelection();throw Error("Select at most 100 documents per batch.");
   }
-  for(const row of libraryRows)setLibrarySelected(row,checked);
+  for(const row of libraryRows)setLibrarySelected(row,checked,{sync:false});
+  syncLibrarySelection();
 });
 field("library-clear-selection").onclick=report(()=>{
   clearLibrarySelection();field("library-select-page").focus({preventScroll:true});
@@ -9086,12 +9094,11 @@ function filterLibraryTagTree(nodes, query) {
 }
 let libraryTagTree=[],librarySelectedTag="",libraryTagsLoaded=false,libraryTagSourceCount=null;
 const libraryTagOrigin=()=>field("library-tag-origin").value;
-let libraryTagSelecting=false,libraryTagUpdateRoot="";
-const libraryTagBranches=new Set();
+let libraryTagUpdateRoot="",libraryTagMatchingPaths=[];
+let libraryTagBranches=new Set();
 function syncLibraryTabs(){
   const tags=activeLibraryTab==="tags",searchable=["sources","bookmarks"].includes(activeLibraryTab);
   field("library-layout").dataset.mode=activeLibraryTab;
-  field("library-layout").dataset.selecting=String(libraryTagSelecting);
   field("library-tag-browser").hidden=!tags;
   field("library-tag-context").hidden=!tags;
   field("library-filters").hidden=!searchable;
@@ -9107,7 +9114,7 @@ function clearLibraryRowsForTagNavigation(){
   closeLibraryAction();field("library-results").replaceChildren();
 }
 async function selectLibraryTag(path){
-  if(libraryBatchBusy||libraryTagSelecting||activeLibraryTab!=="tags")return;
+  if(libraryBatchBusy||activeLibraryTab!=="tags")return;
   librarySelectedTag=path;syncLibraryTagChoice();clearLibraryRowsForTagNavigation();
   rememberNavigation();
   await library(0,false,false);
@@ -9119,22 +9126,34 @@ function tagBranchState(path){
           inherited:selected.some(root=>root!==path&&tagBranchContains(root,path)),
           partial:!selected.some(root=>tagBranchContains(root,path))&&selected.some(root=>tagBranchContains(path,root))};
 }
+function setTagSelection(paths){
+  if(libraryBatchBusy||undoPending("tag-edit")){syncTagBranchSelection();return;}
+  if(paths.size>128){syncTagBranchSelection();throw Error("Select at most 128 separate branches.");}
+  if(!libraryTagBranches.size&&paths.size){librarySelection.clear();closeLibraryAction();}
+  libraryTagBranches=paths;
+  syncLibrarySelection();
+}
 function setTagBranch(path,checked){
-  if(libraryBatchBusy||!libraryTagSelecting||tagBranchState(path).inherited)return;
+  if(tagBranchState(path).inherited)return;
+  const paths=new Set(libraryTagBranches);
   if(checked){
-    for(const root of libraryTagBranches)if(tagBranchContains(path,root))libraryTagBranches.delete(root);
-    if(libraryTagBranches.size>=128){syncTagBranchSelection();throw Error("Select at most 128 separate branches.");}
-    libraryTagBranches.add(path);
-  }else libraryTagBranches.delete(path);
-  syncTagBranchSelection();
+    for(const root of paths)if(tagBranchContains(path,root))paths.delete(root);
+    paths.add(path);
+  }else paths.delete(path);
+  setTagSelection(paths);
 }
 function syncTagBranchSelection(){
   const n=libraryTagBranches.size,locked=libraryBatchBusy||undoPending("tag-edit");
-  field("library-layout").dataset.selecting=String(libraryTagSelecting);
-  field("library-select-tags").textContent=libraryTagSelecting?"Cancel selection":"Select tags";
-  field("library-select-tags").setAttribute("aria-pressed",String(libraryTagSelecting));
-  field("library-tag-actions").hidden=!libraryTagSelecting;
-  field("library-all-tags").hidden=libraryTagSelecting;
+  field("library-layout").dataset.selecting=String(n>0);
+  field("library-tag-actions").hidden=!n;
+  const master=field("library-select-tag-branches"),matches=libraryTagMatchingPaths.length;
+  field("library-tag-selection").hidden=!matches;
+  master.checked=matches>0&&libraryTagMatchingPaths.every(path=>tagBranchState(path).checked);
+  master.indeterminate=!master.checked&&libraryTagMatchingPaths.some(path=>{
+    const state=tagBranchState(path);return state.checked||state.partial;
+  });
+  master.disabled=locked||!matches;
+  field("library-clear-tags").disabled=locked;
   const all=field("library-all-tags"),label={all:"All documents",manual:"All manually tagged documents",
     automated:"All automatically tagged documents",semantic:"All semantically tagged documents"}[libraryTagOrigin()];
   all.replaceChildren();
@@ -9157,7 +9176,7 @@ function syncTagBranchSelection(){
   }
 }
 function resetTagSelection(){
-  libraryTagSelecting=false;libraryTagBranches.clear();
+  libraryTagBranches.clear();
   const panel=field("library-tag-confirmation");panel.hidden=true;panel.replaceChildren();panel.removeAttribute("aria-busy");
   field("library-tag-tree-controls").hidden=false;
   renderLibraryTags();
@@ -9175,13 +9194,10 @@ function renderLibraryTagNodes(parent,nodes){
   for(const node of nodes){
     const item=append(list,"li","");
     const row=append(item,"div","");row.className="library-tag-row";
-    if(libraryTagSelecting){
-      const check=append(row,"input","");check.type="checkbox";check.dataset.tagBranch=node.path;
-      check.setAttribute("aria-label","Select branch "+node.path);
-      check.onchange=report(()=>setTagBranch(node.path,check.checked));
-    }
-    const choice=button(row,"",()=>libraryTagSelecting?
-      setTagBranch(node.path,!tagBranchState(node.path).checked):selectLibraryTag(node.path),"quiet library-tag-choice");
+    const check=append(row,"input","");check.type="checkbox";check.className="reader-checkbox";check.dataset.tagBranch=node.path;
+    check.setAttribute("aria-label","Select branch "+node.path);
+    check.onchange=report(()=>setTagBranch(node.path,check.checked));
+    const choice=button(row,"",()=>selectLibraryTag(node.path),"quiet library-tag-choice");
     append(choice,"span",node.label).className="library-tag-label";
     renderLibraryTagCount(choice,node.sources,true);
     choice.dataset.libraryTag=node.path;choice.title=node.path;
@@ -9194,6 +9210,11 @@ function renderLibraryTags(){return preserveViewport(()=>renderLibraryTagsConten
 function renderLibraryTagsContent(){
   const query=field("library-tag-search").value.trim();
   const nodes=filterLibraryTagTree(libraryTagTree,query);
+  const needle=query.normalize("NFKC").toLowerCase();
+  // Filtered trees also retain ancestors for navigation. Select only the
+  // highest matching paths, so a search never selects unrelated siblings.
+  const matchingRoots=branches=>branches.flatMap(node=>node.path.toLowerCase().includes(needle)?[node.path]:matchingRoots(node.children));
+  libraryTagMatchingPaths=matchingRoots(nodes);
   const panel=field("library-tag-tree");panel.replaceChildren();
   if(nodes.length)renderLibraryTagNodes(panel,nodes);
   field("library-tag-status").textContent=nodes.length?"":query?"No matching tags.":"No assigned tags yet.";
@@ -9213,14 +9234,10 @@ field("library-tag-origin").onchange=report(async()=>{
   resetTagSelection();clearLibraryRowsForTagNavigation();rememberNavigation();await library();
 });
 field("library-all-tags").onclick=report(()=>selectLibraryTag(""));
-field("library-select-tags").onclick=report(()=>{
-  if(libraryBatchBusy)return;
-  if(libraryTagSelecting)resetTagSelection();
-  else{
-    clearLibrarySelection();closeLibraryAction();
-    libraryTagSelecting=true;renderLibraryTags();
-  }
-  syncLibrarySelection();
+field("library-select-tag-branches").onchange=report(()=>setTagSelection(new Set(
+  field("library-select-tag-branches").checked?libraryTagMatchingPaths:[])));
+field("library-clear-tags").onclick=report(()=>{
+  setTagSelection(new Set());field("library-select-tag-branches").focus({preventScroll:true});
 });
 field("library-refresh-tags").onclick=report(async()=>{
   resetTagSelection();await library();
@@ -9243,7 +9260,7 @@ function showTagFeedback(message,{busy=false,error=false}={}){
   else removeProgressNotice("library-tags");
 }
 async function previewTagEdit(destination){
-  if(libraryBatchBusy||undoPending("tag-edit")||!libraryTagSelecting||!libraryTagBranches.size)return;
+  if(libraryBatchBusy||undoPending("tag-edit")||!libraryTagBranches.size)return;
   const input={paths:[...libraryTagBranches].sort(),destination,tag_origin:libraryTagOrigin()};
   libraryBatchBusy=true;syncLibrarySelection();
   field("library-tag-tree-controls").hidden=true;
@@ -9308,7 +9325,7 @@ function syncLibraryPaginationContent(){
   }
 }
 async function loadMoreLibrary(){
-  if(activePage!=="library-page"||libraryLoading||libraryBatchBusy||libraryTagSelecting||
+  if(activePage!=="library-page"||librarySelectionLocked()||
       libraryNext===null||!libraryApplied||libraryPaginationFailed||sessionSuspended)return;
   try{await library(libraryNext,true,false);}
   catch{libraryPaginationFailed=true;syncLibraryPagination();}
@@ -9695,7 +9712,7 @@ function renderLibraryCard(row,origin,historical=false){
   const heading=append(section,"div","");heading.className="library-card-heading";
   if(!historical){
     const label=append(heading,"label","");label.className="library-select";
-    const check=append(label,"input","");check.type="checkbox";check.dataset.source=row.source_id;
+    const check=append(label,"input","");check.type="checkbox";check.className="reader-checkbox";check.dataset.source=row.source_id;
     check.setAttribute("aria-label","Select "+row.metadata.title);
     check.onchange=report(()=>setLibrarySelected(row,check.checked));
   }

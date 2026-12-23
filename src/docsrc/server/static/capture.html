@@ -119,8 +119,8 @@
 <div id="stage-applied" class="queue-applied" hidden><span class="muted"></span><button type="button" id="stage-clear-filters" class="quiet">Clear filters</button></div>
 <div id="stage-source-scope" class="toolbar source-scope" hidden><span id="stage-source-label" class="muted"></span><button type="button" id="stage-source-clear" class="quiet">Clear source</button></div>
 </form><p id="stage-view-description" class="muted"></p>
-<div id="stage-selection" class="toolbar" role="group" aria-label="Staging batch selection">
-<label class="stage-match-selection"><input type="checkbox" id="stage-select-all" class="stage-choice">Select all matching</label>
+<div id="stage-selection" class="reader-selection" role="group" aria-label="Staging batch selection">
+<label><input type="checkbox" id="stage-select-all" class="reader-checkbox">Select all matching</label>
 <button type="button" id="stage-clear-selection" class="quiet" hidden>Clear selection</button>
 <button type="button" id="stage-classify" class="quiet" hidden disabled title="Retry classification of matching unclassified Inbox items using current criteria and inference budgets. Applies the configured automatic admission policy; uncertain and manual-review items stay in review.">Classify unclassified</button>
 <button type="button" id="stage-reclassify" class="quiet" hidden disabled>Reclassify Inbox</button>
@@ -142,9 +142,10 @@
 <fieldset id="library-tag-controls">
 <label>Tag origin <select id="library-tag-origin"><option value="all">All tags</option><option value="manual">Manual</option><option value="automated">Automated</option><option value="semantic">Semantic</option></select></label>
 <label>Find a tag <input id="library-tag-search" type="search" placeholder="Search tag paths…" maxlength="200" autocomplete="off"></label>
-<div class="toolbar library-tag-toolbar"><button id="library-select-tags" type="button" class="quiet" aria-pressed="false">Select tags</button><button id="library-refresh-tags" type="button" class="quiet">Refresh</button></div>
+<div class="toolbar library-tag-toolbar"><button id="library-refresh-tags" type="button" class="quiet">Refresh</button></div>
 <div id="library-tag-actions" hidden>
 <p id="library-tag-selected-count" class="muted" role="status">0 branches selected</p>
+<button id="library-clear-tags" type="button" class="quiet">Clear selection</button>
 <button id="library-delete-tags" type="button" class="danger" disabled>Delete selected tags</button>
 <div id="library-tag-update-field" hidden><label>New full tag path <input id="library-tag-destination" maxlength="512" autocomplete="off"></label>
 <button id="library-update-tags" type="button" disabled>Update selected tag</button></div>
@@ -153,6 +154,9 @@
 <section id="library-tag-confirmation" class="inline-confirmation" aria-live="polite" tabindex="-1" hidden></section>
 <fieldset id="library-tag-tree-controls">
 <button id="library-all-tags" class="quiet library-tag-choice" type="button" data-library-tag="" aria-pressed="true">All documents</button>
+<div id="library-tag-selection" class="reader-selection" hidden>
+<label><input type="checkbox" id="library-select-tag-branches" class="reader-checkbox">Select matching tag branches</label>
+</div>
 <div id="library-tag-tree"></div>
 </fieldset>
 <p id="library-tag-status" class="muted" role="status"></p>
@@ -185,8 +189,10 @@
 <div class="queue-summary">
 <span id="library-match-count" class="muted search-result-count" role="status"></span>
 </div>
+<div id="library-selection" class="reader-selection" hidden>
+<label><input type="checkbox" id="library-select-page" class="reader-checkbox">Select loaded documents</label>
+</div>
 <div id="library-bulk" class="toolbar library-bulk" role="group" aria-label="Library batch selection" hidden>
-<label><input type="checkbox" id="library-select-page">Select loaded documents</label>
 <span id="library-selected-count" class="muted" aria-live="polite">0 selected</span>
 <button type="button" id="library-clear-selection" class="quiet" disabled>Clear selection</button>
 <button type="button" id="library-forward-selected" disabled>Forward selected</button>
