@@ -1536,6 +1536,7 @@ async function assertArchiveHttpInspector(page,publication){
       await page.evaluate(()=>{browserSession.expiresAt=Date.now()-1;});
       const renewedOverview=page.waitForResponse(r=>new URL(r.url()).pathname.endsWith("/overview")&&r.status()===200);
       await page.getByRole("button",{name:"Overview",exact:true}).click();
+      await page.evaluate(()=>overview());
       await renewedOverview;
       await waitUntil(()=>page.evaluate(previous=>csrf!==previous&&!sessionSuspended,csrfBefore),"trusted session renewal");
       assert.equal(await page.locator("#connect").isVisible(),false);
@@ -2481,6 +2482,7 @@ async function assertArchiveHttpInspector(page,publication){
     });
     try{
       await page.getByRole("button",{name:"Overview",exact:true}).click();
+      await page.evaluate(()=>overview());
       const attention=page.locator('#overview .overview-alert[data-provider="twitter"]');
       const provider=attention.getByRole("button",{name:"X / Twitter",exact:true});
       await provider.waitFor();

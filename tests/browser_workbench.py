@@ -779,6 +779,44 @@ def check_undo_settings(page, origin):
     expect(history).to_have_count(0)
 
 
+def check_overview_cache(page, origin):
+    requests = []
+    overview = page.locator("#overview")
+    library = overview.locator('[data-scroll-key="overview-library"]')
+    status = page.locator("#overview-updated")
+    nav = lambda name: page.locator(f'#dashboard-nav [data-panel="{name}-page"]').click()
+    path = "**/collections/reference/overview?days=all"
+    page.route(path, lambda route: requests.append(route))
+    page.clock.install()
+    with page.expect_request(path):
+        page.goto(origin+"/#collection=reference&page=capture-page")
+    expect(page.locator("#capture-page")).to_be_visible()
+    nav("overview")
+    expect(overview.get_by_role("heading",name="Operational status")).to_be_visible()
+    expect(overview.get_by_role("button",name="Review staging")).to_be_visible()
+    expect(library.get_by_text("Loading library totals…")).to_be_visible()
+    expect(status).to_have_text("Loading status…")
+    nav("capture")
+    nav("overview")
+    assert len(requests) == 1
+    requests[0].continue_()
+    expect(status.locator("time")).to_be_visible()
+    card = library.element_handle()
+    assert card is not None
+
+    nav("capture")
+    page.clock.fast_forward(16000)
+    nav("overview")
+    assert len(requests) == 1
+    assert library.evaluate("(card,previous)=>card===previous",card)
+    with page.expect_request(path):
+        page.clock.fast_forward(16000)
+    assert library.evaluate("(card,previous)=>card===previous",card)
+    requests[1].fulfill(status=503,json={"detail":"Temporary fixture failure"})
+    expect(status).to_contain_text("showing last confirmed information")
+    assert library.evaluate("(card,previous)=>card===previous",card)
+
+
 with tempfile.TemporaryDirectory() as tmp:
     state = Path(tmp)/"state"
     initialize(state,Path(tmp)/"notes")
@@ -831,6 +869,9 @@ with tempfile.TemporaryDirectory() as tmp:
             browser = (pw.firefox.launch(executable_path=os.environ["CAPTURE_TEST_FIREFOX"])
                        if os.environ.get("CAPTURE_TEST_FIREFOX") else
                        pw.chromium.launch(executable_path=os.environ.get("CAPTURE_TEST_CHROMIUM")))
+            overview_page = browser.new_page(viewport={"width":1280,"height":850})
+            check_overview_cache(overview_page,origin)
+            overview_page.close()
             page = browser.new_page(viewport={"width":1280,"height":850})
             page.route("**/*",lambda route: route.continue_() if route.request.url.startswith(origin) else route.abort())
             page.context.route("https://reader.example.org/**",lambda route:route.fulfill(content_type="text/html",body="Post"))

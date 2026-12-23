@@ -996,6 +996,7 @@ function retainedCapacityBreakdown(capacity){
     .filter(([count])=>count>0).map(([count,label])=>formatNumber(count)+" "+label).join(" · ");
 }
 let overviewDays=1,overviewLifetime=false;
+let overviewRendered=null;
 const ACTIVITY_REFRESH_MS=15000;
 const activitySnapshots=new Map();
 function activitySnapshot(path){
@@ -1418,6 +1419,25 @@ function restoreOverviewFocus(root,key){
   if(key)[...root.querySelectorAll("[data-overview-focus]")]
     .find(control=>control.dataset.overviewFocus===key)?.focus({preventScroll:true});
 }
+function overviewWorkspacePanels(root){
+  const workspace=append(root,"div","");workspace.className="overview-grid card-grid";
+  return {
+    staging:overviewPanel(workspace,"staging","Private staging",["Review staging",()=>showPage("staging-page")]),
+    library:overviewPanel(workspace,"library","Library",["Browse library",()=>showPage("library-page")]),
+  };
+}
+function renderOverviewShell(root,error){
+  root.replaceChildren();
+  const {panel}=overviewPanel(root,"health","Operational status",["Inspect operations",()=>showPage("operations-page")]);
+  if(error){
+    emptyState(panel,"Could not load overview: "+error.message);
+    button(panel,"Retry",()=>overview(),"quiet");
+  }else quietText(panel,"Checking for operational alerts…");
+  const workspace=overviewWorkspacePanels(root);
+  quietText(workspace.staging.panel,error?"Staging capacity unavailable.":"Loading staging capacity…");
+  quietText(workspace.library.panel,error?"Library totals unavailable.":"Loading library totals…");
+  field("overview-updated").textContent=error?"Status unavailable":"Loading status…";
+}
 function renderOverviewPeriod(root,data){
   const {activity:pulse,index,scheduler_status:heartbeat}=data,now=Date.parse(pulse.as_of);
   const focus=root.contains(document.activeElement)?document.activeElement.dataset.overviewFocus:null;
@@ -1457,15 +1477,13 @@ function renderOverview(data){
     renderOverviewConnectors(root,pulse,data.scheduler_status,now);
     const automation=append(root,"div","");automation.className="overview-grid card-grid";
     renderOverviewConsumers(automation,pulse,now);renderOverviewIndex(automation,index,pulse,now);
-    const workspace=append(root,"div","");workspace.className="overview-grid card-grid";
-    const {panel:capacity,identity}=overviewPanel(workspace,"staging","Private staging",["Review staging",()=>showPage("staging-page")]);
+    const {staging:{panel:capacity,identity},library:{panel:library}}=overviewWorkspacePanels(root);
     badge(identity,formatNumber(data.staging.inbox_items)+" inbox",data.staging.backpressure?"warn":"neutral");
     meter(capacity,"Retained items",data.staging.items,data.staging.max_items);
     const breakdown=retainedCapacityBreakdown(data.staging);if(breakdown)quietText(capacity,breakdown);
     meter(capacity,"Collection storage",data.staging.bytes,data.staging.max_bytes,formatBytes(data.staging.bytes)+" / "+formatBytes(data.staging.max_bytes));
     quietText(capacity,formatBytes(data.staging.free_bytes)+" free disk space · "+formatBytes(data.staging.installation_bytes)+" installation staging usage");
     button(capacity,"Staging limits",()=>showPage("settings-page",{tab:"Staging"}),"quiet");
-    const {panel:library}=overviewPanel(workspace,"library","Library",["Browse library",()=>showPage("library-page")]);
     countsRow(library,{saved_documents:data.documents,accepted_versions:data.versions});
     if(data.withdrawn_documents)quietText(library,formatNumber(data.withdrawn_documents)+" withdrawn documents");
     const technical=collapsible(root,"Installation and recovery details");technical.dataset.scrollKey="overview-recovery";technical.open=detailsOpen;
@@ -1492,8 +1510,17 @@ function selectOverviewActivityPeriod(days){
   else return overview();
 }
 function renderOverviewSnapshot(snapshot,{periodOnly=false}={}){
-  const root=field("overview"),data=snapshot.data;
-  if(data){
+  const root=field("overview"),{data,error}=snapshot;
+  const sameView=overviewRendered?.snapshot===snapshot;
+  const sameData=sameView&&overviewRendered.data===data;
+  if(!periodOnly&&sameData&&overviewRendered.error===error)return;
+  if(!sameView){
+    overviewChartSelections.clear();
+    delete root.dataset.stale;
+    if(data)root.replaceChildren();
+  }
+  if(!data)renderOverviewShell(root,error);
+  else if(periodOnly||!sameData){
     const period=data.periods[overviewDays],lifetime=data.lifetime_intake;
     const activity=overviewLifetime?{...period,lifetime:lifetime.lifetime,connectors:lifetime.connectors}:period;
     if(periodOnly)renderOverviewPeriod(root,{...data,activity});
@@ -1501,23 +1528,22 @@ function renderOverviewSnapshot(snapshot,{periodOnly=false}={}){
       renderOverview({...data,activity});field("overview-updated").replaceChildren(dateStamp(activity.as_of,"Updated "));
     }
   }
-  if(snapshot.error){
+  if(data&&error){
     root.dataset.stale="true";
-    const health=root.querySelector(".overview-health");
-    if(health){health.hidden=false;health.querySelector(".status-title h3").textContent="Status unavailable";}
+    const health=root.querySelector(".overview-health");health.hidden=false;
+    health.querySelector(".status-title h3").textContent="Status unavailable";
     field("overview-updated").textContent="Status unavailable · showing last confirmed information";
-    if(!health){root.replaceChildren();emptyState(root,"Could not load overview: "+snapshot.error.message);button(root,"Retry",()=>overview());}
   }
+  overviewRendered={snapshot,data,error};
 }
-async function overview(force=true){
-  const root=field("overview"),snapshot=activitySnapshot("/api/v2/overview");
-  if(root.dataset.scope!==snapshot.scope){
-    root.dataset.scope=snapshot.scope;delete root.dataset.stale;root.replaceChildren();
-    quietText(root,"Loading overview…");field("overview-updated").textContent="Loading status…";overviewChartSelections.clear();
-  }
+async function overview(force=true,{entry=false}={}){
+  if(!selectedCollection||sessionSuspended)return;
+  const snapshot=activitySnapshot("/api/v2/overview");
+  const visible=()=>activePage==="overview-page"&&currentActivitySnapshot(snapshot);
+  if(visible())renderOverviewSnapshot(snapshot);
+  if(entry&&snapshot.data)return;
   const load=loadActivitySnapshot(snapshot,force);
-  if(load&&await load&&activePage==="overview-page"&&currentActivitySnapshot(snapshot))
-    renderOverviewSnapshot(snapshot);
+  if(load&&await load&&visible())renderOverviewSnapshot(snapshot);
 }
 setInterval(()=>{
   if(activePage==="overview-page"&&selectedCollection&&!document.hidden&&!sessionSuspended)void overview(false);
@@ -2149,6 +2175,7 @@ async function connected(session) {
     if(activePage==="connectors-page"){
       syncPollingTierControls(field("connector-list"),connectorItems);void connectors();
     }else warmConnectors();
+    void overview(false);
     for(const p of reviewPreviews)if(p.state==="error")queueReviewPreview(p);
     for(const card of stageCards.values())if(card.state==="error")card.state="queued";
     restorePendingActions();void pumpReviewPreviews();void pumpStageCards();
@@ -2169,7 +2196,10 @@ async function connected(session) {
   refreshCollectionLabels();desk.collection();
   field("capture").hidden=!selectedCollection;
   if(selectedCollection) {
-    restorePendingActions();await restoreDashboardRoute(route);
+    restorePendingActions();
+    const pageLoad=restoreDashboardRoute(route);
+    if(activePage!=="overview-page")void overview(false);
+    await pageLoad;
     if(activePage!=="connectors-page")warmConnectors();
   }
   else {
@@ -2393,7 +2423,7 @@ async function displayDashboardPage(page,{focus=true,captureInput=false,navigate
     (captureInput&&!field("capture").hidden?field("content"):heading).focus({preventScroll:true});
   }
   void refreshNavigationCounts();
-  if(page==="overview-page")await overview();
+  if(page==="overview-page")void overview(false,{entry:true});
   else if(page==="capture-page")await captures(captureOffset);
   else if(page==="staging-page"){await list();}
   else if(page==="library-page")await library();
