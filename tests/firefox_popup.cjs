@@ -30,6 +30,7 @@ async function service(name,collections){
  cli("--collection",collections[0],"init","--library",path.join(root,name+"-library"));
  for(const collection of collections.slice(1))cli("collections","create",collection);
  if(name==="home"){
+  cli("--collection","finance","collections","rename","Finance Library");
   const seed=spawnSync(python,["-c",`
 from pathlib import Path
 from sys import argv
@@ -239,6 +240,7 @@ serve(state, 0)
   await pick(server,homeId);
   await page.waitForFunction(()=>document.querySelector("#destination input:checked")?.value==="finance");
   assert.deepEqual(await values(),["biology","finance"]);
+  assert.equal(await collection.getByRole("radio",{name:"Finance Library",exact:true}).inputValue(),"finance");
   await pick(collection,"biology");
   await page.waitForFunction(()=>document.getElementById("submit").disabled===false&&document.querySelector("#destination input:checked")?.value==="biology");
   await pick(mode,"bookmark");

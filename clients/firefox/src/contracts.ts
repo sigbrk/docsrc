@@ -359,7 +359,8 @@ export function richCapabilities(v: unknown): Capabilities {
         const handling: Handling[] = ['retain'];
         if (o.stage === true) handling.push('stage');
         if (o.forward === true) handling.push('forward');
-        return { id, label: id, profiles: [...PROFILES], intents, acquisition, assessment: true, handling, sensitivity, mechanisms: mechanisms.filter(p => p !== 'explicit_bookmark' || bookmark).filter(p => p !== 'browser_snapshot' || snapshot), suppliedText };
+        const label = d.display_name === undefined ? id : str(d.display_name,512);
+        return { id, label, profiles: [...PROFILES], intents, acquisition, assessment: true, handling, sensitivity, mechanisms: mechanisms.filter(p => p !== 'explicit_bookmark' || bookmark).filter(p => p !== 'browser_snapshot' || snapshot), suppliedText };
     });
     if (new Set(destinations.map(d => d.id)).size !== ids.length) fail('Duplicate destinations.');
     const advertised = new Set(destinations.flatMap(d => d.mechanisms || []).filter(p => p !== 'explicit_bookmark' && p !== 'browser_snapshot'));

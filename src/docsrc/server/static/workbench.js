@@ -20,7 +20,7 @@ const desk=(()=>{
   }
   const shortcutStorage="docsrc-shortcuts";
   const shortcutActions={
-    commands:["Commands and search","c"],search:["Search this page","/"],
+    commands:["Commands and search","c"],collections:["Switch collection","Shift+c"],search:["Search this page","/"],
     next:["Next item","ArrowDown"],previous:["Previous item","ArrowUp"],
     fullscreen:["Toggle fullscreen reader","Space","Enter"],exit:["Exit fullscreen or close navigation","Escape"],
     original:["Open original in a new tab","o"],select:["Select item","x"],save:["Save to Library","s"],
@@ -38,6 +38,8 @@ const desk=(()=>{
         if(key===null||typeof key==="string"&&key.length>0&&key.length<=60)keys[slot]=key;
       });
     }
+    if(!Array.isArray(saved?.collections)&&Object.entries(bindings).some(([action,keys])=>
+      action!=="collections"&&keys.includes(bindings.collections[0])))bindings.collections[0]=null;
     const all=Object.values(bindings).flat().filter(Boolean);
     return new Set(all).size===all.length?bindings:defaults();
   }
@@ -141,6 +143,7 @@ const desk=(()=>{
       for(const card of cards)card.hidden=label!==group;
     }
     if(group==="Storage")void loadServerTransferStorage();
+    if(group==="Collections")void loadCollectionSettings();
   }
   function undoSettings(){
     const card=document.createElement("section");card.className="card";
@@ -179,7 +182,9 @@ const desk=(()=>{
     add("General",undoSettings(),card("scheduled-poll-notifications"),card("settings-source-grouping"),card("author-signal-form"),card("gpt-subscription-form"));
     add("Appearance",field("appearance"));
     add("Shortcuts",shortcutSettings());
-    add("Collections",card("settings-collections-title"),field("collection-menu"));
+    const collections=card("settings-collections-title");
+    add("Collections",collections);
+    grid.after(collections);
     add("Acquisition",card("tag-form"));
     add("Staging",card("staging-limits"));
     add("Classification",jump("Collection defaults and examples","Open admission classifier","connectors-page","overview"));
@@ -739,7 +744,6 @@ const desk=(()=>{
       field("find-setting").hidden=true;
       rail(false);field("settings-page").hidden=false;
       settingsView("Collections",false);
-      field("settings-collections-title").closest(".card").hidden=true;
     }
   }
   let activitySnapshot=null;
@@ -882,8 +886,8 @@ const desk=(()=>{
     for(const nav of document.querySelectorAll("#dashboard-nav [data-panel]"))add(nav.title,()=>nav.click(),"Go to");
     for(const pin of savedViews())add(pin.name,()=>visit(pin),"View");
     for(const pin of [...recent.values()].reverse())add(pin.name,()=>visit(pin),"Recent");
-    for(const option of field("collection-select").options)if(option.value&&option.value!==selectedCollection)
-      add(option.textContent,()=>switchCollection(option.value),"Collection");
+    for(const {id,label} of collectionChoices())if(id!==selectedCollection)
+      add(label,()=>switchCollection(id),"Collection");
     for(const name of settingGroups.keys())add(name,()=>showPage("settings-page",{tab:name}),"Settings");
     add("Keyboard shortcuts",shortcuts,"?");add("Activity",activityView);
     if(latestUndo())add("Undo latest action",()=>latestUndo()?.click(),"u");
@@ -918,15 +922,24 @@ const desk=(()=>{
   }
   function setupCommands(){
     const modal=field("command-dialog"),input=field("command-input"),list=field("command-list");
-    let commands=[],selected=0;
+    const empty=field("command-empty");
+    let commands=[],selected=0,collectionsOnly=false;
     function select(index){
+      if(!commands.length){input.removeAttribute("aria-activedescendant");return;}
       selected=(index+commands.length)%commands.length;
       for(const [i,row] of [...list.children].entries())row.setAttribute("aria-selected",String(i===selected));
       const current=list.children[selected];
       input.setAttribute("aria-activedescendant",current.id);current.scrollIntoView({block:"nearest"});
     }
     function render(){
-      commands=commandList(input.value);list.replaceChildren();
+      const term=input.value.trim().toLowerCase();
+      if(collectionsOnly){
+        const matching=collectionChoices().filter(({id,label})=>label.toLowerCase().includes(term)||id.includes(term));
+        commands=matching.filter(({id})=>id!==selectedCollection).concat(matching.filter(({id})=>id===selectedCollection))
+          .map(({id,label})=>({label,key:id===selectedCollection?"Active":"",run:()=>switchCollection(id)}));
+      }else commands=commandList(input.value);
+      list.replaceChildren();
+      empty.hidden=!!commands.length;
       commands.forEach(({label,run,key},i)=>{
         const row=append(list,"div",label);row.setAttribute("role","option");row.id="command-"+i;
         if(key)quietText(row,key);
@@ -940,10 +953,22 @@ const desk=(()=>{
       if(event.key==="Enter"){event.preventDefault();list.children[selected]?.click();}
       else if(["ArrowUp","ArrowDown"].includes(event.key)){event.preventDefault();select(selected+(event.key==="ArrowDown"?1:-1));}
     };
-    field("commands").onclick=()=>{input.value="";DardaUI.openDialog(modal);render();input.focus();};
+    function open(collections){
+      collectionsOnly=collections;
+      const title=collections?"Switch collection":"Commands";
+      const label=collections?"Find a collection":"Search commands";
+      field("command-heading").textContent=title;
+      input.setAttribute("aria-label",label);
+      list.setAttribute("aria-label",collections?"Collections":"Commands");
+      input.placeholder=collections?"Search collections…":"Go to a page, search or run an action…";
+      empty.textContent=collections?"No matching collections.":"No matching commands.";
+      input.value="";DardaUI.openDialog(modal);render();input.focus();
+    }
+    field("commands").onclick=()=>open(false);
+    shortcutControl(field("current-collection"),"collections","Switch collection").onclick=()=>open(true);
   }
   function keydown(event){
-    if(event.defaultPrevented||event.isComposing||!selectedCollection||
+    if(event.defaultPrevented||event.isComposing||
         sessionSuspended||field("dashboard").hidden||document.querySelector("dialog[open]"))return;
     if(event.key==="Escape"&&event.target.matches("#library-keyword,#stage-keyword,#find-setting,#connector-source-finder")){
       event.target.blur();return;
@@ -952,7 +977,7 @@ const desk=(()=>{
     const key=DardaUI.shortcutFromEvent(event);
     if(!key)return;
     const action=Object.keys(shortcutsByAction).find(name=>shortcutsByAction[name].includes(key));
-    if(!action)return;
+    if(!action||(!selectedCollection&&action!=="collections"))return;
     const step=action==="next"?1:action==="previous"?-1:0;
     if(event.repeat&&!step)return;
     const q=currentQueue(),item=active(q);
@@ -962,6 +987,7 @@ const desk=(()=>{
     }
     let run;
     if(action==="commands")run=()=>field("commands").click();
+    if(action==="collections"&&!field("current-collection").disabled)run=()=>field("current-collection").click();
     if(action==="help")run=shortcuts;
     if(action==="exit"&&field("section-picker").getAttribute("aria-expanded")==="true")run=()=>field("section-picker").click();
     if(action==="undo"&&latestUndo())run=()=>latestUndo().click();

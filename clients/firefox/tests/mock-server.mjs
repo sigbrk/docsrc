@@ -25,7 +25,8 @@ export function makeMock({trusted=false,collections=['fixture.reference','other.
     discoveries.push({principal});
     await controls.beforeCapabilities?.();
     if(controls.capabilityStatus)return reply(controls.capabilityStatus,{detail:'fixture_unavailable'});
-    return reply(200,{...caps,destinations:allowed,destination_profiles:allowed.map(id=>({...caps.destination_profiles[0],id})),
+    return reply(200,{...caps,destinations:allowed,destination_profiles:allowed.map(id=>({
+      ...caps.destination_profiles[0],id,display_name:controls.collectionNames?.[id]})),
       capture_progress:!!controls.capturePhase,dashboard_path:'/',installation_id:controls.installationId,
       principal_id:principal,authentication:trusted?'trusted':'required'});
   }
