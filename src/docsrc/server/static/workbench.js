@@ -127,8 +127,8 @@ const desk=(()=>{
       event.preventDefault();
       const value=name.value.trim(),pins=savedViews();
       if(!value||scope!==undoScope())return;
-      if(pins.some(p=>p.name===value)){error.textContent="That name is already pinned.";return;}
-      if(!write(scoped("views"),[...pins,{name:value,hash}])){error.textContent="Browser storage is unavailable.";return;}
+      if(pins.some(p=>p.name===value)){error.textContent="Pin view · "+value+". That name is already pinned. Choose a different name.";return;}
+      if(!write(scoped("views"),[...pins,{name:value,hash}])){error.textContent="Pin view · "+value+". Browser storage is unavailable. Allow site storage and try again.";return;}
       renderPins();field("desk-dialog").close();
     };
     name.focus();
@@ -328,7 +328,7 @@ const desk=(()=>{
       sort.onchange=field("library-indexed").onchange=report(submitLibrarySearch);
     }else{
       const toolbar=form.querySelector(".queue-search");
-      toolbar.append(field("stage-classify"));
+      toolbar.append(field("stage-classify"),field("stage-reclassify"));
       const status=field("staging-capacity");
       field("stage-filter-options").append(status);
       form.querySelector(".stage-view-toolbar").remove();
@@ -857,7 +857,7 @@ const desk=(()=>{
     function save(bindings){
       const stored=write(shortcutStorage,bindings);
       shortcutsByAction=bindings;
-      status.textContent=stored?"Shortcuts updated.":"Shortcuts updated for this tab. Browser storage is unavailable.";
+      status.textContent=stored?"Shortcuts updated.":"Save keyboard shortcuts. Browser storage is unavailable, so the changes apply only in this tab. Allow site storage to keep them.";
       render();
     }
     function set(action,slot,key){

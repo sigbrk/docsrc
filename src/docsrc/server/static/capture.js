@@ -89,9 +89,15 @@ async function request(path,body,authorization) {
   if(csrf&&body!==undefined)headers["X-CSRF-Token"]=csrf;
   if(browserSession&&path!=="/api/v2/access")
     headers["X-Docsrc-Installation"]=browserSession.installation;
-  return fetch(scopedPath(path),{method:body===undefined?"GET":"POST",
-    cache:"no-store",credentials:"same-origin",redirect:"error",headers,
-    body:body===undefined?undefined:JSON.stringify(body)});
+  try{
+    return await fetch(scopedPath(path),{method:body===undefined?"GET":"POST",
+      cache:"no-store",credentials:"same-origin",redirect:"error",headers,
+      body:body===undefined?undefined:JSON.stringify(body)});
+  }catch(error){
+    throw Object.assign(Error("The dashboard lost contact with Docsrc.",{cause:error}),{
+      recovery:body===undefined?"Check the server connection and reload this view.":
+        "Reconnect and check the current item before repeating the action."});
+  }
 }
 async function sessionResponse(response) {
   if(response.status===409&&browserSession){
@@ -152,7 +158,7 @@ async function checkBrowserSession(force=false){
     // An unavailable service or a laptop waking from sleep is not proof of
     // lost authentication. Preserve the current page and retry on the next
     // heartbeat, focus or action; only confirmed credential rejection signs out.
-    if(!sessionSuspended)field("status").textContent=error.message;
+    if(!sessionSuspended)field("status").textContent=actionFailure("Refresh workspace session",error,{subject:{title:collectionLabel(selectedCollection)}});
   }
 }
 async function call(path, body, authorization, asText=false) {
@@ -174,23 +180,48 @@ async function call(path, body, authorization, asText=false) {
     else throw Error("Session renewed. Retry the action.");
   }
   if(response.ok&&asText)return response.text();
-  const result=await response.json();
+  let result;
+  try{result=await response.json();}
+  catch(error){
+    throw Object.assign(Error("Docsrc returned an unreadable response (HTTP "+response.status+").",{cause:error}),{
+      recovery:body===undefined?"Reload this view. If the problem continues, check the service log.":
+        "Check Operations or the item’s current status before repeating the action."});
+  }
   if(!response.ok){
-    const error=new Error(typeof result.detail==="string"?result.detail:"Request failed ("+response.status+")");
+    const error=new Error(typeof result?.detail==="string"?result.detail:"Docsrc returned HTTP "+response.status+".");
     error.code=response.headers.get("X-Docsrc-Error");
+    if(!error.code){
+      error.recovery=({400:"Check the fields in this form and try again.",401:"Sign in to the workspace again.",
+        403:"Check that your account has access to this collection and action.",
+        404:"Check that the item still exists in the selected collection, then reload the view.",
+        409:"Reload the affected view and check the latest status before retrying.",
+        413:"Reduce the size of the submission before trying again.",422:"Review the inputs and settings for this action before retrying.",
+        429:"Wait for the service to accept more requests before retrying."})[response.status];
+    }
     throw error;
   }
   return result;
 }
-function report(fn) {
+const dashboardAreas={"overview-page":"Overview","staging-page":"Staging","library-page":"Library","capture-page":"Captures",
+  "connectors-page":"Connectors","consumers-page":"Consumers","index-page":"Indexing","settings-page":"Settings",
+  "sources-page":"Sources","operations-page":"Operations"};
+function report(fn,label) {
   return async event => {
     event.preventDefault();
     field("notice").classList.remove("error");
+    const control=event.submitter||event.currentTarget;
+    const area=activePage==="staging-page"&&stageView==="audit"?"Classifier audit":dashboardAreas[activePage]||"Workspace";
+    const card=control?.parentElement?.closest("tr,.stage-card,.library-card,[data-author],.connector-header-card,dialog");
+    const target=card?.documentItem?.metadata?.title||card?.auditItem?.title||
+      card?.querySelector(".source-title h3,h2,h3,td:first-child")?.textContent?.trim()||card?.dataset.author;
+    const fieldLabel=control?.getAttribute?.("aria-label")||control?.labels?.[0]?.textContent?.trim();
+    const action=label||fieldLabel||((control?.matches?.("button,a"))?control.textContent?.trim():null)||"Update "+area;
     const alert=event.target?.closest?.(".source-inspector")?.querySelector(".inspector-error");
     if(alert)alert.textContent="";
     try { await fn(); } catch (error) {
-      field("notice").classList.add("error");field("status").textContent=error.message;
-      if(alert)alert.textContent=error.message;
+      const message=error?.actionNotice?error.message:actionFailure(action,error,{subject:target?{title:target}:null,area});
+      field("notice").classList.add("error");field("status").textContent=message;
+      if(alert)alert.textContent=message;
     }
   };
 }
@@ -396,10 +427,11 @@ function registerUndo(label,keys,cancel,reverse,{id,deadline,order=++undoSequenc
   return action;
 }
 function actionFailure(label,error,{subject,area}={}){
-  const heading=subject?.title?label+" · "+subject.title:label;
-  const detail=error.code==="workspace_conflict"&&area?
-    "This request no longer matches the current state. Open "+area+" and check the latest status before trying again.":error.message;
-  return heading+" · Not confirmed. "+detail;
+  const heading=subject?.title&&label!==subject.title?label+" · "+subject.title:label;
+  const detail=error?.code==="workspace_conflict"&&area?
+    "This request no longer matches the current state. Open "+area+" and check the latest status before trying again.":
+    error?.message||"No specific reason was available. Check the latest status in "+(area||"the current view")+" before retrying.";
+  return heading+" · Not confirmed. "+detail+(error?.recovery?" "+error.recovery:"");
 }
 function deferDestructive(label,keys,run,refresh,options){
   if(keys.some(undoPending))throw Error("This item already has a pending action.");
@@ -437,7 +469,7 @@ function offerUndo(label,undo,options){
   const action=registerUndo(label,[],()=>finish(!persisted),async()=>{
     finish();
     try{await undo();}
-    catch(error){throw Error(actionFailure("Undo · "+label,error,options));}
+    catch(error){throw Object.assign(Error(actionFailure("Undo · "+label,error,options)),{actionNotice:true});}
   },{...options,id,deadline});
   const timer=setTimeout(()=>finish(),Math.max(0,deadline-Date.now()));
   action.forget=finish;
@@ -452,7 +484,7 @@ function append(parent, tag, text) {
 function button(parent,label,fn,kind="") {
   const el=append(parent,"button",label);el.type="button";el.className=kind;
   if(/^(delete|discard|purge|revoke|withdraw|reject topic|reject globally|remove (author|account|example|subscription|source|tag|mapping|policy))\b/i.test(label))el.classList.add("danger");
-  el.onclick=report(fn);return el;
+  el.onclick=report(fn,typeof label==="string"?label:undefined);return el;
 }
 function withoutDocumentImages(markdown){
   if(!/!\[|\[View image on X\]|<img\b/i.test(markdown))return markdown;
@@ -1667,7 +1699,7 @@ function connectorFailureDialog(error,record){
           if(current.status==="readable")cause.hidden=true;
           else{cause.hidden=false;cause.textContent=current.detail;result.hidden=true;}
         }
-      }catch(err){result.textContent=err.message;}
+      }catch(error){result.textContent=actionFailure("Check Substack session",error,{subject:{title:publication},area:"Connectors"});}
       finally{check.disabled=false;}
     },"quiet");
   }
@@ -1955,7 +1987,7 @@ async function loadServerTransferStorage(update){
     }else quietText(list,"No server transfer workspaces.");
     status.textContent=update?"Expiry saved.":"";
   }catch(error){
-    status.textContent=error.message;
+    status.textContent=actionFailure(update?"Save transfer expiry":"Load transfer workspaces",error,{area:"Settings"});
   }finally{
     serverTransferStorageBusy=false;
     refresh.disabled=false;
@@ -2052,7 +2084,7 @@ async function loadCollectionSettings(){
   try{
     result=await call("/api/v2/collections?view=inventory");
   }catch(error){
-    if(current()){status.hidden=false;status.textContent=error.message;}
+    if(current()){status.hidden=false;status.textContent=actionFailure("Load collections",error,{area:"Settings"});}
     return;
   }
   if(!current())return;
@@ -2150,7 +2182,7 @@ async function openCollectionRename(id){
     input.focus();
     input.select();
   }catch(error){
-    if(epoch===renameCollectionEpoch)status.textContent=error.message;
+    if(epoch===renameCollectionEpoch)status.textContent=actionFailure("Load collection name",error,{subject:{title:collectionLabel(id)},area:"Settings"});
   }
 }
 field("collection-rename-close").onclick=()=>field("collection-rename-dialog").close();
@@ -2182,7 +2214,7 @@ field("collection-rename-form").onsubmit=async event=>{
     if(epoch!==renameCollectionEpoch)return;
     renameCollectionSaving=false;
     collectionRenameControls(true);
-    status.textContent=error.message;
+    status.textContent=actionFailure("Rename collection",error,{subject:{title:draft.display_name},area:"Settings"});
   }
 };
 async function connected(session) {
@@ -2975,7 +3007,7 @@ function editArchiveQuota(q,label){
     try{
       await call("/api/v2/connectors/archive-quota",{provider:q.provider,requests_per_hour:capacity.read(),share_percent:share.read()});
       dialog.close();await refreshConnectors();
-    }catch(e){error.textContent=e.message;save.disabled=false;}
+    }catch(e){error.textContent=actionFailure("Save archive quota",e,{subject:{title:connectorProviderName(q.provider)},area:"Connectors"});save.disabled=false;}
   };
   dialog.addEventListener("close",()=>dialog.remove(),{once:true});showDashboardDialog(dialog);
 }
@@ -3437,12 +3469,12 @@ function chooseClassificationExample(source,key,choose){
           try{
             choose({...item,excerpt:item.preview_nodes?content.innerText.trim().slice(0,2048):item.excerpt});
             dialog.close();
-          }catch(error){status.textContent=error.message;}
+          }catch(error){status.textContent=actionFailure("Use post as classification example",error,{subject:{title:item.title||source.author},area:"Classifier settings"});}
         },"quiet");
       }
       next=data.next_offset??null;more.hidden=next===null;
       status.textContent=results.children.length?"":"No matching posts.";
-    }catch(error){if(dialog.open&&request===epoch)status.textContent=error.message;}
+    }catch(error){if(dialog.open&&request===epoch)status.textContent=actionFailure("Load classification examples",error,{subject:{title:source.author},area:"Classifier settings"});}
     finally{if(request===epoch)more.disabled=false;}
   }
   dialog.addEventListener("close",()=>{epoch++;dialog.remove();},{once:true});
@@ -3598,7 +3630,8 @@ function admissionReason(code){
     classifier_disabled:"Admission classifier was disabled for this collection",
     rubric_not_configured:"No research interests or monitoring reason configured",
     candidate_changed:"Item changed or left the Inbox",acquisition_in_progress:"Content acquisition still running",
-    no_longer_unclassified:"Item no longer eligible for classification",
+    classification_eligibility_changed:"Item no longer eligible for this classification action",
+    classifier_criteria_unchanged:"Classifier criteria unchanged",
     review_action_pending:"Another Staging action is pending for the item",
     source_policy_unavailable:"The monitored source’s current policy is unavailable",
     insufficient_evidence:"No verified text available for classification",
@@ -6942,10 +6975,10 @@ const stageClassificationBusy=()=>!!stageClassification&&stageClassification.pha
 const stageItemBusy=id=>stageActions.has(id)||!!stageClassification?.active?.has(id);
 let stageView="inbox",stageReadBusy=false;
 let stageApplied={query:"",author:"",kind:"",tag:""},stageSort="newest";
-let stageNext=null,stagePaginationFailed=false,stageLoaded=0,stageTotal=null,stageUnclassified=null;
+let stageNext=null,stagePaginationFailed=false,stageLoaded=0,stageTotal=null,stageUnclassified=null,stageReclassifiable=0;
 let stageSnapshot=null,stageMatchingSelection=null;
 function resetStagePagination(){
-  stageNext=null;stageLoaded=0;stageTotal=null;stageUnclassified=null;stagePaginationFailed=false;
+  stageNext=null;stageLoaded=0;stageTotal=null;stageUnclassified=null;stageReclassifiable=0;stagePaginationFailed=false;
   stageSnapshot=null;
   field("stage-sentinel").hidden=true;field("stage-pagination-status").replaceChildren();
   field("stage-match-count").textContent="";
@@ -7680,7 +7713,7 @@ function auditCard(item){
       const run=async()=>{
         for(const b of controls.querySelectorAll("button"))b.disabled=true;
         try{await applyAuditCorrection(body);}
-        catch(error){throw Error(actionFailure(label,error,{subject,area:"Classifier audit"}));}
+        catch(error){throw Object.assign(Error(actionFailure(label,error,{subject,area:"Classifier audit"})),{actionNotice:true});}
         finally{for(const b of controls.querySelectorAll("button"))b.disabled=false;}
       };
       const effect=option.action==="withdraw_irrelevant"&&option.pending?"Remove from library & cancel pending delivery · Relevance feedback":
@@ -7760,6 +7793,7 @@ async function list(offset=0,refresh=false,{background=false}={}){
       stageTotal=data.total;
       stageSnapshot=snapshot??null;
       stageUnclassified=!audit&&view==="inbox"&&Number.isSafeInteger(data.unclassified_total)?data.unclassified_total:null;
+      stageReclassifiable=view==="inbox"?data.reclassifiable_total||0:0;
       matchCount("stage-match-count",data.total);
       appliedQueueFilters("stage",[
         stageApplied.query&&"Keyword: "+stageApplied.query,
@@ -8261,7 +8295,7 @@ function renderSourceImages(parent,images,label,path,load){
         await load(image);
         if(slot.isConnected)preserveViewport(show);
       }catch(error){
-        message.textContent=error.message;
+        message.textContent=actionFailure("Load attachment preview",error,{subject:{title:"Image "+(index+1)}});
         control.textContent="Retry image";
         control.setAttribute("aria-label","Retry image "+(index+1));
         control.disabled=false;
@@ -8565,7 +8599,8 @@ field("stage-select-all").onchange=report(()=>{
 field("stage-clear-selection").onclick=()=>{
   clearStageSelection();field("stage-select-all").focus({preventScroll:true});
 };
-field("stage-classify").onclick=report(classifyUnclassified);
+field("stage-classify").onclick=report(()=>classifyInbox(false));
+field("stage-reclassify").onclick=report(()=>classifyInbox(true));
 function stageClassificationKey(){return undoScope()+"|"+stageView+"|"+JSON.stringify([stageApplied,stageSourceScope?.id]);}
 function syncStageClassification(){
   const action=field("stage-classify"),run=stageClassification;
@@ -8576,6 +8611,11 @@ function syncStageClassification(){
       "Finding matching Inbox items…"});
   const matching=run?.scope===undoScope()&&stageView==="inbox";
   const phase=matching?run.phase:null;
+  const reclassify=field("stage-reclassify");
+  const showReclassify=stageView==="inbox"&&!matching&&stageReclassifiable>0;
+  if(reclassify.hidden===showReclassify)preserveViewport(()=>{reclassify.hidden=!showReclassify;});
+  reclassify.disabled=!showReclassify||stageListBusy||stageClassificationBusy();
+  reclassify.title="Reassess matching Inbox items whose saved classifier criteria have changed. Current admission rules and budgets apply.";
   const available=Number.isSafeInteger(stageUnclassified)&&stageUnclassified>0;
   const hidden=stageView!=="inbox"||!matching&&!available;
   action.disabled=phase==="pausing"||(!phase||phase==="paused")&&stageListBusy||
@@ -8619,7 +8659,7 @@ function syncStageClassification(){
   const end=host.querySelector("button");
   if(end.hidden!==(phase!=="paused"))preserveViewport(()=>{end.hidden=phase!=="paused";});
 }
-async function classifyUnclassified(){
+async function classifyInbox(reclassify){
   if(stageClassificationBusy()){
     if(stageClassification.scope===undoScope()&&stageClassification.phase!=="pausing"){
       stageClassification.phase="pausing";syncStageClassification();
@@ -8628,19 +8668,24 @@ async function classifyUnclassified(){
   }
   if(stageListBusy||stageView!=="inbox")return;
   let run=stageClassification;
-  if(!(run?.scope===undoScope()&&run.phase==="paused")&&!(stageUnclassified>0))return;
+  if(!(run?.scope===undoScope()&&run.phase==="paused")&&!(reclassify?stageReclassifiable>0:stageUnclassified>0))return;
   if(run?.scope!==undoScope()||run.phase!=="paused"){
-    run={scope:undoScope(),key:stageClassificationKey(),phase:"running",items:null,processed:0,classified:0,skipped:0,reasons:{},dispositions:{}};
+    run={scope:undoScope(),key:stageClassificationKey(),phase:"running",items:null,reclassify,processed:0,classified:0,skipped:0,reasons:{},dispositions:{}};
     stageClassification=run;
   }else run.phase="running";
   syncStageSelection();
   let reconciled=false,summary=null;
   try{
-    if(!run.items)run.items=(await allMatchingStage(true)).filter(i=>i.unclassified);
-    if(!run.items.length){field("status").textContent="No unclassified matching Inbox items.";return;}
+    if(!run.items)run.items=(await allMatchingStage(true)).filter(i=>run.reclassify?i.reclassifiable:i.unclassified);
+    if(!run.items.length){
+      field("status").textContent=run.reclassify?"No previously classified matching Inbox items are available for reclassification.":"No unclassified matching Inbox items.";
+      return;
+    }
     syncStageClassification();
     const status=await call("/api/v2/connectors/classifier");
     if(!status.config?.enabled)throw Error("The admission classifier is off for this collection. Enable it in Classifier settings and classify the remaining items from Staging.");
+    if(run.revision===undefined)run.revision=status.revision;
+    if(run.revision!==status.revision)throw Error("Classifier settings changed. Start a new run from Staging to use the saved criteria.");
     // Submit a configured batch at a time so real progress and pause work
     // without breaking model batches or aborting a paid inference.
     const batchSize=Math.max(1,Math.min(50,status.config.batch_size));
@@ -8654,6 +8699,7 @@ async function classifyUnclassified(){
       let result;
       try{
         result=eligible.length?await call("/api/v2/staging/classify-unclassified",{
+          reclassify:run.reclassify,classifier_revision:run.revision,
           items:eligible.map(({candidate_id,revision})=>({candidate_id,revision}))}):
           {classified:0,skipped:0};
       }finally{
@@ -8682,6 +8728,8 @@ async function classifyUnclassified(){
     if(run.processed<run.items.length){
       run.phase="paused";
       summary="Reclassification paused · "+run.processed+" / "+run.items.length+" processed. "+summary;
+    }else if(run.reclassify&&run.reasons.classifier_criteria_unchanged===run.items.length){
+      summary="The matching Inbox items already use the saved classifier criteria. Save a change to the criteria before reclassifying them.";
     }
     field("status").textContent=summary;
   }catch(error){
@@ -8772,7 +8820,7 @@ async function commitLibraryAction(path,body,message,undoMetadata){
   let receipt;
   try{receipt=await call(path,body);}
   catch(error){
-    feedback.textContent=error.message+" Check the current document before retrying an unconfirmed action.";
+    feedback.textContent=actionFailure(dialog.querySelector("h2,h3")?.textContent||"Update selected documents",error,{area:"Library"});
     return;
   }finally{
     libraryBatchBusy=false;syncLibrarySelection();
@@ -8986,7 +9034,7 @@ field("library-reindex-form").onsubmit=report(async()=>{
     result=await call(indexEndpoint("reindex"),{...plan.selection,...plan.options,
       model:modelSelection("reindex"),allow_hosted:true});
   }catch(error){
-    feedback.textContent=error.message+" Check Indexing before retrying.";
+    feedback.textContent=actionFailure("Start reindexing selected Library versions",error,{area:"Indexing"});
     return;
   }finally{
     libraryBatchBusy=false;syncLibrarySelection();
@@ -10982,7 +11030,8 @@ async function pumpReviewPreviews(){
         });
       }catch(error){
         if(!p.preview.isConnected)continue;
-        p.preview.replaceChildren();quietText(p.preview,error.message);
+        p.preview.replaceChildren();quietText(p.preview,actionFailure("Load document preview",error,
+          {subject:{title:p.preview.closest("article,section")?.querySelector("h3,h4")?.textContent?.trim()},area:"Indexing"}));
         p.state="error";
         button(p.preview,"Retry document",()=>{queueReviewPreview(p);void pumpReviewPreviews();},"quiet");
       }
@@ -11171,7 +11220,7 @@ field("index-navigation").onkeydown=event=>{
   const next={ArrowLeft:(i+tabs.length-1)%tabs.length,ArrowRight:(i+1)%tabs.length,Home:0,End:tabs.length-1}[event.key];
   if(next===undefined)return;
   event.preventDefault();tabs[next].focus();
-  void visitDashboardView(()=>showIndexTab(tabs[next].dataset.indexTab)).catch(error=>{field("status").textContent=error.message;});
+  void visitDashboardView(()=>showIndexTab(tabs[next].dataset.indexTab)).catch(error=>{field("status").textContent=actionFailure("Open indexing tab",error,{subject:{title:tabs[next].textContent.trim()},area:"Indexing"});});
 };
 function signature(s) {
   return JSON.stringify([s.taxonomy_revision,s.active_sources,s.indexed,s.published,s.pending_taxonomy_proposals,
@@ -11319,7 +11368,7 @@ setInterval(async()=>{
       field("dossier-detail").replaceChildren();clearReindexHistory();
     }
     await settleReviewReindex(s);
-  }catch(error){if(activePage==="index-page")field("status").textContent=error.message;}
+  }catch(error){if(activePage==="index-page")field("status").textContent=actionFailure("Load indexing operations",error,{area:"Indexing"});}
   finally{indexPollBusy=false;}
 },3000);
 
@@ -11341,13 +11390,13 @@ async function startDashboard() {
     }
     session=await sessionResponse(response);
   } catch(error) {
-    if(field("reconnect").textContent!=="Reload workspace")requireReconnect(error.message);
+    if(field("reconnect").textContent!=="Reload workspace")requireReconnect(actionFailure("Connect to workspace",error));
     return;
   } finally{dashboardStarting=false;}
   // A page-rendering or data-read failure after successful login is not
   // an authentication failure. Keep the established dashboard session.
   try{await connected(session);}
-  catch(error){field("status").textContent=error.message;}
+  catch(error){field("status").textContent=actionFailure("Open workspace",error);}
 }
 setInterval(()=>{void checkBrowserSession();},SESSION_CHECK_MS);
 document.addEventListener("visibilitychange",()=>{
@@ -11978,7 +12027,7 @@ function renameSourceCategory(label,key){
         renderSourceDirectory();
       });
       announce("Category renamed.");
-    }catch(error){field("notice").classList.add("error");field("status").textContent=error.message;input.disabled=false;input.focus();}
+    }catch(error){field("notice").classList.add("error");field("status").textContent=actionFailure("Rename source category",error,{subject:{title:previous},area:"Sources"});input.disabled=false;input.focus();}
     finally{sourceDirectoryBusy=false;refreshSourceDirectoryAfterEdit();}
   };
   input.oninput=()=>input.setCustomValidity("");
@@ -12000,7 +12049,7 @@ async function loadSourceLibrary(offset=0,query=field("source-library-query").va
   try{
     result=await call("/api/v2/sources/library-authors?"+new URLSearchParams({query,offset}));
   }catch(error){
-    if(current())status.textContent=error.message;
+    if(current())status.textContent=actionFailure("Load authors from the Library",error,{area:"Sources"});
     return;
   }
   if(!current())return;
@@ -12324,7 +12373,8 @@ function queueSplitPreview(){
       updateSplitCommand();
     }catch(error){
       if(epoch!==splitEpoch)return;
-      preview.replaceChildren();splitPreview=null;splitPreviewError=error.message;updateSplitCommand();
+      preview.replaceChildren();splitPreview=null;splitPreviewError=actionFailure("Preview collection split",error,
+        {subject:{title:collectionLabel(splitCollection)},area:"Settings"});updateSplitCommand();
     }finally{
       if(epoch===splitEpoch)preview.setAttribute("aria-busy","false");
     }

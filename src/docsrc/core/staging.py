@@ -1180,8 +1180,8 @@ class Staging:
         source_filter=load_source_filter(self.db,actor,collection,monitored_source) if monitored_source else None
         sql,args=self._matching_rows(collection,state,query,author,tag=tag,selectable=selection,sort=sort,source_filter=source_filter)
         filtered=bool(query.strip() or author.strip() or kind or tag or source_filter)
-        from .admission_classifier import unclassified_candidates
-        retry_ids=unclassified_candidates(self.db,collection) if state=="inbox" else set()
+        from .admission_classifier import classification_candidates
+        retry_states=classification_candidates(self.db,collection) if state=="inbox" else {}
         if selection:
             # One read snapshot across all matching pages. Return only fields
             # needed for eligibility and fenced batch actions, not excerpts.
@@ -1189,27 +1189,33 @@ class Staging:
             for row in self._search_rows(collection,state,query,author,kind,tag=tag,selection=True,sort=sort,source_filter=source_filter):
                 item=self._summary(row,include_delivery=False)
                 item["classified"]=any(a["proposed"] is not None for a in item.pop("classifications",[]))
-                item["unclassified"]=row["id"] in retry_ids
+                assessed=retry_states.get(row["id"])
+                item["unclassified"]=assessed is False
+                item["reclassifiable"]=assessed is True
                 if item.get("tweet_preview"):
                     item["tweet_preview"]={"has_media":item["tweet_preview"].get("has_media",False)}
                 for output in item.get("outputs",[]):
                     output.pop("metadata",None)
                 items.append({k:item[k] for k in ("candidate_id","revision","state","retrieval",
-                    "classified","unclassified","forwarding_approved","tweet_preview","output_count","outputs","input") if k in item})
-            return {"items":items,"total":len(items),"unclassified_total":sum(item["unclassified"] for item in items)}
+                    "classified","unclassified","reclassifiable","forwarding_approved","tweet_preview","output_count","outputs","input") if k in item})
+            return {"items":items,"total":len(items),"unclassified_total":sum(item["unclassified"] for item in items),
+                    "reclassifiable_total":sum(item["reclassifiable"] for item in items)}
         if filtered:
-            rows=[];total=0;unclassified_total=0
+            rows=[];total=0;unclassified_total=0;reclassifiable_total=0
             for row in self._search_rows(collection,state,query,author,kind,tag=tag,sort=sort,source_filter=source_filter):
                 if offset<=total<offset+limit:rows.append(row)
                 total+=1
-                unclassified_total+=row["id"] in retry_ids
+                assessed=retry_states.get(row["id"])
+                unclassified_total+=assessed is False
+                reclassifiable_total+=assessed is True
         else:
-            unclassified_total=len(retry_ids)
+            reclassifiable_total=sum(retry_states.values())
+            unclassified_total=len(retry_states)-reclassifiable_total
             rows=self.db.execute(sql+" LIMIT ? OFFSET ?",(*args,limit,offset)).fetchall()
             count_sql,count_args=(sql,args) if sort=="newest" else self._matching_rows(collection,state,query,author)
             total=self.db.execute("SELECT count(*) FROM ("+count_sql.rsplit(" ORDER BY ",1)[0]+")",count_args).fetchone()[0]
         return {"items": [self._summary(row) for row in rows],"total":total,
-                "unclassified_total":unclassified_total,
+                "unclassified_total":unclassified_total,"reclassifiable_total":reclassifiable_total,
                 "next_offset": offset+limit if offset+limit<total else None, "capacity":self._usage(collection)}
 
     def author_examples(self, actor: Actor, collection: str, *, kind: str, author: str) -> list[dict]:

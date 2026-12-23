@@ -5,7 +5,7 @@ import { syncTagPicker } from './tag-picker.js';
 import { syncMonitoring } from './monitor-editor.js';
 import { monitorProfile, profileTitle } from './monitoring.js';
 import { contentObservation, locatorObservation } from './extraction.js';
-import { $, val, notice, action, call, choose, choiceValue, setChoices, text, hide, type CaptureProgress, type PendingCapture, type ViewState } from './ui.js';
+import { $, val, notice, action, call, choose, choiceValue, setChoices, text, hide, failure, type CaptureProgress, type PendingCapture, type ViewState } from './ui.js';
 let state: ViewState = {connected:false};
 let target: Target = { mode: 'auto' };
 let targetReady = false;
@@ -16,7 +16,21 @@ let busy = false;
 let receiptOnly = false;
 let refreshing = false;
 let lastAutoRefresh: string | undefined;
-type Lookup = {key:string; tweet:boolean; match?:CaptureMatch; failed?:boolean};
+function serverLabel(id=state.activeProfile) {
+    return state.profiles?.find(profile=>profile.id===id)?.label||'Docsrc server';
+}
+function collectionDisplay(id=choice('destination')) {
+    return state.capabilities?.destinations.find(collection=>collection.id===id)?.label||id||'Selected collection';
+}
+function captureSubject() {
+    const mode=choice('mode'), url=val('url').trim();
+    if(mode==='content')return 'Pasted text in '+collectionDisplay();
+    if(url&&url!==target.url&&['url','paired','bookmark'].includes(mode)){
+        try { return new URL(url).hostname+' · '+collectionDisplay(); } catch { return 'Entered URL · '+collectionDisplay(); }
+    }
+    return (target.title||'Current tab')+' · '+collectionDisplay();
+}
+type Lookup = {key:string; tweet:boolean; match?:CaptureMatch; error?:string};
 let lookup: Lookup | undefined;
 let lookupTimer: ReturnType<typeof setTimeout> | undefined;
 const captureActions = {retain: 'submit', forward: 'forwardSubmit', stage: 'stageSubmit'} as const;
@@ -103,15 +117,18 @@ async function updatePending(id:string,kind:PendingAction) {
     if(pendingActions.has(id))return;
     if(kind==='discard'&&!confirm('Discard this local submission? If Docsrc received it, the server keeps its copy.'))return;
     pendingActions.add(id);
+    const label=kind==='checkPending'?'Check submission status':kind==='retry'?'Retry submission':'Discard local submission';
+    const item=state.pendingCaptures?.find(p=>p.id===id)?.label||'Submission '+id.slice(0,8);
     pendingFeedback.set(id,kind==='checkPending'?'Checking status…':kind==='retry'?'Retrying this submission…':'Discarding local copy…');
     renderPending();
     try{
         const s=await call<ViewState>(kind,{id,confirmed:kind==='discard'});
-        const feedback=s.submissionError??s.statusMessage??(kind==='discard'?'Local submission discarded.':'Durable receipt received.');
+        const feedback=s.submissionError?failure(label,s.submissionError,item):s.statusMessage??
+            (kind==='discard'?'Local submission discarded.':'Durable receipt received.');
         if(s.pendingCaptures?.some(p=>p.id===id))pendingFeedback.set(id,feedback);
         else{pendingFeedback.delete(id);notice(feedback,!!s.submissionError);}
         show(s,receiptOnly);
-    }catch(e){pendingFeedback.set(id,(e as Error).message);}
+    }catch(e){pendingFeedback.set(id,failure(label,e,item,'Check the connection and use this submission’s controls to try again.'));}
     finally{pendingActions.delete(id);renderPending();}
 }
 function renderPending() {
@@ -277,7 +294,9 @@ function renderReceipts(s: ViewState) {
         const i = s.last.items[0]!;
         text('receiptText', `ID: ${s.last.id}\nDestination: ${s.last.destination}\nLast known server state: ${i.state}${i.reason ? ' (' + i.reason + ')' : ''}${i.version_id ? '\nVersion: ' + i.version_id : ''}${i.reference_state ? '\nReference: ' + i.reference_state : ''}${i.disposition ? '\nDisposition: ' + i.disposition : ''}${i.retention ? '\nRetention: ' + i.retention : ''}${i.accepted_scope ? '\nAccepted scope: ' + i.accepted_scope : ''}${i.coverage ? '\nCoverage: ' + i.coverage : ''}${i.retrieval_state ? '\nRetrieval: ' + i.retrieval_state : ''}${i.handling_intent ? '\nHandling: ' + i.handling_intent : ''}${i.confidence && i.confidence !== 'unassessed' ? '\nHuman confidence: ' + i.confidence : ''}${i.delivery_state ? '\nDelivery: ' + i.delivery_state : ''}`);
     } else text('receiptText', '');
-    text('receiptFeedback', refreshing ? 'Checking server status…' : entries.some(e => e.stale) ? 'Some statuses could not be refreshed. Last confirmed states are shown.' : '');
+    const staleCount=entries.filter(entry=>entry.stale).length;
+    text('receiptFeedback',refreshing?'Checking server status…':staleCount?
+        'Refresh receipts · '+staleCount+' '+(staleCount===1?'receipt':'receipts')+' unavailable. Showing last confirmed statuses. Check the connection and use Refresh.':'');
     $<HTMLButtonElement>('refresh').disabled = refreshing || !s.connected;
 }
 function show(s: ViewState, showReceipt = false) {
@@ -286,7 +305,7 @@ function show(s: ViewState, showReceipt = false) {
     const profiles=s.profiles??[], selected=profiles.find(p=>p.id===s.activeProfile);
     text('connection',s.connected?'Connected · '+(selected?.label??'Docsrc'):
         checkingConnection?'Checking connection…':selected?'Disconnected · '+selected.label:'Choose a server in Settings');
-    text('connectionError',s.connectionError??'');
+    text('connectionError',s.connectionError?failure('Connect to server',s.connectionError,selected?.label,'Check this server in Settings.'): '');
     hide('connectionError',!s.connectionError);
     hide('profileSelect',profiles.length<=1);
     setChoices(group('profileSelect'),profiles.map(p=>[p.id,p.label]),s.activeProfile??'');
@@ -350,13 +369,14 @@ group('profileSelect').addEventListener('change',async()=>{
         field('bookmarkOnSave').checked=false;
         show(s,false);
         notice('');
-    } catch(e) { show(state,receiptOnly); notice((e as Error).message,true); }
+    } catch(e) { show(state,receiptOnly); notice(failure('Switch server',e,serverLabel(profileId),'Reconnect to this server in Settings.'),true); }
     finally {busy=false;void refreshConnection();}
 });
 group('destination').addEventListener('change',async()=>{
     if(busy||!choice('destination')) return;
     stopConnectionCheck();
     const previous=state;
+    const destinationLabel=collectionDisplay();
     busy=true;
     group('profileSelect').disabled=true;
     group('destination').disabled=true;
@@ -368,7 +388,7 @@ group('destination').addEventListener('change',async()=>{
         field('bookmarkOnSave').checked=false;
         show(s,false);
         notice('Collection selected.');
-    } catch(e) {show(previous,receiptOnly);notice((e as Error).message,true);}
+    } catch(e) {show(previous,receiptOnly);notice(failure('Select collection',e,destinationLabel,'Check the authorized collections in Settings.'),true);}
     finally {busy=false;group('profileSelect').disabled=false;group('destination').disabled=false;updateConstraints();}
 });
 function updateConstraints() {
@@ -435,8 +455,8 @@ function renderCaptureLookup() {
     const detail=[match?.saved?'Already saved':'',forwarding==='forwarded'?'Already forwarded':
         forwarding==='queued'?'Forward queued':forwarding==='waiting'?'Waiting for consumer':
         forwarding==='none'&&(lookup?.tweet||match?.saved)?'No forward recorded':''].filter(Boolean).join(' · ');
-    text('captureLookup',detail||(lookup?.failed?'Could not check saved or forwarding status.':''));
-    hide('captureLookup',!detail&&!lookup?.failed);
+    text('captureLookup',detail||(lookup?.error?failure('Check saved or forwarding status',lookup.error,captureSubject()):''));
+    hide('captureLookup',!detail&&!lookup?.error);
     if(!busy){
         $<HTMLButtonElement>('stageSubmit').disabled=restoringDraft||!targetReady||!!match?.saved||!state.viewBinding||
             !state.capabilities?.destinations.find(d=>d.id===choice('destination'))?.handling.includes('stage');
@@ -467,7 +487,7 @@ function syncCaptureLookup(mode:Mode) {
             lookup=pending;
             lookupTimer=setTimeout(async()=>{
                 try { pending.match=await call<CaptureMatch>('captureLookup',{profileId:activeProfile,viewBinding,locator:url}); }
-                catch { pending.failed=true; }
+                catch(error) { pending.error=error instanceof Error?error.message:'Refresh the connection before checking again.'; }
                 if(lookup===pending)renderCaptureLookup();
             },150);
         }
@@ -493,6 +513,7 @@ async function submitCapture(handling:Handling) {
     const largeMediaOverride = !field('largeMediaOverride').disabled && field('largeMediaOverride').checked;
     const bookmarkOnSave=handling!=='forward'&&!field('bookmarkOnSave').disabled&&field('bookmarkOnSave').checked;
     const operation=handling==='forward'?'Forward':handling==='stage'?'Stage':bookmarkOnSave?'Save and bookmark':'Save';
+    const subject=captureSubject();
     localCapture={id:clientKey,operation,message:'Preparing capture in Firefox…',progress:{startedAt:Date.now()}};
     notice('');
     renderProgress();
@@ -565,7 +586,8 @@ async function submitCapture(handling:Handling) {
         const feedback=completed?(savedFallback?'Visible X post saved. Native retrieval was unavailable.':
             savedArticle?'X Article saved to the Library.':handling==='forward'?'Forwarding receipt received.':'Capture submitted.'):
             (result.statusMessage?result.statusMessage+' ':'')+'Check this capture under Pending submissions.';
-        notice(result.submissionError??feedback,!completed);
+        notice(completed?feedback:failure(operation,result.submissionError??feedback,subject,
+            result.submissionError?'Check this capture under Pending submissions.':undefined),!completed);
     } finally {
         localCapture=undefined;
         renderProgress();
@@ -578,9 +600,10 @@ async function submitCapture(handling:Handling) {
     }
 }
 for(const handling of HANDLINGS)
-    action(captureActions[handling],()=>submitCapture(handling),updateConstraints);
+    action(captureActions[handling],()=>submitCapture(handling),updateConstraints,()=>({item:captureSubject(),
+        next:'Check the capture options and selected destination before trying again.'}));
 action('settings', () => browser.runtime.openOptionsPage());
-async function refreshRecent() {
+async function refreshRecent(reportFailure=false) {
     if (refreshing || !state.connected || !state.recent?.length || (monitorProfile(target.url) && !receiptOnly)) return;
     refreshing = true;
     renderReceipts(state);
@@ -595,10 +618,11 @@ async function refreshRecent() {
             state = { ...state, recent: s.recent, last: s.last };
             renderReceipts(state);
         }
-    } catch {
+    } catch(error) {
         if(mark===connectionCheck&&state.activeProfile===profileId&&state.viewBinding===binding){
             const recent=state.recent?.map(entry=>({...entry,stale:true}));
             state={...state,recent,last:recent?.[0]};
+            if(reportFailure)notice(failure('Refresh capture receipts',error,serverLabel(profileId),'Check the server connection and try Refresh again.'),true);
         }
     } finally {
         refreshing = false;
@@ -611,7 +635,7 @@ function refreshRecentOnOpen() {
     lastAutoRefresh=binding;
     void refreshRecent();
 }
-action('refresh', refreshRecent);
+action('refresh',()=>refreshRecent(true));
 action('newCapture', async () => {
     await forgetDraft();
     clientKey = crypto.randomUUID();
@@ -623,8 +647,8 @@ action('newCapture', async () => {
     }
     show(state, false); notice('New capture.');
 });
-action('dashboard', async () => { if (!state.dashboard)
-    throw Error('Dashboard not configured.'); await browser.tabs.create({ url: state.dashboard }); });
+action('dashboard',async()=>{if(!state.dashboard)throw Error('The dashboard URL is unavailable.');
+    await browser.tabs.create({url:state.dashboard});},undefined,()=>({item:serverLabel(),next:'Check the dashboard path in Settings.'}));
 async function init() {
     const connection=call<ViewState>('popupState').then(s=>{
         show(s);
@@ -650,8 +674,8 @@ async function init() {
     targetReady=true;
     show(state,receiptOnly);
     if (target.error)
-        notice(target.error, true);
+        notice(failure('Read capture target',target.error,target.title||'Current tab','Reopen the add-on on the intended page or enter a URL.'),true);
     await connection;
     refreshRecentOnOpen();
 }
-void init().catch(e => notice((e as Error).message, true));
+void init().catch(e=>notice(failure('Open capture popup',e,undefined,'Reopen the Docsrc add-on.'),true));

@@ -1,4 +1,4 @@
-import { $, call, hide, text, type ViewState } from './ui.js';
+import { $, call, hide, text, failure, type ViewState } from './ui.js';
 
 type Suggestions={tags:string[];truncated:boolean};
 const input=$<HTMLInputElement>('tags'), list=$('tagSuggestions');
@@ -56,7 +56,8 @@ async function load(){
         const result=await call<Suggestions>('captureTags',args);
         if(mark!==epoch)return;
         vocabulary=result;feedback(result.truncated?'Suggestions limited; you can still enter any tag.':'');render();
-    }catch(e){if(mark===epoch)feedback((e as Error).message);}
+    }catch(e){if(mark===epoch)feedback(failure('Load tag suggestions',e,typeof args.destination==='string'?args.destination:undefined,
+        'Type a tag directly or reconnect to refresh suggestions.'));}
     finally{if(mark===epoch)loading=false;}
 }
 export function syncTagPicker(s:ViewState){

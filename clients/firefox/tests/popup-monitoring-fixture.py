@@ -37,6 +37,8 @@ def send(message):
     if kind=="target":
         value={"mode":"auto","url":"https://x.com/Example","tabId":7,"title":"(1) Example Writer (@Example) / X"}
     elif kind=="inspectAuthor":
+        if view.get("fixture_error"):
+            return {"ok":False,"error":"Docsrc is unavailable."}
         value=view
     elif kind=="saveAuthor":
         if not view["monitored"]:
@@ -215,6 +217,13 @@ with sync_playwright() as pw:
     submit.click()
     expect(fresh.get_by_role("button",name="Save changes",exact=True)).to_be_in_viewport()
     expect(fresh.locator("#monitorStatus")).to_contain_text("Author settings saved")
+    view["fixture_error"]=True
+    unavailable=open_popup()
+    expect(unavailable.locator("#monitorStatus")).to_have_text(
+        "Load author monitoring · https://x.com/Example · Not confirmed. Docsrc is unavailable. Check the selected collection and use Retry monitoring.")
+    expect(unavailable.get_by_role("button",name="Retry monitoring")).to_be_visible()
+    unavailable.close()
+    view.pop("fixture_error")
     # Existing capture tokens must not fall back to capture on author pages.
     state["capabilities"]["authorMonitoring"]=False
     state["options"]["authentication"]="required"

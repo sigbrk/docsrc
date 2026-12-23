@@ -547,7 +547,7 @@ _REPORTING_DECISIONS = """WITH retries AS (
     FROM admission_decisions d LEFT JOIN stage_requests r
         ON (r.collection,r.actor,r.id)=(d.collection,d.actor,d.request_id)
     LEFT JOIN latest l ON (l.collection,l.candidate_id)=(r.collection,r.candidate_id)
-        AND d.proposed IS NULL
+        AND (d.proposed IS NULL OR l.reason IS NULL)
     WHERE d.collection=? AND d.outcome IS NOT NULL AND d.actor NOT LIKE 'stage-classifier-%'
     UNION ALL
     SELECT l.actor,l.request_id,l.author_key,l.outcome,l.reason FROM latest l
@@ -844,12 +844,18 @@ def _read(db,collection,principal,request_id):
                       (collection,principal,request_id)).fetchone()
 
 
+def _criteria_digest(config: ClassifierSettings, policy: SourcePolicy, rubric: str) -> str:
+    return fingerprint([rubric,config.model,config.thresholds.model_dump(),config.max_item_bytes,
+                        config.max_output_tokens,config.use_recent_feedback,policy.archive,policy.delivery_enabled])
+
+
 def _claim(db,collection,principal,entry,policy,reason,revision,config,now,run_id=None):
+    rubric=rubric_digest(policy,reason,entry.get("reply_criteria"),discovery_context=entry.get("discovery_context"))
     db.execute("""INSERT INTO admission_decisions
         (collection,actor,request_id,author_key,input_digest,rubric_digest,config_revision,policy,model,run_id,created_at)
         VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
         (collection,principal,entry["request_id"],entry.get("author_key"),_identity(entry),
-         rubric_digest(policy,reason,entry.get("reply_criteria"),discovery_context=entry.get("discovery_context")),revision,_json(policy.model_dump(exclude={"classifier"})),
+         _criteria_digest(config,policy,rubric),revision,_json(policy.model_dump(exclude={"classifier"})),
          config.model,run_id,_stamp(now)))
     if "candidate_id" in entry:
         db.execute("INSERT INTO stage_requests VALUES (?,?,?,?,?,?)",
@@ -868,8 +874,9 @@ def _finish(db,collection,principal,entry,policy,config,now,judgment=None,reason
         raise IntegrityError("classifier decision no longer owns its claim")
 
 
-def _check_binding(row,entry,policy,reason,revision):
-    if (row["input_digest"]!=_identity(entry) or row["rubric_digest"]!=rubric_digest(policy,reason,entry.get("reply_criteria"),discovery_context=entry.get("discovery_context"))
+def _check_binding(row,entry,policy,reason,revision,config):
+    rubric=rubric_digest(policy,reason,entry.get("reply_criteria"),discovery_context=entry.get("discovery_context"))
+    if (row["input_digest"]!=_identity(entry) or row["rubric_digest"] not in {rubric,_criteria_digest(config,policy,rubric)}
         or row["config_revision"]!=revision or json.loads(row["policy"])!=policy.model_dump(exclude={"classifier"})):
         raise Conflict("frozen classifier decision binding changed")
 
@@ -1019,7 +1026,7 @@ def assess_steps(library,collection: str,principal: str,plan: dict,entries: list
         policy,reason=_policy(plan,entry)
         prior=_read(db,collection,principal,entry["request_id"])
         if prior is not None:
-            _check_binding(prior,entry,policy,reason,revision)
+            _check_binding(prior,entry,policy,reason,revision,config)
             if prior["outcome"] is None:
                 settle(entry,policy,reason,"interrupted_inference",stale=True,prior=prior)
             continue
@@ -1342,6 +1349,7 @@ def recover_staged_classification(library) -> None:
 def _staged_policy(db,collection: str,candidate: str,config: ClassifierSettings):
     """Resolve the committed collection/connector/author criteria for a new attempt."""
     from docsrc.connectors.base import ScheduleDefinition
+    from docsrc.connectors.reddit import RedditSettings
     from docsrc.connectors.twitter import TwitterSettings
     from docsrc.connectors.rss import RSSSettings
     from docsrc.connectors.substack import SubstackSettings
@@ -1380,6 +1388,11 @@ def _staged_policy(db,collection: str,candidate: str,config: ClassifierSettings)
             if channel is None:return None
             policy=channel.resolve_policy(policy)
             reason=reason_for_definition(db,definition.model_dump(mode="json"),author) or ""
+        elif definition.kind=="reddit":
+            account=next((a for a in RedditSettings.model_validate(definition.settings).accounts if a.author_url==author),None)
+            if account is None:return None
+            policy=account.resolve_policy(policy)
+            reason=reason_for_definition(db,definition.model_dump(mode="json"),author) or ""
         elif definition.kind in {"rss", "substack"}:
             feed=next((f for f in (SubstackSettings if definition.kind=="substack" else RSSSettings).model_validate(definition.settings).feeds
                        if f.endpoint==source["source_key"]),None)
@@ -1402,34 +1415,39 @@ def _staged_policy(db,collection: str,candidate: str,config: ClassifierSettings)
     return policy,reason,author,source["actor"] if source else None,reply_criteria,discovery_context,source["source_key"] if source else None
 
 
-def unclassified_candidates(db, collection: str, candidate: str|None=None) -> set[str]:
-    """Unclassified Inbox candidates available for a fenced retry snapshot.
+def classification_candidates(db, collection: str, candidate: str|None=None) -> dict[str,bool]:
+    """Inbox candidates available for a fenced retry, with prior-judgment status.
 
     Metadata only: evidence, current rubric and budgets are checked by the
     actual retry. In-progress/authorized pending acquisition and previously
     approved forwarding are not new classification work.
     """
-    sql="""SELECT c.id FROM stage_candidates c WHERE c.collection=? AND c.state='inbox'
+    sql="""SELECT c.id,EXISTS (SELECT 1 FROM stage_requests r JOIN admission_decisions d
+            ON (d.collection,d.actor,d.request_id)=(r.collection,r.actor,r.id)
+            WHERE (r.collection,r.candidate_id)=(c.collection,c.id) AND d.proposed IS NOT NULL) AS assessed
+        FROM stage_candidates c WHERE c.collection=? AND c.state='inbox'
         AND c.retrieval!='acquiring'
         AND NOT (c.retrieval='unacquired' AND EXISTS (
             SELECT 1 FROM stage_requests r JOIN capture_requests x
             ON (x.collection,x.actor,x.core_id)=(r.collection,r.actor,r.id)
             WHERE (r.collection,r.candidate_id)=(c.collection,c.id)
             AND x.handling='stage' AND x.retrieval=1))
-        AND NOT EXISTS (SELECT 1 FROM stage_requests r JOIN admission_decisions d
-            ON (d.collection,d.actor,d.request_id)=(r.collection,r.actor,r.id)
-            WHERE (r.collection,r.candidate_id)=(c.collection,c.id) AND d.proposed IS NOT NULL)
         AND NOT EXISTS (SELECT 1 FROM delivery_ext_reviews r
             WHERE (r.collection,r.candidate_id)=(c.collection,c.id)
             AND r.disposition='delivery' AND r.completed_at IS NOT NULL)
         AND NOT EXISTS (SELECT 1 FROM delivery_ext_intakes i
             WHERE (i.collection,i.candidate_id)=(c.collection,c.id))"""
-    return {r[0] for r in db.execute(sql+(" AND c.id=?" if candidate else ""),
+    return {r[0]:bool(r[1]) for r in db.execute(sql+(" AND c.id=?" if candidate else ""),
         (collection,candidate) if candidate else (collection,))}
 
 
-def classify_staged_steps(library,actor: Actor,collection: str,items: list[tuple[str,int]],*,provider=None):
-    """Retry unclassified Inbox candidates using the existing inference lane.
+def unclassified_candidates(db, collection: str, candidate: str|None=None) -> set[str]:
+    return {item for item,assessed in classification_candidates(db,collection,candidate).items() if not assessed}
+
+
+def classify_staged_steps(library,actor: Actor,collection: str,items: list[tuple[str,int]],*,provider=None,
+                          reclassify: bool=False, expected_revision: int|None=None):
+    """Classify or reassess Inbox candidates using the existing inference lane.
 
     Each explicit attempt has a separate durable decision linked to the exact
     candidate and revision. Original automatic decisions remain untouched.
@@ -1449,6 +1467,8 @@ def classify_staged_steps(library,actor: Actor,collection: str,items: list[tuple
     staging=Staging(library)
     staging.recover()
     revision,config=settings(db,collection)
+    if expected_revision is not None and revision!=expected_revision:
+        raise ActionConflict("Classifier settings changed after this run began. Start a new classification run from Staging to use the saved settings.")
     if not config.enabled or not config.allow_hosted:
         raise ActionConflict("The admission classifier is off for this collection. Enable it in Classifier settings and restart classification from Staging.")
     principal="stage-classifier-"+uuid4().hex
@@ -1461,7 +1481,7 @@ def classify_staged_steps(library,actor: Actor,collection: str,items: list[tuple
     reviewer=Actor(principal,frozenset({collection}),can_save=True,can_stage=True,can_review=True)
     try:
         for start in range(0,len(items),config.batch_size):
-            entries=[]; policies={}; values={}; expected={}
+            entries=[]; policies={}; values={}; expected={}; resolved_policies={}
             for candidate,version in items[start:start+config.batch_size]:
                 try:
                     row=staging._row(collection,candidate)
@@ -1471,8 +1491,9 @@ def classify_staged_steps(library,actor: Actor,collection: str,items: list[tuple
                     if candidate in library.active_review_acquisitions:
                         reasons["acquisition_in_progress"]+=1
                         continue
-                    if candidate not in unclassified_candidates(db,collection,candidate):
-                        reasons["no_longer_unclassified"]+=1
+                    assessed=classification_candidates(db,collection,candidate).get(candidate)
+                    if assessed is not reclassify:
+                        reasons["classification_eligibility_changed"]+=1
                         continue
                     resolved=_staged_policy(db,collection,candidate,config)
                     if resolved is None:
@@ -1492,6 +1513,26 @@ def classify_staged_steps(library,actor: Actor,collection: str,items: list[tuple
                     if identity is None or (format=="markdown" and identity.namespace=="tweet_status"):
                         reasons["insufficient_evidence"]+=1
                         continue
+                    evidence=_source_text(value,metadata,config.max_item_bytes) if identity.namespace=="tweet_status" else None
+                    reply=reply_criteria if evidence and evidence.get("tweet_preview",{}).get("is_reply") else None
+                    if reclassify:
+                        rubric=rubric_digest(policy,reason,reply,discovery_context=discovery_context)
+                        latest=db.execute("""SELECT d.rubric_digest,d.config_revision,d.policy FROM admission_decisions d
+                            JOIN stage_requests r ON (r.collection,r.actor,r.id)=(d.collection,d.actor,d.request_id)
+                            WHERE r.collection=? AND r.candidate_id=? AND d.proposed IS NOT NULL
+                            ORDER BY """+CANDIDATE_ASSESSMENT_ORDER+" LIMIT 1",(collection,candidate)).fetchone()
+                        if latest is not None:
+                            prior_policy=json.loads(latest["policy"])
+                            legacy={rubric}
+                            if identity.namespace=="tweet_status" and reply is None:
+                                legacy.update(rubric_digest(policy,reason,mode,discovery_context=discovery_context)
+                                              for mode in ("selective","normal"))
+                            if (latest["rubric_digest"]==_criteria_digest(config,policy,rubric) or
+                                latest["rubric_digest"] in legacy and latest["config_revision"]==revision and
+                                prior_policy["archive"]==policy.archive and prior_policy["delivery_enabled"]==policy.delivery_enabled):
+                                reasons["classifier_criteria_unchanged"]+=1
+                                continue
+                        resolved_policies[candidate]=resolved
                     require_identity(db,collection,identity)
                     found=library._document(collection,identity)
                     if found:require_active(db,found["id"],collection)
@@ -1510,7 +1551,7 @@ def classify_staged_steps(library,actor: Actor,collection: str,items: list[tuple
                         "external_id":identity.external_id},"metadata":metadata,"policy_key":key,
                         "author_key":author,"feedback_actor":feedback_actor or principal,**origin,
                         **({"source_key":source_key} if source_key else {}),
-                        **({"reply_criteria":reply_criteria} if identity.namespace=="tweet_status" else {})})
+                        **({"reply_criteria":reply} if reply else {})})
                     values[request_id]=value
                     expected[candidate]=version
                 except (CoreError,ValueError,TypeError,UnicodeError):
@@ -1522,7 +1563,8 @@ def classify_staged_steps(library,actor: Actor,collection: str,items: list[tuple
                 candidate=entry["candidate_id"]
                 row=db.execute("SELECT state,revision FROM stage_candidates WHERE collection=? AND id=?",
                                (collection,candidate)).fetchone()
-                return row is not None and row["revision"]==expected[candidate] and row["state"]=="inbox"
+                return (row is not None and row["revision"]==expected[candidate] and row["state"]=="inbox" and
+                        (not reclassify or _staged_policy(db,collection,candidate,config)==resolved_policies[candidate]))
             plan={"classifier":{"revision":revision,"config":config.model_dump(mode="json")},"policies":policies}
             try:
                 yield from assess_steps(library,collection,principal,plan,entries,
@@ -1570,6 +1612,9 @@ def classify_staged_steps(library,actor: Actor,collection: str,items: list[tuple
                             row=staging._row(collection,candidate)
                             if row["revision"]!=receipt.revision or row["state"]!="inbox":
                                 raise Conflict("candidate changed after acquisition")
+                            if reclassify and (settings(db,collection)[0]!=revision or
+                                    _staged_policy(db,collection,candidate,config)!=resolved_policies[candidate]):
+                                raise Conflict("classifier criteria changed during acquisition")
                         if row["retrieval"]!="ready":
                             raise CoreError("acquisition did not produce a ready candidate")
                         if outcome=="archive":
@@ -1611,7 +1656,8 @@ def decision(db,collection: str,principal: str,entry: dict,plan: dict) -> dict|N
     row=_read(db,collection,principal,entry["request_id"])
     if row is None or row["outcome"] is None:
         raise IntegrityError("missing settled admission decision")
-    _check_binding(row,entry,policy,reason,plan["classifier"]["revision"])
+    _check_binding(row,entry,policy,reason,plan["classifier"]["revision"],
+                   ClassifierSettings.model_validate(plan["classifier"]["config"]))
     return dict(row)
 
 

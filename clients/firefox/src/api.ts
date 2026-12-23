@@ -5,7 +5,7 @@ export class ApiError extends Error {
 export function retryDelay(header: string | null, now = Date.now()): number { if (!header)
     return 0; const t = /^\d+$/.test(header) ? Number(header) * 1000 : Date.parse(header) - now; return Number.isFinite(t) ? Math.max(0, t) : 0; }
 export async function checkPermissions(base: string) { const p = await browser.permissions.getAll(); if (!Array.isArray(p.data_collection) || DATA_TYPES.some(d => !p.data_collection!.includes(d)))
-    fail('Required Firefox data consent is missing or revoked.'); if (!await browser.permissions.contains({ origins: [permissionPattern(base)] }))
+    fail('Required Firefox data consent is missing or revoked. Review permissions for Docsrc in Firefox Add-ons.'); if (!await browser.permissions.contains({ origins: [permissionPattern(base)] }))
     fail('Server host permission is missing or revoked. Reconnect in settings.'); }
 export const ROUTES = { capabilities: '/api/v2/capabilities', captures: '/api/v2/captures', captureLookup: '/api/v2/capture-lookup' } as const;
 const CAPTURE_ERRORS=new Set(['already_saved_for_staging','capture_rejected','capture_state_conflict','capture_id_conflict','capture_destination_changed']);
@@ -66,12 +66,23 @@ export async function request(options: Options, token: string, path: string, bod
             r = await fetch(url.href, { method: body === undefined ? 'GET' : 'POST', headers: { ...(token ? {Authorization: 'Bearer ' + token} : {'X-Docsrc-Client':'1'}), ...(options.installationId ? {'X-Docsrc-Installation': options.installationId} : {}), ...(options.principalId ? {'X-Docsrc-Principal': options.principalId} : {}), ...(binding ? {'X-Docsrc-Capture-Binding':binding} : {}), Accept: 'application/json', ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}) }, body, credentials: 'omit', redirect: 'error', cache: 'no-store', referrerPolicy: 'no-referrer', signal });
         }
         catch {
-            throw new ApiError('Network, TLS, redirect or timeout error. Outcome may be unknown.');
+            throw new ApiError(body===undefined?'Firefox could not get a response from this server. Check its address and connection.':
+                'Firefox could not confirm a server response. Check the server and the original submission before sending it again.');
         }
-        const errorCode=r.status===409&&path.startsWith(ROUTES.captures)?r.headers.get('X-Docsrc-Error'):null;
-        if (!r.ok && (!errorCode || !CAPTURE_ERRORS.has(errorCode))) {
-            const messages: Record<number, string> = { 401: 'Credential expired or rejected. Reconnect.', 403: 'Server denied this operation.', 404: 'Route or scope unavailable.', 409: monitoring ? 'Author settings changed. Reopen the editor to load the latest settings.' : 'Docsrc reported a conflict. Check the status of this attempt.', 413: 'Payload too large; reduce input or use an authorized CLI route.', 422: monitoring ? 'Settings rejected. Check polling bounds, priority limit and open reply-discovery windows.' : 'Server rejected the request contract.', 429: 'Server rate limit/backlog; retry later.', 503: 'Server unavailable; retry later.' };
-            throw new ApiError(messages[r.status] || `Server returned HTTP ${r.status}.`, r.status, retryDelay(r.headers.get('Retry-After')));
+        const errorCode=r.status===409?r.headers.get('X-Docsrc-Error'):null;
+        const specific=errorCode&&(path.startsWith(ROUTES.captures)&&CAPTURE_ERRORS.has(errorCode)||monitoring&&errorCode==='action_conflict');
+        if (!r.ok && !specific) {
+            const messages: Record<number,string>={401:'The server rejected or expired the credential. Reconnect in Settings.',
+                403:'The server denied access. Check the selected collection and its capture token in Settings.',
+                404:'The server could not find this item or route. Verify the server version and collection.',
+                409:monitoring?'The server detected an author settings conflict. Reopen the author editor to reload current settings.':
+                    'Docsrc detected a conflict. Check the original submission’s status before retrying.',
+                413:'The submission exceeds the server size limit. Reduce the selected content or attachments.',
+                422:monitoring?'Docsrc rejected the author settings. Review the polling limits, priority and reply settings.':
+                    'Docsrc rejected the submission. Review the capture mode and fields before retrying.',
+                429:'The server is rate-limiting requests. Wait before retrying.',
+                503:'Docsrc is unavailable. Check the server and the original submission before retrying.'};
+            throw new ApiError(messages[r.status]||`Docsrc returned HTTP ${r.status}. Check the server and the current item before retrying.`,r.status,retryDelay(r.headers.get('Retry-After')));
         }
         if(r.ok&&binding&&r.headers.get('X-Docsrc-Capture-Binding')!==binding)
             throw new ApiError('The server did not verify the exact request. Update Docsrc before checking again.',409);

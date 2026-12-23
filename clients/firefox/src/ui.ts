@@ -45,24 +45,33 @@ export const val = (id: string) => $<HTMLInputElement>(id).value;
 export const checked = (id: string) => $<HTMLInputElement>(id).checked;
 export function text(id: string, value: string) { $(id).textContent = value; }
 export function hide(id: string, hidden: boolean) { $(id).hidden = hidden; }
-export async function call<T>(type: string, args: Record<string, unknown> = {}): Promise<T> { const r = await browser.runtime.sendMessage({ type, ...args }) as {
-    ok: boolean;
-    value: T;
-    error?: string;
-}; if (!r?.ok)
-    throw Error(r?.error || 'Extension background unavailable.'); return r.value; }
+export async function call<T>(type: string, args: Record<string, unknown> = {}): Promise<T> {
+    let response: {ok:boolean;value:T;error?:string};
+    try { response=await browser.runtime.sendMessage({type,...args}) as typeof response; }
+    catch { throw Error('Firefox could not reach the Docsrc add-on. Reopen the add-on before trying again.'); }
+    if(!response?.ok)throw Error(response?.error||'Firefox did not get a result from the Docsrc add-on. Reopen it and check the latest status.');
+    return response.value;
+}
 export function notice(s: string, error = false) { text('notice', s); $('notice').classList.toggle('error', error); }
-export function action(id: string, fn: () => Promise<void> | void, settled?: () => void) { const b = $<HTMLButtonElement>(id); b.addEventListener('click', async (e) => { e.preventDefault(); if (b.disabled)
-    return; b.disabled = true; try {
-    await fn();
+export function failure(action:string,error:unknown,item?:string,next?:string):string {
+    const detail=error instanceof Error?error.message:typeof error==='string'?error:'';
+    const heading=[action,item].filter(Boolean).join(' · ');
+    return heading+' · Not confirmed. '+(detail||'Firefox did not receive a reason.')+(next?' '+next:'');
 }
-catch (e) {
-    notice((e as Error).message, true);
+export function action(id:string,fn:()=>Promise<void>|void,settled?:()=>void,
+                       context?:()=>{label?:string;item?:string;next?:string}) {
+    const button=$<HTMLButtonElement>(id);
+    button.addEventListener('click',async event=>{
+        event.preventDefault();
+        if(button.disabled)return;
+        const {label,item,next}=context?.()??{};
+        const name=label||button.getAttribute('aria-label')||button.textContent?.trim()||'Use Docsrc';
+        button.disabled=true;
+        try { await fn(); }
+        catch(error) { notice(failure(name,error,item,next||'Check the current state in Docsrc before retrying.'),true); }
+        finally { button.disabled=false;settled?.(); }
+    });
 }
-finally {
-    b.disabled = false;
-    settled?.();
-} }); }
 export type Choice = readonly [value:string,label:string,disabled?:boolean];
 export const choiceValue = (group:HTMLFieldSetElement) => group.querySelector<HTMLInputElement>('input:checked')?.value??'';
 export function choose(group:HTMLFieldSetElement,value:string) {

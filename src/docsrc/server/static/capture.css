@@ -1149,7 +1149,8 @@ html:has(.source-inspector[open]){overflow:hidden}
   #dashboard .dashboard-page[data-reading] :is(.queue-toolbar,.staging-toolbar){padding:6px 10px}
   #dashboard .queue-search{flex-wrap:wrap;gap:4px}
   #dashboard .queue-search .queue-summary{flex:1 1 90px}
-  #dashboard .queue-search #stage-classify{margin-left:auto;font-size:11.5px}
+  #dashboard .queue-search :is(#stage-classify,#stage-reclassify){font-size:11.5px}
+  #dashboard .queue-search #stage-classify,#dashboard .queue-search #stage-classify[hidden]+#stage-reclassify{margin-left:auto}
   #dashboard .queue-search .search-suggestions-field{flex-basis:calc(100% - 176px)}
   #dashboard .queue-search :is(button:not(.search-clear),input){min-height:42px}
   #dashboard .queue-search input[type=search]{font-size:16px}

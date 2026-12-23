@@ -1,5 +1,5 @@
 import { type Account, type DiscoveryContext, type Example, type Monitoring, type PollTier, type ResearchPriority, type Rubric, monitorProfile, researchPriorities } from './monitoring.js';
-import { $, call, choose, choiceValue, hide, setChoices, text, type Choice, type ViewState } from './ui.js';
+import { $, call, choose, choiceValue, hide, setChoices, text, failure, type Choice, type ViewState } from './ui.js';
 import type { Target } from './contracts.js';
 
 const processing:Choice[]=[['automatic','Automatic — apply policies'],['review','Manual approval']];
@@ -151,6 +151,7 @@ function renderForm(m:Monitoring,form:HTMLFormElement,storageKey:string,draft:Au
     form.replaceChildren();
     const formEpoch=epoch;
     const a=m.account,p=a.policy,r=p?.classifier??{};
+    const subject=a.author_url;
     const combined=[...new Set([a.monitoring_reason,r.research_interests].map(s=>s?.trim()).filter(Boolean))].join('\n\n');
     const researchPriority=a.research_priority===undefined?null:optionField(form,'Research priority',
         Object.entries(researchPriorities),a.research_priority??'standard');
@@ -266,7 +267,7 @@ function renderForm(m:Monitoring,form:HTMLFormElement,storageKey:string,draft:Au
         const operation=Object.keys(changes).length
             ? browser.storage.session.set({[storageKey]:{revision:revision(),changes}})
             : browser.storage.session.remove(storageKey);
-        void operation.catch(()=>{if(formEpoch===epoch)setStatus('Firefox couldn’t keep these author edits after the popup closes.');});
+        void operation.catch(e=>{if(formEpoch===epoch)setStatus(failure('Keep author draft',e,subject,'Leave the popup open until you save these edits.'));});
     }
     if(draft){
         const changes=draft.changes;
@@ -323,7 +324,7 @@ function renderForm(m:Monitoring,form:HTMLFormElement,storageKey:string,draft:Au
                 policy:{admission:optional(choiceValue(admission)),archive:optional(choiceValue(archive)),delivery_enabled:deliveryValue===''?null:deliveryValue==='true',classifier}};
             form.inert=true;submit.disabled=true;
             submit.textContent='Saving…';await onSave(account);
-        } catch(e){if(formEpoch===epoch)setStatus((e as Error).message);} finally{
+        } catch(e){if(formEpoch===epoch)setStatus(failure(submitLabel,e,subject,'Review the author settings, then try again.'));} finally{
             if(formEpoch===epoch) form.inert=false;
             submit.disabled=false;submit.textContent=submitLabel;
         }
@@ -369,7 +370,8 @@ async function load(mark:number){
         ]);
         if(mark!==epoch)return;
         showBadge(m);setStatus(status(m));edit(m,mark,entries[boundKey] as AuthorDraft|undefined);
-    } catch(e){if(mark===epoch){setStatus((e as Error).message);hide('monitorRetry',false);}}
+    } catch(e){if(mark===epoch){setStatus(failure('Load author monitoring',e,typeof args.authorUrl==='string'?args.authorUrl:$('sourceLabel').textContent||undefined,
+        'Check the selected collection and use Retry monitoring.'));hide('monitorRetry',false);}}
 }
 export function syncMonitoring(s:ViewState,target:Target,receiptOnly:boolean){
     const p=monitorProfile(target.url);

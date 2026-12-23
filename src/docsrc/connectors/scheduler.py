@@ -30,7 +30,7 @@ from docsrc.acquisition.network import fetch, failure_detail, NetworkFailure, Pr
 from docsrc.acquisition.substack import (fetch_post as substack_fetch_post, fetch_archive as substack_fetch_archive,
     SubstackAccessError, SubstackCookieError)
 from docsrc.core import source_directory as directory
-from docsrc.core.commands import Actor, Conflict, CoreError, IntegrityError, IntakeBlocked, IntakeRequest, ReviewCommand
+from docsrc.core.commands import ActionConflict, Actor, Conflict, CoreError, IntegrityError, IntakeBlocked, IntakeRequest, ReviewCommand
 from docsrc.core.filesystem import MAX_PACKET_BYTES, checked_dir, fsync_dir, write_new
 from docsrc.core.intake import acquire_steps
 from docsrc.core import admission_classifier as classifier
@@ -1023,7 +1023,7 @@ class Scheduler:
         self._monitoring_author_access(actor,collection)
         adapter,row,definition,rev,_=self._author_definition(collection,kind)
         if generation!=(row["generation"] if row else None) or revision!=rev:
-            raise Conflict("Author settings changed; reopen the editor before saving.")
+            raise ActionConflict("Author settings changed. Reopen the author editor to load the latest settings before saving.")
         desired=adapter.upsert(collection,definition,handle,account)
         result=self._configure(desired,expected_revision=rev)
         # First watch-list creation is explicitly requested via Monitor author.

@@ -1,9 +1,10 @@
 import { baseUrl, permissionPattern, validateOptions, validateToken, type Options } from './contracts.js';
-import { $, val, checked, notice, action, call, choiceValue, setChoices, hide, text, type ViewState } from './ui.js';
+import { $, val, checked, notice, action, call, choiceValue, setChoices, hide, text, failure, type ViewState } from './ui.js';
 let state: ViewState = {connected:false};
 const servers=$<HTMLFieldSetElement>('profiles');
 const formElement=$<HTMLFormElement>('server-settings');
 const save=$<HTMLButtonElement>('saveServer');
+const profileLabel=(id=choiceValue(servers))=>state.profiles?.find(profile=>profile.id===id)?.label||val('profile-name').trim()||'New server';
 function tokenField(access?: 'trusted'|'token') {
     hide('token-field',access==='trusted');
     text('token-label',access==='token'?'Capture token (optional)':'Capture token (leave blank for trusted access)');
@@ -21,11 +22,12 @@ function show(s: ViewState) {
     text('collections',s.capabilities?.destinations.map(d=>d.label).join(', ')||'No currently authorized collections.');
     $<HTMLInputElement>('token').value='';
     tokenField(current?.access);
-    const connection=s.connected?'Connected · '+s.options?.base:s.connectionError??'Disconnected / locked';
-    notice(s.statusMessage?s.statusMessage+' '+connection:connection);
+    const connection=s.connected?'Connected · '+s.options?.base:s.connectionError?
+        failure('Connect to server',s.connectionError,current?.label,'Check the server address and capture token above.'):'Disconnected';
+    notice(s.statusMessage?s.statusMessage+' '+connection:connection,!!s.connectionError&&!s.connected);
 }
 servers.addEventListener('change',async()=>{
-    const id=choiceValue(servers);
+    const id=choiceValue(servers),label=profileLabel(id);
     save.disabled=servers.disabled=true;
     try {
         if(id) show(await call<ViewState>('switchProfile',{id}));
@@ -41,7 +43,7 @@ servers.addEventListener('change',async()=>{
             text('collections','Save to load the server’s collections.');
             notice('');
         }
-    } catch(e) { show(state); notice((e as Error).message,true); }
+    } catch(e) { show(state); notice(failure('Switch server',e,label,'Check the saved address and token.'),true); }
     finally {save.disabled=servers.disabled=false;}
 });
 function form(): Options {
@@ -56,7 +58,7 @@ async function saveChanges(profileId:string) {
     const pattern=permissionPattern(o.base);
     // Request only the selected host grant in this user gesture.
     const granted=await browser.permissions.request({origins:[pattern]});
-    if(!granted) throw Error('Host permission denied.');
+    if(!granted) throw Error('Firefox host permission was declined. Allow access to this server when prompted.');
     try {
         show(await call<ViewState>('saveServer',{options:o,token,profile,profileId}));
     } catch(e) {
@@ -71,18 +73,18 @@ formElement.onsubmit=async event=>{
     const id=choiceValue(servers);
     save.disabled=servers.disabled=true;
     try {await saveChanges(id);}
-    catch(e) {notice((e as Error).message,true);}
+    catch(e) {notice(failure(id?'Save server changes':'Add server',e,profileLabel(id),'Review the server fields and try again.'),true);}
     finally {save.disabled=servers.disabled=false;}
 };
 action('removeProfile',async()=>{
     const id=choiceValue(servers);
     if(id&&confirm('Remove this server and its local grants? Server records are retained.'))
         show(await call<ViewState>('removeProfile',{id}));
-});
-action('logout',async()=>show(await call<ViewState>('logout')));
+},undefined,()=>({item:profileLabel()}));
+action('logout',async()=>show(await call<ViewState>('logout')),undefined,()=>({item:profileLabel()}));
 for(const id of ['disconnect','clear']) action(id,async()=>{
     if(!confirm('Disconnect all servers and discard all pending submissions on this device? Any request Docsrc received stays on its server.'))
         return;
     show(await call<ViewState>('disconnect',{discard:true,clear:id==='clear'}));
 });
-void call<ViewState>('state').then(show).catch(e=>notice(e.message,true));
+void call<ViewState>('state').then(show).catch(e=>notice(failure('Load server settings',e,undefined,'Reopen Docsrc Settings.'),true));

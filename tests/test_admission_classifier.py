@@ -325,6 +325,47 @@ class AdmissionIntegrationTest(unittest.TestCase):
                 infer.assert_not_called()
             self.assertEqual((stale["skipped"],stale["reasons"]),(1,{"candidate_changed":1}))
 
+    def test_inbox_reclassification_requires_changed_criteria_and_routes_new_decision(self):
+        from docsrc.core.io_steps import run_inline
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            config=self.configured(lib,delivery_enabled=False)
+            scheduler=self.scheduler(lib,self.adapter(("one",)))
+            scheduler.configure(LOCAL_OWNER,self.fixture())
+            first=assessment(confidence=.1)
+            del first["time_sensitivity"]
+            with patch.object(classifier,"infer",return_value=result(first)):
+                self.assertEqual(scheduler.poll(LOCAL_OWNER,"reference-fixture")["counts"]["staged"],1)
+            stage=Staging(lib)
+            [item]=stage.list(LOCAL_OWNER,selection=True)["items"]
+            self.assertTrue(item["reclassifiable"])
+            self.assertFalse(item["unclassified"])
+            binding=[(item["candidate_id"],item["revision"])]
+
+            def retry(revision,provider):
+                return run_inline(classifier.classify_staged_steps(lib,LOCAL_OWNER,"reference",binding,
+                    reclassify=True,expected_revision=revision,provider=provider))
+
+            with patch.object(classifier,"infer") as infer:
+                self.assertEqual(retry(1,infer)["reasons"],{"classifier_criteria_unchanged":1})
+                classifier.configure(lib,LOCAL_OWNER,"reference",1,config.model_copy(update={"daily_requests":200}))
+                self.assertEqual(retry(2,infer)["reasons"],{"classifier_criteria_unchanged":1})
+                with self.assertRaisesRegex(Conflict,"settings changed"):
+                    retry(1,infer)
+                infer.assert_not_called()
+
+            classifier.configure(lib,LOCAL_OWNER,"reference",2,config.model_copy(update={"defaults":
+                config.defaults.model_copy(update={"classifier":Rubric(research_interests="Only detailed synthetic evidence")})}))
+            new=assessment(relevance="irrelevant")
+            del new["time_sensitivity"]
+            with patch.object(classifier,"infer",return_value=result(new)) as infer:
+                self.assertEqual(retry(3,infer)["dispositions"],{"filtered":1})
+                infer.assert_called_once()
+            self.assertEqual(stage.list(LOCAL_OWNER)["total"],0)
+            [entry]=stage.list(LOCAL_OWNER,state="filtered")["items"]
+            self.assertEqual([d["outcome"] for d in entry["classifications"]],["filter","review"])
+            self.assertEqual(classifier.status(lib,LOCAL_OWNER,"reference")["outcomes"],{"filter":1})
+
     def test_frozen_inference_receives_all_three_rubric_scopes(self):
         with open_installation(self.state) as (i,db):
             lib=Library(i,db)

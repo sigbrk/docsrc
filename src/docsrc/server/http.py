@@ -259,6 +259,8 @@ class StagedClassifierSelection(Strict):
 
 class StagedClassifierInput(Strict):
     items: list[StagedClassifierSelection]=Field(min_length=1,max_length=50)
+    reclassify: bool=False
+    classifier_revision: int|None=Field(default=None,ge=0)
 
 
 class ClassifierCorrectionInput(Strict):
@@ -1537,7 +1539,8 @@ class Handler(BaseHTTPRequestHandler):
         if path=="/api/v2/staging/classify-unclassified" and post:
             m=self._model(StagedClassifierInput)
             result=yield from admission_classifier.classify_staged_steps(lib,actor,collection,
-                [(item.candidate_id,item.revision) for item in m.items])
+                [(item.candidate_id,item.revision) for item in m.items],
+                reclassify=m.reclassify,expected_revision=m.classifier_revision)
             self._json(200,result)
             return
         if path=="/api/v2/staging/classifier-audit/correct" and post:

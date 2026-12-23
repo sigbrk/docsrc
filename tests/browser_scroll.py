@@ -95,6 +95,16 @@ with sync_playwright() as pw:
     assert page.evaluate("window.clearFixtureCalled")
     assert not clear.is_visible()
     page.locator("#clear-fixture").evaluate("el=>el.remove()")
+    page.evaluate("""()=>{
+      const card=append(document.body,"section","");card.id="failure-fixture";card.className="stage-card";
+      sourceTitle(card,"Fixture article");
+      button(card,"Save to Library",()=>{throw Object.assign(Error("Docsrc lost contact with the provider."),
+        {recovery:"Check Operations before retrying."});});
+    }""")
+    page.locator("#failure-fixture button").click()
+    assert page.locator("#status").text_content()==(
+        "Save to Library · Fixture article · Not confirmed. Docsrc lost contact with the provider. Check Operations before retrying.")
+    page.locator("#failure-fixture").evaluate("el=>el.remove()")
     page.evaluate("""fixture=>{
       selectedCollection='reference';browserSession={installation:'fixture'};
       field('login-brand').hidden=true;field('dashboard').hidden=false;
@@ -955,10 +965,11 @@ with sync_playwright() as pw:
               const pending=body?.pending_discards;
               return {staging:inbox.length,library:0,...(pending?{pending_inbox:inbox.filter(id=>pending.includes(id))}:{})};
             }
-            if(path.endsWith("/connectors/classifier"))return {config:{enabled:true,batch_size:classificationBatchSize}};
+            if(path.endsWith("/connectors/classifier"))return {revision:7,config:{enabled:true,batch_size:classificationBatchSize}};
             if(path.endsWith("/operations"))return {operations:{},recovery_required:false};
             if(path.endsWith("/staging/classify-unclassified")){
               classificationCalls.push(body);
+              if(body.reclassify)return {classified:0,skipped:body.items.length,reasons:{classifier_criteria_unchanged:body.items.length}};
               if(holdClassification){
                 holdClassification=false;
                 await new Promise(resolve=>window.releaseClassification=resolve);
@@ -985,9 +996,11 @@ with sync_playwright() as pw:
               if(discardCalls.length)throw Error("Simulated list refresh failure");
               const params=new URLSearchParams(path.split("?")[1]);
               const offset=Number(params.get("offset")||0),limit=Number(params.get("limit")||25);
-              const all=fixtureItems.map(i=>({...i,unclassified:i.state==="inbox"&&!i.classified&&!i.forwarding_approved}));
+              const all=fixtureItems.map(i=>({...i,unclassified:i.state==="inbox"&&!i.classified&&!i.forwarding_approved,
+                reclassifiable:i.state==="inbox"&&!!i.classified&&!i.forwarding_approved}));
               return {items:params.get("selection")==="1"?all:all.slice(offset,offset+limit),total:all.length,
-                unclassified_total:all.filter(i=>i.unclassified).length,capacity:{items:fixtureItems.length,max_items:100,bytes:0,max_bytes:1000},next_offset:offset+limit<fixtureItems.length?offset+limit:null};
+                unclassified_total:all.filter(i=>i.unclassified).length,reclassifiable_total:all.filter(i=>i.reclassifiable).length,
+                capacity:{items:fixtureItems.length,max_items:100,bytes:0,max_bytes:1000},next_offset:offset+limit<fixtureItems.length?offset+limit:null};
             }
             if(path.endsWith("/actions")){
               if(body.user_context){
@@ -1113,6 +1126,10 @@ with sync_playwright() as pw:
     assert "Saved: 3" in staging.locator("#status").inner_text()
     assert staging.locator("#stage-classification-progress").is_hidden()
     assert staging.locator("#stage-classify").is_hidden()
+    staging.get_by_role("button",name="Reclassify Inbox",exact=True).click()
+    staging.wait_for_function("field('status').textContent.includes('already use the saved classifier criteria')")
+    assert staging.evaluate("classificationCalls.slice(2).every(body=>body.reclassify && body.classifier_revision===7)")
+    assert sum(len(batch["items"]) for batch in staging.evaluate("classificationCalls.slice(2)"))==3
     # A shrinking Inbox must still auto-page and its global badge must
     # reconcile after each committed batch (without waiting for the timer).
     staging.evaluate("""async()=>{
