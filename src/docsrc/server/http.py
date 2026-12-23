@@ -31,7 +31,7 @@ from docsrc.core.collections import (
 )
 from docsrc.core.deletion import plan_delete,delete,withdraw,withdrawn,plan_batch_delete,delete_batch,MAX_BATCH_SOURCES
 from docsrc.core.staging import AlreadySavedForStaging, Staging
-from docsrc.core.status import status,operations,recover_operations,navigation_counts,library_sequence,connector_http_failure
+from docsrc.core.status import status,operations,recover_operations,navigation_counts,library_sequence,staging_snapshot,connector_http_failure
 from docsrc.core import delivery,server_transfer
 from docsrc.core.metadata_edit import MetadataEdit,correct_metadata
 from docsrc.connectors.scheduler import Scheduler,MAX_CONFIG_BYTES,PollTierConflict
@@ -132,6 +132,7 @@ class EmptyInput(Strict):
 class NavigationCountsInput(Strict):
     pending_discards: list[str] | None=Field(default=None,max_length=10000)
     include_library_sequence: bool=False
+    staging_view: Literal["inbox","filtered","all"] | None=None
     library_delivery: list[Annotated[str,Field(pattern=r"^[0-9a-f]{32}$")]]=Field(default_factory=list,max_length=100)
     staging_delivery: list[Annotated[str,Field(pattern=r"^[0-9a-f]{32}$")]]=Field(default_factory=list,max_length=100)
 
@@ -1308,6 +1309,8 @@ class Handler(BaseHTTPRequestHandler):
             counts: dict[str,object]={**navigation_counts(lib,actor,collection,pending_discards=options.pending_discards)}
             if options.include_library_sequence:
                 counts["library_sequence"]=library_sequence(lib,collection)
+            if options.staging_view is not None:
+                counts["staging_snapshot"]=staging_snapshot(lib,collection,options.staging_view)
             if options.library_delivery:
                 catalog=Catalog(lib)
                 counts["library_delivery"]={document:catalog.dashboard_state(collection,document)["forwarding_state"]
@@ -1582,10 +1585,14 @@ class Handler(BaseHTTPRequestHandler):
             q=parse_qs(parsed.query,keep_blank_values=True,max_num_fields=10)
             if set(q)-{"state","limit","offset","query","author","kind","tag","selection","sort","monitored_source"} or any(len(v)!=1 for v in q.values()):
                 raise ValueError("invalid staging query")
-            result=staging.list(actor,collection,state=q.get("state",["inbox"])[0],
+            state=q.get("state",["inbox"])[0]
+            selection=q.get("selection",["0"])[0]=="1"
+            result=staging.list(actor,collection,state=state,
                                 limit=int(q.get("limit",["25"])[0]),offset=int(q.get("offset",["0"])[0]),
                                 query=q.get("query",[""])[0],author=q.get("author",[""])[0],kind=q.get("kind",[""])[0],tag=q.get("tag",[""])[0],
-                                selection=q.get("selection",["0"])[0]=="1",sort=q.get("sort",["newest"])[0],monitored_source=q.get("monitored_source",[""])[0])
+                                selection=selection,sort=q.get("sort",["newest"])[0],monitored_source=q.get("monitored_source",[""])[0])
+            if not selection and state in {"inbox","filtered","all"}:
+                result["staging_snapshot"]=staging_snapshot(lib,collection,state)
             for item in result["items"]:
                 item["auto_acquire"]=capture_acquisition_requested(lib,collection,item["candidate_id"])
             self._json(200,result)

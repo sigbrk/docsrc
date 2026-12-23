@@ -606,6 +606,44 @@ def check_library_refresh(page, browser, origin):
     expect(rows.first).to_contain_text("Entry 04")
 
 
+def check_staging_refresh(page, browser, origin):
+    page.goto(origin+"/#collection=reference&page=staging-page&stage=inbox")
+    stage=page.locator("#staging-page")
+    rows=stage.locator(".desk-row")
+    read=rows.nth(8).get_by_role("button",name=re.compile("Read "))
+    read.click()
+    active=stage.locator("#results .current-item")
+    candidate=active.get_attribute("data-candidate")
+    card=active.element_handle()
+    button=read.element_handle()
+    counter=page.locator("#staging-nav-count")
+    expect(counter).to_have_text(re.compile(r"\d+"))
+    before=int(counter.inner_text())
+    scroll_list=stage.locator(".desk-list")
+    scroll_list.evaluate("list=>list.scrollTop=180")
+    offset=read.evaluate("button=>button.getBoundingClientRect().top-button.closest('.desk-list').getBoundingClientRect().top")
+    assert scroll_list.evaluate("list=>list.scrollTop")>0
+    writer=browser.new_page()
+    try:
+        writer.goto(origin+"/#collection=reference&page=overview-page")
+        expect(writer.locator("#dashboard-nav")).to_be_visible()
+        arrived=writer.evaluate("""async capture => {
+            await call("/api/v2/captures",capture);
+            return (await call("/api/v2/staging?limit=1")).items[0].candidate_id;
+        }""",envelope("Live Staging arrival",handling="stage"))
+    finally:
+        writer.close()
+    page.bring_to_front()
+    expect(counter).to_have_text(str(before+1),timeout=10000)
+    new_card=stage.locator(f'#results [data-candidate="{arrived}"]')
+    expect(new_card).to_have_count(1,timeout=10000)
+    assert arrived!=candidate
+    expect(active).to_have_attribute("data-candidate",candidate)
+    assert active.evaluate("(el,original)=>el===original",card)
+    assert button.evaluate("el=>el===document.activeElement")
+    assert abs(button.evaluate("el=>el.getBoundingClientRect().top-el.closest('.desk-list').getBoundingClientRect().top")-offset)<2
+
+
 def check_collection_management(page, origin):
     page.goto(origin+"/#collection=reference&page=settings-page&settings=Collections")
     table = page.locator("#collections-list")
@@ -1017,6 +1055,7 @@ with tempfile.TemporaryDirectory() as tmp:
             undo_page.route("**/*",lambda route: route.continue_() if route.request.url.startswith(origin) else route.abort())
             check_undo_settings(undo_page,origin)
             check_collection_management(browser.new_page(viewport={"width":1280,"height":850}),origin)
+            check_staging_refresh(browser.new_page(viewport={"width":1280,"height":850}),browser,origin)
             browser.close()
             print("Workbench browser checks passed")
     finally:

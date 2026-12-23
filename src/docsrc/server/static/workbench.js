@@ -326,26 +326,12 @@ const desk=(()=>{
       sort.onchange=field("library-indexed").onchange=report(submitLibrarySearch);
     }else{
       const toolbar=form.querySelector(".queue-search");
-      q.arrivals=button(toolbar,"",async()=>{
-        if(stageListBusy)return;
-        await list(0,true);
-        if(currentQueue()===q)choose(q,q.items[0],true);
-      },"quiet");
-      q.arrivals.hidden=true;
       toolbar.append(field("stage-classify"));
       const status=field("staging-capacity");
       field("stage-filter-options").append(status);
       form.querySelector(".stage-view-toolbar").remove();
     }
     form.addEventListener("submit",()=>{q.full=false;});
-  }
-  function inboxCount(count){
-    const q=queues.stage;
-    if(!q)return;
-    const fresh=count-stageTotal;
-    q.arrivals.hidden=!q.loaded||!Number.isInteger(stageTotal)||fresh<=0||stageSourceScope||
-      stageView!=="inbox"||Object.values(stageApplied).some(Boolean);
-    if(!q.arrivals.hidden)q.arrivals.textContent=formatNumber(fresh)+" new ↑";
   }
   function focusFeed(q,event){
     if(q.mode.value!=="feed")return;
@@ -659,7 +645,7 @@ const desk=(()=>{
     if(changed&&pos&&item?.key===pos.key)q.full=!!pos.full;
     if(!item)q.full=false;
     if(changed||entries.length!==q.items.length||entries.some((entry,i)=>entry!==q.items[i])){
-      const atTop=!q.stage&&q.list.scrollTop===0;
+      const atTop=q.list.scrollTop===0;
       const anchor=old?.row.isConnected?old.row.getBoundingClientRect().top:null;
       observeUnread(q,entries);
       // Reconcile by identity to retain focus, checkboxes and scroll while polling.
@@ -724,7 +710,6 @@ const desk=(()=>{
   function loaded(prefix){
     const q=queues[prefix];q.loaded=true;q.panel.removeAttribute("aria-busy");
     if(q.route!==location.hash)renderPins();
-    if(q.stage)q.arrivals.hidden=true;
     const hash=location.hash;
     if(currentQueue()===q&&new URLSearchParams(hash.slice(1)).has(prefix+"-query")){
       const name=(q.stage?"Staging":"Library")+" · "+(q.stage?stageApplied:librarySearch).query;
@@ -1414,6 +1399,6 @@ const desk=(()=>{
     if(state&&state.mode!=="sources")params.set("section",state.mode);
   }
   return {mount,leave,navigate,collection,stageSubject,advanceStage,cancelStageAdvance,libraryDeleteSubject,returnOnUndo,saved,parse,suggestions,route,settingsView,activity,overviewStatus,shortcutControl,undoSeconds,
-    inboxCount,restoreProvider,inspectedSource,restoreSource,captureReaderPosition,restoreReaderPosition,cancelFeedRestore,
+    restoreProvider,inspectedSource,restoreSource,captureReaderPosition,restoreReaderPosition,cancelFeedRestore,
     rememberOrder,loading,loaded,queueChanged,ready,openItem,provider,providerState,showSource,sortTable,directory,setDirectory,preference};
 })();

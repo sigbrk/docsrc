@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 from docsrc.connectors.http_diagnostics import current_http_reference, http_failure_cutoff
 from .commands import Actor
 from .library import Library
+from .models import fingerprint
 from .staging import Staging
 
 
@@ -15,6 +16,17 @@ def library_sequence(library: Library, collection: str) -> int:
     """Use the collection's publication sequence to detect saves at a constant count."""
     return library.db.execute("SELECT coalesce(max(sequence),0) FROM delivery_events WHERE collection=?",
                               (collection,)).fetchone()[0]
+
+
+def staging_snapshot(library: Library, collection: str, view: str) -> str:
+    """Detect changes to queue membership and revisions without reading payloads."""
+    query = """SELECT id,state,retrieval,revision,updated_at FROM stage_candidates
+               WHERE collection=?"""
+    args: tuple[str, ...] = (collection,)
+    if view != "all":
+        query += " AND state=?"
+        args = (collection,view)
+    return fingerprint([tuple(row) for row in library.db.execute(query+" ORDER BY id",args)])
 
 
 def navigation_counts(library: Library, actor: Actor, collection: str = "reference",

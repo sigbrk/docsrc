@@ -708,6 +708,7 @@ async function refreshNavigationCounts(force=false){
     const options={};
     if(pending.length)options.pending_discards=pending.map(entry=>entry.id);
     if(activePage==="library-page")options.include_library_sequence=true;
+    if(activePage==="staging-page"&&stageView!=="audit")options.staging_view=stageView;
     const deliveries=pendingDeliveryCards();
     if(deliveries.length)options[deliveries[0].kind+"_delivery"]=deliveries.map(entry=>entry.id);
     const counts=await call("/api/v2/navigation-counts",Object.keys(options).length?options:undefined);
@@ -725,7 +726,7 @@ async function refreshNavigationCounts(force=false){
     if(Number.isSafeInteger(counts.library_sequence))void refreshOpenLibrary(counts.library_sequence);
     refreshDeliveryBadges(deliveries,counts);
     const displayed=renderNavigationStaging();
-    if(displayed!==null)desk.inboxCount(displayed);
+    if(typeof counts.staging_snapshot==="string")void refreshOpenStage(options.staging_view,counts.staging_snapshot);
     return displayed===null?counts:{...counts,staging:displayed};
   }catch{/* Do not replace the last confirmed count with a guessed zero. */}
   finally{if(request===navigationCountRequest)navigationCountBusy=false;}
@@ -6910,8 +6911,10 @@ const stageItemBusy=id=>stageActions.has(id)||!!stageClassification?.active?.has
 let stageView="inbox",stageReadBusy=false;
 let stageApplied={query:"",author:"",kind:"",tag:""},stageSort="newest";
 let stageNext=null,stagePaginationFailed=false,stageLoaded=0,stageTotal=null,stageUnclassified=null;
+let stageSnapshot=null;
 function resetStagePagination(){
   stageNext=null;stageLoaded=0;stageTotal=null;stageUnclassified=null;stagePaginationFailed=false;
+  stageSnapshot=null;
   field("stage-sentinel").hidden=true;field("stage-pagination-status").replaceChildren();
   field("stage-match-count").textContent="";
 }
@@ -7647,11 +7650,18 @@ function auditCard(item){
   }
   return row;
 }
-async function list(offset=0,refresh=false){
+async function refreshOpenStage(view,snapshot){
+  if(activePage!=="staging-page"||stageView!==view||snapshot===stageSnapshot||
+     stageListBusy||stageSelecting||stageBatchCount||stageActions.size||stageClassificationBusy()||
+     document.hidden||sessionSuspended||document.querySelector("dialog[open]"))return;
+  try{await list(0,true,{background:true});}catch{/* The next count tick retries the current view. */}
+}
+async function list(offset=0,refresh=false,{background=false}={}){
   const audit=stageView==="audit",appendPage=offset>0&&!refresh;
   if(appendPage&&(stageListBusy||offset!==stageNext))return;
   const generation=++stageGeneration,collection=selectedCollection,view=stageView;
-  const target=refresh?Math.max(25,stageLoaded):25;
+  const loadedRange=refresh?Math.max(25,stageLoaded):25;
+  let target=loadedRange;
   if(!appendPage&&!refresh){desk.loading("stage");resetStagePagination();stagePending=false;void refreshSearchSuggestions("stage",collection);}
   stageListBusy=true;syncStagePagination();syncStageSelection();
   const current=()=>generation===stageGeneration&&collection===selectedCollection&&activePage==="staging-page"&&stageView===view;
@@ -7660,7 +7670,7 @@ async function list(offset=0,refresh=false){
     const days=field("classifier-audit-days").value;if(days)params.set("days",days);
     params.set("outcome",field("classifier-audit-outcome").value);
   }
-  let data,items=[],cursor=refresh?0:offset;
+  let data,snapshot,items=[],cursor=refresh?0:offset;
   try{
     // Replace the already-loaded range on explicit/live refresh only.
     // Appending never destroys a card, source reader or selection.
@@ -7669,14 +7679,21 @@ async function list(offset=0,refresh=false){
       params.set("limit",String(refresh?Math.min(100,target-items.length):25));
       data=await call((audit?"/api/v2/staging/classifier-audit?":"/api/v2/staging?")+params);
       if(!current())return;
+      if(!items.length)snapshot=data.staging_snapshot;
+      else if(data.staging_snapshot!==snapshot)return;
       items.push(...data.items);
       cursor=data.next_offset;
+      // Keep a previously loaded item at the end of the range in view when
+      // arrivals push it to the next page, even at the retention limit.
+      if(background&&target===loadedRange&&items.length>=loadedRange&&cursor!==null)
+        target+=Math.min(25,items.filter(item=>!stageCards.has(item.candidate_id)).length);
     }while(refresh&&cursor!==null&&items.length<target);
     // The queue may shrink while the operator scrolls (notably during
     // reclassification). Rebase offset pagination before appending a
     // changed snapshot so shifted rows cannot be skipped.
     const auditKey=item=>"audit:"+item.actor+":"+item.request_id;
     if(appendPage&&stageTotal!==null&&(data.total!==stageTotal||
+      typeof snapshot==="string"&&snapshot!==stageSnapshot||
       !audit&&stageSort!=="newest"&&view==="inbox"&&data.unclassified_total!==stageUnclassified||
       !audit&&items.some(item=>stageCards.has(item.candidate_id)))){await list(0,true);return;}
     if(audit&&appendPage){
@@ -7688,6 +7705,7 @@ async function list(offset=0,refresh=false){
     preserveViewport(()=>{
       const panel=field("results");
       stageTotal=data.total;
+      stageSnapshot=snapshot??null;
       stageUnclassified=!audit&&view==="inbox"&&Number.isSafeInteger(data.unclassified_total)?data.unclassified_total:null;
       matchCount("stage-match-count",data.total);
       appliedQueueFilters("stage",[
@@ -7731,7 +7749,15 @@ async function list(offset=0,refresh=false){
         }
         if(!appendPage)for(const [id,card] of previous)
           if(stageCards.get(id)!==card)stageFooterResize.unobserve(card.footer);
-        if(appendPage)panel.append(...rows);else panel.replaceChildren(...rows);
+        if(appendPage)panel.append(...rows);
+        else if(refresh){
+          const scroll=panel.scrollTop,keep=new Set(rows);
+          for(const child of [...panel.children])if(!keep.has(child))child.remove();
+          rows.forEach((row,index)=>{
+            if(panel.children[index]!==row)panel.insertBefore(row,panel.children[index]||null);
+          });
+          panel.scrollTop=scroll;
+        }else panel.replaceChildren(...rows);
         if(!panel.children.length)emptyState(panel,(stageSourceScope||Object.values(stageApplied).some(Boolean))?"No candidates match this search.":
           view==="filtered"?"No items set aside.":view==="inbox"?"Inbox is empty. Check Set aside for deferred items.":"No staging history.");
         stagePending=[...stageCards.values()].some(c=>awaitingAcquisition(c.item));
@@ -7746,7 +7772,7 @@ async function list(offset=0,refresh=false){
     });
     if(!audit){void pumpStageCards();void pumpReplyContexts();}
   }catch(error){
-    if(current()&&!appendPage)field("staging-capacity").textContent="Could not load results. Choose Search to try again.";
+    if(current()&&!appendPage&&!background)field("staging-capacity").textContent="Could not load results. Choose Search to try again.";
     throw error;
   }finally{
     if(current()){
@@ -11261,7 +11287,7 @@ async function startDashboard() {
 }
 setInterval(()=>{void checkBrowserSession();},SESSION_CHECK_MS);
 document.addEventListener("visibilitychange",()=>{
-  if(!document.hidden&&activePage==="library-page")void refreshNavigationCounts();
+  if(!document.hidden&&["library-page","staging-page"].includes(activePage))void refreshNavigationCounts();
   if(!document.hidden&&(!browserSession||Date.now()-browserSession.checkedAt>15000))
     void checkBrowserSession(true);
 });
