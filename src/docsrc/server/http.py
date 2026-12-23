@@ -13,6 +13,7 @@ import re
 import secrets
 import sqlite3
 import time
+from traceback import walk_tb
 from typing import Annotated, Literal
 from urllib.parse import parse_qs,urlsplit
 
@@ -1639,12 +1640,18 @@ class Handler(BaseHTTPRequestHandler):
         raise HttpError(404,"unknown route")
 
     def _service_failure(self,code:int,exc:Exception,detail:str) -> None:
-        # Record locations and the exception type only. Do not log exception
-        # strings, request content, paths, credentials or stack locals.
+        # Sanitize before creating the record so an embedding server's
+        # standard logging formatter cannot print private exception details.
         reference=secrets.token_hex(6)
+        frames=[
+            f"{Path(frame.f_code.co_filename).name}:{line}:{frame.f_code.co_name}"
+            for frame,line in walk_tb(exc.__traceback__)
+        ]
+        location=" -> ".join(frames[-8:]) or "unknown"
         logging.getLogger(__name__).log(
             logging.WARNING if code==503 else logging.ERROR,
-            "HTTP operation failed (status=%d reference=%s)",code,reference,exc_info=exc,
+            "HTTP operation failed (status=%d reference=%s exception=%s location=%s)",
+            code,reference,type(exc).__name__,location,
         )
         self._json(code,{"detail":f"{detail} (error {reference}). See Operations or the service log."})
 

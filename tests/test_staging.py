@@ -134,8 +134,6 @@ class StagingTest(unittest.TestCase):
 
     def test_http_staging_snapshot_missing_owned_payload_fails_closed(self):
         from concurrent.futures import ThreadPoolExecutor
-        from contextlib import redirect_stderr
-        import io
         import shutil
         from docsrc.server.runtime import WriterDispatch
 
@@ -172,12 +170,11 @@ class StagingTest(unittest.TestCase):
                 # snapshot) must not be hidden or converted to an empty queue.
                 shutil.rmtree(i.staging/handler_payload)
                 broken=self._staging_http(lib,dispatch)
-                stderr=io.StringIO()
-                with redirect_stderr(stderr):
+                with self.assertLogs("docsrc.server.http","WARNING") as captured:
                     read_without_dispatch(broken)
                 self.assertEqual(broken.response[0],503)
-                self.assertIn("IntegrityError",stderr.getvalue())
-                self.assertNotIn(str(i.staging),stderr.getvalue())
+                self.assertIn("IntegrityError",captured.output[0])
+                self.assertNotIn(str(i.staging),captured.output[0])
                 self.assertFalse(hasattr(broken,"_writer_wait"))
                 self.assertEqual(stage._row("reference",item.candidate_id)["state"],"inbox")
                 self.assertEqual(db.execute("SELECT status FROM stage_payloads WHERE id=?",

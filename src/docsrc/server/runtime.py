@@ -269,7 +269,7 @@ def serve(state: Path,port: int=8765, *, lan: str | None=None, authentication: s
             scheduler.settle_pending_configurations(local_installation_actor(db))
         except (CoreError, OSError, ValueError, sqlite3.Error) as exc:
             # Keep the dashboard accessible if a queued edit needs recovery.
-            logger.warning("Pending connector configuration needs recovery",exc_info=exc)
+            logger.warning("Pending connector configuration needs recovery (exception=%s)",type(exc).__name__)
         from docsrc.core.semantic_schedule import Scheduler as SemanticScheduler,recover_interrupted
         recover_interrupted(db)
         semantic_scheduler=SemanticScheduler(lib)
@@ -316,7 +316,7 @@ def serve(state: Path,port: int=8765, *, lan: str | None=None, authentication: s
             def report_lane(lane: str, error: BaseException | None) -> None:
                 if error is not None and lane not in failed_lanes:
                     failed_lanes.add(lane)
-                    logger.warning("Background work delayed (lane=%s)",lane,exc_info=error)
+                    logger.warning("Background work delayed (lane=%s exception=%s)",lane,type(error).__name__)
                 elif error is None and lane in failed_lanes:
                     failed_lanes.remove(lane)
                     logger.info("Background work resumed (lane=%s)",lane)

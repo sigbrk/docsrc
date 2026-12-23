@@ -2916,7 +2916,6 @@ class CaptureCoreTest(unittest.TestCase):
                     self.assertEqual(handler._buffered_body,body)
 
     def test_service_failure_logs_safe_reference_without_private_exception_text(self):
-        from dardatech_platform.service_logging import ServiceFormatter
         from docsrc.server.http import Handler
         handler=object.__new__(Handler)
         responses=[]
@@ -2924,7 +2923,7 @@ class CaptureCoreTest(unittest.TestCase):
         with self.assertLogs("docsrc.server.http","ERROR") as captured:
             try:raise RuntimeError("private fixture credential and content")
             except RuntimeError as exc:handler._service_failure(500,exc,"Internal service error")
-        line=ServiceFormatter("docsrc").format(captured.records[0])
+        line=captured.output[0]
         self.assertEqual(responses[0][0],500)
         self.assertIn("See Operations",responses[0][1]["detail"])
         import re
