@@ -198,6 +198,51 @@ async function assertSettingsTextareas(page){
   await page.getByRole("button",{name:"Overview",exact:true}).click();
 }
 
+async function assertCardGrid(grid,rowSizes){
+  const {width,cards}=await grid.evaluate(el=>{
+    const bounds=el.getBoundingClientRect();
+    return {width:bounds.width,cards:[...el.children].filter(card=>!card.hidden).map(card=>{
+      const {left,right,top,bottom}=card.getBoundingClientRect();
+      return {left:left-bounds.left,right:right-bounds.left,top,bottom};
+    })};
+  });
+  assert.equal(cards.length,rowSizes.reduce((count,size)=>count+size,0));
+  let previousBottom=-Infinity;
+  for(const size of rowSizes){
+    const row=cards.splice(0,size),head=row[0];
+    assert.ok(Math.abs(head.left)<1 && Math.abs(row.at(-1).right-width)<1,"The row fills the grid width");
+    assert.ok(head.top>=previousBottom,"Rows follow reading order");
+    for(const card of row){
+      assert.ok(Math.abs(card.top-head.top)<1 && Math.abs(card.bottom-head.bottom)<1,"Cards share row edges");
+    }
+    if(size===2)assert.ok(row[1].left>head.right,"Paired cards are side by side");
+    previousBottom=head.bottom;
+  }
+}
+
+async function assertDashboardCardGrids(page){
+  const overview=page.locator("#overview > .overview-grid");
+  const settings=page.locator("#settings-page > .settings-grid");
+  await assertCardGrid(overview.first(),[1]);
+  await assertCardGrid(overview.last(),[2]);
+  await page.getByRole("button",{name:"Settings",exact:true}).click();
+  await assertCardGrid(settings,[2,2,1]);
+  await settingsTab(page,"Staging");
+  await assertCardGrid(settings,[1]);
+  await settingsTab(page,"Storage");
+  await assertCardGrid(settings,[2,1]);
+  await page.getByRole("button",{name:"Overview",exact:true}).click();
+  const desktop=page.viewportSize();
+  await page.setViewportSize({width:390,height:844});
+  try{
+    await assertCardGrid(overview.first(),[1]);
+    await assertCardGrid(overview.last(),[1,1]);
+    await page.evaluate(()=>showPage("settings-page",{tab:"General"}));
+    await assertCardGrid(settings,[1,1,1,1,1]);
+  }finally{await page.setViewportSize(desktop);}
+  await page.getByRole("button",{name:"Overview",exact:true}).click();
+}
+
 async function assertLibraryWebsiteFilters(page) {
   const suggestions="**/collections/reference/library/suggestions";
   await page.route(suggestions,route=>route.fulfill({json:{authors:["Fixture Writer"],tags:["economics/credit"],
@@ -1188,6 +1233,12 @@ async function assertArchiveHttpInspector(page,publication){
     assert.equal(await page.getByText("Full access without sign-in",{exact:true}).count(),0);
     assert.equal(await page.locator("#session-label").textContent(),trusted?"Trusted local access":"Owner session");
     await assertConnectorCache(page,catalogue);
+    if(!positionFixture)await assertDashboardCardGrids(page);
+    if(process.argv.includes("--card-grids")){
+      assert.deepEqual(errors,[]);
+      console.log("Chromium Overview and Settings card grids passed");
+      return;
+    }
     if(process.argv.includes("--delivery-ui")){
       await assertConsumerDeliveryControls(page,cli,root,origin);
       assert.deepEqual(errors,[]);
@@ -1250,6 +1301,8 @@ async function assertArchiveHttpInspector(page,publication){
     const updatedOverview=page.locator("#overview-updated time");
     const activityConsumer=cli("consumers","create","activity-fixture","--backfill","from_now");
     await page.evaluate(()=>overview());
+    await page.locator('[data-scroll-key="overview-consumers"]').waitFor();
+    await assertCardGrid(page.locator("#overview > .overview-grid").first(),[2]);
     await updatedOverview.waitFor();
     assert.ok(await updatedOverview.getAttribute("title"));
     await waitUntil(()=>updatedOverview.textContent().then(text=>/sec ago/.test(text)),"relative timestamp ticks without refreshing the page");

@@ -1442,9 +1442,9 @@ function renderOverview(data){
       }
     }
     renderOverviewConnectors(root,pulse,data.scheduler_status,now);
-    const automation=append(root,"div","");automation.className="overview-grid";
+    const automation=append(root,"div","");automation.className="overview-grid card-grid";
     renderOverviewConsumers(automation,pulse,now);renderOverviewIndex(automation,index,pulse,now);
-    const workspace=append(root,"div","");workspace.className="overview-grid";
+    const workspace=append(root,"div","");workspace.className="overview-grid card-grid";
     const {panel:capacity,identity}=overviewPanel(workspace,"staging","Private staging",["Review staging",()=>showPage("staging-page")]);
     badge(identity,formatNumber(data.staging.inbox_items)+" inbox",data.staging.backpressure?"warn":"neutral");
     meter(capacity,"Retained items",data.staging.items,data.staging.max_items);
