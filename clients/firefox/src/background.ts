@@ -11,7 +11,7 @@ type Server = {
     id: string; label: string; options: Options; installationId: string;
     access: 'trusted' | 'token'; pins: Pin[]; lastCollection: string; locked: boolean;
 };
-type Grant = { principalId: string; token: string };
+type Grant = { principalId: string; token: string; base?: string };
 type Connection = { opts: Options; token: string; capabilities: Capabilities; binding: string };
 type Pending = {
     profileId: string; base: string; binding: string; destination: string; id: string;
@@ -93,14 +93,15 @@ async function putServer(server: Server) {
 const tokenKey=(id:string)=>'tokens:'+id, liveKey=(id:string)=>'live:'+id;
 const historyKey=(id:string,collection:string)=>'recent:'+id+':'+collection;
 async function connections(server:Server): Promise<Connection[]> {
-    return server.locked?[]:await get<Connection[]>(session,liveKey(server.id))??[];
+    const live=server.locked?[]:await get<Connection[]>(session,liveKey(server.id))??[];
+    return live.filter(c=>c.opts.base===server.options.base&&c.opts.installationId===server.installationId);
 }
 async function clearConnection(id: string) {
     connectionRevision++;
     const server=(await servers()).find(s=>s.id===id);
     if(server) await putServer({...server,locked:true});
     const keys=Object.keys(await session.get(null)).filter(k=>k===tokenKey(id)||k===liveKey(id)||k.startsWith('recent:'+id+':'));
-    if(keys.length) await session.remove(keys);
+    if(keys.length)await session.remove(keys);
 }
 function profileName(value:unknown):string {
     if(typeof value!=='string'||!/^[A-Za-z0-9][A-Za-z0-9 _-]{0,47}$/.test(value)||value!==value.trim())
@@ -111,15 +112,21 @@ async function sha(value:string) {
     const hash=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(value));
     return Array.from(new Uint8Array(hash),b=>b.toString(16).padStart(2,'0')).join('');
 }
+function destinationBinding(server:Server,principalId:string,collection:string) {
+    return sha([server.id,server.options.base,server.installationId,principalId,collection,server.access].join('\n'));
+}
+function receiptHistoryBinding(server:Server,principalId:string,collection:string) {
+    return sha([server.id,server.installationId,principalId,collection,server.access].join('\n'));
+}
 async function connection(server:Server,grant:Grant,caps:Capabilities,collection:string):Promise<Connection> {
     const opts:Options={...server.options,installationId:server.installationId,principalId:grant.principalId,
         authentication:server.access==='trusted'?'trusted':'required',destination:collection};
-    const binding=await sha([server.id,opts.base,opts.installationId,opts.principalId,collection,server.access].join('\n'));
+    const binding=await destinationBinding(server,grant.principalId,collection);
     return {opts,token:grant.token,capabilities:caps,binding};
 }
 function verifyGrant(server:Server,grant:Grant,caps:Capabilities) {
     if(caps.installationId!==server.installationId||caps.principalId!==grant.principalId)
-        fail('Server installation or capture principal changed. Explicitly replace the server after reconciliation.');
+        fail('Server installation or capture principal changed. Check the address and capture token.');
     if(server.access==='trusted') {
         if(grant.token||caps.authentication!=='trusted'||caps.principalId!=='trusted-capture')
             fail('Server no longer grants credential-free capture.');
@@ -127,12 +134,17 @@ function verifyGrant(server:Server,grant:Grant,caps:Capabilities) {
         fail('Token must grant exactly one collection.');
     }
 }
-async function discoverConnections(server:Server) {
+async function savedGrants(server:Server) {
+    return (await get<Grant[]>(session,tokenKey(server.id))??[])
+        .filter(grant=>grant.base===undefined||grant.base===server.options.base);
+}
+async function discoverConnections(server:Server, configured?:Grant[], verified?:{grant:Grant; caps:Capabilities}) {
     const grants=server.access==='trusted'?[{principalId:'trusted-capture',token:''}]:
-        await get<Grant[]>(session,tokenKey(server.id))??[];
+        configured??await savedGrants(server);
     const results=await Promise.allSettled(grants.map(async grant=>{
-        const caps=await discover({...server.options,installationId:server.installationId,
-            principalId:grant.principalId,destination:''},grant.token);
+        const caps=verified?.grant.token===grant.token&&verified.grant.principalId===grant.principalId
+            ?verified.caps:await discover({...server.options,installationId:server.installationId,
+                principalId:grant.principalId,destination:''},grant.token);
         verifyGrant(server,grant,caps);
         const allowed=caps.destinations.filter(d=>server.access==='trusted'||
             server.pins.some(p=>p.collection===d.id&&p.principalId===grant.principalId));
@@ -200,8 +212,11 @@ function publicReceipt(entry:ReceiptEntry) {
             retryable:i.retryable,payload_available:i.payload_available}))};
 }
 async function recentFor(server:Server,a:Connection):Promise<ReceiptEntry[]> {
-    return (await get<ReceiptEntry[]>(session,historyKey(server.id,a.opts.destination))??[])
-        .filter(e=>e.base===a.opts.base&&e.binding===a.binding&&e.receipt.request_key===e.clientKey&&e.receipt.destination===a.opts.destination)
+    const recent=await get<ReceiptEntry[]>(session,historyKey(server.id,a.opts.destination))??[];
+    const historyBinding=recent.some(e=>e.historyBinding)
+        ?await receiptHistoryBinding(server,a.capabilities.principalId,a.opts.destination):null;
+    return recent.filter(e=>((e.base===a.opts.base&&e.binding===a.binding)||(historyBinding&&e.historyBinding===historyBinding))
+        &&e.receipt.request_key===e.clientKey&&e.receipt.destination===a.opts.destination)
         .slice(0,RECENT_LIMIT);
 }
 async function saveRecent(server:Server,a:Connection,entries:ReceiptEntry[]) {
@@ -218,50 +233,89 @@ async function state(connectionError?:string) {
     const capabilities=cap?{...cap,destinations:live.flatMap(c=>c.capabilities.destinations.filter(d=>d.id===c.opts.destination))}:undefined;
     const dashboard=opts&&dashboardUrl(opts.base,opts.dashboardPath);
     return {options:opts,connected:live.length>0,connectionError,capabilities,pendingCaptures:pendingCaptures(),last:recent[0],recent,
-        profiles:all.map(s=>({id:s.id,label:s.label,base:s.options.base,destination:s.lastCollection})),
+        profiles:all.map(s=>({id:s.id,label:s.label,base:s.options.base,destination:s.lastCollection,access:s.access})),
         activeProfile:server?.id,viewBinding:selected?.binding,
         dashboard:dashboard&&opts?.destination?dashboard+'#collection='+encodeURIComponent(opts.destination):dashboard};
 }
-async function connect(raw:unknown,rawToken:unknown,rawName:unknown,replaceExisting=false) {
+async function preserveHistoryForAddressChange(server:Server) {
+    const stored=await session.get(null), updates:Record<string,ReceiptEntry[]>={};
+    const prefix='recent:'+server.id+':';
+    for(const [key,value] of Object.entries(stored)){
+        if(!key.startsWith(prefix))continue;
+        const collection=key.slice(prefix.length);
+        const principalId=server.access==='trusted'?'trusted-capture':server.pins.find(p=>p.collection===collection)?.principalId;
+        if(!principalId)continue;
+        const binding=await destinationBinding(server,principalId,collection);
+        const historyBinding=await receiptHistoryBinding(server,principalId,collection);
+        updates[key]=(value as ReceiptEntry[]).map(entry=>entry.base===server.options.base&&entry.binding===binding
+            ?{...entry,historyBinding}:entry);
+    }
+    return updates;
+}
+async function saveServer(raw:unknown,rawToken:unknown,rawName:unknown,profileId:unknown) {
     const opts=validateOptions(raw),label=profileName(rawName),token=rawToken===''?'':validateToken(rawToken);
-    const all=await servers(),existing=all.find(s=>s.label===label);
-    const id=existing?.id??crypto.randomUUID();
-    if(replaceExisting&&[...outbox.values()].some(p=>p.profileId===id))
-        fail('Resolve this server’s pending submissions before replacing it.');
-    if(all.some(s=>s.id!==id&&s.options.base===opts.base)) fail('This server is already configured. Select its existing entry.');
-    if(!existing&&all.length>=32) fail('Server profile limit reached (32).');
+    const all=await servers(),existing=profileId===''?undefined:all.find(s=>s.id===profileId);
+    if(profileId!==''&&!existing) fail('This server profile is no longer available. Reopen Settings.');
+    if(all.some(s=>s.id!==existing?.id&&s.label===label)) fail('A server profile already uses this name.');
+    if(!existing&&all.length>=32) fail('Server profile limit reached (32 per server).');
     delete opts.installationId;delete opts.principalId;delete opts.authentication;
     opts.destination='';
-    const caps=await discover(opts,token),access=token?'token':'trusted';
-    if(!caps.destinations.length) fail('Server grants no collections.');
-    const grant={principalId:caps.principalId,token};
-    const server:Server={id,label,options:{...opts,dashboardPath:opts.dashboardPath||caps.dashboardPath||'/'},
-        installationId:caps.installationId,access,pins:[],lastCollection:'',locked:false};
-    verifyGrant(server,grant,caps);
-    if(existing&&!replaceExisting) {
-        if(existing.options.base!==opts.base||existing.installationId!==caps.installationId||existing.access!==access)
-            fail('Server identity or access mode changed. Reconcile old captures, then explicitly replace the server.');
-        server.pins=existing.pins;
-        server.lastCollection=existing.lastCollection;
+    const moved=!!existing&&existing.options.base!==opts.base;
+    if(moved&&[...outbox.values()].some(p=>p.profileId===existing?.id))
+        fail('Resolve this server’s pending submissions before changing its address.');
+    if(existing?.access==='trusted'&&token) fail('This profile uses trusted access. Set up a separate profile for token access.');
+    if(moved&&existing?.access==='token'&&!token) fail('Enter a capture token to verify this server at its new address.');
+    if(existing&&!moved&&!token){
+        const server={...existing,label,options:{...opts,dashboardPath:opts.dashboardPath||existing.options.dashboardPath||'/'}};
+        const live=(await connections(existing)).map(c=>({...c,opts:{...c.opts,dashboardPath:server.options.dashboardPath,
+            publicDefault:opts.publicDefault,development:opts.development}}));
+        await putServer(server);
+        await local.set({activeServer:server.id});
+        await publishConnections(server,live);
+        // Save is also the explicit reconnect action for a locked trusted profile.
+        if(server.locked&&server.access==='trusted'){
+            const unlocked={...server,locked:false};
+            const refreshed=await discoverConnections(unlocked);
+            if(refreshed.live.length){await putServer(unlocked);await publishConnections(unlocked,refreshed.live);}
+            return {...await state(refreshed.error),statusMessage:'Server settings saved.'};
+        }
+        return {...await state(),statusMessage:'Server settings saved.'};
     }
+    const caps=await discover(opts,token),access:Server['access']=token?'token':'trusted';
+    if(!caps.destinations.length) fail('Server grants no collections.');
+    if(existing&&existing.installationId!==caps.installationId)
+        fail('This address belongs to a different Docsrc installation. Add it as a new server to keep this profile’s history.');
+    if(all.some(s=>s.id!==existing?.id&&s.options.base===opts.base&&s.installationId===caps.installationId&&s.access===access))
+        fail('This server is already configured. Select its existing entry.');
+    const grant:Grant={principalId:caps.principalId,token,base:opts.base};
+    const server:Server={id:existing?.id??crypto.randomUUID(),label,options:{...opts,dashboardPath:opts.dashboardPath||caps.dashboardPath||'/'},
+        installationId:caps.installationId,access,pins:existing?.pins??[],lastCollection:existing?.lastCollection??'',locked:false};
+    verifyGrant(server,grant,caps);
     if(access==='token') {
         const collection=caps.destinations[0]!.id;
         const prior=server.pins.find(x=>x.collection===collection);
         if(prior&&prior.principalId!==grant.principalId)
-            fail('Collection principal changed. Explicitly replace the server after reconciliation.');
+            fail('This token belongs to a different capture principal. Use a token for the original principal to keep its history and pending captures.');
         if(!prior&&server.pins.length>=32) fail('Capture credential limit reached (32 per server).');
         server.pins=[...server.pins.filter(x=>x.collection!==collection),{collection,principalId:grant.principalId}];
     }
-    const grants=replaceExisting?[]:await get<Grant[]>(session,tokenKey(id))??[];
-    if(replaceExisting) await clearConnection(id);
+    const previous=existing?await savedGrants(existing):[];
+    const grants=access==='token'?[...(moved?[]:previous).filter(g=>g.principalId!==grant.principalId),grant]:[];
+    const {live,error}=await discoverConnections(server,grants,{grant,caps});
+    const history=moved&&existing?await preserveHistoryForAddressChange(existing):{};
+    // Bind the old tokens before changing the recorded address. An
+    // interrupted save cannot send either set of tokens to the other address.
+    const transitioning=moved&&existing?[...previous.map(g=>({...g,base:existing.options.base})),...grants]:grants;
+    await session.set({...history,[tokenKey(server.id)]:transitioning});
     await putServer(server);
-    await local.set({activeServer:id});
-    await session.set({[tokenKey(id)]:access==='token'?[...grants.filter(g=>g.principalId!==grant.principalId),grant]:[]});
-    const error=await refreshServer(server);
+    if(moved)await session.set({[tokenKey(server.id)]:grants});
+    await local.set({activeServer:server.id});
+    await publishConnections(server,live);
     if(existing&&permissionPattern(existing.options.base)!==permissionPattern(opts.base)&&
-       !all.some(s=>s.id!==id&&permissionPattern(s.options.base)===permissionPattern(existing.options.base)))
+       !all.some(s=>s.id!==server.id&&permissionPattern(s.options.base)===permissionPattern(existing.options.base)))
         await browser.permissions.remove({origins:[permissionPattern(existing.options.base)]}).catch(()=>false);
-    return state(error);
+    return {...await state(error),statusMessage:moved&&access==='token'&&server.pins.length>1?
+        'Server address saved. Re-enter the other collection tokens for this address.':'Server settings saved.'};
 }
 async function switchServer(id:string,deferDiscovery=false) {
     const server=(await servers()).find(s=>s.id===id);
@@ -472,7 +526,7 @@ async function dispatch(message:unknown,sender:Sender) {
         case 'popupState': return state();
         case 'pendingCaptures': return pendingCaptures();
         case 'refreshConnection': return refreshPopupConnection(m.profileId);
-        case 'connect': return connect(m.options,m.token,m.profile,m.replace===true);
+        case 'saveServer': return saveServer(m.options,m.token,m.profile,m.profileId);
         case 'switchProfile': return switchServer(String(m.id),m.deferDiscovery===true);
         case 'remember': return selectCollection(m.profileId,m.destination);
         case 'removeProfile': {

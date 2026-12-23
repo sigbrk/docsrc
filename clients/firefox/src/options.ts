@@ -2,6 +2,13 @@ import { baseUrl, permissionPattern, validateOptions, validateToken, type Option
 import { $, val, checked, notice, action, call, choiceValue, setChoices, hide, text, type ViewState } from './ui.js';
 let state: ViewState = {connected:false};
 const servers=$<HTMLFieldSetElement>('profiles');
+const formElement=$<HTMLFormElement>('server-settings');
+const save=$<HTMLButtonElement>('saveServer');
+function tokenField(access?: 'trusted'|'token') {
+    hide('token-field',access==='trusted');
+    text('token-label',access==='token'?'Capture token (optional)':'Capture token (leave blank for trusted access)');
+    $<HTMLInputElement>('token').placeholder=access==='token'?'Add or refresh a collection token':'Session only';
+}
 function show(s: ViewState) {
     state=s;
     const profiles=s.profiles??[], current=profiles.find(p=>p.id===s.activeProfile);
@@ -13,11 +20,13 @@ function show(s: ViewState) {
     $<HTMLInputElement>('dashboard').value=s.options?.dashboardPath??'/';
     text('collections',s.capabilities?.destinations.map(d=>d.label).join(', ')||'No currently authorized collections.');
     $<HTMLInputElement>('token').value='';
-    notice(s.connected?'Connected · '+s.options?.base:s.connectionError??'Disconnected / locked');
+    tokenField(current?.access);
+    const connection=s.connected?'Connected · '+s.options?.base:s.connectionError??'Disconnected / locked';
+    notice(s.statusMessage?s.statusMessage+' '+connection:connection);
 }
 servers.addEventListener('change',async()=>{
     const id=choiceValue(servers);
-    servers.disabled=true;
+    save.disabled=servers.disabled=true;
     try {
         if(id) show(await call<ViewState>('switchProfile',{id}));
         else {
@@ -28,16 +37,19 @@ servers.addEventListener('change',async()=>{
             $<HTMLInputElement>('dev').checked=false;
             $<HTMLInputElement>('dashboard').value='/';
             hide('removeProfile',true);
-            text('collections','Connect to load the server’s collections.');
+            tokenField();
+            text('collections','Save to load the server’s collections.');
+            notice('');
         }
     } catch(e) { show(state); notice((e as Error).message,true); }
-    finally {servers.disabled=false;}
+    finally {save.disabled=servers.disabled=false;}
 });
 function form(): Options {
     return validateOptions({base:baseUrl(val('base'),checked('dev')),development:checked('dev'),
-        dashboardPath:val('dashboard'),destination:'',publicDefault:true});
+        dashboardPath:val('dashboard'),destination:'',
+        publicDefault:(choiceValue(servers)?state.options?.publicDefault:undefined)??true});
 }
-async function connect(replace=false) {
+async function saveChanges(profileId:string) {
     const o=form(), profile=val('profile-name').trim();
     if(!profile) throw Error('Enter a name for this server.');
     const token=val('token') ? validateToken(val('token')) : '';
@@ -46,19 +58,22 @@ async function connect(replace=false) {
     const granted=await browser.permissions.request({origins:[pattern]});
     if(!granted) throw Error('Host permission denied.');
     try {
-        show(await call<ViewState>('connect',{options:o,token,profile,replace}));
+        show(await call<ViewState>('saveServer',{options:o,token,profile,profileId}));
     } catch(e) {
         if(!(state.profiles??[]).some(p=>permissionPattern(p.base)===pattern))
             await browser.permissions.remove({origins:[pattern]}).catch(()=>false);
         throw e;
     }
 }
-action('connect',()=>connect());
-action('replaceProfile',async()=>{
-    if(!confirm('Replace this server and all its collection grants after reconciling pending captures? Old receipt history will not follow the new endpoint.'))
-        return;
-    await connect(true);
-});
+formElement.onsubmit=async event=>{
+    event.preventDefault();
+    if(save.disabled)return;
+    const id=choiceValue(servers);
+    save.disabled=servers.disabled=true;
+    try {await saveChanges(id);}
+    catch(e) {notice((e as Error).message,true);}
+    finally {save.disabled=servers.disabled=false;}
+};
 action('removeProfile',async()=>{
     const id=choiceValue(servers);
     if(id&&confirm('Remove this server and its local grants? Server records are retained.'))

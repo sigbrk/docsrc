@@ -1,11 +1,13 @@
 <!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>docsrc Capture — Settings</title><link rel="stylesheet" href="ui.css"><link rel="stylesheet" href="style.css"></head><body class="options"><main><header><img src="icon.svg" alt="" width="34" height="34"><div><h1><span class="brand-wordmark">docsrc</span> Capture</h1><p>Servers, collections & privacy</p></div></header>
 <section><h2>Servers</h2><fieldset id="profiles" class="choices"><legend>Configured server</legend></fieldset><button id="removeProfile" class="danger" hidden>Remove selected server</button>
-<label for="profile-name">Server name</label><input id="profile-name" maxlength="48" placeholder="Home server" autocomplete="off">
+<form id="server-settings">
+<label for="profile-name">Server name</label><input id="profile-name" maxlength="48" placeholder="Home server" autocomplete="off" required>
 <label for="base">Server base URL</label><input id="base" type="url" value="http://127.0.0.1:8765" autocomplete="off">
 <label class="check"><input type="checkbox" id="dev"> Allow HTTP on localhost or a trusted private LAN</label>
 <p><strong>Authorized collections:</strong> <span id="collections">Connect to load collections.</span></p>
-<label for="token">Capture token (leave blank for trusted access)</label><input id="token" type="password" autocomplete="off" spellcheck="false" placeholder="Optional; session only">
+<div id="token-field"><label id="token-label" for="token">Capture token (leave blank for trusted access)</label><input id="token" type="password" autocomplete="off" spellcheck="false" placeholder="Session only"></div>
 <label for="dashboard">Central dashboard path</label><input id="dashboard" value="/" autocomplete="off">
-<p class="hint">Localhost needs no token by default. For a LAN server, leave the token blank only if its operator enabled trusted access. HTTP exposes content and tokens to network observers. Use only trusted private networks. Each server is pinned to its installation. With a token-authenticated server, enter each collection’s capture token separately under the same server name to add its grant. Choose the collection in the capture popup.</p>
-<div class="buttons"><button id="connect" class="primary">Connect / add collection token</button><button id="replaceProfile">Replace server</button></div><div id="notice" role="status" aria-live="polite"></div></section>
+<p class="hint">The server name is a label in this add-on. For token access, enter one capture token at a time or leave the field blank to keep the current grants. Choose the collection in the capture popup.</p>
+<p class="hint">On a private LAN, use HTTP only on a trusted network. HTTP exposes content and tokens to network observers.</p>
+<div class="buttons"><button id="saveServer" class="primary" type="submit">Save changes</button></div></form><div id="notice" role="status" aria-live="polite"></div></section>
 <section><h2>Session & local data</h2><p>Tokens remain in session storage. Pending submissions are stored unencrypted on this device across browser restarts. Open Pending submissions in the popup to check, retry or discard a request.</p><div class="buttons"><button id="logout">Lock selected server</button><button id="disconnect">Disconnect all</button><button id="clear" class="danger">Clear local data</button></div></section></main><script type="module" src="js/options.js"></script></body></html>

@@ -28,7 +28,7 @@ const sender={id:'test',url:ext+'popup.html'};
 async function msg(type,args={}){const r=await listener({type,...args},sender);if(!r.ok)throw Error(r.error);return r.value;}
 async function fixture(t,opts={}){const m=makeMock(opts);await new Promise(r=>m.server.listen(0,'127.0.0.1',r));t.after(()=>{m.server.closeAllConnections();m.server.close();});return m;}
 const options=m=>({base:'http://127.0.0.1:'+m.server.address().port,development:true,dashboardPath:'/',destination:'',publicDefault:false});
-const connect=(m,profile,token='',replace=false)=>msg('connect',{profile,options:options(m),token,replace});
+const connect=(m,profile,token='',profileId='')=>msg('saveServer',{profile,options:options(m),token,profileId});
 const select=(s,destination)=>msg('remember',{profileId:s.activeProfile,destination});
 const draft=(s,key=crypto.randomUUID(),extra={})=>({clientKey:key,destination:s.options.destination,mode:'bookmark',sensitivity:'unknown',
  acquisition:'none',note:'  Private retry reason Ω\n ',tags:[],confidence:'low',rationale:'synthetic assessment',handling:'stage',
@@ -157,7 +157,7 @@ test('One server with several independent scoped capture tokens',async t=>{
  }});
  let s=await connect(m,'Secure',TOKEN);const id=s.activeProfile;
  assert.deepEqual(collections(s),['biology']);assert.equal(s.options.destination,'biology');
- s=await connect(m,'Secure',SECOND_TOKEN);
+ s=await connect(m,'Secure',SECOND_TOKEN,s.activeProfile);
  assert.equal(s.activeProfile,id);assert.equal(s.profiles.length,1);assert.deepEqual(collections(s),['biology','finance']);
  assert.equal(s.options.destination,'biology');
  await send(s);
@@ -168,8 +168,75 @@ test('One server with several independent scoped capture tokens',async t=>{
  assert.ok(!JSON.stringify(local.data).includes(TOKEN));assert.ok(!JSON.stringify(local.data).includes(SECOND_TOKEN));
  await session.clear();s=await msg('state');assert.equal(s.connected,false);
  // Re-entering the other collection token must not silently change the saved choice.
- s=await connect(m,'Secure',TOKEN);assert.equal(s.options.destination,'');assert.deepEqual(collections(s),['biology']);
- s=await connect(m,'Secure',SECOND_TOKEN);assert.equal(s.options.destination,'finance');
+ s=await connect(m,'Secure',TOKEN,s.activeProfile);assert.equal(s.options.destination,'');assert.deepEqual(collections(s),['biology']);
+ s=await connect(m,'Secure',SECOND_TOKEN,s.activeProfile);assert.equal(s.options.destination,'finance');
+ await clean();
+});
+
+test('Renaming and editing the dashboard path preserve receipts, grants and pending request bytes offline',async t=>{
+ await clean();
+ const m=await fixture(t,{collections:['biology','finance'],tokens:{
+  [TOKEN]:{principal:'capture-bio',collection:'biology'},[SECOND_TOKEN]:{principal:'capture-fin',collection:'finance'}
+ }});
+ let s=await connect(m,'finance',TOKEN);
+ const id=s.activeProfile;
+ s=await connect(m,'finance',SECOND_TOKEN,id);
+ s=await send(s);
+ const receipt=s.last.id;
+ const savedBinding=s.viewBinding;
+ const key=crypto.randomUUID();
+ m.controls.loseNext=true;
+ await send(s,draft(s,key));
+ const pending=structuredClone(savedPending(key));
+ const checks=m.discoveries.length;
+ m.controls.capabilityStatus=503;
+ s=await msg('saveServer',{profileId:id,profile:'Home server',token:'',options:{...options(m),dashboardPath:'/workspace'}});
+ assert.equal(m.discoveries.length,checks);
+ assert.equal(s.activeProfile,id);
+ assert.equal(s.profiles[0].label,'Home server');
+ assert.equal(s.options.destination,'biology');
+ assert.equal(s.viewBinding,savedBinding);
+ assert.equal(s.dashboard,options(m).base+'/workspace#collection=biology');
+ assert.equal(s.last.id,receipt);
+ assert.deepEqual(collections(s),['biology','finance']);
+ assert.deepEqual(savedPending(key),pending);
+ await msg('checkPending',{id:key});
+ assert.equal(savedPending(key),undefined);
+ await clean();
+});
+
+test('A verified address change keeps history and reuses only explicitly entered tokens',async t=>{
+ await clean();
+ const tokens={
+  [TOKEN]:{principal:'capture-bio',collection:'biology'},[SECOND_TOKEN]:{principal:'capture-fin',collection:'finance'}
+ };
+ const original=await fixture(t,{collections:['biology','finance'],tokens});
+ const moved=await fixture(t,{collections:['biology','finance'],tokens,installationId:original.controls.installationId});
+ const unrelated=await fixture(t,{collections:['biology','finance'],tokens});
+ let s=await connect(original,'Server',TOKEN);
+ const id=s.activeProfile;
+ s=await connect(original,'Server',SECOND_TOKEN,id);
+ s=await send(s);
+ const biologyReceipt=s.last.id;
+ s=await select(s,'finance');
+ s=await send(s);
+ const financeReceipt=s.last.id;
+ for(const [key,record] of original.records)moved.records.set(key,record);
+ await assert.rejects(connect(unrelated,'Server',TOKEN,id),/different Docsrc installation/);
+ await assert.rejects(connect(moved,'Server','',id),/Enter a capture token/);
+ assert.equal((await msg('popupState')).options.base,options(original).base);
+ s=await connect(moved,'Renamed server',TOKEN,id);
+ assert.equal(s.activeProfile,id);
+ assert.equal(s.options.destination,'');
+ assert.deepEqual(collections(s),['biology']);
+ assert.deepEqual(moved.discoveries.map(d=>d.principal),['capture-bio']);
+ s=await select(s,'biology');
+ assert.equal(s.last.id,biologyReceipt);
+ s=await refresh(s);
+ assert.equal(s.last.stale,false);
+ s=await connect(moved,'Renamed server',SECOND_TOKEN,id);
+ s=await select(s,'finance');
+ assert.equal(s.last.id,financeReceipt);
  await clean();
 });
 
@@ -194,7 +261,7 @@ test('Durable lost-response retry across restart, original server and collection
  const failed=await send(s);
  const otherPending=failed.pendingCaptures.find(x=>x.id!==key);
  assert.ok(otherPending.blocked);
- await assert.rejects(connect(other,'First','',true),/pending submissions/);
+ await assert.rejects(connect(other,'First','',failed.activeProfile),/pending submissions/);
  s=await msg('switchProfile',{id:otherId});
  s=await send(s);
  assert.equal(s.pendingCaptures.length,2);
@@ -224,10 +291,10 @@ test('Pending credential must be re-entered after restart; no wrong-principal fa
  const key=s.pendingCaptures[0].id;
  await session.clear();s=await msg('state');
  assert.equal(s.connected,false);assert.equal(s.pendingCaptures[0].id,key);
- s=await connect(m,'Secure',SECOND_TOKEN);
+ s=await connect(m,'Secure',SECOND_TOKEN,s.activeProfile);
  s=await select(s,'finance');await send(s);
  await assert.rejects(msg('checkPending',{id:key}),/original server and collection/);
- s=await connect(m,'Secure',TOKEN);
+ s=await connect(m,'Secure',TOKEN,s.activeProfile);
  savedPending(key).nextAt=0;s=await msg('retry',{id:key});
  assert.deepEqual(s.pendingCaptures,[]);assert.equal(s.options.destination,'finance');assert.equal(m.requests.length,2);
  await clean();
@@ -323,8 +390,11 @@ test('A changed installation at the same address fails closed',async t=>{
  m.controls.installationId=crypto.randomUUID().replaceAll('-','');
  s=await msg('state');assert.equal(s.connected,false);assert.deepEqual(collections(s),[]);
  await assert.rejects(send(old),/Choose an authorized collection/);
- await assert.rejects(connect(m,'Home'),/identity or access mode changed/);
- s=await connect(m,'Home','',true);assert.equal(s.options.destination,'biology');assert.notEqual(s.options.installationId,old.options.installationId);
+ s=await connect(m,'Renamed Home','',old.activeProfile);
+ assert.equal(s.options.installationId,old.options.installationId);assert.equal(s.connected,false);
+ s=await connect(m,'New installation');assert.equal(s.options.destination,'biology');
+ assert.notEqual(s.options.installationId,old.options.installationId);
+ assert.equal(s.profiles.length,2);
  await clean();
 });
 

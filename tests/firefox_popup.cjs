@@ -142,7 +142,7 @@ serve(state, 0)
    if(!result.ok)throw Error(result.error);
    return result.value;
   };
-  const connect=(name,origin)=>call("connect",{profile:name,token:"",options:{
+  const connect=(name,origin)=>call("saveServer",{profileId:"",profile:name,token:"",options:{
    base:origin,development:true,dashboardPath:"/",destination:"",publicDefault:false}});
   let s=await connect("Home",home.origin);const homeId=s.activeProfile;
   s=await call("remember",{profileId:homeId,destination:"finance"});
@@ -180,6 +180,44 @@ serve(state, 0)
    return response;
   };
   browser=await chromium.launch({headless:true,executablePath:process.env.CAPTURE_TEST_CHROMIUM||undefined,args:["--no-proxy-server"]});
+  const settings=await browser.newPage({viewport:{width:800,height:760}});
+  await settings.exposeFunction("fixtureMessage",message=>listener(message,{...sender,url:ext+"options.html"}));
+  await settings.addInitScript(()=>{
+   globalThis.browser={runtime:{sendMessage:message=>globalThis.fixtureMessage(message)},
+    permissions:{request:async()=>true,remove:async()=>true}};
+  });
+  await settings.route("https://extension.fixture/**",route=>{
+   const name=new URL(route.request().url()).pathname.slice(1);
+   if(!/^(options\.html|style\.css|ui\.css|icon\.svg|js\/[a-z-]+\.js)$/.test(name))return route.abort();
+   const contentType=name.endsWith(".js")?"application/javascript":name.endsWith(".css")?"text/css":name.endsWith(".svg")?"image/svg+xml":"text/html";
+   return route.fulfill({status:200,contentType,body:fs.readFileSync(path.join(dist,name))});
+  });
+  await settings.goto("https://extension.fixture/options.html");
+  await settings.locator('#profiles input[value="'+homeId+'"]').check();
+  const serverName=settings.getByRole("textbox",{name:"Server name",exact:true});
+  await settings.waitForFunction(()=>document.getElementById("profile-name").value==="Home");
+  const beforeEdit=await call("popupState");
+  await serverName.fill("Research server");
+  await settings.getByRole("textbox",{name:"Central dashboard path"}).fill("/dashboard");
+  const saveSettings=settings.getByRole("button",{name:"Save changes",exact:true});
+  assert.equal(await settings.locator("#server-settings button").count(),1);
+  await saveSettings.click();
+  await settings.getByRole("radio",{name:"Research server · "+home.origin,exact:true}).waitFor();
+  const afterEdit=await call("popupState");
+  assert.equal(afterEdit.activeProfile,homeId);
+  assert.equal(afterEdit.options.destination,"finance");
+  assert.equal(afterEdit.viewBinding,beforeEdit.viewBinding);
+  assert.equal(afterEdit.dashboard,home.origin+"/dashboard#collection=finance");
+  await serverName.fill("Home");
+  await settings.getByRole("textbox",{name:"Central dashboard path"}).fill("/");
+  await saveSettings.click();
+  await settings.getByRole("radio",{name:"Home · "+home.origin,exact:true}).waitFor();
+  await settings.close();
+  if(process.argv.includes("--server-settings")){
+   console.log("Built Firefox settings preserve the selected server and collection while saving changes.");
+   return;
+  }
+  await call("switchProfile",{id:officeId});
   const page=await browser.newPage({viewport:{width:360,height:300}});
   const errors=[];
   page.on("pageerror",error=>errors.push(error.message));

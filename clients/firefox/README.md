@@ -4,7 +4,9 @@ The extension is a client of the current Docsrc capture API, not a separate libr
 
 ## Setup and capture
 
-In Settings, add each server once: name, exact server address (for example http://127.0.0.1:8765), HTTP consent and host permission. Localhost defaults to credential-free access. Trusted private LAN access is explicit on the server; otherwise add each collection's capture token under the same server name. Tokens are session-only and are never copied to the persistent outbox. Re-enter them after browser restart. HTTP on a private LAN is unencrypted.
+In Settings, choose **New server**, enter a name and exact server address (for example http://127.0.0.1:8765), and click **Save changes** to grant access to that host. Localhost defaults to credential-free access. For token-authenticated servers, select the existing profile to add each collection's capture token. Tokens are session-only and are never copied to the persistent outbox. Re-enter them after browser restart. HTTP on a private LAN is unencrypted.
+
+Choose an existing server in Settings, edit its label or connection details, and click **Save changes**. The label is local to Firefox. Enter a capture token to add or refresh a collection grant. For an address change, resolve that server's pending submissions first. The add-on verifies the same Docsrc installation and carries its recent capture history to the new address. Enter the capture tokens again at the new address on token-authenticated servers.
 
 The popup has two selectors, Server and Collection. Server names come from the add-on's Settings. Collection names come from the selected Docsrc server, with the collection ID shown when no display name is set. Trusted access can discover multiple collections, while independent scoped tokens may add more collections to the same authenticated server. The popup remembers the last server and each server's last collection across restarts. Each selector is hidden when only one choice is available and selected. If a remembered collection becomes unavailable, choose another explicitly.
 

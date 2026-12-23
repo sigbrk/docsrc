@@ -2,7 +2,7 @@ import type { Receipt } from './contracts.js';
 export const RECENT_LIMIT = 5;
 export type CaptureLabel = 'Submitted' | 'Processing' | 'Saved' | 'Already saved' | 'Staged' | 'Partially saved' | 'Failed' | 'Status unknown' | 'Dismissed' | 'Filtered' | 'Deleted' | 'Withdrawn' | 'Unavailable' | 'Registered' | 'Review required' | 'Forward queued' | 'Forwarded' | 'Waiting for consumer';
 export type Outcome = { label: CaptureLabel; detail: string };
-export type ReceiptEntry = { base: string; binding: string; clientKey: string; submittedAt?: string; requestDigest?: string; receipt: Receipt; checkedAt?: number; stale?: boolean; requestedRetrieval?: boolean };
+export type ReceiptEntry = { base: string; binding: string; historyBinding?: string; clientKey: string; submittedAt?: string; requestDigest?: string; receipt: Receipt; checkedAt?: number; stale?: boolean; requestedRetrieval?: boolean };
 export function outcome(i: Receipt['items'][number], requested?: boolean): Outcome {
     const result = (label: CaptureLabel, detail: string): Outcome => ({ label, detail });
     const scope = i.coverage || i.accepted_scope || 'unspecified scope';

@@ -24,7 +24,7 @@ export type PendingCapture = {
     message: string;
 };
 export type ViewState = {
-    profiles?: {id:string;label:string;base:string;destination:string}[];
+    profiles?: {id:string;label:string;base:string;destination:string;access:'trusted'|'token'}[];
     activeProfile?: string;
     viewBinding?: string;
     options?: Options;
