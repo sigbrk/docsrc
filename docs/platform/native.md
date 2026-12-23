@@ -35,7 +35,7 @@ For private repositories, use an already-authorized Git SSH identity or a review
 
 ## Service logs
 
-Configure `dardatech_platform.service_logging.configure_service_logging` at each service entry point. Log to stderr or the existing private service log. Command results such as status and doctor keep their own output format. Text records show a UTC timestamp, severity, service, process ID, logger and message. Set `DARDATECH_LOG_FORMAT=json` in the service environment for JSON Lines with the same fields.
+Configure `dardatech_platform.service_logging.configure_service_logging` at each service entry point. Log to stderr or the existing private service log. Command results such as status and doctor keep their own output format. Text records show a UTC timestamp, severity, service, process ID, logger and message. Terminals highlight the severity and service name. Files and pipes receive plain text. Use `NO_COLOR=1` to disable styling or `DARDATECH_LOG_FORMAT=json` in the service environment for JSON Lines. Use `write_service_log` when displaying saved text logs so terminal styling never enters the log file.
 
 Use INFO for lifecycle events and meaningful work, WARNING for recoverable failures, and ERROR for failed operations that need attention. Include safe reason codes and correlation IDs when available. Keep idle polls quiet. Use fixed messages and allowlisted values. The formatter records exception types and source locations without exception text or locals. Request URLs, document or patient data, tokens and third-party error bodies belong outside the service log. Access logging stays disabled by default. The existing service manager owns file placement, rotation and retention.
 
