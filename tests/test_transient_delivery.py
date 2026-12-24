@@ -317,6 +317,50 @@ class TransientTest(unittest.TestCase):
             self.assertEqual(db.execute("SELECT count(*) FROM documents").fetchone()[0], 1)
             self.assertEqual(delivery.pull(lib, sub), lease)
 
+    def test_v36_upgrade_preserves_interrupted_actions_and_allows_exact_retry(self):
+        from docsrc.core.registry_migration import migrate
+
+        actions = ("delivery", "archive_only", "save_and_forward")
+        requests = {}
+        with open_installation(self.state) as (i, db):
+            lib = Library(i, db)
+            actor = local_collection_actor(db, "finance")
+            subscribe(lib, actor, "forward", "all_admitted")
+            existing = Staging(lib).stage(actor, command("finance", "sent", "sent", admission=AdmissionPolicy.STAGE))
+            transient.review(lib, actor, "finance", existing.candidate_id, existing.revision, "sent")
+            deliveries = "SELECT * FROM consumer_deliveries"
+            queued = list(map(tuple, db.execute(deliveries)))
+            self.assertEqual(len(queued), 1)
+            for action in actions:
+                item = Staging(lib).stage(actor, command("finance", action, action, admission=AdmissionPolicy.STAGE))
+                args = (actor, "finance", item.candidate_id, item.revision, action)
+                requests[action] = args
+                stop = (patch.object(transient, "_admit_packets", side_effect=InterruptedError)
+                        if action == "delivery" else patch.object(Staging, "review_steps", side_effect=InterruptedError))
+                with stop, self.assertRaises(InterruptedError):
+                    transient.review(lib, *args, disposition=action)
+            query = "SELECT rowid,* FROM delivery_ext_reviews ORDER BY rowid"
+            before = list(map(tuple, db.execute(query)))
+            self.assertEqual(len(before), 4)
+            with db:
+                db.execute("DROP TABLE capture_archive_forwards")
+                db.execute("PRAGMA user_version=36")
+
+        plan = migrate(self.state, apply=False)
+        self.assertEqual(plan["preserved_pending_reviews"], {"forward": 1, "save": 1, "save_and_forward": 1})
+        applied = migrate(self.state, apply=True)
+        self.assertEqual(plan["plan_digest"], applied["plan_digest"])
+        with open_installation(self.state) as (i, db):
+            self.assertEqual(list(map(tuple, db.execute(query))), before)
+            self.assertEqual(db.execute("SELECT count(*) FROM delivery_events").fetchone()[0], 1)
+            self.assertEqual(list(map(tuple, db.execute(deliveries))), queued)
+            lib = Library(i, db)
+            for action, args in requests.items():
+                receipt = transient.review(lib, *args, disposition=action)
+                self.assertEqual(transient.review(lib, *args, disposition=action), receipt)
+            self.assertIsNone(db.execute("SELECT 1 FROM delivery_ext_reviews WHERE completed_at IS NULL").fetchone())
+            self.assertEqual(db.execute("SELECT count(*) FROM consumer_deliveries").fetchone()[0], 3)
+
     def test_save_and_forward_resolves_and_offers_archived_version(self):
         with open_installation(self.state) as (i,db):
             lib=Library(i,db); actor=local_collection_actor(db,"finance")

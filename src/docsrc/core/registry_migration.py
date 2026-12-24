@@ -214,8 +214,11 @@ def _quiescent(db: sqlite3.Connection, version: int) -> None:
             ("semantic_schedules WHERE active_job_id IS NOT NULL", "unfinished semantic schedule job"),
         )
     if version >= 19:
-        checks += (("delivery_ext_transients WHERE state IN ('writing','cleanup')", "unfinished transient payload operation"),
-                   ("delivery_ext_reviews WHERE completed_at IS NULL", "unfinished independent review"))
+        checks += (("delivery_ext_transients WHERE state IN ('writing','cleanup')", "unfinished transient payload operation"),)
+        # v36 -> v37 only adds a capture table. Review bindings, staged bytes
+        # and delivery receipts remain valid for an authorized retry.
+        if (version, TARGET_VERSION) != (36, 37):
+            checks += (("delivery_ext_reviews WHERE completed_at IS NULL", "unfinished independent review"),)
     if version >= 18:
         checks += (("admission_runs WHERE state='running'", "unfinished admission inference"),)
     for query, reason in checks:
@@ -722,6 +725,17 @@ def _migrate(db: sqlite3.Connection, state: Path, path: Path, *,
     if outstanding:
         report["changes"].append("return outstanding consumer leases to the pending queue without changing subscriptions")
     report["leases_requeued"]=outstanding
+    if (version, TARGET_VERSION) == (36, 37):
+        pending = dict(db.execute("""SELECT CASE
+            WHEN disposition='delivery' THEN 'forward'
+            WHEN json_extract(result,'$.save_and_forward')=1 THEN 'save_and_forward'
+            ELSE 'save' END AS action, count(*)
+            FROM delivery_ext_reviews WHERE completed_at IS NULL GROUP BY action"""))
+        if pending:
+            report["preserved_pending_reviews"] = pending
+            report["changes"].append(
+                "preserve unfinished Staging actions without replaying them. "
+                "Inspect independent_reviews in doc operations after upgrading.")
     plan_digest = hashlib.sha256(json.dumps({
         **report, "registry_data": data_digest, "target_schema": target,
     }, sort_keys=True, ensure_ascii=True, separators=(",", ":")).encode("ascii")).hexdigest()
@@ -754,8 +768,12 @@ def _migrate(db: sqlite3.Connection, state: Path, path: Path, *,
             _upgrade_source_reasons(db,version,old[26])
         if version<27:
             _upgrade_rss_watches(db,old[27])
-        preserved_tables = _tables(db)
-        preserved_digest = _data_digest(db, preserved_tables)
+        # For the table-only upgrade reuse the preflight digest and check
+        # all original tables once, after the final DDL.
+        table_only = (version, TARGET_VERSION) == (36, 37)
+        if not table_only:
+            preserved_tables = _tables(db)
+            preserved_digest = _data_digest(db, preserved_tables)
         if version < 28:
             for name, (_, _, sql) in old[28].items():
                 if name in ARCHIVE_OBJECTS:
@@ -778,7 +796,7 @@ def _migrate(db: sqlite3.Connection, state: Path, path: Path, *,
             db.execute("INSERT INTO connector_batches(rowid,instance_id,work_id,state,plan,size) SELECT rowid,* FROM connector_batches_v33")
             db.execute("DROP TABLE connector_batches_v33")
             db.execute(target["connector_ready_source"][2])
-        if _data_digest(db, preserved_tables) != preserved_digest:
+        if not table_only and _data_digest(db, preserved_tables) != preserved_digest:
             raise IntegrityError("additive registry migration changed existing records")
         db.executemany("UPDATE connector_runtime SET due_at=? WHERE instance_id=?",ready_schedules)
         if version < 33:
@@ -805,6 +823,8 @@ def _migrate(db: sqlite3.Connection, state: Path, path: Path, *,
                   WHERE (b.collection,b.version_id)=(t.collection,t.version_id))""")
             db.execute("""UPDATE delivery_ext_transients SET settled_at=NULL
                 WHERE event_id IN (SELECT event_id FROM delivery_waiting)""")
+        if table_only and _data_digest(db, tables) != data_digest:
+            raise IntegrityError("capture table migration changed existing records")
         if _objects(db) != target:
             raise IntegrityError(f"migrated registry schema does not match a fresh v{TARGET_VERSION} registry")
         _check(db)
