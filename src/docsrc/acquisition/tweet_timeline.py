@@ -16,7 +16,7 @@ from urllib.error import HTTPError
 from urllib.parse import urlencode
 
 from docsrc.core.models import AcquisitionRequest, Artifact, DocumentMetadata, DocumentIdentity, fingerprint, sha256
-from .tweet_fetch import live_http,LiveTweetFetcher
+from .tweet_fetch import live_http,LiveTweetFetcher,TweetResponse
 from .author_urls import TWITTER_HOSTS, TWITTER_TABS, profile_route
 from .network import MAX_TIMELINE_CURSOR_BYTES, ProviderResponseError
 from .tweet_identity import live_status_id, live_node_id, live_date_fields, normalize_twitter_author_key
@@ -144,7 +144,7 @@ def _status_json(path: str, get: Fetcher | None=None) -> dict:
     raw=get(url,MAX_RECORD_BYTES,HOST) if get is not None else live_http(url,limit=MAX_RECORD_BYTES,retries=1)
     if not isinstance(raw,bytes) or not raw or len(raw)>MAX_RECORD_BYTES:
         raise ValueError("invalid status response size")
-    response=json.loads(raw)
+    response=raw.parsed if isinstance(raw,TweetResponse) else json.loads(raw)
     if not isinstance(response,dict) or response.get("code")!=200:
         raise ValueError("status unavailable")
     return response
@@ -389,7 +389,7 @@ def fetch_page(author_url: str, *, begin: datetime, end: datetime,
     if not isinstance(raw,bytes) or not raw or len(raw)>max_page_bytes:
         raise ProviderResponseError("timeline response exceeds byte budget or is empty")
     try:
-        response=json.loads(raw)
+        response=raw.parsed if isinstance(raw,TweetResponse) else json.loads(raw)
     except (ValueError,UnicodeError):
         raise ProviderResponseError("timeline provider returned invalid JSON") from None
     if not isinstance(response,dict):
@@ -412,6 +412,7 @@ def fetch_page(author_url: str, *, begin: datetime, end: datetime,
         raise ProviderResponseError("invalid timeline pagination")
     bottom=cursor_value((pagination or {}).get("bottom"))
     page_digest=sha256(raw)
+    provider="twexapi" if isinstance(raw,TweetResponse) else "fxtwitter"
     entries=[]
     entry_nodes=[]
     other=outside=0
@@ -468,7 +469,7 @@ def fetch_page(author_url: str, *, begin: datetime, end: datetime,
         record=Artifact("tweet_record","timeline-content.json","application/json",content)
         observations=(Artifact("provider_record","timeline-status.json","application/json",evidence),
                       Artifact("provenance","timeline-page.json","application/json",
-                               _json({"provider":"fxtwitter","author":handle,"page_sha256":page_digest})))
+                               _json({"provider":provider,"author":handle,"page_sha256":page_digest})))
         url=f"https://x.com/{handle}/status/{sid}"
         # Stable semantic revision ignores engagement counters, policy choices
         # and page digest. Full parsed provider object remains private evidence.

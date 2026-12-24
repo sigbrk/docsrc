@@ -1262,6 +1262,48 @@ async function assertArchiveHttpInspector(page,publication){
     assert.equal(await page.getByText("Full access without sign-in",{exact:true}).count(),0);
     assert.equal(await page.locator("#session-label").textContent(),trusted?"Trusted local access":"Owner session");
     await assertConnectorCache(page,catalogue);
+    if(process.argv.includes("--twexapi")){
+      const filename=path.join(root,"twitter.json");
+      fs.writeFileSync(filename,JSON.stringify({kind:"twitter",settings:{accounts:[{author_url:"https://x.com/Fixture"}]}}));
+      cli("connectors","configure",filename);
+      await page.getByRole("button",{name:"Connectors",exact:true}).click();
+      await page.evaluate(()=>refreshConnectors());
+      await page.getByRole("tab",{name:"X / Twitter",exact:true}).click();
+      const card=page.locator('#connector-list > [data-connector-kind="twitter"]');
+      await card.getByRole("button",{name:"Connector settings",exact:true}).click();
+      await card.getByLabel("Default X backend",{exact:true}).selectOption("twexapi");
+      await card.getByRole("button",{name:"Save connector",exact:true}).click();
+      await card.getByLabel("Default X backend",{exact:true}).waitFor({state:"detached"});
+      await providerView(card,"telemetry");
+      await card.getByText(/TwexAPI · Balance unavailable/).waitFor();
+      let balance=0;
+      await page.route("**/connectors/status",async route=>{
+        const response=await route.fetch(),data=await response.json();
+        data.items[0].twexapi={credits:balance,checked_at:new Date().toISOString(),exhausted:!balance};
+        await route.fulfill({response,json:data});
+      });
+      await page.evaluate(()=>refreshConnectors());
+      const notice=page.getByRole("button",{name:"Dismiss TwexAPI credits exhausted notification"});
+      await notice.click();
+      await page.evaluate(()=>refreshConnectors());
+      assert.equal(await notice.isVisible(),false);
+      balance=800;
+      await page.evaluate(()=>refreshConnectors());
+      await card.getByText(/800 credits as of/).waitFor();
+      await providerView(card,"details");
+      await card.locator(".watched-author").getByRole("button",{name:"Edit",exact:true}).click();
+      const authorBackend=card.getByLabel("Author X backend",{exact:true});
+      assert.equal(await authorBackend.locator("option").first().textContent(),"Inherit · TwexAPI with FxTwitter fallback");
+      await authorBackend.selectOption("fxtwitter");
+      await card.getByRole("button",{name:"Save changes",exact:true}).click();
+      await card.getByLabel("Author X backend",{exact:true}).waitFor({state:"detached"});
+      const saved=cli("connectors","list").items[0].definition.settings;
+      assert.equal(saved.backend,"twexapi");
+      assert.equal(saved.accounts[0].backend,"fxtwitter");
+      assert.deepEqual(errors,[]);
+      console.log("TwexAPI settings, credit notification and recovery passed");
+      return;
+    }
     if(!positionFixture)await assertDashboardCardGrids(page);
     if(process.argv.includes("--card-grids")){
       assert.deepEqual(errors,[]);

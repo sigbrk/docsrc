@@ -1,4 +1,4 @@
-"""Resumable FxTwitter history, using the existing timeline and tweet producers.
+"""Resumable X history, using the existing timeline and tweet producers.
 
 Only a verified page's per-status evidence and the current item's exact API
 responses are retained in the bounded private registry checkpoint. Replay is
@@ -8,6 +8,7 @@ request. Media/caption acquisition happens only once the API inputs are ready.
 from __future__ import annotations
 
 import base64
+import json
 from dataclasses import replace
 from datetime import datetime, timezone
 import time
@@ -15,6 +16,7 @@ from urllib.error import HTTPError
 from urllib.parse import urlsplit
 
 from docsrc.acquisition.dispatch import produce
+from docsrc.acquisition import twex
 from docsrc.acquisition.tweet_fetch import TweetRequestNeeded, check_api_retryable_status, live_check_http_url, live_http
 from docsrc.acquisition.tweet_identity import twitter_key_from_url
 from docsrc.acquisition.x_article import ArticleBodyUnavailable
@@ -59,13 +61,21 @@ class TwitterHistory:
     def initial_checkpoint():
         return {"cursor":None,"seen":[],"pages":0,"exhausted":False}
 
-    def _get(self, url, size, host):
+    def _get(self, url, size, host, **options):
         limits=PollLimits(**self.definition.budget.model_dump())
-        get=scoped_fetch(frozenset({HOST,"publish.twitter.com"}),self.scheduler.get,limits,
+        def read(url,size,host,**options):
+            if host==twex.HOST:
+                return twex.fetch(self.lib.installation.state,url,size,host,**options)
+            return self.scheduler.get(url,size,host)
+        get=scoped_fetch(frozenset({HOST,"publish.twitter.com",twex.HOST}),read,limits,
                          time.monotonic()+limits.seconds)
-        raw=get(url,size,host)
+        raw=get(url,size,host,**options)
         check_api_retryable_status(url,raw)
         return raw
+
+    def _route(self,state):
+        return twex.route(self.lib.installation.state,self.config.uses_twex(self.account)
+                          and not state.get("retry_fx"),self._get,history=True)
 
     def _page(self, state):
         if state["pages"]>=self.config.archive_max_pages:
@@ -78,8 +88,10 @@ class TwitterHistory:
                     cursor=current,include_replies=True,include_thread=self.account.include_thread,
                     media=self.account.media or self.config.default_media,image_max_bytes=self.account.image_max_bytes,
                     video_max_bytes=self.account.video_max_bytes,caption_language=self.account.caption_language,
-                    get=self._get,max_page_bytes=min(MAX_PAGE_BYTES,self.definition.budget.bytes),
+                    get=self._route(state),max_page_bytes=min(MAX_PAGE_BYTES,self.definition.budget.bytes),
                     max_results=self.definition.budget.items,retry_not_found=False)
+            except twex.RetryFx:
+                return ("retry_fx",None)
             except HTTPError as error:
                 # The live adapter retries this provider's transient timeline
                 # 404 once. History retries on a separate charged slice.
@@ -135,6 +147,12 @@ class TwitterHistory:
             if state["exhausted"]:
                 state["finished"]=True
                 return None
+            if (self.config.uses_twex(self.account) and not state.get("balance_checked")
+                    and self.definition.budget.bytes>=twex.BALANCE_BYTES):
+                def balance():
+                    twex.refresh(self._get)
+                    return ("balance",None)
+                return HistoricalStep(balance)
             return self._page(state)
         if self._existing(state):
             return None
@@ -161,7 +179,9 @@ class TwitterHistory:
             host=urlsplit(url).hostname
             def get():
                 try:
-                    return ("response",(url,self._get(url,cap,host)))
+                    return ("response",(url,self._route(state)(url,cap,host)))
+                except twex.RetryFx:
+                    return ("retry_fx",None)
                 except HTTPError as error:
                     # Terminal responses are replayed through the same Fx
                     # fallback logic; transient errors keep the request pending.
@@ -185,6 +205,10 @@ class TwitterHistory:
                 data=_decode_blob(response["data"])
                 if len(data)!=response["size"] or sha256(data)!=response["sha256"]:
                     raise TwitterArchiveError("Stored historical tweet response evidence failed verification. Cancel and restart the archive to retrieve it again.")
+                if origin:=response.get("twexapi"):
+                    sid=urlsplit(url).path.rsplit("/",1)[-1]
+                    payload={"tweet_id":sid} if origin==twex.THREAD else [sid]
+                    data=twex.TweetResponse(data,origin,twex.normalize(origin,json.loads(data),payload))
                 cached[url]=data
             if sum(map(len,cached.values()))>self.definition.budget.bytes:
                 raise PollBudgetExceeded("Historical tweet response-size budget exhausted.")
@@ -229,6 +253,13 @@ class TwitterHistory:
 
     def accept(self,state,result):
         phase,value=result
+        if phase=="balance":
+            state["balance_checked"]=True
+            return
+        if phase=="retry_fx":
+            state["retry_fx"]=True
+            return
+        state.pop("retry_fx",None)
         if phase=="retry_page":
             state["retry_page"]=True
             return
@@ -279,7 +310,8 @@ class TwitterHistory:
             if entry["next_request"]["url"]!=url:
                 raise TwitterArchiveError("Historical tweet request checkpoint changed. Cancel and restart the archive to recover.")
             entry.setdefault("responses",{})[url]=({"error":data} if phase=="unavailable" else
-                {"size":len(data),"sha256":sha256(data),"data":_encode_blob(data)})
+                {"size":len(data),"sha256":sha256(data),"data":_encode_blob(data),
+                 **({"twexapi":data.origin} if isinstance(data,twex.TweetResponse) else {})})
             entry.pop("next_request")
             return
         if phase not in {"packet","focal_packet"}:

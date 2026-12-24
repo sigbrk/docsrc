@@ -25,6 +25,7 @@ DEFAULT_PRIORITY_INTERVAL_SECONDS = 600
 DEFAULT_PAGE_GAP_SECONDS = 15
 DEFAULT_BACKOFF_INITIAL_SECONDS = 30
 DEFAULT_BACKOFF_MAX_SECONDS = 300
+Backend = Literal["fxtwitter", "twexapi"]
 PollTier = Literal["high", "standard", "low"]
 POLL_TIERS = ("high", "standard", "low")
 
@@ -36,6 +37,7 @@ class TwitterPage(PollResult):
 
 
 class TwitterAccount(SourceMetadata):
+    backend: Backend | None = None
     author_url: str = Field(max_length=2048)
     media: Literal["none","images","videos","all"] | None = None
     image_max_bytes: int = Field(default=8*1024**2,ge=1,le=25*1024**2)
@@ -77,6 +79,8 @@ class TwitterAccount(SourceMetadata):
 
 
 class TwitterSettings(Config):
+    backend: Backend = "fxtwitter"
+
     accounts: list[TwitterAccount] = Field(min_length=1,max_length=100)
     adaptive_polling: bool = True
     default_media: Literal["none","images","videos","all"] = "images"
@@ -93,6 +97,9 @@ class TwitterSettings(Config):
     backoff_max_seconds: int = Field(default=DEFAULT_BACKOFF_MAX_SECONDS,ge=60,le=1800)
     page_size: int = Field(default=20,ge=1,le=100)
     archive_max_pages: int = Field(default=MAX_SCAN_PAGES,ge=1,le=10000)
+
+    def uses_twex(self, account: TwitterAccount) -> bool:
+        return (account.backend or self.backend) == "twexapi"
 
     @property
     def priority_count(self) -> int:
@@ -124,7 +131,8 @@ class TwitterConnector:
     start_modes=("from_now","backfill")
 
     def hosts(self,config: TwitterSettings) -> frozenset[str]:
-        return frozenset({HOST})
+        from docsrc.acquisition.twex import HOST as TWEX_HOST
+        return frozenset({HOST, TWEX_HOST}) if any(map(config.uses_twex, config.accounts)) else frozenset({HOST})
 
     def identity_scope(self,config: TwitterSettings):
         # The collection owns one watch list. The scheduler binds each

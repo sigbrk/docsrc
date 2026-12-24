@@ -1,0 +1,220 @@
+"""Synthetic TwexAPI reads through the production scheduler and history lane."""
+from datetime import timedelta
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+from urllib.error import HTTPError
+
+from docsrc.acquisition import twex
+from docsrc.connectors.base import ScheduleDefinition
+from docsrc.connectors.scheduler import Scheduler
+from docsrc.core.commands import LOCAL_OWNER
+from docsrc.core.installation import initialize, open_installation
+from docsrc.core.library import Library
+from test_twitter_timeline import NOW, node, page
+
+
+def tweet(sid="42"):
+    value = node(sid)
+    return {"tweet_id": sid, "user": value["author"], "full_text": value["text"],
+            "created_at": value["created_at"], "lang": "en"}
+
+
+class KeyTest(unittest.TestCase):
+    def test_key_is_private_and_never_follows_symlinks(self):
+        from docsrc.acquisition.cookies import CookieAccessError
+        with TemporaryDirectory() as tmp, patch.dict("os.environ",DOCSRC_TWEXAPI_KEY_FILE=""):
+            state=Path(tmp)
+            directory=state/"cookies"/"twexapi.io"
+            directory.parent.mkdir(mode=0o700)
+            directory.mkdir(mode=0o700)
+            path=directory/"api.twexapi.io.cookie"
+            path.write_text("synthetic\n")
+            path.chmod(0o600)
+            self.assertEqual(twex.key(state),"synthetic")
+            path.chmod(0o644)
+            with self.assertRaises(CookieAccessError):
+                twex.key(state)
+            target=path.rename(directory/"other")
+            target.chmod(0o600)
+            path.symlink_to(target)
+            with self.assertRaises(CookieAccessError):
+                twex.key(state)
+
+
+class TwexTest(unittest.TestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.state = Path(tmp.name)/"state"
+        initialize(self.state, Path(tmp.name)/"notes")
+        install, self.db = self.enterContext(open_installation(self.state))
+        self.now = NOW
+        self.calls = []
+        self.balance = 500
+        self.deny = None
+        self.enterContext(patch.object(twex, "key", return_value="synthetic"))
+        self.enterContext(patch.object(twex.network, "fetch", self.read))
+        self.s = Scheduler(Library(install,self.db), get=self.fx, clock=lambda:self.now)
+
+    def fx(self,url,size,host):
+        self.assertEqual(host,twex.FX)
+        self.calls.append(url)
+        return page(node(42))
+
+    def read(self,url,size,host,**options):
+        self.assertEqual(host,twex.HOST)
+        self.assertEqual(options["bearer"],"synthetic")
+        self.calls.append(url)
+        if url==twex.BALANCE:
+            return json.dumps({"code":200,"data":{"credits":self.balance}}).encode()
+        if self.deny:
+            raise self.deny
+        if url==twex.PAGE:
+            self.assertEqual(options["json_body"],{"screen_name":"Fixture"})
+            return json.dumps({"code":200,"data":[tweet()],"has_next_page":False}).encode()
+        self.assertEqual(url,twex.THREAD)
+        self.assertEqual(options["json_body"],{"tweet_id":"42"})
+        return json.dumps({"code":200,"data":[tweet(),tweet("43")]}).encode()
+
+    def configure(self,backend="twexapi",override=None,enabled=True):
+        return self.s.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="backfill",
+            backfill_days=1,admission_default="auto_save",settings={"backend":backend,
+            "accounts":[{"author_url":"https://x.com/Fixture","enabled":enabled,
+                         "backend":override,"media":"none","include_thread":True}]}))
+
+    def poll(self):
+        self.now+=timedelta(minutes=30)
+        item=self.s.poll(LOCAL_OWNER,"reference-twitter")
+        self.assertIsNone(item["error_code"],item.get("last_poll_error"))
+        return item
+
+    def test_inherited_backend_and_thread(self):
+        self.configure()
+        result=self.poll()
+        self.assertEqual(self.calls,[twex.BALANCE,twex.PAGE,twex.THREAD])
+        self.assertEqual(result["twexapi"]["credits"],500)
+        self.assertEqual(self.db.execute("SELECT count(*) FROM documents").fetchone()[0],1)
+
+    def test_staged_save_uses_selected_author(self):
+        from docsrc.core.commands import ReviewCommand
+        from docsrc.core.staging import Staging
+        self.s.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="backfill",
+            backfill_days=1,admission_default="stage",settings={"accounts":[
+                {"author_url":"https://x.com/Fixture","backend":"twexapi","media":"none"}]}))
+        self.poll()
+        candidate=self.db.execute("SELECT id,revision FROM stage_candidates").fetchone()
+        with patch("docsrc.acquisition.tweet.live_http",side_effect=AssertionError("unexpected fallback")):
+            Staging(self.s.library).review(LOCAL_OWNER,ReviewCommand("review-twex",*candidate,"acquire"))
+        self.assertEqual(self.calls,[twex.BALANCE,twex.PAGE,twex.THREAD])
+
+    def test_override_free_backend(self):
+        self.configure(override="fxtwitter")
+        with patch("docsrc.acquisition.tweet.live_http",return_value=json.dumps(
+                {"code":200,"status":node(42),"thread":[node(42)]}).encode()):
+            self.assertNotIn("twexapi",self.poll())
+        self.assertEqual(len(self.calls),1)
+        self.assertIn(twex.FX,self.calls[0])
+
+    def test_zero_and_top_up(self):
+        self.configure("fxtwitter","twexapi")
+        self.balance=0
+        with patch.object(self.s,"get",return_value=page()) as free:
+            self.assertTrue(self.poll()["twexapi"]["exhausted"])
+            free.assert_called_once()
+            self.assertEqual(self.calls,[twex.BALANCE])
+            self.balance=100
+            self.assertFalse(self.poll()["twexapi"]["exhausted"])
+            self.assertIn(twex.PAGE,self.calls)
+
+    def test_forbidden_is_not_always_exhaustion(self):
+        self.configure()
+        self.deny=HTTPError(twex.PAGE,403,"Forbidden",{},None)
+        with patch.object(self.s,"get",return_value=page()):
+            self.deny.body_json='{"detail":"Protected account"}'
+            self.assertFalse(self.poll()["twexapi"]["exhausted"])
+            self.deny.body_json='{"detail":"Insufficient credits"}'
+            self.assertTrue(self.poll()["twexapi"]["exhausted"])
+
+    def test_archive(self):
+        item=self.configure(enabled=False)
+        item=self.s.control(LOCAL_OWNER,item["id"],item["revision"],enabled=True)
+        self.s.archives.control(LOCAL_OWNER,item["id"],"https://x.com/Fixture","archive_start",
+                                item["revision"],item["generation"],None,None)
+        for _ in range(10):
+            self.now+=timedelta(minutes=5)
+            self.s.run_due(LOCAL_OWNER)
+            job=self.s.list(LOCAL_OWNER)[0]["authors"][0]["archive"]
+            if job["status"]=="completed":
+                break
+        self.assertEqual(job["counts"]["saved"],1,job)
+        self.assertEqual(self.calls,[twex.BALANCE,twex.PAGE,twex.THREAD])
+
+    def test_history_credit_failure_reserves_fx_attempt_separately(self):
+        self.deny=HTTPError(twex.PAGE,403,"Forbidden",{},None)
+        self.deny.body_json='{"detail":"No credits left"}'
+        item=self.configure(enabled=False)
+        item=self.s.control(LOCAL_OWNER,item["id"],item["revision"],enabled=True)
+        self.s.archives.control(LOCAL_OWNER,item["id"],"https://x.com/Fixture","archive_start",
+                                item["revision"],item["generation"],None,None)
+        for count in range(1,4):
+            self.now+=timedelta(minutes=5)
+            self.s.run_due(LOCAL_OWNER)
+            self.assertEqual(len(self.calls),count)
+        self.assertIn(twex.FX,self.calls[-1])
+        self.assertTrue(self.s.list(LOCAL_OWNER)[0]["twexapi"]["exhausted"])
+        self.assertEqual(self.db.execute("SELECT archive_attempts FROM archive_provider_quota WHERE provider='twitter'").fetchone()[0],3)
+
+    def test_rate_limit_is_not_a_credit_error(self):
+        self.configure()
+        self.deny=HTTPError(twex.PAGE,429,"Too many requests",{"Retry-After":"600"},None)
+        item=self.s.poll(LOCAL_OWNER,"reference-twitter")
+        self.assertEqual(item["error_code"],"rate_limited")
+        self.assertFalse(item["twexapi"]["exhausted"])
+        self.assertEqual(self.calls,[twex.BALANCE,twex.PAGE])
+
+    def test_media_reply_and_quote(self):
+        value=twex.post(dict(tweet(),in_reply_to="41",in_reply_to_screen_name="other",
+            quote=tweet("39"),media=[{"type":"photo","media_url":"https://pbs.twimg.com/media/example.jpg"},
+            {"type":"video","streams":[{"url":"https://video.twimg.com/example.mp4","bitrate":3000}]}]))
+        self.assertEqual(value["replying_to_status"],"41")
+        self.assertEqual(value["quote"]["id"],"39")
+        self.assertEqual(value["media"]["videos"][0]["url"],"https://video.twimg.com/example.mp4")
+
+    def test_twex_continuation_and_exact_parent(self):
+        from docsrc.acquisition.tweet_timeline import fetch_reply_parent,fetch_page
+        def read(url,size,host,**options):
+            return twex.fetch(self.state,url,size,host,**options)
+        get=twex.route(self.state,True,read)
+        bodies=[{"code":200,"data":[tweet()],"has_next_page":True,"next_cursor":"next+/="},
+                {"code":200,"data":[tweet("40")],"has_next_page":False},
+                {"code":200,"data":[tweet("39")]}]
+        with patch.object(twex.network,"fetch",side_effect=[json.dumps(v).encode() for v in bodies]) as http:
+            cursor=None
+            for expected in ("42","40"):
+                result=fetch_page("https://x.com/Fixture",begin=NOW-timedelta(days=1),end=NOW,
+                                  get=get,cursor=cursor)
+                self.assertEqual(result.items[0].identity.external_id,expected)
+                cursor=result.next_cursor
+            self.assertIsNone(cursor)
+            self.assertEqual(http.call_args.kwargs["json_body"]["next_cursor"],"next+/=")
+            parent=fetch_reply_parent({"id":"39","handle":"fixture"},get)
+            self.assertEqual(parent["id"],"39")
+            self.assertEqual(http.call_args.args[0],twex.LOOKUP)
+            self.assertEqual(http.call_args.kwargs["json_body"],["39"])
+
+    def test_cursor_and_embedded_error(self):
+        def read(url,size,host,**options):
+            if host==twex.FX:
+                self.assertNotIn("cursor",url)
+                return page()
+            self.assertEqual(options["payload"]["next_cursor"],"opaque+/=")
+            with patch.object(twex.network,"fetch",return_value=b'{"code":403,"msg":"Insufficient balance"}'):
+                return twex.fetch(self.state,url,size,host,**options)
+        get=twex.route(self.state,True,read)
+        self.assertEqual(get("https://api.fxtwitter.com/2/profile/Fixture/statuses?count=20&cursor=twexapi%3Aopaque%2B%2F%3D",
+                             4096,twex.FX),page())
+        self.assertTrue(twex.status(self.state)["exhausted"])
+        self.assertEqual(twex.credits({"balance":0.125,"currency":"USD"}),12500)

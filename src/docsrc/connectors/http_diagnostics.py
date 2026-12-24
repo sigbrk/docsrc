@@ -68,10 +68,15 @@ def http_failure(error, provider, source_key, lane, at, *, request_url=None, aut
             result["endpoint"] = request.path
     if authenticated is not None:
         result["subscriber_request"] = authenticated
-    if body_json := getattr(response, "body_json", None):
-        result["body_json"] = body_json
-    if note := getattr(response, "body_note", None):
-        result["body_note"] = note
+    if request.hostname == "api.twexapi.io":
+        # A credentialed API may echo request fields. Keep only safe metadata.
+        if request.path in {"/balance","/twitter/tweets-replies/page","/twitter/tweets/thread_by_id","/twitter/tweets/lookup"}:
+            result["endpoint"]=request.path
+    else:
+        if body_json := getattr(response, "body_json", None):
+            result["body_json"] = body_json
+        if note := getattr(response, "body_note", None):
+            result["body_note"] = note
 
     # Paths may contain private article slugs, tokens or opaque cursors.
     # Retain only known route templates and whether a continuation was requested.

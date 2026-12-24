@@ -15,6 +15,18 @@ from .provider_read import request_observer
 from .tweet_identity import live_status_id, live_node_id, live_date_fields, normalize_twitter_author_key, twitter_key_from_url
 
 
+class TweetResponse(bytes):
+    """Keep wire evidence and its origin alongside a provider's parsed representation."""
+    origin: str
+    parsed: dict
+
+    def __new__(cls, raw: bytes, origin: str, parsed: dict):
+        value = super().__new__(cls, raw)
+        value.origin = origin
+        value.parsed = parsed
+        return value
+
+
 LIVE_TWEET_SETTINGS = {
     'translateToLanguage': 'en', 'includeTweetDate': True,
     'mediaMode': 'all', 'mediaWidth': 600, 'imageSize': 'medium',
@@ -175,7 +187,10 @@ class LiveTweetFetcher:
 
     def request_json(self, url, retries=2):
         raw = self.transport(url, retries=retries)
-        obj = json.loads(raw)
+        if isinstance(raw, TweetResponse):
+            url, obj = raw.origin, raw.parsed
+        else:
+            obj = json.loads(raw)
         if not isinstance(obj, dict):
             raise ValueError('invalid tweet API response')
         # Immutable evidence: clone before adding translations to API objects.

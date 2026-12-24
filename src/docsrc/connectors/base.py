@@ -210,7 +210,7 @@ def scoped_fetch(hosts: frozenset[str], get: Fetcher, limit: PollLimits,
                  until: float) -> Fetcher:
     requests = total = 0
 
-    def request(url: str, size: int, host: str) -> bytes:
+    def request(url: str, size: int, host: str, **options) -> bytes:
         nonlocal requests, total
         if host not in hosts or urlsplit(clean_url(url,provider_request=True)).hostname != host:
             raise ValueError("connector origin not authorized")
@@ -218,7 +218,7 @@ def scoped_fetch(hosts: frozenset[str], get: Fetcher, limit: PollLimits,
                 or size > limit.bytes - total):
             raise PollBudgetExceeded("connector discovery budget exceeded")
         requests += 1
-        data = get(url, size, host)
+        data = get(url, size, host, **options)
         if not isinstance(data, bytes) or len(data) > size or time.monotonic() > until:
             raise PollBudgetExceeded("connector response budget exceeded")
         total += len(data)

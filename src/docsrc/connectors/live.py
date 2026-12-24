@@ -204,7 +204,8 @@ class LivePoll:
         path = urlsplit(url).path
         phase = "request"
         if self.kind == "twitter":
-            phase = ("timeline" if path.endswith("/statuses") else
+            phase = ("timeline" if path.endswith("/statuses") or path=="/twitter/tweets-replies/page" else
+                     "request" if path=="/balance" else
                      "media" if host.endswith(".twimg.com") else "thread")
         elif self.kind == "substack":
             phase = "article" if path.startswith("/api/v1/posts/") else "listing" if path.endswith("/archive") else "feed"

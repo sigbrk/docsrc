@@ -42,6 +42,7 @@ from docsrc.core.library import Library, packet_fingerprint
 from docsrc.core.models import AcquisitionRequest, AdmissionPolicy, DocumentPacket, DocumentIdentity, fingerprint
 from docsrc.core.prepared import encode_packets, encode_request, decode_packet, decode_request
 from docsrc.core.retention import identity_digest, request_revoked, require_no_deletion, suppressed
+from docsrc.acquisition import twex
 from .base import Discovery, Fetcher, PollContext, PollLimits, PollResult, PollBudgetExceeded, ScheduleDefinition, SourceConnector, scoped_fetch
 from .http_diagnostics import current_http_reference, http_failure, record_http_failure, MAX_ACTIVITY_ERRORS
 from .reddit import RedditSettings, retry_reset_seconds
@@ -811,6 +812,10 @@ class Scheduler:
                 "batch_digest":digests.get(focus),**extra}
         if definition["kind"]=="substack":
             SubstackCookieDiagnostics(self.library.installation.state).apply(view)
+        if definition["kind"]=="twitter":
+            settings=definition["settings"]
+            if any((a.get("backend") or settings.get("backend"))=="twexapi" for a in settings["accounts"]):
+                view["twexapi"]=twex.status(self.library.installation.state)
         return view
 
     def list(self,actor: Actor) -> list[dict]:
@@ -2022,13 +2027,17 @@ class Scheduler:
                 self._fence(lease,deadline=False)
                 archive.cooldown(self.db,"twitter",self.clock(),error)
             mutate(commit)
+        config=ws.settings(lease.definition)
+        if config.uses_twex(config.accounts[0]):
+            return lease.live.wrap(twex.tweet_transport(self.library.installation.state,live_http,
+                                                        on_attempt=attempt,on_error=failed))
         def transport(url,*,media=False,retries=2,limit=None):
             return live_http(url,media=media,retries=retries,limit=limit,
                              **({} if media else {"on_attempt":attempt,"on_error":failed}))
         return lease.live.wrap(transport)
 
     def _provider_get(self,lease: Lease,url: str,size: int,host: str,mutate: Callable,
-                      *, subscriber: bool=False) -> bytes:
+                      *, subscriber: bool=False, payload=None) -> bytes:
         # The discovery worker may request short writer-owned reservations
         # and accounting commits, but never touches the SQLite connection.
         def reserve():
@@ -2060,7 +2069,7 @@ class Scheduler:
                         delay=min(ts.MAX_RETRY_AFTER_SECONDS,max(300,archive.retry_after_seconds(error,now)))
                         pause=_stamp(now+timedelta(seconds=delay))
                         root["provider_pause_until"]=max(pause,root.get("provider_pause_until") or pause)
-                    if lease.definition.kind=="twitter" and urlsplit(url).path.endswith("/statuses"):
+                    if lease.definition.kind=="twitter" and (url==twex.PAGE or urlsplit(url).path.endswith("/statuses")):
                         twitter_health.record_request(root,now,diagnostic["code"] if diagnostic else None,
                             continuation=bool(lease.cursor and lease.cursor.get("cursor")))
                     _record_activity(root,now,ok=int(error is None),failed=int(error is not None),
@@ -2069,7 +2078,10 @@ class Scheduler:
             mutate(commit)
 
         try:
-            result=(self.subscriber_get if subscriber else self.get)(url,size,host)
+            if host==twex.HOST and lease.definition.kind=="twitter":
+                result=twex.fetch(self.library.installation.state,url,size,host,payload=payload)
+            else:
+                result=(self.subscriber_get if subscriber else self.get)(url,size,host)
             if lease.definition.kind=="twitter":
                 check_api_retryable_status(url,result)
         except Exception as error:
@@ -2229,12 +2241,15 @@ class Scheduler:
                 limits=PollLimits(**lease.definition.budget.model_dump())
                 queried=False
                 subscriber = lease.definition.kind=="substack" and config.feeds[0].acquisition=="subscriber"
-                def transport(url,size,host):
+                def transport(url,size,host,**options):
                     nonlocal queried
                     queried=True
                     return self._provider_get(lease,url,size,host,mutate,
-                        subscriber=subscriber and urlsplit(url).path.startswith("/api/v1/posts/"))
+                        subscriber=subscriber and urlsplit(url).path.startswith("/api/v1/posts/"),**options)
                 get=scoped_fetch(adapter.hosts(config),transport,limits,time.monotonic()+limits.seconds)
+                if lease.definition.kind=="twitter":
+                    get=twex.route(self.library.installation.state,config.uses_twex(config.accounts[0]),get,
+                                   check_balance=limits.requests>=3 and limits.bytes>twex.MAX_PAGE_BYTES+twex.BALANCE_BYTES)
                 classification=classifier.settings(self.db,lease.definition.collection)
                 policy=lease.definition.resolve_policy(classification[1].defaults)
                 context=PollContext(instance_id,lease.cursor,self.clock(),lease.deadline,lease.begin,lease.end,

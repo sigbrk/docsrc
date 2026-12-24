@@ -1,0 +1,249 @@
+"""TwexAPI reads and FxTwitter fallback for the X connector."""
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
+import json
+import os
+from pathlib import Path
+import re
+from urllib.error import HTTPError
+from urllib.parse import parse_qs, urlencode, urlsplit
+
+from . import network
+from .cookies import CookieAccessError, cookie_directory, read_private_cookie
+from .tweet_timeline import HOST as FX, MAX_PAGE_BYTES, cursor_value, validate_status
+from .tweet_fetch import TweetResponse
+
+HOST = "api.twexapi.io"
+BASE = "https://" + HOST
+PAGE = BASE + "/twitter/tweets-replies/page"
+THREAD = BASE + "/twitter/tweets/thread_by_id"
+LOOKUP = BASE + "/twitter/tweets/lookup"
+BALANCE = BASE + "/balance"
+BALANCE_BYTES = network.MAX_ERROR_JSON_BYTES
+PREFIX = "twexapi:"
+# Schedulers are short-lived. Share the last observation within this service
+# process, scoped to the installation that owns the credential.
+_status: dict[Path, dict] = {}
+
+
+def status(state: Path) -> dict:
+    return _status.get(state, {}).copy()
+
+
+def _update(state: Path, **values) -> None:
+    _status[state] = {**status(state), **values}
+
+
+def key(state: Path) -> str:
+    override = os.environ.get("DOCSRC_TWEXAPI_KEY_FILE")
+    if override:
+        raw = read_private_cookie(Path(override), 8192)
+    else:
+        with cookie_directory("twexapi.io", state=state) as directory:
+            raw = read_private_cookie("api.twexapi.io.cookie", 8192, directory=directory)
+    if not re.fullmatch(rb"[!-~]+", raw.strip()):
+        raise CookieAccessError("Invalid TwexAPI key file")
+    return raw.strip().decode("ascii")
+
+
+def credits(data: object) -> int:
+    if isinstance(data, dict):
+        unit = str(data.get("currency", "")).upper()
+        amount = data.get("credits", data.get("balance"))
+        if unit == "USD" and "credits" not in data:
+            amount = Decimal(str(amount)) * 100_000
+        elif unit not in ("", "CREDIT", "CREDITS") and "credits" not in data:
+            raise ValueError
+    else:
+        amount = data
+    value = Decimal(str(amount))
+    if not value.is_finite() or value > 2**53 or value < 0:
+        raise ValueError
+    return int(value)
+
+
+def _error(state: Path, code: int, detail: str) -> None:
+    # 403 also means protected posts, suspended accounts or missing permission.
+    if code == 402 or (code == 403 and re.search(
+            r"(insufficient|not enough|no |low |out of|exhausted).{0,30}(credit|balance)"
+            r"|(credit|balance).{0,30}(exhausted|insufficient|depleted|too low|run out|not enough)", detail, re.I)):
+        _update(state, exhausted=True, credits=None, problem=None)
+    elif code == 401 or (code == 403 and "not authenticated" in detail.lower()):
+        _update(state, problem="key")
+
+
+def fetch(state: Path, url: str, size: int, host: str, *, payload=None) -> bytes:
+    if host != HOST or url not in (PAGE, THREAD, LOOKUP, BALANCE):
+        raise ValueError("unexpected TwexAPI endpoint")
+    try:
+        token = key(state)
+    except (OSError, CookieAccessError):
+        _update(state, problem="key")
+        raise network.ProviderResponseError("Check the private TwexAPI key file.") from None
+    try:
+        raw = network.fetch(url, size, HOST, bearer=token, json_body=payload,
+                            http_errors=True, capture_error_json=True, accept="application/json")
+    except HTTPError as error:
+        _error(state, error.code, getattr(error, "body_json", None) or getattr(error, "body_text", None) or "")
+        # Never send a credentialed error body to connector diagnostics.
+        raise HTTPError(url, error.code, "TwexAPI request failed", error.headers, None) from None
+    try:
+        obj = json.loads(raw)
+        if not isinstance(obj, dict):
+            raise ValueError
+        code = obj.get("code", 200)
+        if code != 200:
+            code = int(code)
+            _error(state, code, str(obj.get("msg") or obj.get("detail") or obj.get("message") or obj.get("error")))
+            raise HTTPError(url, code, "TwexAPI request failed", None, None)
+        if url == BALANCE:
+            amount = credits(obj["data"])
+            _update(state, credits=amount, checked_at=datetime.now(timezone.utc).isoformat(),
+                    exhausted=amount == 0, problem=None)
+            return raw
+        result = normalize(url, obj, payload)
+        _update(state, problem=None, exhausted=False)
+        return TweetResponse(raw, url, result)
+    except (ValueError, KeyError, AttributeError, TypeError, InvalidOperation, OverflowError, RecursionError):
+        raise network.ProviderResponseError("Invalid TwexAPI response.") from None
+
+
+def post(item: dict, *, quoted: bool = False) -> dict:
+    user = item["user"]
+    handle = user["screen_name"]
+    sid = str(item.get("tweet_id") or item["id"])
+    if item.get("id") and str(item["id"]) != sid:
+        raise ValueError
+    node = {"id": sid, "url": f"https://x.com/{handle}/status/{sid}",
+            "author": {k: user[k] for k in ("id", "screen_name", "name") if user.get(k)},
+            "text": item.get("full_text") or item.get("text"),
+            "created_at": item.get("created_at") or item.get("created_at_datetime")}
+    if item.get("lang"):
+        node["lang"] = item["lang"]
+    if item.get("in_reply_to") or item.get("in_reply_to_screen_name"):
+        node.update(replying_to_status=str(item.get("in_reply_to") or ""),
+                    replying_to=item.get("in_reply_to_screen_name") or "")
+    for link in item.get("urls") or []:
+        if isinstance(link, str) and re.fullmatch(r"https://(?:x|twitter)\.com/i/article/\d+", link):
+            if link not in node["text"]:
+                node["text"] += " " + link
+    if not quoted and isinstance(item.get("quote"), dict):
+        node["quote"] = post(item["quote"], quoted=True)
+    for media in item.get("media") or []:
+        kind = media["type"]
+        if kind == "photo":
+            asset = {"url": media["media_url"]}
+            group = "photos"
+        elif kind in ("video", "animated_gif"):
+            variants = (media.get("video_info") or {}).get("variants") or media.get("streams") or []
+            videos = [v for v in variants if v.get("url") and
+                      (v.get("content_type") == "video/mp4" or ".mp4" in v["url"])]
+            if not videos:
+                raise ValueError
+            asset = {"url": max(videos, key=lambda v: int(v.get("bitrate") or 0))["url"]}
+            group = "videos"
+        else:
+            raise ValueError
+        node.setdefault("media", {}).setdefault(group, []).append(asset)
+    return validate_status(node)
+
+
+def normalize(url: str, obj: dict, payload: dict | list) -> dict:
+    rows = obj["data"]
+    if not isinstance(rows, list):
+        raise ValueError
+    nodes = [post(row) for row in rows if row is not None and not row.get("retweeted_tweet")]
+    if url == PAGE:
+        more = obj["has_next_page"]
+        cursor = cursor_value(obj.get("next_cursor"))
+        if type(more) is not bool or (more and not cursor):
+            raise ValueError
+        return {"code": 200, "results": nodes, "cursor": {"bottom": cursor_value(PREFIX + cursor) if more else None}}
+    sid = payload["tweet_id"] if url == THREAD else payload[0]
+    focal = next((n for n in nodes if n["id"] == sid), None)
+    if not focal:
+        raise ValueError
+    from .x_article import focal_article_id
+    if focal_article_id(focal):
+        # Only FxTwitter supplies the article body required by the producer.
+        raise ValueError
+    if url == THREAD:
+        return {"code": 200, "status": focal, "thread": nodes}
+    return {"code": 200, "tweet": focal}
+
+
+def tweet_transport(state: Path, live_http, *, on_attempt=None, on_error=None):
+    """Use the same thread and status routing in scheduled and reviewed saves."""
+    def transport(url, *, media=False, retries=2, limit=None):
+        if media:
+            return live_http(url, media=True, retries=retries, limit=limit)
+
+        def read(endpoint, size, host, **options):
+            if host != HOST:
+                return live_http(endpoint, retries=retries, limit=size,
+                                 on_attempt=on_attempt, on_error=on_error)
+            if on_attempt:
+                on_attempt(endpoint)
+            try:
+                return fetch(state, endpoint, size, host, **options)
+            except (OSError, ValueError) as error:
+                if on_error:
+                    on_error(endpoint, error)
+                raise
+
+        return route(state, True, read)(url, limit, urlsplit(url).hostname)
+    return transport
+
+
+class RetryFx(Exception):
+    """History must reserve another request slot before trying FxTwitter."""
+
+
+def refresh(get) -> None:
+    try:
+        get(BALANCE, BALANCE_BYTES, HOST)
+    except (OSError, network.ProviderResponseError) as error:
+        if isinstance(error, HTTPError) and error.code == 429:
+            raise
+
+
+def route(state: Path, enabled: bool, get, *, history: bool = False, check_balance: bool = False):
+    """Route shared fetcher requests. A continuation always belongs to one provider."""
+    def request(url: str, size: int, host: str) -> bytes:
+        parts = urlsplit(url)
+        if host != FX or parts.hostname != FX:
+            return get(url, size, host)
+        timeline = re.fullmatch(r"/2/profile/(\w+)/statuses", parts.path)
+        lookup = re.fullmatch(r"/(2/thread|i/status)/(\d+)", parts.path)
+        if timeline:
+            query = parse_qs(parts.query)
+            cursor = query.get("cursor", [""])[0]
+            if cursor and not cursor.startswith(PREFIX):
+                return get(url, size, host)
+            if enabled and check_balance and not cursor:
+                refresh(get)
+            endpoint = PAGE
+            payload = {"screen_name": timeline[1]}
+            if cursor:
+                payload["next_cursor"] = cursor[len(PREFIX):]
+                # On failover replay from the head, never leak a foreign cursor.
+                query.pop("cursor")
+                url = parts._replace(query=urlencode(query, doseq=True)).geturl()
+        elif lookup:
+            endpoint = THREAD if lookup[1] == "2/thread" else LOOKUP
+            payload = {"tweet_id": lookup[2]} if endpoint == THREAD else [lookup[2]]
+        else:
+            return get(url, size, host)
+        retry_balance = bool(timeline and not cursor and not history and not check_balance)
+        if enabled and (retry_balance or not status(state).get("exhausted")):
+            try:
+                return get(endpoint, size, HOST, payload=payload)
+            except (OSError, network.ProviderResponseError) as error:
+                if isinstance(error, HTTPError) and error.code == 429:
+                    raise
+                if history:
+                    raise RetryFx from None
+        return get(url, size, host)
+    return request

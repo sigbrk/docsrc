@@ -91,6 +91,20 @@ class NetworkTransportTest(unittest.TestCase):
         self.assertEqual(errors,[])
         return received[0]
 
+    def test_twex_bearer_and_json_are_origin_bound(self):
+        host="api.twexapi.io"
+        url=f"https://{host}/twitter/tweets/lookup"
+        options={"bearer":"synthetic","json_body":["42"]}
+        wire=self.fixture(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}",
+                          lambda:fetch(url,100,host,**options))
+        self.assertTrue(wire.startswith(b"POST /twitter/tweets/lookup HTTP/1.1"))
+        self.assertIn(b"Authorization: Bearer synthetic\r\n",wire)
+        self.assertIn(b"Content-Type: application/json\r\n",wire)
+        with self.assertRaises(ValueError):
+            fetch(url,100,host,allow_redirects=True,**options)
+        with self.assertRaises(ValueError):
+            fetch(f"https://{HOST}/",100,HOST,**options)
+
     def test_http_response_close_and_exact_byte_limits(self):
         url=f"https://{HOST}/2/thread/42"
         def success():

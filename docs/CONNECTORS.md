@@ -205,6 +205,43 @@ API word counts are only corroborating evidence. Until a live paid session is te
 
 ## Twitter author connector
 
+### X backend and TwexAPI credits
+
+Under **Connectors → X / Twitter → Connector settings**, choose **Default X backend**.
+FxTwitter remains the default. To use a different provider for one watched author,
+choose **Edit → Author X backend**. Choose **Inherit** to follow future connector
+changes. In a definition, set `backend = "twexapi"` or `backend = "fxtwitter"`
+in `[settings]` or on an individual `[[settings.accounts]]` entry. Omit the
+account field to inherit. These choices apply to scheduled and manual connector
+polls and Archive history. Standalone URL imports and profile previews remain unchanged.
+
+Create a key in the [TwexAPI dashboard](https://twexapi.io/dashboard). Save only
+the key in `cookies/twexapi.io/api.twexapi.io.cookie` under the installation's
+private state directory. Both directories must belong to the service user with
+mode 0700 and the regular file with mode 0600. An absolute host-local
+`DOCSRC_TWEXAPI_KEY_FILE` overrides the file. Never put a key into a connector
+definition. The installation shares one balance across collections.
+
+TwexAPI reads use Bearer authentication over HTTPS. Timeline pages include up to
+20 posts and replies. Reply discovery settings still filter live intake. Thread
+and status lookups use the thread and batch lookup endpoints. Article bodies
+still require FxTwitter. Each request, including fallback and balance reads,
+uses the existing X request capacity. TwexAPI continuations use their own cursor.
+Switching to FxTwitter mid-scan replays from the head within the same window,
+so a long archive may need a higher page limit. FxTwitter continuations stay
+on FxTwitter until the next window.
+
+The X status card shows the last observed balance for this service process.
+Fresh polls check [GET /balance](https://docs.twexapi.io/api-reference/balance-endpoints/get-balance-api-balance-get)
+when there is room for the check and two timeline attempts. History checks at
+job start. USD balances convert at 100,000 credits per USD. Zero balance or an
+explicit insufficient-credit error raises a dismissible dashboard notice and
+routes reads to FxTwitter. Top up in the TwexAPI dashboard. The next fresh poll
+checks again. A [403](https://docs.twexapi.io/guides/error-handling) can also mean
+restricted access, so a generic denial falls back without a credit alert.
+HTTP 429 retains the scheduler's rate-limit cooldown.
+
+
 One instance owns one collection. The dashboard explicitly displays the currently selected destination collection and provider type, without exposing the internal connector ID; switch collections before creating a connector for another destination. Only provider types not already configured in that collection are selectable when creating a connector. For Twitter, the dashboard exposes admission per account, resolving previously inherited admission to its effective value; the portable format still supports the connector default. RSS retains a per-feed fallback for unmatched authors and PubMed retains its connector-wide admission policy. Media and feed limits use the shared size sliders, with compact binary labels (e.g. 512K, 8M) and exact byte values in the tooltip, accessible value and stored definitions. Nonstandard saved values remain selectable; unset feed limits use the configured server default. Configure the existing scheduler, for example with a TOML definition:
 
 ~~~toml
@@ -245,7 +282,7 @@ The requested page size, bounded by the poll item budget, seeds the estimate. A 
 
 Completed windows teach the scheduler when an author usually posts. It keeps 24 UTC hour bins of new posts and time observed, with a seven-day half-life. Overlap and replay do not contribute to the posting rate. Neighboring hours and the author's mean smooth sparse histories. The forecast adds expected posts hour by hour, including across midnight. An unusually active final hour temporarily raises the estimate, with a two-hour exponential decay time. Failed attempts leave this model unchanged. The next target starts from the completed cutoff so retry time counts toward the wait. High and explicit intervals bypass this forecast.
 
-The scheduler starts authors at staggered times. Each connector uses one common lease. Every author has an independent retry deadline and can retain one frozen page. A local admission retry consumes no new timeline slot. Actual X requests still count toward the shared pacing limits. Regular Twitter overlap is ten minutes, and initial backfill uses each author's own creation cutoff. For new authors, choose From now or enter a positive number of Backfill days in the dashboard or Firefox add-on. X backfills use the requested date range, with coverage limited to the pages FxTwitter returns. Initial monitoring backfill uses the same effective admission policy as recurring polls, including the admission classifier when enabled and eligible. Archive everything bypasses model inference. The separate **Archive history** action saves locally without classification.
+The scheduler starts authors at staggered times. Each connector uses one common lease. Every author has an independent retry deadline and can retain one frozen page. A local admission retry consumes no new timeline slot. Actual X requests still count toward the shared pacing limits. Regular Twitter overlap is ten minutes, and initial backfill uses each author's own creation cutoff. For new authors, choose From now or enter a positive number of Backfill days in the dashboard or Firefox add-on. X backfills use the requested date range, with coverage limited to the pages the selected provider returns. Initial monitoring backfill uses the same effective admission policy as recurring polls, including the admission classifier when enabled and eligible. Archive everything bypasses model inference. The separate **Archive history** action saves locally without classification.
 
 A durable installation-wide discovery gate spaces new FxTwitter timeline polls (the bounded in-poll 404 retry and reply observations retain their transport limits). Shared exponential backoff starts when consecutive eligible timeline failures affect different authors. This includes 5xx, timeout and malformed timeline failures. The previous failure must be within ten minutes or twice the configured maximum backoff, whichever is longer. The same handle across collections counts as one author. A single author cannot trigger shared backoff. Each further consecutive failure on a different author doubles the wait up to the configured maximum. The default sequence is 30, 60, 120, 240, then 300 seconds, persisted in existing connector accounting. A validated timeline page for any account resets this shared streak; a raw HTTP 200 with invalid content, local admission work or frozen-batch replay does not count as success. HTTP 429 independently pauses new timeline discovery across all collections for at least the provider Retry-After, bounded to seven days. Dashboard status distinguishes temporary provider backoff from rate limiting. These are conservative local controls, not a published provider quota. The allocation reserves 20% of local page slots for history/continuation and reports demand/capacity warnings when targets cannot fit; failures, pagination and provider latency can still delay polls beyond target intervals. No guarantee of catching deleted-between-poll statuses is made. Manual Run once can poll enabled authors before their scheduled due dates but cannot bypass provider pacing or a shared cooldown. An explicitly selected Poll now can continue a paused author window while the dashboard remains open. CLI poll --once returns a deferred reason and next permitted time if paced. Thread/media acquisition is separate from timeline discovery and retains its existing transport limits. Cross-collection shared discovery caching is not part of this change.
 
