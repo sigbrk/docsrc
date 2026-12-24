@@ -252,12 +252,35 @@ least 30 seconds (120 per hour). This delay alone says nothing about remaining
 credits. The scheduler rechecks saved waits when the backend or observed credit
 availability changes, preserving each provider's usage and cooldown.
 
-On a backend change, history processes
-retained evidence and restarts pagination from the head under the original time
-cutoff. Saved identities and the page count are preserved, so a long archive may
-need a higher page limit. A failed TwexAPI page can continue on FxTwitter for
-the rest of the scan. Pause and resume to retry TwexAPI. A live FxTwitter
-continuation stays on FxTwitter until the next window.
+**Recovery after fallback.** The author card shows the latest completed scan
+for each backend. A poll can succeed while missing posts. For a source using
+TwexAPI, Docsrc records an unverified interval whenever FxTwitter handles
+timeline discovery, including mixed, empty and partially populated pages.
+The interval also covers time spent on FxTwitter after a completed TwexAPI
+scan. Ordinary polling continues. The next successful fresh TwexAPI window
+schedules a paid, newest-first dated search through the catch-up window,
+with the author's repost and reply settings. FxTwitter-only sources never
+initiate paid searches. Tracking starts with observed scans. Earlier silent
+omissions cannot be inferred from an existing completed checkpoint.
+
+Search pages share normal polling quotas, deduplication, suppression and
+admission rules. The gap check shows dates, settled pages and the oldest
+processed date. It leaves the live checkpoint and posting-rate estimate
+alone. A failed search retains the gap. Throttling retries the same page.
+Other discovery failures allow live polling to run before retrying. Rejected
+continuations and scan limits split the search into shorter periods. Neither
+provider guarantees a complete account history.
+
+**Archive recovery.** FxTwitter fallback preserves the last TwexAPI history
+cursor. After pending items settle, Docsrc can recheck fallback pages when
+credits return. If the fallback ends or denies access while credits are
+exhausted, the running job rechecks the balance using the configured backoff.
+Resume explicitly paused jobs after resolving their displayed error. A rejected
+archive cursor restarts pagination once under the original cutoff. Changing
+providers without a matching cursor also requires replay. Saved identities and
+the page count are preserved, so a long archive may need a higher page limit.
+An empty terminal profile page requires confirmation. Two empty first pages
+pause the job for review. A page containing only filtered reposts is legitimate.
 
 **Scheduler** tracks separate live and historical attempts, archive allocations,
 cutoffs and HTTP 429 cooldowns for FxTwitter and TwexAPI. A balance check counts

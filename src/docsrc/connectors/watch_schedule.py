@@ -18,7 +18,7 @@ WatchAccount = TwitterAccount | YouTubeChannel | RSSFeed | RedditAccount
 WatchSettings = TwitterSettings | YouTubeSettings | RSSSettings | RedditSettings
 WATCH_KINDS = frozenset({"twitter", "youtube", "reddit"}) | FEED_KINDS
 X_TIMELINE_RETRY_ERRORS = frozenset({
-    "timeline_pagination_stalled", "invalid_or_incomplete_provider_result", "http_400", "http_404",
+    "timeline_pagination_stalled", "invalid_or_incomplete_provider_result", "http_400", "http_404", "http_410", "http_422",
 })
 
 

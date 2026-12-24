@@ -3453,7 +3453,7 @@ function archiveStatus(parent,item,source){
   if(!job)return;
   const section=statSection(parent,"Historical archival");
   const status=archiveProgressStatus(item,job);
-  const next=job.wait?job.wait.until:job.last_error?job.due_at:null;
+  const next=job.wait?job.wait.until:job.last_error||job.verification_pending?job.due_at:null;
   const failure=archiveErrorInfo(item.definition.kind,source);
   const error=failure&&{...failure,retry_at:job.status==="running"?next:null};
   const statusLink=error?connectorFailureLine(document.createDocumentFragment(),status,error):status;
@@ -3463,6 +3463,8 @@ function archiveStatus(parent,item,source){
       {kind:item.definition.kind,scope:"archive",state:job.status,author_url:source.author_url,
        detail:job.fallback_reason,warning:true,...job.fallback_error})]]:[]),
     ["Archived",formatNumber(job.counts.saved)+" saved · "+formatNumber(job.counts.existing)+" already saved · "+formatNumber(job.counts.skipped)+" skipped"],
+    ...(job.verification_pending?[["History verification","TwexAPI will recheck FxTwitter pages when available"]]:[]),
+    ...(job.cursor_restarted?[["Pagination","Restarted after a rejected cursor · saved posts are reused"]]:[]),
     ...(job.resumed_from?[["Backfill boundary",dateStamp(job.resumed_from)]]:[]),
     ...(job.oldest_at?[["Oldest processed",dateStamp(job.oldest_at)]]:[]),
     ...(job.status==="running"&&item.enabled&&Date.parse(next)>Date.now()?[["Next check",dateStamp(next)]]:[])]);
@@ -4504,11 +4506,14 @@ function connectorWindowStats(parent,source,key){
   const summary=source.window_summary;
   const pollDetails=connectorPollTimes(source,!!source.progress&&["discovering","admitting"].includes(source.progress.phase))
     .filter(([label])=>label==="Last attempt");
-  if(source.last_completed_end)pollDetails.push(["Completed coverage",dateStamp(source.last_completed_end)]);
+  if(source.last_completed_end)pollDetails.push([source.verify_since?"Last completed poll":"Completed coverage",dateStamp(source.last_completed_end)]);
+  for(const [id,label] of [["twexapi","TwexAPI"],["twitter","FxTwitter"]]){
+    if(source.timeline_checked?.[id])pollDetails.push([label+" last scan",dateStamp(source.timeline_checked[id])]);
+  }
   if(!summary&&!pollDetails.length)return;
   const group=append(parent,"section","");group.className="connector-window-summary";group.dataset.scrollKey="connector-window:"+key;
   const heading=append(group,"h5","");
-  const label=summary?(summary.initial_backfill?(source.window_begin?"Backfill window":"Last backfill"):
+  const label=summary?.reconcile?(source.window_begin?"Checking gap with TwexAPI":"Last gap check"):summary?(summary.initial_backfill?(source.window_begin?"Backfill window":"Last backfill"):
     source.window_begin?"Current window":"Last window"):"Polling details";
   append(heading,"span",label).className="window-title";
   function outcomes(counts){
@@ -4523,11 +4528,16 @@ function connectorWindowStats(parent,source,key){
   if(summary){
     const processed=Object.entries(summary.counts||{}).filter(([key])=>key!=="replayed"&&key!=="deferred").reduce((sum,[,n])=>sum+n,0);
     const windowScope=summary.initial_backfill&&source.backfill_uploads?"Up to "+source.backfill_uploads+" uploads":connectorDateRange(summary.begin,summary.end);
-    const reached=summary.initial_backfill&&summary.reached_at?" · Reached "+absoluteDate(summary.reached_at):"";
+    const reached=(summary.initial_backfill||summary.reconcile)&&summary.reached_at?" · Reached "+absoluteDate(summary.reached_at):"";
     append(heading,"span",windowScope+reached+" · "+formatNumber(summary.pages)+
       " page"+(summary.pages===1?"":"s")+(summary.pages?" · "+(processed?formatNumber(processed)+" processed":source.channel_id?"0 completed":"0 new"):"")).className="window-overview";
   }
   const content=append(group,"div","");content.className="window-details";
+  if(source.verify_since){
+    const range=connectorDateRange(source.verify_since,source.verify_until);
+    quietText(content,"Unverified interval · "+range+" · "+(summary?.reconcile&&source.window_begin?
+      "Checking with TwexAPI":"A successful TwexAPI poll schedules a dated search. Check the backend, key and credits if waiting."));
+  }
   if(summary){
     quietText(content,"Window outcomes: "+outcomes(summary.counts));
     if(summary.pages>1&&Object.keys(source.counts||{}).length&&outcomes(source.counts)!==outcomes(summary.counts))

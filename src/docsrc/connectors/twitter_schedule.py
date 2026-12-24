@@ -47,6 +47,40 @@ class ProviderPacing:
         return self.page_budget*0.8
 
 
+def note_fallback(state,window,config):
+    """Keep one conservative interval, including mixed and failed scans."""
+    if not (config.uses_twex(config.accounts[0]) or state.get("timeline_checked",{}).get("twexapi")):
+        return
+    if window["begin"]>=window["end"]:
+        return
+    state.setdefault("verify_since",window["begin"])
+    state["verify_until"]=window["end"]
+    state["verify_open"]=True
+
+
+def complete_scan(state,window):
+    """Coverage is committed only after the final page's intake settles."""
+    backend=window.get("backend")
+    if backend in ("twitter","twexapi"):
+        checked=state.setdefault("timeline_checked",{})
+        checked[backend]=max(window["end"],checked.get(backend,""))
+    if window.get("reconcile"):
+        state.pop("verify_split",None)
+        state.pop("verify_due",None)
+        if window["end"]<state["verify_until"]:
+            state["verify_since"]=window["end"]
+        else:
+            state.pop("verify_since")
+            state.pop("verify_until")
+    elif state.get("verify_since"):
+        # Include the interval since the last fallback. A long outage can
+        # exceed the available profile depth during the first catch-up scan.
+        if backend=="twexapi" and state.get("verify_open") and window["end"]>state["verify_until"]:
+            state["verify_until"]=window["end"]
+            state.pop("verify_open")
+        state["verify_due"]=backend=="twexapi" and not state.get("verify_open")
+
+
 def live_provider(config,account,state):
     if state.get("fallback_pending"):
         return "twitter"

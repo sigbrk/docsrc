@@ -329,6 +329,7 @@ class TimelinePage:
     # Distinct eligible focal statuses, including those outside the time window.
     usable: int = 0
     has_older: bool = False
+    filtered_page: bool = False
     # Provider order is not guaranteed (e.g. pinned posts), so do not claim
     # complete history or stop solely because an old date appeared.
 
@@ -514,7 +515,8 @@ def fetch_page(author_url: str, *, begin: datetime, end: datetime,
         request=replace(item.request,observation_assets=(*item.request.observation_assets,asset))
         entries[index]=replace(item,request=request)
     page=TimelinePage(tuple(entries),bottom,len(results),other,outside,page_digest,
-                      bool(dates) and all(date<begin for date in dates),len(usable),has_older)
+                      bool(dates) and all(date<begin for date in dates),len(usable),has_older,
+                      filtered_page=provider=="twexapi" and response.get("filtered_page") is True)
     if bottom is not None and bottom==cursor:
         return page.finish_at_repeated_cursor()
     return page

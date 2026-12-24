@@ -20,7 +20,7 @@ from docsrc.acquisition import twex
 from docsrc.acquisition.tweet_fetch import TweetRequestNeeded, check_api_retryable_status, live_check_http_url, live_http
 from docsrc.acquisition.tweet_identity import twitter_key_from_url, repost_text
 from docsrc.acquisition.x_article import ArticleBodyUnavailable
-from docsrc.acquisition.tweet_timeline import HOST, MAX_PAGE_BYTES, fetch_page, canonical_author, cursor_value
+from docsrc.acquisition.tweet_timeline import TimelinePaginationStalled, HOST, MAX_PAGE_BYTES, fetch_page, canonical_author, cursor_value
 from docsrc.core.commands import IntakeRequest
 from docsrc.core.filesystem import artifact_limit
 from docsrc.core.models import AdmissionPolicy, DocumentIdentity, DocumentPacket, fingerprint, sha256
@@ -190,6 +190,31 @@ class TwitterHistory:
             return True
         return False
 
+    @staticmethod
+    def remember_twex(state):
+        saved=state.get("cursor")
+        state.setdefault("verify_cursor",saved if saved and saved.startswith(twex.PREFIX) else None)
+
+    def recover_page(self,state,error):
+        if state["pending"]:
+            return None
+        paid=state.get("last_backend")=="twexapi"
+        if (not paid and isinstance(error,HTTPError) and error.code in (401,403,404)
+                and self.quota_route(self.config,self.account,self.lib.installation.state)=="exhausted"):
+            # A blocked fallback should not strand the job after a top-up.
+            self.remember_twex(state)
+            state.update(exhausted=True,balance_checked=True)
+            return "FxTwitter unavailable. Waiting for TwexAPI credits."
+        cursor=state.get("cursor")
+        if not cursor or cursor.startswith(twex.PREFIX)!=paid or state.get("cursor_restarted"):
+            return None
+        if isinstance(error,TimelinePaginationStalled) or isinstance(error,HTTPError) and error.code in (400,404,410,422):
+            # Keep the original anchor, settled identities and page budget.
+            state.update(cursor=None,seen=[],cursor_restarted=True)
+            state.pop("retry_page",None)
+            return "Continuation rejected. Replaying from the original history boundary."
+        return None
+
     def prepare(self,state):
         selected="twexapi" if self.config.uses_twex(self.account) else "twitter"
         if state.get("selected_backend")!=selected:
@@ -199,7 +224,27 @@ class TwitterHistory:
             state.pop("retry_fx",None)
             state.pop("balance_checked",None)
         if not state["pending"]:
-            if state["exhausted"]:
+            if "verify_cursor" in state:
+                route=self.quota_route(self.config,self.account,self.lib.installation.state)
+                if selected=="twitter":
+                    state.pop("verify_cursor")
+                elif route=="twexapi" and (state["exhausted"] or not state.get("fallback_scan")):
+                    # Fx pages may have silently omitted individual tweets.
+                    # Resume from the last settled Twex page after pending
+                    # items have drained, never from a foreign continuation.
+                    if state.get("verification_retry") and state.get("fallback_scan"):
+                        raise TwitterArchiveError("TwexAPI verification failed again. Check the provider error and resume to retry.")
+                    state["verification_retry"]=True
+                    state.update(cursor=state.pop("verify_cursor"),seen=[],exhausted=False)
+                    for key in ("fallback_scan","retry_fx","retry_page"):
+                        state.pop(key,None)
+                elif state["exhausted"] and state.get("balance_checked"):
+                    state.pop("balance_checked")
+                    if route=="exhausted":
+                        state["waiting_for_credits"]=True
+                        return None
+                    raise TwitterArchiveError("FxTwitter history needs verification. Check the TwexAPI key and resume.")
+            if state["exhausted"] and "verify_cursor" not in state:
                 state["finished"]=True
                 return None
             if (self.config.uses_twex(self.account) and not state.get("balance_checked")
@@ -210,6 +255,8 @@ class TwitterHistory:
                     twex.refresh(self._get)
                     return ("balance",None)
                 return HistoricalStep(balance,quota_provider="twexapi")
+            if state["exhausted"]:
+                raise TwitterArchiveError("History needs TwexAPI verification. Check the key and balance request budget, then resume.")
             return self._page(state)
         if self._existing(state):
             return None
@@ -345,6 +392,21 @@ class TwitterHistory:
             seen=[*state["seen"],fingerprint(current)] if current else [fingerprint(None)]
             if page.next_cursor is not None and fingerprint(page.next_cursor) in seen:
                 page=page.finish_at_repeated_cursor()
+            fallback=state.get("last_backend")=="fxtwitter" and self.config.uses_twex(self.account)
+            if fallback:
+                self.remember_twex(state)
+            else:
+                state.pop("verification_retry",None)
+                if not page.scanned and not page.next_cursor and not page.filtered_page and not state.get("search_until"):
+                    # An empty cursor page can legitimately end a timeline.
+                    # A wholly empty profile needs an explicit operator check.
+                    if not state.get("confirm_empty"):
+                        state["confirm_empty"]=True
+                        state["pages"]+=1
+                        return
+                    if not current:
+                        raise TwitterArchiveError("Timeline returned two empty first pages. Check the profile or switch backend and resume.")
+            state.pop("confirm_empty",None)
             pending=[]
             retained=skipped=0
             for ordinal,item in enumerate(page.items):
@@ -365,7 +427,7 @@ class TwitterHistory:
             state.update(pending=pending,cursor=page.next_cursor,seen=seen,pages=state["pages"]+1,
                          exhausted=page.next_cursor is None)
             state.pop("retry_page",None)
-            if state["exhausted"] and not pending:
+            if state["exhausted"] and not pending and "verify_cursor" not in state:
                 state["finished"]=True
             return
         if self._existing(state):

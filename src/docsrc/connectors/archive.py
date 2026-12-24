@@ -322,6 +322,8 @@ class ArchiveManager:
             json_extract(state,'$.anchor') AS started_at,
             json_extract(state,'$.oldest_at') AS oldest_at,
             json_extract(state,'$.resumed_from') AS resumed_from,
+            json_type(state,'$.verify_cursor') IS NOT NULL AS verification_pending,
+            json_extract(state,'$.cursor_restarted') AS cursor_restarted,
             json_extract(state,'$.counts') AS counts,
             json_extract(state,'$.last_error') AS last_error,
             json_array_length(state,'$.pending') AS pending,
@@ -423,7 +425,7 @@ class ArchiveManager:
                     raise Conflict("Archive is not in the required state; refresh.")
                 state = json.loads(row["state"])
                 if action=="archive_resume" and definition.kind=="twitter":
-                    for field in ("balance_checked","retry_fx","fallback_scan"):
+                    for field in ("balance_checked","retry_fx","fallback_scan","cursor_restarted"):
                         state.pop(field,None)
                 if action=="archive_skip":
                     if not state["pending"] or not state.get("last_error"):
@@ -583,6 +585,8 @@ class ArchiveManager:
                     state.pop("retry_failures",None)
                     status = "completed" if state.get("finished") else "running"
                     due = stamp(self.clock())
+                    if state.pop("waiting_for_credits",False):
+                        due=stamp(self.clock()+timedelta(seconds=config.backoff_max_seconds))
                 except Exception as error:
                     if not self.matches(row):
                         return None
@@ -610,6 +614,11 @@ class ArchiveManager:
                     state.pop("waiting_for_quota",None)
                     transient = isinstance(error, (NetworkFailure, OSError)) and not isinstance(error, HTTPError) and not local_io
                     transient = transient or isinstance(error, HTTPError) and (error.code in (408,429) or 500 <= error.code <= 599)
+                    if definition.kind=="twitter" and (provider_failure or isinstance(error,TimelinePaginationStalled)):
+                        recovery=adapter.recover_page(state,error)
+                        if recovery:
+                            failure["detail"]+=" "+recovery
+                            transient=True
                     status = "running" if transient else "paused"
                     # A 429 already supplied a shared retry time. Mark it as
                     # quota-dependent so a later allocation edit wakes the job.

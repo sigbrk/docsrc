@@ -546,6 +546,7 @@ class Lease:
     author_key: str | None = None
     monitoring_reason: str | None = None
     page: int = 1
+    reconcile: bool = False
     live: LivePoll | None = None
 
 
@@ -804,6 +805,9 @@ class Scheduler:
                 key_ready=any(config.uses_twex(a) for a in config.accounts) and twex.configured(self.library.installation.state)
                 for source,account in zip(authors,config.accounts):
                     member=schedules[ws.member_key(account)]
+                    source["timeline_checked"]=member.get("timeline_checked",{})
+                    source["verify_since"]=member.get("verify_since")
+                    source["verify_until"]=member.get("verify_until")
                     resume=archive.history_resume(config,account,member)
                     if resume:
                         source["archive_resume_at"]=resume["oldest"]
@@ -1500,6 +1504,7 @@ class Scheduler:
                     raise Conflict("connector lease is still active")
                 active[author_key]={"backend":service,"epoch":row["lease_epoch"]+1,"until":_stamp(now+timedelta(seconds=definition.budget.seconds))}
                 accounting["backend_leases"]=active
+            is_twex=False
             if definition.kind=="twitter" and author_key not in self._pending_sources(instance_id):
                 # Reserve before yielding so a concurrent manual poll in
                 # another collection cannot race the first transport call.
@@ -1540,8 +1545,18 @@ class Scheduler:
         deadline=now+timedelta(seconds=definition.budget.seconds)
         epoch=row["lease_epoch"]+1
         if not row["window_begin"]:
+            reconcile=(definition.kind=="twitter" and state.get("verify_due") and
+                       state.get("verify_since") and is_twex and row["last_completed_end"] and
+                       not twex.status(self.library.installation.state).get("exhausted"))
+            if reconcile:
+                # Replay only after a fresh live scan. Keep the live high-water
+                # mark fixed even when a recovery scan takes multiple leases.
+                begin=_parse(state["verify_since"])
+                end=_parse(state.get("verify_split",state["verify_until"]))
             accounting["window"]={"begin":_stamp(begin),"end":_stamp(end),"pages":0,"counts":{},
                 "initial_backfill":initial_backfill}
+            if reconcile:
+                accounting["window"]["reconcile"]=True
         elif accounting["window"] is None:
             raise IntegrityError("open connector window lacks accounting")
         if watch:
@@ -1561,7 +1576,7 @@ class Scheduler:
                 raise LeaseLost("connector lease changed")
         return Lease(instance_id,row["generation"],row["config_revision"],epoch,deadline,begin,end,
                      json.loads(row["cursor"]) if row["cursor"] is not None else None,definition,author_key,reason,
-                     page=accounting["window"]["pages"]+1)
+                     page=accounting["window"]["pages"]+1,reconcile=accounting["window"].get("reconcile",False))
 
     @staticmethod
     def _lease_revision_matches(row,lease: Lease) -> bool:
@@ -1824,7 +1839,7 @@ class Scheduler:
                         oldest=min(oldest or published,published)
                 except ValueError:
                     pass
-        if lease.definition.initial_mode=="backfill" or lease.definition.kind=="youtube":
+        if lease.reconcile or lease.definition.initial_mode=="backfill" or lease.definition.kind=="youtube":
             plan["backfill_reached"]=oldest
         if isinstance(result,TwitterPage):
             if lease.definition.initial_mode=="backfill":
@@ -2098,8 +2113,17 @@ class Scheduler:
             window["pages"]+=1
             if lease.author_key is not None:
                 window["activity_count"]=window.get("activity_count",0)+plan.get("activity",0)
-            if window.get("initial_backfill") and (reached:=plan.get("backfill_reached")):
-                window["reached_at"]=reached
+            if (window.get("initial_backfill") or lease.reconcile) and (reached:=plan.get("backfill_reached")):
+                window["reached_at"]=min(window.get("reached_at",reached),reached)
+            if lease.definition.kind=="twitter":
+                state=accounting["author_schedule"][lease.author_key]
+                provider=state.get("last_timeline_backend")
+                if provider:
+                    window.setdefault("backend",provider)
+                    if window["backend"]!=provider:
+                        window["backend"]="mixed"
+                if provider=="twitter":
+                    ts.note_fallback(state,window,ws.settings(lease.definition))
             if "twitter_sample" in plan:
                 twitter_activity.settle_page(window,plan["twitter_sample"])
                 if window.get("initial_backfill"):
@@ -2115,7 +2139,7 @@ class Scheduler:
                 window_begin=CASE WHEN ? THEN window_begin ELSE NULL END,
                 window_end=CASE WHEN ? THEN window_end ELSE NULL END WHERE instance_id=?""",
                 (_json(plan["cursor"]),_stamp(due),_stamp(now),plan["coverage"],_json(accounting),
-                 continuation,continuation,continuation,lease.instance_id))
+                 continuation or lease.reconcile,continuation,continuation,lease.instance_id))
             self.db.execute("UPDATE connector_batches SET state='cleanup',plan='{}' WHERE work_id=?",
                             (batch["work_id"],))
             next_at=_stamp(due)
@@ -2141,13 +2165,15 @@ class Scheduler:
             seconds=(lease.end-start).total_seconds()
             if definition.kind=="twitter":
                 window=root["window"]
-                twitter_activity.learn(state,window,start,lease.end)
+                ts.complete_scan(state,window)
+                if not lease.reconcile:
+                    twitter_activity.learn(state,window,start,lease.end)
                 state["last_completed_end"]=row["last_completed_end"]
-                if "new_posts" in window:
+                if not lease.reconcile and "new_posts" in window:
                     twitter_health.record_efficiency(root,self.clock(),windows=1,empty=int(not window["new_posts"]))
             elif seconds>0:
                 state["rate_per_day"]=ws.update_rate(state.get("rate_per_day"),root["window"].get("activity_count",0),seconds)
-            if (definition.kind=="twitter" and not root["window"].get("initial_backfill")
+            if (definition.kind=="twitter" and not lease.reconcile and not root["window"].get("initial_backfill")
                     and (attempts:=root["window"].get("request_attempts"))):
                 previous=state.get("requests_per_poll",attempts)
                 state["requests_per_poll"]=0.75*previous+0.25*attempts
@@ -2170,7 +2196,10 @@ class Scheduler:
             gap=ts.provider_pacing(self.db).page_gap_seconds if definition.kind=="twitter" else getattr(config,"page_gap_seconds",1)
             if state.get("last_timeline_backend")=="twexapi":
                 gap=twex.STARTER_GAP
-            state["due_at"]=ws.next_due(config,account,state["interval_seconds"],lease.end,self.clock(),gap)
+            cutoff=_parse(state["last_completed_end"]) if lease.reconcile else lease.end
+            state["due_at"]=ws.next_due(config,account,state["interval_seconds"],cutoff,self.clock(),gap)
+            if state.get("verify_due"):
+                state["due_at"]=_stamp(self.clock()+timedelta(seconds=gap))
         pending=self._pending_sources(lease.instance_id)
         remaining=root.pop("backend_leases",{})
         remaining.pop(lease.author_key,None)
@@ -2269,7 +2298,7 @@ class Scheduler:
                         diagnostic["response_id"]=response["id"]
                     if lease.author_key and host in getattr(adapter,"backend_hosts",{}):
                         root["author_schedule"][lease.author_key]["last_backend"]=provider
-                    if lease.definition.kind=="twitter" and (url==twex.PAGE or urlsplit(url).path.endswith("/statuses")):
+                    if lease.definition.kind=="twitter" and (url in (twex.PAGE,twex.SEARCH) or urlsplit(url).path.endswith("/statuses")):
                         state=root["author_schedule"][lease.author_key]
                         state["last_timeline_backend"]=provider
                         state.pop("fallback_pending",None)
@@ -2350,12 +2379,35 @@ class Scheduler:
             # after three consecutive failures on a continuation, never a
             # ready/writing batch and never the fixed window or watermark.
             # Already admitted revisions replay via the ordinary ledger.
-            rewind=(lease.definition.kind=="twitter" and failures>=3 and
-                    isinstance(lease.cursor,dict) and bool(lease.cursor.get("cursor")) and
-                    code in ws.X_TIMELINE_RETRY_ERRORS and not admitting and
+            rejected=code in ws.X_TIMELINE_RETRY_ERRORS
+            if lease.definition.kind=="twitter" and not admitting and not lease.reconcile:
+                member=accounting["author_schedule"][lease.author_key]
+                if member.get("last_timeline_backend")=="twitter":
+                    selected=ws.settings(lease.definition)
+                    ts.note_fallback(member,accounting["window"],selected)
+                    # A blocked FX continuation needs a fresh head request
+                    # before Twex can take over, even for non-cursor errors.
+                    rejected |= selected.uses_twex(selected.accounts[0]) and code!="rate_limited"
+            rewind=(lease.definition.kind=="twitter" and failures>=3 and rejected and
+                    isinstance(lease.cursor,dict) and bool(lease.cursor.get("cursor")) and not admitting and
                     not self.db.execute("SELECT 1 FROM connector_batches WHERE instance_id=? AND state='writing'",
                                         (lease.instance_id,)).fetchone())
-            if rewind:
+            if lease.reconcile and not admitting and code!="rate_limited":
+                # Never keep an author stuck on a failed search. The next
+                # ordinary window schedules a fresh search over the same gap.
+                member=accounting["author_schedule"][lease.author_key]
+                member.pop("verify_due",None)
+                if (lease.page>1 and (code in ws.X_TIMELINE_RETRY_ERRORS or code=="budget_exceeded")
+                        and lease.end-lease.begin>timedelta(seconds=1)):
+                    # Bisect dense windows instead of repeatedly buying the
+                    # same prefix when a cursor stalls or the scan cap is hit.
+                    member["verify_split"]=_stamp(lease.begin+(lease.end-lease.begin)/2)
+                self.db.execute("""UPDATE connector_runtime SET window_begin=NULL,window_end=NULL,cursor=?
+                    WHERE instance_id=?""",(_json({**lease.cursor,"pages":0,"cursor":None,"seen":[],"older_pages":0}),
+                                            lease.instance_id))
+                detail=((detail or "")[:420]+" TwexAPI gap check failed. Live polling will retry first.").strip()
+                accounting["last_poll_error"]["detail"]=detail
+            elif rewind:
                 # Preserve the original initial cutoff (including an
                 # established from-now floor) and accumulated window counts.
                 reset={**lease.cursor,"pages":0,"cursor":None,"seen":[],"older_pages":0}
@@ -2463,8 +2515,13 @@ class Scheduler:
                     if accounts[author_key].get("fallback_pending"):
                         enabled=False
                         live.step("fallback",detail="Resuming deferred fallback",target="twitter")
+                    if lease.reconcile and not enabled:
+                        raise ValueError("TwexAPI unavailable for timeline reconciliation")
                     get=twex.route(self.library.installation.state,enabled,get,
-                                   check_balance=limits.requests>=3 and limits.bytes>twex.MAX_PAGE_BYTES+twex.BALANCE_BYTES)
+                                   search_since=int(lease.begin.timestamp()) if lease.reconcile else None,
+                                   search_until=int(lease.end.timestamp())+1 if lease.reconcile else None,
+                                   include_reposts=config.accounts[0].include_reposts,
+                                   check_balance=not lease.reconcile and limits.requests>=3 and limits.bytes>twex.MAX_PAGE_BYTES+twex.BALANCE_BYTES)
                 classification=classifier.settings(self.db,lease.definition.collection)
                 policy=lease.definition.resolve_policy(classification[1].defaults)
                 context=PollContext(instance_id,lease.cursor,self.clock(),lease.deadline,lease.begin,lease.end,

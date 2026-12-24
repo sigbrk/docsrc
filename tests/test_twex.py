@@ -142,6 +142,155 @@ class TwexTest(unittest.TestCase):
             self.assertFalse(self.poll()["twexapi"]["exhausted"])
             self.assertIn(twex.PAGE,self.calls)
 
+    def test_reconcile_partial_fallback_after_restart(self):
+        self.s.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="backfill",
+            backfill_days=1,admission_default="auto_save",settings={"backend":"twexapi","accounts":[
+                {"author_url":"https://x.com/Fixture","media":"none","include_thread":False}]}))
+        self.balance=0
+        self.s.get=lambda *_:page(node(42))
+        first=self.poll()["authors"][0]
+        self.assertEqual(first["counts"]["saved"],1)
+        self.assertEqual(first["verify_since"],first["window_summary"]["begin"])
+        self.balance=100
+        normal=self.poll()["authors"][0]
+        self.assertEqual(normal["verify_since"],first["verify_since"])
+        self.assertIn("twexapi",normal["timeline_checked"])
+        bodies=[]
+        def read(url,*args,**kw):
+            if url!=twex.SEARCH:
+                return self.read(url,*args,**kw)
+            bodies.append(kw["json_body"])
+            return json.dumps({"data":[tweet("42")] if len(bodies)==1 else [tweet("43")],
+                "has_next_page":len(bodies)==1,"next_cursor":"dated" if len(bodies)==1 else None}).encode()
+        with patch.object(twex.network,"fetch",read):
+            one=self.poll()["authors"][0]
+            self.assertTrue(one["window_summary"]["reconcile"])
+            self.assertEqual(one["verify_since"],first["verify_since"])
+            self.assertEqual(one["last_completed_end"],normal["last_completed_end"])
+            self.s=Scheduler(self.s.library,get=self.fx,clock=lambda:self.now)
+            two=self.poll()["authors"][0]
+        self.assertIsNone(two["verify_since"])
+        self.assertEqual(two["last_completed_end"],normal["last_completed_end"])
+        self.assertEqual(two["window_summary"]["counts"]["saved"],1)
+        self.assertIn("since_time:",bodies[0]["searchTerms"][0])
+        self.assertEqual(bodies[1],{**bodies[0],"next_cursor":"dated"})
+
+    def test_empty_fallback_failed_search_retains_gap(self):
+        self.configure()
+        self.balance=0
+        self.s.get=lambda *_:page()
+        gap=self.poll()["authors"][0]["verify_since"]
+        self.assertTrue(gap)
+        self.balance=100
+        prior=self.poll()["authors"][0]["last_completed_end"]
+        self.now+=timedelta(hours=1)
+        with patch.object(twex.network,"fetch",side_effect=HTTPError(twex.SEARCH,402,"",{},None)):
+            failed=self.s.poll(LOCAL_OWNER,"reference-twitter")["authors"][0]
+        self.assertEqual(failed["verify_since"],gap)
+        self.assertIsNone(failed["window_begin"])
+        self.assertEqual(failed["last_completed_end"],prior)
+        self.assertTrue(failed["error_code"])
+        self.now+=timedelta(hours=1)
+        self.assertFalse(self.poll()["authors"][0]["window_summary"].get("reconcile"))
+
+    def test_expired_search_cursor_splits_gap_without_moving_live_checkpoint(self):
+        self.configure()
+        self.balance=0
+        self.s.get=lambda *_:page()
+        gap=self.poll()["authors"][0]["verify_since"]
+        self.balance=100
+        end=self.poll()["authors"][0]["last_completed_end"]
+        def read(url,*args,**kw):
+            if url!=twex.SEARCH:
+                return self.read(url,*args,**kw)
+            if "next_cursor" in kw["json_body"]:
+                raise HTTPError(url,410,"expired",{},None)
+            return json.dumps({"data":[],"has_next_page":True,"next_cursor":"expired"}).encode()
+        with patch.object(twex.network,"fetch",read):
+            self.poll()
+            self.now+=timedelta(hours=1)
+            failed=self.s.poll(LOCAL_OWNER,"reference-twitter")["authors"][0]
+        self.assertEqual(failed["last_completed_end"],end)
+        self.assertEqual(failed["error_code"],"http_410")
+        self.assertEqual(failed["verify_since"],gap)
+        self.now+=timedelta(hours=1)
+        latest=self.poll()["authors"][0]["last_completed_end"]
+        with patch.object(twex.network,"fetch",return_value=b'{"data":[],"has_next_page":false}'):
+            part=self.poll()["authors"][0]
+        self.assertLess(gap,part["verify_since"])
+        self.assertLess(part["verify_since"],end)
+        self.assertEqual(part["last_completed_end"],latest)
+        self.assertEqual(part["verify_until"],end)
+
+    def test_blocked_history_fallback_keeps_original_cursor(self):
+        self.start_history()
+        self.balance=0
+        self.step(0)
+        with self.db:
+            self.db.execute("""UPDATE connector_archives SET state=json_set(state,
+                '$.cursor','twexapi:keep','$.pages',1,'$.seen',json_array('old'))""")
+        with patch.object(self.s,"get",side_effect=HTTPError("https://api.fxtwitter.com",403,"",{},None)):
+            job=self.step(60)
+        self.assertTrue(job["verification_pending"])
+        self.assertEqual(job["status"],"running")
+        self.assertNotIn("twexapi:keep",str(job))
+        twex._update(self.state,credits=100,exhausted=False)
+        with patch.object(twex.network,"fetch",return_value=json.dumps(
+                {"data":[tweet()],"has_next_page":False}).encode()) as read:
+            job=self.step(600)
+        self.assertEqual(read.call_args.kwargs["json_body"]["next_cursor"],"keep")
+        self.assertFalse(job["verification_pending"])
+
+    def test_fx_empty_first_page_needs_confirmation(self):
+        item=self.configure("fxtwitter",enabled=False)
+        item=self.s.control(LOCAL_OWNER,item["id"],item["revision"],enabled=True)
+        self.s.archives.control(LOCAL_OWNER,item["id"],"https://x.com/Fixture","archive_start",
+                                item["revision"],item["generation"],None,None)
+        self.s.get=lambda *_:page()
+        self.assertEqual(self.step(0)["status"],"running")
+        stopped=self.step(60)
+        self.assertEqual(stopped["status"],"paused")
+        self.assertIn("two empty",stopped["last_error"]["detail"])
+
+    def test_history_distinguishes_filtered_and_empty_first_page(self):
+        self.start_history()
+        self.step(0)
+        with patch.object(twex.network,"fetch",return_value=b'{"data":[],"has_next_page":false}'):
+            self.assertEqual(self.step(10)["status"],"running")
+        rows=[dict(tweet(),retweeted_tweet={"id":"41"})]
+        with patch.object(twex.network,"fetch",return_value=json.dumps(
+                {"data":rows,"has_next_page":False}).encode()):
+            self.assertEqual(self.step(20)["status"],"completed")
+
+    def test_empty_history_waits_for_top_up(self):
+        self.start_history()
+        self.balance=0
+        self.s.get=lambda *_:page()
+        self.step(0)
+        job=self.step(60)
+        self.assertEqual(job["status"],"running")
+        self.assertTrue(job["verification_pending"])
+        self.step(120)
+        self.balance=100
+        self.step(600)
+        job=self.step(660)
+        self.assertFalse(job["verification_pending"])
+        self.assertEqual(self.calls[-1],twex.PAGE)
+
+    def test_archive_expired_cursor_rewinds_once(self):
+        self.start_history()
+        self.step(0)
+        with self.db:
+            self.db.execute("""UPDATE connector_archives SET state=json_set(state,
+                '$.cursor','twexapi:expired','$.pages',1,'$.seen',json_array('old'))""")
+        with patch.object(twex.network,"fetch",side_effect=HTTPError(twex.PAGE,410,"",{},None)):
+            job=self.step(60)
+        self.assertTrue(job["cursor_restarted"])
+        self.assertEqual(job["status"],"running")
+        self.assertIn("Continuation",job["last_error"]["detail"])
+        self.step(600)
+        self.assertEqual(self.calls[-1],twex.PAGE)
+
     def test_forbidden_is_not_always_exhaustion(self):
         self.configure()
         self.deny=HTTPError(twex.PAGE,403,"Forbidden",{},None)

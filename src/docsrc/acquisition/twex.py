@@ -270,7 +270,8 @@ def normalize(url: str, obj: dict, payload: dict | list, *, include_reposts=Fals
         cursor = cursor_value(obj.get("next_cursor"))
         if type(more) is not bool or (more and not cursor):
             raise ValueError
-        return {"code": 200, "results": nodes, "cursor": {"bottom": cursor_value(PREFIX + cursor) if more else None}}
+        return {"code": 200, "results": nodes, "filtered_page": bool(rows) and not nodes,
+                "cursor": {"bottom": cursor_value(PREFIX + cursor) if more else None}}
     sid = payload["tweet_id"] if url == THREAD else payload[0]
     focal = next((n for n in nodes if n["id"] == sid), None)
     if not focal:
@@ -319,7 +320,7 @@ def supports_lookup(url: str) -> bool:
 
 
 def route(state: Path, enabled: bool, get, *, history: bool = False, check_balance: bool = False,
-          search_until: int | None = None, include_reposts: bool = False):
+          search_until: int | None = None, search_since: int | None = None, include_reposts: bool = False):
     """Route shared fetcher requests. A continuation always belongs to one provider."""
     def request(url: str, size: int, host: str) -> bytes:
         parts = urlsplit(url)
@@ -331,14 +332,18 @@ def route(state: Path, enabled: bool, get, *, history: bool = False, check_balan
             query = parse_qs(parts.query)
             cursor = query.get("cursor", [""])[0]
             if cursor and not cursor.startswith(PREFIX):
+                if search_since is not None:
+                    raise network.ProviderResponseError("Unexpected FxTwitter cursor during TwexAPI gap check")
                 return get(url, size, host)
             if enabled and check_balance and not cursor:
                 refresh(get)
             endpoint = PAGE
             payload = {"screen_name": timeline[1]}
-            if history and search_until is not None:
+            if search_until is not None:
                 endpoint = SEARCH
                 query_text = f"from:{timeline[1]} until_time:{search_until}"
+                if search_since is not None:
+                    query_text += f" since_time:{search_since}"
                 if not include_reposts:
                     query_text += " -filter:retweets"
                 payload = {"searchTerms": [query_text], "sortBy": "Latest"}
@@ -352,12 +357,19 @@ def route(state: Path, enabled: bool, get, *, history: bool = False, check_balan
             payload = {"tweet_id": lookup[2]} if endpoint == THREAD else [lookup[2]]
         else:
             return get(url, size, host)
+        # A reconciliation page must come from the dated search. A timeline
+        # fallback could mark the very same missing posts as verified.
+        if timeline and search_since is not None:
+            if not enabled:
+                raise network.ProviderResponseError("TwexAPI unavailable for timeline reconciliation")
+            return get(endpoint, size, HOST, payload=payload)
         retry_balance = bool(timeline and not cursor and not history and not check_balance)
         if enabled and (history or retry_balance or not status(state).get("exhausted")):
             try:
                 return get(endpoint, size, HOST, payload=payload)
             except (OSError, network.ProviderResponseError) as error:
-                if isinstance(error, HTTPError) and error.code == 429:
+                if isinstance(error, HTTPError) and (error.code == 429 or
+                        (timeline and cursor and error.code in (400,404,410,422))):
                     raise
                 if status(state).get("exhausted"):
                     reason = "TwexAPI credits exhausted"
