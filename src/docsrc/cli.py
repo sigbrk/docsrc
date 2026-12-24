@@ -24,7 +24,7 @@ from .core.collections import (
 from .core.commands import Actor, CoreError, IntegrityError, IntakeRequest, ReviewCommand, WriterActive, wire_document_fields
 from .core.staging import Staging
 from .core.deletion import plan_delete, delete, withdraw, withdrawn
-from .core.installation import default_state, initialize, open_installation, open_read_snapshot
+from .core.installation import RegistryVersionMismatch, default_state, initialize, open_installation, open_read_snapshot
 from .core.library import Library
 from .core.models import AcquisitionRequest, AdmissionPolicy, Artifact, DocumentIdentity, fingerprint
 from .core.filesystem import read_regular
@@ -1392,6 +1392,9 @@ def main(argv: list[str] | None = None) -> int:
             try:
                 serve(args.installation,args.port,lan=args.lan,authentication=args.auth,
                       auto_download_models=not args.no_auto_download_models)
+            except RegistryVersionMismatch as exc:
+                logging.getLogger("docsrc.server").error("Service could not start. %s", exc)
+                return 1
             except Exception as exc:
                 logging.getLogger("docsrc.server").error(
                     "Service could not continue (requested port %d); check installation and listener",

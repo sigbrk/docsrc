@@ -80,6 +80,21 @@ class RegistryMigrationTest(unittest.TestCase):
             self.assertEqual(receipt["items"][0]["source_version_id"].replace("-",""),lease["event"]["version_id"])
             self.assertEqual(ack(Library(i,db),sub,lease,id="a"*32),confirmation)
 
+    def test_service_reports_schema_mismatch_without_private_paths(self):
+        for version, guidance in ((13, "doc migrate --apply"), (SCHEMA_VERSION + 1, "Update the service executable")):
+            with sqlite3.connect(self.path) as db:
+                db.execute(f"PRAGMA user_version={version}")
+            db.close()
+            with patch("dardatech_platform.service_logging.configure_service_logging"), \
+                    self.assertLogs("docsrc.server", level="ERROR") as logs:
+                code, _, _ = self.cli("serve")
+            self.assertEqual(code, 1)
+            message = logs.output[-1]
+            self.assertIn(f"version {version} (expected {SCHEMA_VERSION})", message)
+            self.assertIn(guidance, message)
+            self.assertNotIn(str(self.state), message)
+            self.assertNotIn("listener", message)
+
     def test_cli_plan_apply_and_doctor(self):
         code, _, err = self.cli("doctor", "--deep")
         self.assertEqual(code, 1)

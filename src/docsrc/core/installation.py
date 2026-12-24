@@ -19,6 +19,20 @@ from .filesystem import checked_dir, fsync_dir, read_regular, write_new
 from .schema import SCHEMA, SCHEMA_VERSION
 
 
+class RegistryVersionMismatch(CoreError):
+    """Safe for service logs. Only include schema numbers and fixed guidance."""
+
+    def __init__(self, version: int):
+        if version > SCHEMA_VERSION:
+            remedy = "Update the service executable to match the newer registry."
+        elif version in (0, 14) or version < 13:
+            remedy = "Verify the installation and registry backup before upgrading."
+        else:
+            remedy = ("Stop the service and run doc migrate --plan then doc migrate --apply "
+                      "with the same installation and service account.")
+        super().__init__(f"unsupported registry schema version {version} (expected {SCHEMA_VERSION}). {remedy}")
+
+
 def default_state() -> Path:
     if override:=os.environ.get("DOCSRC_INSTALLATION"):
         return Path(override).expanduser()
@@ -89,7 +103,7 @@ def connect(state: Path, *, create: bool = False) -> sqlite3.Connection:
             db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
             db.commit()
         elif version != SCHEMA_VERSION:
-            raise CoreError("unsupported registry schema version")
+            raise RegistryVersionMismatch(version)
         return db
     except BaseException:
         db.close()
@@ -248,8 +262,9 @@ def open_read_snapshot(state: Path) -> Iterator[tuple[Installation, sqlite3.Conn
         db.execute("PRAGMA foreign_keys=ON")
         db.execute("PRAGMA busy_timeout=2000")
         db.execute("BEGIN")
-        if db.execute("PRAGMA user_version").fetchone()[0]!=SCHEMA_VERSION:
-            raise CoreError("unsupported registry schema version")
+        version = db.execute("PRAGMA user_version").fetchone()[0]
+        if version != SCHEMA_VERSION:
+            raise RegistryVersionMismatch(version)
         row=db.execute("SELECT id,library,bound FROM installation WHERE singleton=1").fetchone()
         if row is None or not row["bound"]:
             raise CoreError("installation is not initialized; run doc init")
