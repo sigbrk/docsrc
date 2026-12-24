@@ -1,6 +1,12 @@
 import { type Capabilities, type Options, type Receipt, baseUrl, richCapabilities, receipt, permissionPattern, DATA_TYPES, fail, uuid, byteLength } from './contracts.js';
+import { captureCompatibility, compatibilityNotice, type CaptureCompatibility } from './compatibility.js';
 export class ApiError extends Error {
     constructor(message: string, public status = 0, public retryAfter = 0, public code?: string) { super(message); }
+}
+export class CompatibilityError extends ApiError {
+    constructor(public compatibility: CaptureCompatibility, status = 409) {
+        super(compatibilityNotice(compatibility) || 'This pending submission uses an incompatible capture contract. Check its status before creating a new capture.', status, 0, 'capture_contract_mismatch');
+    }
 }
 export function retryDelay(header: string | null, now = Date.now()): number { if (!header)
     return 0; const t = /^\d+$/.test(header) ? Number(header) * 1000 : Date.parse(header) - now; return Number.isFinite(t) ? Math.max(0, t) : 0; }
@@ -8,7 +14,7 @@ export async function checkPermissions(base: string) { const p = await browser.p
     fail('Required Firefox data consent is missing or revoked. Review permissions for Docsrc in Firefox Add-ons.'); if (!await browser.permissions.contains({ origins: [permissionPattern(base)] }))
     fail('Server host permission is missing or revoked. Reconnect in settings.'); }
 export const ROUTES = { capabilities: '/api/v2/capabilities', captures: '/api/v2/captures', captureLookup: '/api/v2/capture-lookup' } as const;
-const CAPTURE_ERRORS=new Set(['already_saved_for_staging','capture_rejected','capture_state_conflict','capture_id_conflict','capture_destination_changed']);
+const CAPTURE_ERRORS=new Set(['already_saved_for_staging','capture_rejected','capture_state_conflict','capture_id_conflict','capture_destination_changed','capture_contract_mismatch']);
 // Give media acquisition time to settle before offering receipt reconciliation.
 const MEDIA_CAPTURE_WAIT_MS = 120_000;
 export const CAPTURE_PHASES = {
@@ -29,7 +35,7 @@ function isCapturePhase(value: unknown): value is CapturePhase {
 }
 export async function request(options: Options, token: string, path: string, body?: string, binding?: string,
                               timeout = path === ROUTES.captureLookup ? 4000 : 20000,
-                              timing?: { active?: () => boolean; signal?: AbortSignal }): Promise<{
+                              timing?: { active?: () => boolean; signal?: AbortSignal; captureRevision?: number }): Promise<{
     status: number;
     data: unknown;
 }> {
@@ -63,7 +69,7 @@ export async function request(options: Options, token: string, path: string, bod
     try {
         let r: Response;
         try {
-            r = await fetch(url.href, { method: body === undefined ? 'GET' : 'POST', headers: { ...(token ? {Authorization: 'Bearer ' + token} : {'X-Docsrc-Client':'1'}), ...(options.installationId ? {'X-Docsrc-Installation': options.installationId} : {}), ...(options.principalId ? {'X-Docsrc-Principal': options.principalId} : {}), ...(binding ? {'X-Docsrc-Capture-Binding':binding} : {}), Accept: 'application/json', ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}) }, body, credentials: 'omit', redirect: 'error', cache: 'no-store', referrerPolicy: 'no-referrer', signal });
+            r = await fetch(url.href, { method: body === undefined ? 'GET' : 'POST', headers: { ...(token ? {Authorization: 'Bearer ' + token} : {'X-Docsrc-Client':'1'}), ...(options.installationId ? {'X-Docsrc-Installation': options.installationId} : {}), ...(options.principalId ? {'X-Docsrc-Principal': options.principalId} : {}), ...(binding ? {'X-Docsrc-Capture-Binding':binding} : {}), ...(path === ROUTES.captures && body !== undefined && timing?.captureRevision !== undefined ? {'X-Docsrc-Capture-Contract':String(timing.captureRevision)} : {}), Accept: 'application/json', ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}) }, body, credentials: 'omit', redirect: 'error', cache: 'no-store', referrerPolicy: 'no-referrer', signal });
         }
         catch {
             throw new ApiError(body===undefined?'Firefox could not get a response from this server. Check its address and connection.':
@@ -72,6 +78,8 @@ export async function request(options: Options, token: string, path: string, bod
         const errorCode=r.status===409?r.headers.get('X-Docsrc-Error'):null;
         const specific=errorCode&&(path.startsWith(ROUTES.captures)&&CAPTURE_ERRORS.has(errorCode)||monitoring&&errorCode==='action_conflict');
         if (!r.ok && !specific) {
+            if (r.status===422 && path===ROUTES.captures && r.headers.get('X-Docsrc-Error')==='capture_contract_rejected')
+                throw new ApiError('Docsrc could not read the capture fields. Check the capture options and the add-on and server versions.',422,0,'capture_contract_rejected');
             const messages: Record<number,string>={401:'The server rejected or expired the credential. Reconnect in Settings.',
                 403:'The server denied access. Check the selected collection and its capture token in Settings.',
                 404:'The server could not find this item or route. Verify the server version and collection.',
@@ -114,6 +122,7 @@ export async function request(options: Options, token: string, path: string, bod
             throw new ApiError('Invalid or oversized server response; receipt not confirmed.');
         }
         if(!r.ok){
+            if(errorCode==='capture_contract_mismatch') throw new CompatibilityError(captureCompatibility(data));
             const detail=(data as {detail?:unknown}|null)?.detail;
             if(typeof detail!=='string'||!detail||detail.length>512||/[\u0000-\u001f\u007f]/.test(detail))
                 throw new ApiError('Docsrc reported a conflict. Check the status of this attempt.',r.status);
@@ -126,9 +135,12 @@ export async function request(options: Options, token: string, path: string, bod
     }
 }
 export async function discover(options: Options, token: string): Promise<Capabilities> {
-    return richCapabilities((await request(options, token, ROUTES.capabilities)).data);
+    const {data}=await request(options, token, ROUTES.capabilities);
+    const compatibility=captureCompatibility(data);
+    if(compatibility.update) throw new CompatibilityError(compatibility);
+    return {...richCapabilities(data),compatibility};
 }
-export async function send(options: Options, token: string, body: string, dest: string, active?: () => boolean): Promise<Receipt> {
+export async function send(options: Options, token: string, body: string, dest: string, active?: () => boolean, captureRevision?: number): Promise<Receipt> {
     if (options.destination !== dest) fail('Submission collection binding conflict.');
     const capture = JSON.parse(body);
     const id = uuid(capture.capture_id);
@@ -136,7 +148,7 @@ export async function send(options: Options, token: string, body: string, dest: 
     const archivesArticleImages = item?.snapshot?.extractor === 'x_article_dom' && item.acquisition_policy === 'server_if_allowed';
     const retrievesYoutube = item?.profile_hint === 'youtube' && item.acquisition_policy === 'server_if_allowed';
     const r = await request(options, token, ROUTES.captures, body, undefined,
-        archivesArticleImages || retrievesYoutube ? MEDIA_CAPTURE_WAIT_MS : undefined, {active});
+        archivesArticleImages || retrievesYoutube ? MEDIA_CAPTURE_WAIT_MS : undefined, {active,captureRevision});
     if (r.status !== 202) throw new ApiError('No durable HTTP 202 receipt; reconcile before retry.');
     return receipt(r.data,dest,id,id);
 }

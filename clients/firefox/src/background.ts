@@ -1,5 +1,6 @@
 import { type Options, type Capabilities, type CaptureMatch, type Receipt, type Target, type Mode, type Observation, type Handling, validateOptions, validateToken, permissionPattern, dashboardUrl, uuid, obj, envelope, safeId, safeCaptureTag, fail, LIMITS, byteLength, locator } from './contracts.js';
-import { discover, send, status, byRequest, captureProgress, CAPTURE_PHASES, MAX_CAPTURE_PHASES, type CapturePhase, ApiError, checkPermissions, request, ROUTES } from './api.js';
+import { discover, send, status, byRequest, captureProgress, CAPTURE_PHASES, MAX_CAPTURE_PHASES, type CapturePhase, ApiError, CompatibilityError, checkPermissions, request, ROUTES } from './api.js';
+import { CAPTURE_CONTRACT_REVISION, compatibilityNotice, compatibilityVersions, type CaptureCompatibility } from './compatibility.js';
 import { inspectTab, extract, locatorObservation } from './extraction.js';
 import { monitorProfile, monitoringPath, monitoringResult } from './monitoring.js';
 import { RECENT_LIMIT, outcome, redactReceipt, type ReceiptEntry } from './receipt-status.js';
@@ -13,9 +14,11 @@ type Server = {
 };
 type Grant = { principalId: string; token: string; base?: string };
 type Connection = { opts: Options; token: string; capabilities: Capabilities; binding: string };
+type Discovery = { live: Connection[]; error?: string; compatibility?: CaptureCompatibility };
 type Pending = {
     profileId: string; base: string; binding: string; destination: string; id: string;
     body: string; requestDigest: string; attempts: number; nextAt: number; blocked: boolean; message: string;
+    captureRevision?: number;
 };
 type PendingSummary = Omit<Pending,'body'|'requestDigest'> & {label:string;submittedAt:string;operation:string};
 const session = browser.storage.session, local = browser.storage.local;
@@ -91,6 +94,7 @@ async function putServer(server: Server) {
     await local.set({servers:all.some(s=>s.id===server.id)?all.map(s=>s.id===server.id?server:s):[...all,server]});
 }
 const tokenKey=(id:string)=>'tokens:'+id, liveKey=(id:string)=>'live:'+id;
+const compatibilityKey=(id:string)=>'capture-compatibility:'+id;
 const historyKey=(id:string,collection:string)=>'recent:'+id+':'+collection;
 async function connections(server:Server): Promise<Connection[]> {
     const live=server.locked?[]:await get<Connection[]>(session,liveKey(server.id))??[];
@@ -100,7 +104,7 @@ async function clearConnection(id: string) {
     connectionRevision++;
     const server=(await servers()).find(s=>s.id===id);
     if(server) await putServer({...server,locked:true});
-    const keys=Object.keys(await session.get(null)).filter(k=>k===tokenKey(id)||k===liveKey(id)||k.startsWith('recent:'+id+':'));
+    const keys=Object.keys(await session.get(null)).filter(k=>k===tokenKey(id)||k===liveKey(id)||k===compatibilityKey(id)||k.startsWith('recent:'+id+':'));
     if(keys.length)await session.remove(keys);
 }
 function profileName(value:unknown):string {
@@ -138,7 +142,7 @@ async function savedGrants(server:Server) {
     return (await get<Grant[]>(session,tokenKey(server.id))??[])
         .filter(grant=>grant.base===undefined||grant.base===server.options.base);
 }
-async function discoverConnections(server:Server, configured?:Grant[], verified?:{grant:Grant; caps:Capabilities}) {
+async function discoverConnections(server:Server, configured?:Grant[], verified?:{grant:Grant; caps:Capabilities}):Promise<Discovery> {
     const grants=server.access==='trusted'?[{principalId:'trusted-capture',token:''}]:
         configured??await savedGrants(server);
     const results=await Promise.allSettled(grants.map(async grant=>{
@@ -151,6 +155,10 @@ async function discoverConnections(server:Server, configured?:Grant[], verified?
         if(!allowed.length) fail('No configured authorized collections.');
         return Promise.all(allowed.map(d=>connection(server,grant,caps,d.id)));
     }));
+    for(const result of results) {
+        if(result.status==='rejected'&&result.reason instanceof CompatibilityError)
+            return {live:[],compatibility:result.reason.compatibility};
+    }
     const live=results.flatMap(x=>x.status==='fulfilled'?x.value:[]);
     // No cross-principal collection collision. Never use a fallback grant.
     if(new Set(live.map(x=>x.opts.destination)).size!==live.length)
@@ -161,9 +169,9 @@ async function discoverConnections(server:Server, configured?:Grant[], verified?
         ?failure.reason.message:'Reconnect this server with its capture token in Settings.';
     return {live,error};
 }
-async function publishConnections(server:Server,live:Connection[]) {
+async function publishConnections(server:Server,{live,compatibility}:Discovery) {
     connectionRevision++;
-    await session.set({[liveKey(server.id)]:live});
+    await session.set({[liveKey(server.id)]:live,[compatibilityKey(server.id)]:compatibility??null});
     // Implicit singleton is only for first selection. If a previously chosen
     // collection becomes unavailable, require an explicit new choice.
     if(!server.lastCollection&&live.length===1)
@@ -171,21 +179,21 @@ async function publishConnections(server:Server,live:Connection[]) {
 }
 async function refreshServer(server:Server):Promise<string|undefined> {
     if(server.locked) return 'Server locked. Reconnect in Settings.';
-    const {live,error}=await discoverConnections(server);
-    await publishConnections(server,live);
-    return error;
+    const discovery=await discoverConnections(server);
+    await publishConnections(server,discovery);
+    return discovery.error;
 }
 async function refreshPopupConnection(profileId:unknown) {
     const server=await active();
     if(!server||server.id!==profileId) return state();
     if(server.locked) return state('Server locked. Reconnect in Settings.');
     const mark=++popupDiscovery, revision=connectionRevision;
-    const {live,error}=await discoverConnections(server);
+    const discovery=await discoverConnections(server);
     return locked(async()=>{
         const current=await active();
         if(mark!==popupDiscovery||revision!==connectionRevision||current?.id!==server.id||current.locked) return state();
-        await publishConnections(current,live);
-        return state(error);
+        await publishConnections(current,discovery);
+        return state(discovery.error);
     });
 }
 async function reconnectActive() {
@@ -231,8 +239,9 @@ async function state(connectionError?:string) {
         principalId:selected?.opts.principalId,authentication:server.access==='trusted'?'trusted' as const:'required' as const}:undefined;
     const cap=selected?.capabilities??live[0]?.capabilities;
     const capabilities=cap?{...cap,destinations:live.flatMap(c=>c.capabilities.destinations.filter(d=>d.id===c.opts.destination))}:undefined;
+    const compatibility=cap?.compatibility??(server?await get<CaptureCompatibility|null>(session,compatibilityKey(server.id)):undefined)??undefined;
     const dashboard=opts&&dashboardUrl(opts.base,opts.dashboardPath);
-    return {options:opts,connected:live.length>0,connectionError,capabilities,pendingCaptures:pendingCaptures(),last:recent[0],recent,
+    return {options:opts,connected:live.length>0,connectionError,capabilities,compatibility,pendingCaptures:pendingCaptures(),last:recent[0],recent,
         profiles:all.map(s=>({id:s.id,label:s.label,base:s.options.base,destination:s.lastCollection,access:s.access})),
         activeProfile:server?.id,viewBinding:selected?.binding,
         dashboard:dashboard&&opts?.destination?dashboard+'#collection='+encodeURIComponent(opts.destination):dashboard};
@@ -271,12 +280,14 @@ async function saveServer(raw:unknown,rawToken:unknown,rawName:unknown,profileId
             publicDefault:opts.publicDefault,development:opts.development}}));
         await putServer(server);
         await local.set({activeServer:server.id});
-        await publishConnections(server,live);
+        const compatibility=await get<CaptureCompatibility>(session,compatibilityKey(server.id));
+        await publishConnections(server,{live,compatibility});
         // Save is also the explicit reconnect action for a locked trusted profile.
         if(server.locked&&server.access==='trusted'){
             const unlocked={...server,locked:false};
             const refreshed=await discoverConnections(unlocked);
-            if(refreshed.live.length){await putServer(unlocked);await publishConnections(unlocked,refreshed.live);}
+            if(refreshed.live.length)await putServer(unlocked);
+            await publishConnections(unlocked,refreshed);
             return {...await state(refreshed.error),statusMessage:'Server settings saved.'};
         }
         return {...await state(),statusMessage:'Server settings saved.'};
@@ -301,7 +312,7 @@ async function saveServer(raw:unknown,rawToken:unknown,rawName:unknown,profileId
     }
     const previous=existing?await savedGrants(existing):[];
     const grants=access==='token'?[...(moved?[]:previous).filter(g=>g.principalId!==grant.principalId),grant]:[];
-    const {live,error}=await discoverConnections(server,grants,{grant,caps});
+    const discovery=await discoverConnections(server,grants,{grant,caps});
     const history=moved&&existing?await preserveHistoryForAddressChange(existing):{};
     // Bind the old tokens before changing the recorded address. An
     // interrupted save cannot send either set of tokens to the other address.
@@ -310,11 +321,11 @@ async function saveServer(raw:unknown,rawToken:unknown,rawName:unknown,profileId
     await putServer(server);
     if(moved)await session.set({[tokenKey(server.id)]:grants});
     await local.set({activeServer:server.id});
-    await publishConnections(server,live);
+    await publishConnections(server,discovery);
     if(existing&&permissionPattern(existing.options.base)!==permissionPattern(opts.base)&&
        !all.some(s=>s.id!==server.id&&permissionPattern(s.options.base)===permissionPattern(existing.options.base)))
         await browser.permissions.remove({origins:[permissionPattern(existing.options.base)]}).catch(()=>false);
-    return {...await state(error),statusMessage:moved&&access==='token'&&server.pins.length>1?
+    return {...await state(discovery.error),statusMessage:moved&&access==='token'&&server.pins.length>1?
         'Server address saved. Re-enter the other collection tokens for this address.':'Server settings saved.'};
 }
 async function switchServer(id:string,deferDiscovery=false) {
@@ -408,7 +419,15 @@ async function attempt(id:string) {
         }
         p.blocked=![0,401,403,429,500,502,503,504].includes(e.status)||p.attempts>=5;
         p.nextAt=Date.now()+Math.max(e.retryAfter,Math.min(60000,1000*2**p.attempts)+Math.floor(Math.random()*1000));
-        p.message=e.message+(p.blocked?' Replay blocked.':' Retry sends identical bytes.');
+        let message=e.message;
+        if(e instanceof CompatibilityError){
+            message+=' '+compatibilityVersions(e.compatibility)+'.';
+            if(e.compatibility.update) await publishConnections(server,{live:[],compatibility:e.compatibility});
+        } else if(e.status===422&&a.capabilities.compatibility?.serverRevision===undefined){
+            const compatibility=a.capabilities.compatibility??{};
+            message='Docsrc rejected the capture. '+compatibilityNotice(compatibility)+' '+compatibilityVersions(compatibility)+'.';
+        }
+        p.message=message+(p.blocked?' Replay blocked.':' Retry sends identical bytes.');
         await savePending(p);
         outboxChanged();
         return {...await state(),statusMessage:p.message};
@@ -425,7 +444,7 @@ async function sendWithProgress(p:Pending,opts:Options,a:Connection):Promise<Rec
         outboxChanged();
     }
     showProgress(waiting);
-    if(!a.capabilities.captureProgress)return send(opts,a.token,p.body,p.destination);
+    if(!a.capabilities.captureProgress)return send(opts,a.token,p.body,p.destination,undefined,p.captureRevision);
 
     const controller=new AbortController();
     const interval=2500;
@@ -455,7 +474,7 @@ async function sendWithProgress(p:Pending,opts:Options,a:Connection):Promise<Rec
         }
     }
     try {
-        return await send(opts,a.token,p.body,p.destination,()=>performance.now()-confirmedAt<3*interval);
+        return await send(opts,a.token,p.body,p.destination,()=>performance.now()-confirmedAt<3*interval,p.captureRevision);
     } finally {
         controller.abort();
         clearTimeout(timer);
@@ -475,7 +494,8 @@ async function submit(input:unknown,profileId:unknown,binding:unknown) {
         return {...await state(),completedCapture:key};
     }
     const p:Pending={profileId:server.id,base:opts.base,binding:a.binding,destination:opts.destination,
-        id:key,body,requestDigest,attempts:0,nextAt:0,blocked:false,message:'Ready to send.'};
+        id:key,body,requestDigest,captureRevision:CAPTURE_CONTRACT_REVISION,
+        attempts:0,nextAt:0,blocked:false,message:'Ready to send.'};
     // Persist exact bytes before any POST. A failed disk write sends nothing.
     try{await savePending(p);}
     catch{fail('Firefox could not store this capture. Check browser storage or resolve entries under Pending submissions.');}
@@ -669,7 +689,10 @@ browser.runtime.onMessage.addListener((m, sender) => {
         sender.tab?.incognito || sender.frameId && sender.frameId !== 0) return undefined;
     const run=async()=>{
         try { return {ok:true,value:await dispatch(m,sender)}; }
-        catch(e) { return {ok:false,error:e instanceof Error ? e.message : 'Extension operation failed.'}; }
+        catch(e) {
+            if(e instanceof CompatibilityError) return {ok:false,error:e.message+' '+compatibilityVersions(e.compatibility)+'.'};
+            return {ok:false,error:e instanceof Error ? e.message : 'Extension operation failed.'};
+        }
     };
     // Network requests take the mutation lock only to claim or settle local work.
     const type=(m as {type?:unknown}|null)?.type;

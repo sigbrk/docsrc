@@ -33,6 +33,7 @@ declare const browser: {
     };
     runtime: {
         id: string;
+        getManifest(): {version: string};
         getURL(path: string): string;
         sendMessage(message: unknown): Promise<unknown>;
         openOptionsPage(): Promise<void>;

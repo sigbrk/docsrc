@@ -40,7 +40,8 @@ from docsrc.connectors.scheduler import Scheduler,MAX_CONFIG_BYTES,PollTierConfl
 from docsrc.connectors.base import ScheduleDefinition
 from docsrc.connectors.twitter import PollTier
 from .auth import AuthenticationError,AuthorizationError,Credentials,SESSION_SECONDS,TRUSTED_OWNER
-from .capture import (MAX_REQUEST,MAX_IMAGE_REQUEST,CaptureConflict,CaptureLookup,CaptureProgress,capabilities,capture_lookup,capture_status,submit_steps,
+from .capture import (CAPTURE_CONTRACT_REVISION,MAX_REQUEST,MAX_IMAGE_REQUEST,CaptureConflict,CaptureContractRejected,
+                      CaptureLookup,CaptureProgress,capabilities,capture_contract,capture_lookup,capture_status,submit_steps,
                       capture_acquisition_requested,capture_tag_suggestions)
 from .address import allowed_peer,authority,listener_address
 
@@ -842,6 +843,11 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200,value)
             return
         if path in {"/api/v2/captures","/api/v2/images"} and post:
+            revisions=self.headers.get_all("X-Docsrc-Capture-Contract")
+            if path.endswith("/captures") and revisions is not None and revisions!=[str(CAPTURE_CONTRACT_REVISION)]:
+                self._json(409,{"detail":"Incompatible capture contract.",**capture_contract()},
+                           {"X-Docsrc-Error":"capture_contract_mismatch"})
+                return
             body=self._body(MAX_IMAGE_REQUEST if path.endswith("/images") else MAX_REQUEST)
             try:
                 result=yield from submit_steps(lib,actor,body,image=path.endswith("/images"),progress=self.server.capture_progress)
@@ -1781,6 +1787,9 @@ class Handler(BaseHTTPRequestHandler):
             self._json(409,{"detail":str(exc)},{"X-Docsrc-Error":"already_saved_for_staging"})
         except CaptureConflict as exc:
             self._json(409,{"detail":str(exc)},{"X-Docsrc-Error":exc.code})
+        except CaptureContractRejected:
+            self._json(422,{"detail":"Docsrc could not read the capture fields. Check the capture options and the client and server versions."},
+                       {"X-Docsrc-Error":"capture_contract_rejected"})
         except ActionConflict as exc:
             self._json(409,{"detail":str(exc)},{"X-Docsrc-Error":"action_conflict"})
         except Conflict:

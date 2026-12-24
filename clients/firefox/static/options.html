@@ -5,6 +5,7 @@
 <label for="base">Server base URL</label><input id="base" type="url" value="http://127.0.0.1:8765" autocomplete="off">
 <label class="check"><input type="checkbox" id="dev"> Allow HTTP on localhost or a trusted private LAN</label>
 <p><strong>Authorized collections:</strong> <span id="collections">Connect to load collections.</span></p>
+<div id="captureCompatibility" class="capture-compatibility" hidden><p id="compatibilityNotice" class="warning" role="alert" hidden></p><p id="captureVersions" class="hint value"></p></div>
 <div id="token-field"><label id="token-label" for="token">Capture token (leave blank for trusted access)</label><input id="token" type="password" autocomplete="off" spellcheck="false" placeholder="Session only"></div>
 <label for="dashboard">Central dashboard path</label><input id="dashboard" value="/" autocomplete="off">
 <p class="hint">The server name is a label in this add-on. For token access, enter one capture token at a time or leave the field blank to keep the current grants. Choose the collection in the capture popup.</p>

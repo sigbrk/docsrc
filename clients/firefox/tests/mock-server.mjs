@@ -8,7 +8,8 @@ export const TOKEN='fixture-only-not-a-real-secret-0000000000';
 export const SECOND_TOKEN='fixture-second-not-a-real-secret-000000';
 export function makeMock({trusted=false,collections=['fixture.reference','other.reference'],tokens,installationId=randomUUID().replaceAll('-','')}={}){
  const records=new Map(),requests=[],statusRequests=[],discoveries=[];
- const controls={loseNext:false,nextStatus:0,malformedReceipt:false,statusError:0,collections:[...collections],installationId,capabilityStatus:0};
+ const controls={loseNext:false,nextStatus:0,malformedReceipt:false,statusError:0,collections:[...collections],installationId,capabilityStatus:0,
+  compatibility:{server_version:'docsrc 0.1.0 (fixture)',capture_contract_revision:2}};
  const grants=tokens??{[TOKEN]:{principal:'capture-fixture',collection:collections[0]}};
  const server=createServer(async(req,res)=>{
   function reply(status,value,headers={}){res.writeHead(status,{'Content-Type':'application/json','Cache-Control':'no-store',...headers});res.end(JSON.stringify(value));}
@@ -28,7 +29,7 @@ export function makeMock({trusted=false,collections=['fixture.reference','other.
     return reply(200,{...caps,destinations:allowed,destination_profiles:allowed.map(id=>({
       ...caps.destination_profiles[0],id,display_name:controls.collectionNames?.[id]})),
       capture_progress:!!controls.capturePhase,dashboard_path:'/',installation_id:controls.installationId,
-      principal_id:principal,authentication:trusted?'trusted':'required'});
+      principal_id:principal,authentication:trusted?'trusted':'required',...controls.compatibility});
   }
   const match=/^\/api\/v2\/collections\/([^/]+)(\/.*)$/.exec(path);
   if(!match)return reply(404,{detail:'not_found'});
@@ -57,6 +58,9 @@ export function makeMock({trusted=false,collections=['fixture.reference','other.
   const chunks=[];let size=0;for await(const c of req){size+=c.length;if(size>2097152)return reply(413,{detail:'too_large'});chunks.push(c);}
   const body=Buffer.concat(chunks).toString('utf8');requests.push({path:req.url,body,headers:req.headers});
   await controls.beforeSubmit?.(body);
+  const revision=req.headers['x-docsrc-capture-contract'],serverRevision=controls.compatibility.capture_contract_revision;
+  if(revision!==undefined&&serverRevision!==undefined&&revision!==String(serverRevision))
+    return reply(409,{detail:'Incompatible capture contract.',...controls.compatibility},{'X-Docsrc-Error':'capture_contract_mismatch'});
   if(controls.captureRejection)return reply(409,{detail:controls.captureRejection},{'X-Docsrc-Error':'capture_rejected'});
   if(controls.nextStatus){const s=controls.nextStatus;controls.nextStatus=0;return reply(s,{detail:'synthetic_failure'},s===429?{'Retry-After':'2'}:{});}
   let request;try{request=JSON.parse(body);}catch{return reply(422,{detail:'invalid'});}

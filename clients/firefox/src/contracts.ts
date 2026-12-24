@@ -85,6 +85,7 @@ export type Bounds = {
     metadataFields?: number;
 };
 export type Capabilities = {
+    compatibility?: import('./compatibility.js').CaptureCompatibility;
     captureTags?: boolean;
     captureLookup?: boolean;
     version: 2;

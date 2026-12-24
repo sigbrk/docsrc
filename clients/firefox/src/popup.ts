@@ -5,7 +5,7 @@ import { syncTagPicker } from './tag-picker.js';
 import { syncMonitoring } from './monitor-editor.js';
 import { monitorProfile, profileTitle } from './monitoring.js';
 import { contentObservation, locatorObservation } from './extraction.js';
-import { $, val, notice, action, call, choose, choiceValue, setChoices, text, hide, failure, type CaptureProgress, type PendingCapture, type ViewState } from './ui.js';
+import { $, val, notice, action, call, choose, choiceValue, setChoices, text, hide, failure, renderCompatibility, type CaptureProgress, type PendingCapture, type ViewState } from './ui.js';
 let state: ViewState = {connected:false};
 let target: Target = { mode: 'auto' };
 let targetReady = false;
@@ -87,6 +87,7 @@ async function forgetDraft() {
     if(draftKey)await browser.storage.session.remove(draftKey).catch(()=>{});
 }
 for(const id of ['capturePanel','captureOptions'])$(id).addEventListener('input',keepDraft);
+$('note').addEventListener('input',updateConstraints);
 const pendingActions=new Set<string>();
 const pendingFeedback=new Map<string,string>();
 let pendingSignature='';
@@ -303,10 +304,11 @@ function show(s: ViewState, showReceipt = false) {
     state = s;
     receiptOnly = showReceipt;
     const profiles=s.profiles??[], selected=profiles.find(p=>p.id===s.activeProfile);
-    text('connection',s.connected?'Connected · '+(selected?.label??'Docsrc'):
-        checkingConnection?'Checking connection…':selected?'Disconnected · '+selected.label:'Choose a server in Settings');
+    text('connection',checkingConnection?'Checking connection…':s.connected?'Connected · '+(selected?.label??'Docsrc'):
+        selected?'Disconnected · '+selected.label:'Choose a server in Settings');
     text('connectionError',s.connectionError?failure('Connect to server',s.connectionError,selected?.label,'Check this server in Settings.'): '');
     hide('connectionError',!s.connectionError);
+    renderCompatibility(s);
     hide('profileSelect',profiles.length<=1);
     setChoices(group('profileSelect'),profiles.map(p=>[p.id,p.label]),s.activeProfile??'');
     group('profileSelect').disabled=busy;
@@ -317,7 +319,7 @@ function show(s: ViewState, showReceipt = false) {
     hide('activeDestination',!s.options?.base);
     const monitor=!!monitorProfile(target.url),draft=!showReceipt;
     hide('captureActions',!draft||monitor);
-    hide('monitorActions',!draft||!monitor||!targetReady||!s.connected);
+    hide('monitorActions',!draft||!monitor||!targetReady||!s.connected||checkingConnection);
     hide('capturePanel',!draft||monitor);
     hide('sourcePanel',!draft||!targetReady);
     hide('captureDetails',monitor);
@@ -350,7 +352,7 @@ async function refreshConnection() {
     } catch(e) {
         if(mark!==connectionCheck)return;
         checkingConnection=false;
-        if(!busy)show({...state,connectionError:(e as Error).message},receiptOnly);
+        if(!busy)show({...state,connected:false,viewBinding:undefined,connectionError:(e as Error).message},receiptOnly);
     }
     refreshRecentOnOpen();
 }
@@ -374,6 +376,7 @@ group('profileSelect').addEventListener('change',async()=>{
 });
 group('destination').addEventListener('change',async()=>{
     if(busy||!choice('destination')) return;
+    const recheck=checkingConnection;
     stopConnectionCheck();
     const previous=state;
     const destinationLabel=collectionDisplay();
@@ -389,7 +392,13 @@ group('destination').addEventListener('change',async()=>{
         show(s,false);
         notice('Collection selected.');
     } catch(e) {show(previous,receiptOnly);notice(failure('Select collection',e,destinationLabel,'Check the authorized collections in Settings.'),true);}
-    finally {busy=false;group('profileSelect').disabled=false;group('destination').disabled=false;updateConstraints();}
+    finally {
+        busy=false;
+        group('profileSelect').disabled=false;
+        group('destination').disabled=false;
+        if(recheck)void refreshConnection();
+        else updateConstraints();
+    }
 });
 function updateConstraints() {
     const mode = choice('mode') as Mode;
@@ -401,9 +410,13 @@ function updateConstraints() {
     hide('contentPanel', mode !== 'content' && mode !== 'paired');
     field('url').readOnly = ['auto', 'page', 'selection'].includes(mode) || !!target.linkTarget;
     hide('urlPanel', mode === 'content' || field('url').readOnly);
+    const contextUnavailable=!!val('note').trim()&&!state.capabilities?.captureUserContext;
     for(const handling of HANDLINGS)
-        $<HTMLButtonElement>(captureActions[handling]).disabled=busy||restoringDraft||!targetReady||!state.viewBinding||!cap?.handling.includes(handling);
-    $('forwardSubmit').title=cap?.handling.includes('forward')
+        $<HTMLButtonElement>(captureActions[handling]).disabled=busy||checkingConnection||restoringDraft||!targetReady||!state.viewBinding||
+            !cap?.handling.includes(handling)||handling==='forward'&&contextUnavailable;
+    $('forwardSubmit').title=cap?.handling.includes('forward')&&contextUnavailable
+        ? 'Update the Docsrc server to forward with User context'
+        : cap?.handling.includes('forward')
         ? 'Forward to consumers in this collection without saving to the Library'
         : 'Update the Docsrc server to enable forwarding';
     const profile=monitorProfile(target.url);
@@ -458,7 +471,7 @@ function renderCaptureLookup() {
     text('captureLookup',detail||(lookup?.error?failure('Check saved or forwarding status',lookup.error,captureSubject()):''));
     hide('captureLookup',!detail&&!lookup?.error);
     if(!busy){
-        $<HTMLButtonElement>('stageSubmit').disabled=restoringDraft||!targetReady||!!match?.saved||!state.viewBinding||
+        $<HTMLButtonElement>('stageSubmit').disabled=checkingConnection||restoringDraft||!targetReady||!!match?.saved||!state.viewBinding||
             !state.capabilities?.destinations.find(d=>d.id===choice('destination'))?.handling.includes('stage');
         $('stageSubmit').title=match?.saved?'This item is already in the Library.':'';
         text('submit',match?.saved?'Save again':'Save to library');
@@ -499,6 +512,7 @@ async function submitCapture(handling:Handling) {
     if (busy||restoringDraft) return;
     if (monitorProfile(target.url)) throw Error('Author profiles are monitoring-only.');
     const caps = state.capabilities;
+    if (checkingConnection) throw Error('Wait for the server compatibility check.');
     if (!caps || !state.connected || !state.viewBinding) throw Error('Select a server and collection first.');
     stopConnectionCheck();
     busy = true;

@@ -1,5 +1,5 @@
 import { baseUrl, permissionPattern, validateOptions, validateToken, type Options } from './contracts.js';
-import { $, val, checked, notice, action, call, choiceValue, setChoices, hide, text, failure, type ViewState } from './ui.js';
+import { $, val, checked, notice, action, call, choiceValue, setChoices, hide, text, failure, renderCompatibility, type ViewState } from './ui.js';
 let state: ViewState = {connected:false};
 const servers=$<HTMLFieldSetElement>('profiles');
 const formElement=$<HTMLFormElement>('server-settings');
@@ -22,6 +22,7 @@ function show(s: ViewState) {
     text('collections',s.capabilities?.destinations.map(d=>d.label).join(', ')||'No currently authorized collections.');
     $<HTMLInputElement>('token').value='';
     tokenField(current?.access);
+    renderCompatibility(s);
     const connection=s.connected?'Connected · '+s.options?.base:s.connectionError?
         failure('Connect to server',s.connectionError,current?.label,'Check the server address and capture token above.'):'Disconnected';
     notice(s.statusMessage?s.statusMessage+' '+connection:connection,!!s.connectionError&&!s.connected);
@@ -41,6 +42,7 @@ servers.addEventListener('change',async()=>{
             hide('removeProfile',true);
             tokenField();
             text('collections','Save to load the server’s collections.');
+            hide('captureCompatibility',true);
             notice('');
         }
     } catch(e) { show(state); notice(failure('Switch server',e,label,'Check the saved address and token.'),true); }

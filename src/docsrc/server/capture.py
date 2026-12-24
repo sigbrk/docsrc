@@ -159,6 +159,20 @@ class CaptureConflict(Conflict):
         self.code=code
 
 
+class CaptureContractRejected(ValueError):
+    """The submitted envelope did not match the capture schema."""
+
+
+# Revision 2 distinguishes Forward's delivered user_context from private user_note.
+CAPTURE_CONTRACT_REVISION = 2
+
+
+def capture_contract() -> dict[str, str | int]:
+    from docsrc.version import version_text
+
+    return {"server_version": version_text(), "capture_contract_revision": CAPTURE_CONTRACT_REVISION}
+
+
 class CaptureLookup(Strict):
     locator: str=Field(min_length=1,max_length=2048)
 
@@ -314,6 +328,7 @@ def capabilities(actor: Actor, *, capture_only: bool, names: dict[str, str] | No
     destinations=sorted(actor.collections)
     names=names or {}
     return {"schema":"CaptureCapabilities/v2","status":"CaptureStatus/v2","protocol_versions":[2],
+            **capture_contract(),
             "capture_only":capture_only,"destinations":destinations,"destination_profiles":[
                 {"id":c,"display_name":names.get(c,c),"kind":"reference","profiles":profiles,"acquisition_policies":["none","server_if_allowed"],
                  "sensitivity":["public","unknown","restricted"]} for c in destinations],
@@ -733,7 +748,7 @@ def submit_steps(library: Library,actor: Actor,raw: bytes,*,image: bool=False,pr
     try:
         model=(ImageCapture if image else Capture).model_validate_json(raw)
     except ValidationError as exc:
-        raise ValueError("invalid capture contract") from exc
+        raise CaptureContractRejected("invalid capture contract") from exc
     if model.requested_destination is not None:
         _validate_destination(actor,model.requested_destination)
     collection=select_collection(actor.collections,model.requested_destination)

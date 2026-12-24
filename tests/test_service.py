@@ -2376,6 +2376,40 @@ serve(Path(sys.argv[1]),0,authentication="required")
         self.assertEqual(code,200,data)
         self.assertFalse(json.loads(data)["saved"])
 
+    def test_capture_contract_reports_installed_build_and_rejects_mismatched_client(self):
+        from docsrc.server.capture import CAPTURE_CONTRACT_REVISION
+        from docsrc.version import version_text
+
+        self.start()
+        grant=self.bearer()
+        status,_,raw=self.http("GET","/api/v2/capabilities",headers=grant)
+        self.assertEqual(status,200)
+        caps=json.loads(raw)
+        revision=caps["capture_contract_revision"]
+        self.assertEqual(revision,CAPTURE_CONTRACT_REVISION)
+        self.assertEqual(caps["server_version"],version_text())
+        path="/api/v2/collections/reference/captures"
+        headers=grant|{"X-Docsrc-Installation":caps["installation_id"],"X-Docsrc-Principal":caps["principal_id"]}
+        value=envelope("Synthetic capture contract check",handling="stage")
+        for other in (revision-1,revision+1):
+            status,response,raw=self.http("POST",path,value,headers|{"X-Docsrc-Capture-Contract":str(other)})
+            self.assertEqual(status,409,raw)
+            self.assertEqual(response["X-Docsrc-Error"],"capture_contract_mismatch")
+            detail=json.loads(raw)
+            self.assertEqual(detail["server_version"],caps["server_version"])
+            self.assertEqual(detail["capture_contract_revision"],revision)
+        status,_,_=self.http("GET",path+"/by-request/"+value["capture_id"],headers=headers)
+        self.assertEqual(status,404)
+
+        current=headers|{"X-Docsrc-Capture-Contract":str(revision)}
+        status,response,raw=self.http("POST",path,{**value,"unknown_field":"private fixture content"},current)
+        self.assertEqual(status,422)
+        self.assertEqual(response["X-Docsrc-Error"],"capture_contract_rejected")
+        self.assertNotIn(b"private fixture content",raw)
+        status,_,raw=self.http("POST",path,value,current)
+        self.assertEqual(status,202,raw)
+        self.assertEqual(self.capture_call(value),json.loads(raw))
+
     def test_capture_forward_only_replays_and_preserves_library(self):
         from docsrc.core import delivery
         with open_installation(self.state) as (installed,db):

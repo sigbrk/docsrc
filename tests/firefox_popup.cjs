@@ -11,6 +11,7 @@ const assert=require("node:assert/strict");
 const {once}=require("node:events");
 const root=fs.mkdtempSync(path.join(os.tmpdir(),"docsrc-popup-"));
 const dist=path.resolve(__dirname,"../clients/firefox/dist");
+const addonVersion=JSON.parse(fs.readFileSync(path.join(dist,"manifest.json"))).version;
 const children=[];
 let browser;
 const python=process.env.PYTHON||"python";
@@ -132,7 +133,7 @@ serve(state, 0)
   let listener;
   let tabUrl="https://example.org/article";
   const ext="moz-extension://fixture/",noop={addListener(){}};
-  global.browser={storage:{local,session},runtime:{id:"fixture",getURL:p=>ext+p,sendMessage:async()=>{},onMessage:{addListener:f=>listener=f},onInstalled:noop},
+  global.browser={storage:{local,session},runtime:{id:"fixture",getManifest:()=>({version:addonVersion}),getURL:p=>ext+p,sendMessage:async()=>{},onMessage:{addListener:f=>listener=f},onInstalled:noop},
    permissions:{getAll:async()=>({data_collection:DATA_TYPES}),contains:async()=>true,remove:async()=>true,onRemoved:noop},
    menus:{onClicked:noop},tabs:{query:async()=>[{id:1,url:tabUrl,title:"Synthetic reference"}]}};
   await import(pathToFileURL(path.join(dist,"js/background.js")).href);
@@ -149,7 +150,7 @@ serve(state, 0)
   s=await connect("Office",office.origin);const officeId=s.activeProfile;
   await call("remember",{profileId:officeId,destination:"history"});
   const originalFetch=globalThis.fetch;
-  let pausedDiscovery,pausedLookup,dropReceipt=false,recordTweetDrafts=false;
+  let pausedDiscovery,pausedLookup,officeCaptureRevision,dropReceipt=false,recordTweetDrafts=false;
   const tweetDrafts=[],biologyCaptures=[];
   const pauseDiscovery=()=>{
    const waiting=Promise.withResolvers(),release=Promise.withResolvers();
@@ -166,6 +167,10 @@ serve(state, 0)
    if(init?.method==="POST"&&String(input)===home.origin+"/api/v2/collections/biology/captures")
     biologyCaptures.push(JSON.parse(init.body));
    const response=await originalFetch(input,init);
+   if(officeCaptureRevision!==undefined&&String(input)===office.origin+"/api/v2/capabilities"&&response.ok){
+    const caps=await response.json();
+    return Response.json({...caps,server_version:"docsrc 0.1.0 (office fixture)",capture_contract_revision:officeCaptureRevision});
+   }
    if(String(input)===home.origin+"/api/v2/capabilities"&&response.ok){
     const caps=await response.json();
     for (const profiles of [caps.retrieval_profiles,...caps.destination_profiles.map(d=>d.profiles)])
@@ -182,10 +187,10 @@ serve(state, 0)
   browser=await chromium.launch({headless:true,executablePath:process.env.CAPTURE_TEST_CHROMIUM||undefined,args:["--no-proxy-server"]});
   const settings=await browser.newPage({viewport:{width:800,height:760}});
   await settings.exposeFunction("fixtureMessage",message=>listener(message,{...sender,url:ext+"options.html"}));
-  await settings.addInitScript(()=>{
-   globalThis.browser={runtime:{sendMessage:message=>globalThis.fixtureMessage(message)},
+  await settings.addInitScript(version=>{
+   globalThis.browser={runtime:{getManifest:()=>({version}),sendMessage:message=>globalThis.fixtureMessage(message)},
     permissions:{request:async()=>true,remove:async()=>true}};
-  });
+  },addonVersion);
   await settings.route("https://extension.fixture/**",route=>{
    const name=new URL(route.request().url()).pathname.slice(1);
    if(!/^(options\.html|style\.css|ui\.css|icon\.svg|js\/[a-z-]+\.js)$/.test(name))return route.abort();
@@ -229,10 +234,10 @@ serve(state, 0)
    return listener(message,sender);
   });
   await page.exposeFunction("draftStorage",(method,value)=>session[method](value));
-  await page.addInitScript(()=>{
-   globalThis.browser={runtime:{sendMessage:message=>globalThis.fixtureMessage(message)},
+  await page.addInitScript(version=>{
+   globalThis.browser={runtime:{getManifest:()=>({version}),sendMessage:message=>globalThis.fixtureMessage(message)},
     storage:{session:Object.fromEntries(["get","set","remove"].map(name=>[name,value=>globalThis.draftStorage(name,value)]))}};
-  });
+  },addonVersion);
   await page.route("https://extension.fixture/**",route=>{
    const name=new URL(route.request().url()).pathname.slice(1);
    if(!/^(popup\.html|style\.css|ui\.css|meter\.css|icon\.svg|js\/[a-z-]+\.js)$/.test(name))return route.abort();
@@ -246,7 +251,7 @@ serve(state, 0)
   const chosen=group=>group.locator('input:checked').inputValue();
   const mode=page.getByRole("group",{name:"Input mode",exact:true});
   await warm.waiting.promise;
-  await page.getByRole("button",{name:"Save to library",exact:true}).and(page.locator(":enabled")).waitFor({timeout:5000});
+  await page.locator("#submit:disabled").waitFor({timeout:5000});
   const positions=await page.evaluate(()=>["submit","tags","note","destinationPanel","sourcePreview","captureOptions"]
    .map(id=>document.getElementById(id).getBoundingClientRect().top));
   assert.equal(positions[0]<60,true);
@@ -274,7 +279,19 @@ serve(state, 0)
   assert.deepEqual(await values(),["history","physics"]);
   assert.equal(await chosen(collection),"history");
   assert.equal(await chosen(server),officeId);
+  officeCaptureRevision=1;
   pausedDiscovery=undefined;warm.release.resolve();
+  await page.getByRole("alert").filter({hasText:"Update and restart the Docsrc server"}).waitFor();
+  assert.equal(await page.locator("#captureVersions").textContent(),`Firefox add-on ${addonVersion} · Server docsrc 0.1.0 (office fixture)`);
+  assert.equal(await page.locator("#submit").isDisabled(),true);
+  assert.equal(await page.locator("#forwardSubmit").isDisabled(),true);
+  assert.equal(await page.locator("#stageSubmit").isDisabled(),true);
+  assert.equal(await page.locator("#pendingPanel").isVisible(),false);
+  assert.equal(await page.locator("#note").inputValue(),"Draft while the server is slow");
+  officeCaptureRevision=3;
+  await page.reload();
+  await page.getByRole("alert").filter({hasText:"Update the Docsrc Firefox add-on"}).waitFor();
+  officeCaptureRevision=undefined;
   await pick(server,homeId);
   await page.waitForFunction(()=>document.querySelector("#destination input:checked")?.value==="finance");
   assert.deepEqual(await values(),["biology","finance"]);
@@ -338,7 +355,7 @@ serve(state, 0)
   await page.reload();
   await pick(mode,"bookmark");
   await page.getByRole("button",{name:"Send to staging",exact:true}).click();
-  await page.getByText("This item is already saved in the Library. You can still forward it.",{exact:true}).waitFor();
+  await page.locator("#notice").filter({hasText:"This item is already saved in the Library. You can still forward it."}).waitFor();
   assert.equal(await page.locator("#pendingPanel").isHidden(),true);
   const lookupGate=pausedLookup;pausedLookup=undefined;lookupGate.resolve();
   await page.getByRole("button",{name:"Save again",exact:true}).waitFor();
@@ -481,7 +498,7 @@ serve(state, 0)
   assert.equal(await card.locator(".rendered-markdown .markdown-media").count(),0);
   await libraryPage.context().grantPermissions(["clipboard-read","clipboard-write"],{origin:home.origin});
   await card.getByRole("button",{name:"Copy text for A long-form article"}).click();
-  await libraryPage.locator("#status").getByText("Text copied.",{exact:true}).waitFor();
+  await libraryPage.locator("#routine-status").filter({hasText:"Text copied."}).waitFor({state:"attached"});
   const copied=await libraryPage.evaluate(()=>navigator.clipboard.readText());
   assert.match(copied,/First visible article paragraph/);
   assert.match(copied,/Visible caption/);

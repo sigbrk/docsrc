@@ -1,6 +1,7 @@
 import type { Capabilities, Options, Receipt } from './contracts.js';
 import type { CapturePhase } from './api.js';
 import type { Outcome } from './receipt-status.js';
+import { compatibilityNotice, compatibilityVersions, type CaptureCompatibility } from './compatibility.js';
 export type RecentReceipt = {
     id: string;
     destination: string;
@@ -30,6 +31,7 @@ export type ViewState = {
     options?: Options;
     connected: boolean;
     connectionError?: string;
+    compatibility?: CaptureCompatibility;
     submissionError?: string;
     statusMessage?: string;
     completedCapture?: string;
@@ -45,6 +47,16 @@ export const val = (id: string) => $<HTMLInputElement>(id).value;
 export const checked = (id: string) => $<HTMLInputElement>(id).checked;
 export function text(id: string, value: string) { $(id).textContent = value; }
 export function hide(id: string, hidden: boolean) { $(id).hidden = hidden; }
+export function renderCompatibility(state: ViewState) {
+    const info = state.compatibility;
+    const supportsContext = state.capabilities?.captureUserContext ||
+        !state.capabilities?.destinations.some(d => d.handling.includes('forward') && d.id === state.options?.destination);
+    const advice = info ? compatibilityNotice(info,supportsContext) : '';
+    text('captureVersions',info ? compatibilityVersions(info) : '');
+    text('compatibilityNotice',advice);
+    hide('compatibilityNotice',!advice);
+    hide('captureCompatibility',!info);
+}
 export async function call<T>(type: string, args: Record<string, unknown> = {}): Promise<T> {
     let response: {ok:boolean;value:T;error?:string};
     try { response=await browser.runtime.sendMessage({type,...args}) as typeof response; }

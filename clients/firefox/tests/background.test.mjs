@@ -20,7 +20,7 @@ const olderCapture={id:olderId,profileId:crypto.randomUUID(),base:'http://127.0.
  destination:'biology',body:'{"items":[{"locator":"https://example.org/older","bookmark_on_save":true}]}',requestDigest:'fixture-digest',
  attempts:1,nextAt:0,blocked:true,message:'Earlier version pending'};
 local.data.pending=structuredClone(olderCapture);
-globalThis.browser={storage:{local,session},runtime:{id:'test',getURL:p=>ext+p,sendMessage:async()=>{},onMessage:{addListener:f=>listener=f},onInstalled:noop},
+globalThis.browser={storage:{local,session},runtime:{id:'test',getManifest:()=>({version:'0.1.13'}),getURL:p=>ext+p,sendMessage:async()=>{},onMessage:{addListener:f=>listener=f},onInstalled:noop},
  tabs:{onRemoved:{addListener:f=>tabRemoved=f}},
  permissions:{getAll:async()=>({data_collection:DATA_TYPES}),contains:async()=>!revoked,remove:async()=>true,onRemoved:noop},menus:{onClicked:noop}};
 await import('../dist/js/background.js');
@@ -56,6 +56,52 @@ test('Updating preserves the previous pending request byte for byte',async()=>{
  assert.deepEqual(savedPending(olderId),olderCapture);
  assert.equal(local.data.pending,undefined);
  await clean();
+});
+
+test('Compatibility checks block both directions and keep exact pending bytes if the server changes after discovery',async t=>{
+ await clean();
+ const m=await fixture(t,{trusted:true,collections:['reference']});
+ const profile=await connect(m,'Home');
+ assert.equal(profile.compatibility.serverVersion,'docsrc 0.1.0 (fixture)');
+ for(const [revision,update] of [[1,'server'],[3,'extension']]){
+  m.controls.compatibility.capture_contract_revision=revision;
+  const view=await msg('refreshConnection',{profileId:profile.activeProfile});
+  assert.equal(view.connected,false);
+  assert.equal(view.compatibility.update,update);
+  assert.equal(view.compatibility.serverRevision,revision);
+  assert.equal((await msg('popupState')).compatibility.update,update);
+  await assert.rejects(send(profile),/authorized collection/);
+ }
+ assert.equal(m.requests.length,0);
+ m.controls.compatibility.capture_contract_revision=2;
+ const view=await msg('refreshConnection',{profileId:profile.activeProfile});
+ assert.equal(view.connected,true);
+ assert.equal(view.compatibility.update,undefined);
+ m.controls.compatibility.capture_contract_revision=3;
+ const entry=draft(view);
+ const result=await send(view,entry);
+ assert.equal(result.compatibility.update,'extension');
+ assert.match(result.statusMessage,/Update the Docsrc Firefox add-on.*Firefox add-on 0\.1\.13.*Server docsrc 0\.1\.0.*Replay blocked/);
+ assert.equal(result.pendingCaptures[0].blocked,true);
+ assert.equal(savedPending(entry.clientKey).body,m.requests[0].body);
+ assert.equal(m.requests[0].headers['x-docsrc-capture-contract'],'2');
+ assert.equal(m.records.size,0);
+});
+
+test('An older server can accept supported captures but cannot receive forwarded context',async t=>{
+ await clean();
+ const m=await fixture(t,{trusted:true,collections:['reference']});
+ m.controls.compatibility={forward:true,capture_user_context:false};
+ const view=await connect(m,'Older server');
+ assert.equal(view.connected,true);
+ assert.equal(view.compatibility.serverVersion,undefined);
+ assert.equal(view.compatibility.serverRevision,undefined);
+ await assert.rejects(send(view,draft(view,undefined,{handling:'forward'})),/Update Docsrc to forward User context/);
+ assert.equal(m.requests.length,0);
+ m.controls.nextStatus=422;
+ const result=await send(view);
+ assert.match(result.statusMessage,/does not report capture compatibility.*Update and restart Docsrc.*Server version unavailable/);
+ assert.equal(result.pendingCaptures[0].blocked,true);
 });
 
 test('A slow capture exposes verified phase history and elapsed time to a reopened popup', {timeout:10000},async t=>{
