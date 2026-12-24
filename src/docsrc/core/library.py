@@ -235,7 +235,8 @@ class Library:
 
     def reuse_acquisition(self, actor: Actor, collection: str, request_id: str,
                           binding: str, version_id: str, identity: DocumentIdentity,
-                          *, observation_assets: tuple[Artifact,...]=()) -> Receipt:
+                          *, observation_assets: tuple[Artifact,...]=(),
+                          archive_forward: tuple[str,str | None] | None=None) -> Receipt:
         """Record a new request for an already verified cached acquisition."""
         actor.require(collection, save=True)
         self.require_promotion_fence(collection, actor_id=actor.id, request_id=request_id)
@@ -258,9 +259,12 @@ class Library:
         if not owner or owner["collection"] != collection or owner["visibility"] != "active":
             raise CoreError("cached version outside collection")
         self._verify_version(version_id)
+        if archive_forward:
+            from .delivery import check_archive_forward
+            check_archive_forward(self.db,collection,version_id,archive_forward[1])
         provenance={"producer":"acquisition-cache","observed_at":datetime.now(timezone.utc).isoformat(),
                     "detail":"cached acquisition identity and processor configuration"}
-        if observation_assets:
+        if observation_assets or archive_forward:
             if (len(observation_assets)>64 or any(a.role==MARKDOWN_ROLE for a in observation_assets)
                     or len({(a.role,a.name) for a in observation_assets})!=len(observation_assets)):
                 raise ValueError("invalid cached observation artifacts")
@@ -281,6 +285,7 @@ class Library:
                   "version_id":version_id,"previous":None,"duplicate":True,
                   "observed_identity":asdict(identity),"provenance":provenance,
                   "manifest":[],"observation_manifest":manifest,
+                  "archive_forward":archive_forward,
                   "bookmark_on_save":BOOKMARK_ON_SAVE in observation_assets}
             # Use the same durable intent as a duplicate with new evidence.
             with self.db:
@@ -389,7 +394,8 @@ class Library:
 
     def save(self, actor: Actor, request: IntakeRequest, *, acquisition_binding: str | None = None,
              adoption: AdoptedPaths | None = None, tag_only: bool = False,
-             defer_views: bool = False, delivery_enabled: bool = True, capture_at: str | None = None) -> Receipt:
+             defer_views: bool = False, delivery_enabled: bool = True, capture_at: str | None = None,
+             archive_forward: tuple[str,str | None] | None=None) -> Receipt:
         actor.require(request.collection, save=True)
         if request.resave_of is not None and not actor.can_delete:
             raise CoreError("explicit re-save is not authorized")
@@ -499,7 +505,7 @@ class Library:
                 if promote_from or alias_to_add:
                     raise IntegrityError("new tweet identity evidence requires a distinct accepted version")
                 self._verify_version(version["id"])
-                if not packet.observation_assets:
+                if not packet.observation_assets and not archive_forward:
                     with self.db:
                         self.db.execute(
                             "INSERT INTO requests VALUES (?, ?, ?, ?, 'duplicate', ?, NULL)",
@@ -546,6 +552,9 @@ class Library:
         if source and (duplicate or packet.provenance.producer == "metadata-reconcile"):
             kind = self.db.execute("SELECT kind FROM versions WHERE id=?",
                                    (version_id if duplicate else source["current_version_id"],)).fetchone()["kind"]
+        if archive_forward:
+            from .delivery import check_archive_forward
+            check_archive_forward(self.db,request.collection,version_id,archive_forward[1])
 
         if not duplicate:
             from .author_views import check_inventory
@@ -607,6 +616,7 @@ class Library:
             "tweet_match": tweet_match, "promote_from": promote_from,
             "alias_to_add": alias_to_add, "match_reason": match_reason, "resave_of": resave_of,
             "tag_only": tag_only, "defer_views": defer_views, "delivery_enabled": delivery_enabled,
+            "archive_forward": archive_forward,
             "bookmark_on_save": BOOKMARK_ON_SAVE in packet.observation_assets,
         }
         with self.db:
@@ -682,6 +692,7 @@ class Library:
                                          plan["metadata"], accepted_markdown,
                                          tweet_handle=tweet["author_key"] if tweet else None,author_rules=rules)
         args = (plan["actor"], plan["collection"], plan["request_id"])
+        archive_forward=plan.get("archive_forward")
         with self.db:
             if not plan["duplicate"]:
                 if previous:
@@ -766,6 +777,10 @@ class Library:
                 profile=delivery_source_profile(self.db,plan["collection"],plan["actor"],plan["request_id"])
                 if profile:
                     assessment.setdefault("extensions",{})["source_profile/v1"]=profile
+                if archive_forward:
+                    allowed=wait=True
+                    if archive_forward[1] is not None:
+                        assessment["_user_context"]=archive_forward[1]
                 register_accepted(self,plan["collection"],plan["document_id"],plan["version_id"],
                                   previous["version_id"] if previous else None,plan["accepted_at"],delivery_enabled=allowed,
                                   wait=wait and not plan.get("tag_only",False),
@@ -780,6 +795,9 @@ class Library:
                     self.db.execute("""DELETE FROM suppressed_acquisitions WHERE collection=? AND deleted_document_id=?
                         AND cache_key IN (SELECT cache_key FROM acquisition_requests WHERE actor=? AND collection=? AND id=?)""",
                         (plan["collection"],plan["resave_of"],*args))
+            if archive_forward:
+                from .delivery import record_archive_forward
+                record_archive_forward(self.db,*args,archive_forward[0],plan["version_id"],duplicate=plan["duplicate"])
             changed = self.db.execute(
                 """UPDATE requests SET status=?,version_id=?
                    WHERE actor=? AND collection=? AND id=? AND status='pending' AND operation_id=?""",

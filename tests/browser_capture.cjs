@@ -551,7 +551,8 @@ async function assertIndependentStagingActions(page) {
   try {
     await page.route(paths[0],route=>route.fulfill({json:{items:[item(first),item(second,acquired)],
       total:2,unclassified_total:settled?0:1,next_offset:null,
-      capacity:{items:2,max_items:100,bytes:100,max_bytes:10000,overflow_policy:"oldest-first"}}}));
+      capacity:{items:2,max_items:1000,bytes:10000,max_bytes:10000,overflow_policy:"oldest-first",
+        backpressure:true,capacity_reasons:["collection_bytes"]}}}));
     await page.route(paths[1],route=>route.fulfill({json:item(first)}));
     await page.route(paths[2],route=>route.fulfill({json:item(second,acquired)}));
     await page.route(paths[3],route=>{
@@ -573,7 +574,9 @@ async function assertIndependentStagingActions(page) {
     await page.locator("#staging-page .reader-heading select").selectOption("feed");
     const row=id=>page.locator('.stage-card[data-candidate="'+id+'"]');
     await row(second).getByRole("button",{name:"Acquire content",exact:true}).waitFor();
-    await (await openQueueFilters(page,"stage")).click();
+    const filters=await openQueueFilters(page,"stage");
+    await page.locator("#staging-capacity").filter({hasText:/2 \/ 1,000 retained items.*Collection storage limit reached/}).waitFor();
+    await filters.click();
     await page.locator("#stage-classify").click();
     await waitUntil(()=>started,"classifier request is in flight");
     await waitUntil(()=>row(first).locator("footer").evaluate(el=>el.inert),"classifying row is locked");

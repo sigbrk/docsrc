@@ -50,7 +50,9 @@
         "handling_intent": {
           "enum": [
             "stage",
-            "retain"
+            "retain",
+            "forward",
+            "save_and_forward"
           ],
           "title": "Handling Intent",
           "type": "string"
@@ -59,7 +61,8 @@
           "enum": [
             "retained",
             "staged",
-            "filtered"
+            "filtered",
+            "forwarded"
           ],
           "title": "Disposition",
           "type": "string"
@@ -153,6 +156,7 @@
             "not_released",
             "not_configured",
             "pending",
+            "waiting",
             "quarantined",
             "acknowledged",
             "revoked",

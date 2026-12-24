@@ -1,5 +1,5 @@
 """Initial unified registry schema; no legacy database is opened."""
-SCHEMA_VERSION = 36
+SCHEMA_VERSION = 37
 SOURCE_RESEARCH_PRIORITY_COLUMN = "research_priority TEXT NOT NULL DEFAULT 'standard' CHECK (research_priority IN ('high','standard','experimental'))"
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS installation (
@@ -642,6 +642,15 @@ CREATE TABLE IF NOT EXISTS capture_requests (
     FOREIGN KEY (collection,delivery_event_id) REFERENCES delivery_events(collection,id),
     CHECK ((delivery_event_id IS NULL)=(delivery_coverage IS NULL)),
     CHECK (handling='forward' OR delivery_event_id IS NULL)
+);
+CREATE TABLE IF NOT EXISTS capture_archive_forwards (
+    actor TEXT NOT NULL,
+    collection TEXT NOT NULL,
+    capture_id TEXT NOT NULL,
+    event_id TEXT,
+    PRIMARY KEY (actor,collection,capture_id),
+    FOREIGN KEY (actor,collection,capture_id) REFERENCES capture_requests(actor,collection,capture_id) ON DELETE CASCADE,
+    FOREIGN KEY (collection,event_id) REFERENCES delivery_events(collection,id)
 );
 -- Directory metadata is independent of document identity and scheduling.
 CREATE TABLE IF NOT EXISTS sources (

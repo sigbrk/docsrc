@@ -224,6 +224,10 @@ PROJECTED_ROWS = {
     "acquisition_groups": "(actor, id) NOT IN (SELECT actor, id FROM excluded_requests)",
     "capture_requests": "(actor, core_id) NOT IN (SELECT actor, id FROM excluded_requests) "
                         "AND (delivery_event_id IS NULL OR delivery_event_id IN (SELECT id FROM retained_events))",
+    "capture_archive_forwards": "(actor,capture_id) IN (SELECT actor,capture_id FROM capture_requests "
+                                "WHERE collection=capture_archive_forwards.collection AND (actor,core_id) "
+                                "NOT IN (SELECT actor,id FROM excluded_requests)) "
+                                "AND (event_id IS NULL OR event_id IN (SELECT id FROM retained_events))",
     "stage_candidates": "id NOT IN (SELECT id FROM excluded_candidates)",
     "stage_payloads": KEPT_CANDIDATE,
     "stage_requests": KEPT_CANDIDATE,

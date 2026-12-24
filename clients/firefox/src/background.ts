@@ -46,7 +46,7 @@ function indexPending(p:Pending) {
         const item=value.items[0];
         label=item?.metadata?.title||item?.locator||label;
         operation=item?.handling_intent==='forward'?'Forward':item?.handling_intent==='stage'?'Stage':
-            item?.bookmark_on_save?'Save and bookmark':'Save';
+            item?.handling_intent==='save_and_forward'?'Save & forward':item?.bookmark_on_save?'Save and bookmark':'Save';
         submittedAt=value.submitted_at||'';
     }catch{/* An unreadable envelope remains visible for explicit discard. */}
     outbox.set(p.id,{...summary,label,submittedAt,operation});

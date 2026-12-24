@@ -341,7 +341,7 @@ class StagingTest(unittest.TestCase):
             self.assertEqual(filtered.status,"filtered")
             self.assertEqual(stage.list(LOCAL_OWNER)["items"],[])
             self.assertEqual(stage.list(LOCAL_OWNER,state="filtered")["items"][0]["candidate_id"],first.candidate_id)
-            self.assertTrue(stage.capacity(LOCAL_OWNER)["backpressure"])
+            self.assertEqual(stage.capacity(LOCAL_OWNER)["capacity_reasons"],["items"])
             with self.assertRaisesRegex(CoreError,"capacity"):
                 acquire(lib,LOCAL_OWNER,command("other",packet("second")))
             with self.assertRaises(Conflict):
@@ -365,6 +365,18 @@ class StagingTest(unittest.TestCase):
             self.assertEqual(stage.review(LOCAL_OWNER,action("discard",restored,"discard")),discarded)
             another=acquire(lib,LOCAL_OWNER,command("other",packet("second")))
             self.assertEqual(another.status,"staged")
+
+    def test_capacity_reports_storage_at_less_than_the_item_limit(self):
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            stage=Staging(lib)
+            acquire(lib,LOCAL_OWNER,command("large",packet("large","Synthetic storage fixture")))
+            size=stage.capacity(LOCAL_OWNER)["bytes"]
+            stage.configure_limits(LOCAL_OWNER,"reference",max_items=1000,max_bytes=size,overflow="reject")
+            capacity=stage.capacity(LOCAL_OWNER)
+            self.assertEqual((capacity["items"],capacity["max_items"]),(1,1000))
+            self.assertTrue(capacity["backpressure"])
+            self.assertEqual(capacity["capacity_reasons"],["collection_bytes"])
 
     def test_oldest_first_eviction_protects_deferred_items_and_accepted_library(self):
         from docsrc.core.collections import create_collection, local_collection_actor

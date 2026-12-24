@@ -13,7 +13,8 @@ export type Profile = 'article' | 'tweet' | 'youtube' | 'pdf' | 'community' | 'g
 export type Intent = 'auto' | 'link_only' | 'page' | 'selection' | 'content_only';
 export type Scope = 'article_extract' | 'visible_post' | 'selection' | 'content_only';
 export type Confidence = 'unassessed' | 'low' | 'medium' | 'high';
-export type Handling = 'retain' | 'stage' | 'forward';
+export type Handling = 'retain' | 'stage' | 'forward' | 'save_and_forward';
+export const sharesUserContext = (handling: Handling) => handling === 'forward' || handling === 'save_and_forward';
 export type Snapshot = {
     scope: Scope;
     format: 'text' | 'markdown';
@@ -288,7 +289,7 @@ export const INTENTS = ['auto', 'link_only', 'page', 'selection', 'content_only'
 export const ACQUISITIONS = ['none', 'server_if_allowed'] as const;
 export const SENSITIVITIES = ['unknown', 'restricted', 'public'] as const;
 export const CONFIDENCES = ['unassessed', 'low', 'medium', 'high'] as const;
-export const HANDLINGS = ['retain', 'stage', 'forward'] as const;
+export const HANDLINGS = ['retain', 'stage', 'forward', 'save_and_forward'] as const;
 const X_HOSTS = ['x.com', 'www.x.com', 'twitter.com', 'www.twitter.com', 'mobile.twitter.com'];
 export function xArticleId(raw: string): string | undefined {
     const url = new URL(raw);
@@ -360,6 +361,7 @@ export function richCapabilities(v: unknown): Capabilities {
         const handling: Handling[] = ['retain'];
         if (o.stage === true) handling.push('stage');
         if (o.forward === true) handling.push('forward');
+        if (o.save_and_forward === true) handling.push('save_and_forward');
         const label = d.display_name === undefined ? id : str(d.display_name,512);
         return { id, label, profiles: [...PROFILES], intents, acquisition, assessment: true, handling, sensitivity, mechanisms: mechanisms.filter(p => p !== 'explicit_bookmark' || bookmark).filter(p => p !== 'browser_snapshot' || snapshot), suppliedText };
     });
@@ -545,7 +547,7 @@ export function envelope(input: unknown, caps: Capabilities, captureId: string, 
 
     const context: Envelope['context'] = {tags};
     if (note.trim()) {
-        if (handling === 'forward') {
+        if (sharesUserContext(handling)) {
             if (!caps.captureUserContext) fail('Update Docsrc to forward User context, or clear the note to forward the capture.');
             context.user_context = note;
         } else {

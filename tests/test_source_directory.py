@@ -9,6 +9,7 @@ from unittest.mock import patch
 from docsrc.connectors.base import ScheduleDefinition
 from docsrc.connectors.scheduler import Scheduler
 from docsrc.core import installation, registry_migration, source_directory as directory
+from docsrc.core.schema import SCHEMA_VERSION
 from docsrc.core.collections import create_collection, local_collection_actor
 from docsrc.core.commands import Actor, Conflict, CoreError, LOCAL_OWNER
 from docsrc.core.installation import initialize, open_installation
@@ -444,7 +445,7 @@ class SourceDirectoryTest(unittest.TestCase):
             digest = registry_migration._data_digest(db, tables)
             unaffected_digest=registry_migration._data_digest(db,{k:v for k,v in tables.items() if k not in {"connector_instances","connector_runtime","connector_items"}})
         plan = registry_migration.migrate(state)
-        self.assertEqual((plan["from_version"], plan["to_version"]), (24, 36))
+        self.assertEqual((plan["from_version"], plan["to_version"]), (24, SCHEMA_VERSION))
         result = registry_migration.migrate(state, apply=True)
         with sqlite3.connect(result["backup"]) as db:
             self.assertEqual(registry_migration._data_digest(db, tables), digest)
@@ -562,7 +563,7 @@ class SourceDirectoryTest(unittest.TestCase):
                 ("twitter","https://x.com/mixedcase","merged"),("rss",RSS.settings["endpoint"],"merged"),
                 ("twitter","https://x.com/other","other")])
         result=registry_migration.migrate(state,apply=True)
-        self.assertEqual((result["from_version"],result["to_version"]),(25,36))
+        self.assertEqual((result["from_version"],result["to_version"]),(25,SCHEMA_VERSION))
         with open_installation(state) as (_,db):
             items=directory.list_sources(db,LOCAL_OWNER,"reference")["items"]
             merged=next(s for s in items if s["id"]=="merged")

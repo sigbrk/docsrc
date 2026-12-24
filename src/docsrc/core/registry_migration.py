@@ -17,8 +17,8 @@ from .filesystem import fsync_dir
 from .installation import Installation, normalized_root, require_migration_ready, writer_lock
 from .schema import SCHEMA, SCHEMA_VERSION, SOURCE_RESEARCH_PRIORITY_COLUMN
 
-SOURCE_VERSIONS = (13, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35)
-TARGET_VERSION = 36
+SOURCE_VERSIONS = (13, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36)
+TARGET_VERSION = 37
 CAPTURE_LOOKUP_INDEXES = {"versions_capture_url", "delivery_assessments_capture_url"}
 BOOKMARK_OBJECTS = {"library_bookmarks", "library_bookmarks_recent", "consumer_deliveries_event_state"}
 CAPTURE_FORWARD_LINKS_V32 = """CREATE TABLE capture_forwards (
@@ -77,7 +77,8 @@ def _schemas() -> tuple[dict[int, dict], dict]:
         target = _objects(fresh)
     # Reconstruct the exact previous subscription DDL solely for offline
     # upgrades. The ordinary runtime has one subscription table and contract.
-    v35 = {name: obj for name, obj in target.items() if name != "source_library_bylines"}
+    v36 = {name: obj for name, obj in target.items() if name != "capture_archive_forwards"}
+    v35 = {name: obj for name, obj in v36.items() if name != "source_library_bylines"}
     v34 = dict(v35)
     del v34["connector_ready_source"]
     kind,table,sql = v34["connector_batches"]
@@ -150,7 +151,7 @@ def _schemas() -> tuple[dict[int, dict], dict]:
     sql = sql.replace("role IN ('capture','reader') AND collection IS NOT NULL",
                       "role='capture' AND collection IS NOT NULL")
     old["service_credentials"] = kind, table, sql
-    return {13: old, 15: v15, 16: v16, 17: v17, 18: v18, 19: v19, 20: v20, 21: v21, 22: v22, 23: v23, 24: v24, 25: v25, 26: v26, 27: v27, 28: v28, 29: v29, 30: v30, 31: v31, 32: v32, 33: v33, 34: v34, 35: v35}, target
+    return {13: old, 15: v15, 16: v16, 17: v17, 18: v18, 19: v19, 20: v20, 21: v21, 22: v22, 23: v23, 24: v24, 25: v25, 26: v26, 27: v27, 28: v28, 29: v29, 30: v30, 31: v31, 32: v32, 33: v33, 34: v34, 35: v35, 36: v36}, target
 
 
 def _check(db: sqlite3.Connection) -> None:
@@ -714,7 +715,9 @@ def _migrate(db: sqlite3.Connection, state: Path, path: Path, *,
         report["changes"].append("add Standard research priority to monitored sources without rewriting delivery events")
     if upgrade_batches:
         report["changes"].append("isolate retained connector batches by watched source")
-    report["changes"].append("store explicit source links for library bylines")
+    if version<36:
+        report["changes"].append("store explicit source links for library bylines")
+    report["changes"].append("record browser capture Save & forward consent and delivery receipts")
     outstanding=db.execute("SELECT count(*) FROM consumer_deliveries WHERE state='leased'").fetchone()[0] if version<23 else 0
     if outstanding:
         report["changes"].append("return outstanding consumer leases to the pending queue without changing subscriptions")
@@ -782,7 +785,9 @@ def _migrate(db: sqlite3.Connection, state: Path, path: Path, *,
             _merge_capture_delivery_links(db,version,target)
         if add_priority:
             db.execute("ALTER TABLE sources ADD COLUMN "+SOURCE_RESEARCH_PRIORITY_COLUMN)
-        db.execute(target["source_library_bylines"][2])
+        if version<36:
+            db.execute(target["source_library_bylines"][2])
+        db.execute(target["capture_archive_forwards"][2])
         # A retained transient was already explicitly approved for delivery.
         # The audit excerpt alone never creates a hold or reconstructs payloads.
         if version < 31:

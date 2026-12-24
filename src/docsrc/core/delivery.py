@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING
 from uuid import uuid4
 
 from .collections import require_collection_writable
-from .commands import Actor, Conflict, CoreError, IntegrityError
+from .commands import Actor, Conflict, CoreError, IntegrityError, IntakeBlocked
 from .filesystem import forward_video_limit
 from .models import fingerprint
 
@@ -302,6 +302,32 @@ def offer_matching(db,collection,event,due,*,archived,wait=False,only_subscripti
         db.execute("INSERT INTO delivery_waiting VALUES (?,?,?,?,?)",
                    (collection,event,due,"archive" if archived else "transient",
                     "no_matching_subscription" if subscriptions else "no_subscription"))
+
+
+def check_archive_forward(db,collection,version,context):
+    if context is None:
+        return
+    event=db.execute("SELECT id FROM delivery_events WHERE collection=? AND version_id=? AND kind='accepted'",
+                     (collection,version)).fetchone()
+    if event and (context_for(db,collection,event["id"]) or {}).get("text")!=context:
+        raise IntakeBlocked("This version already has a delivery event with different user context. Existing events keep their original context.")
+
+
+def record_archive_forward(db,actor,collection,request_id,capture_id,version,*,duplicate):
+    event=db.execute("SELECT id FROM delivery_events WHERE collection=? AND version_id=? AND kind='accepted'",
+                     (collection,version)).fetchone()
+    if event is None:
+        raise IntegrityError("saved capture has no accepted delivery event")
+    changed=db.execute("""UPDATE capture_archive_forwards SET event_id=?
+        WHERE (actor,collection,capture_id)=(?,?,?) AND event_id IS NULL AND EXISTS
+        (SELECT 1 FROM capture_requests c WHERE (c.actor,c.collection,c.capture_id)=
+         (capture_archive_forwards.actor,capture_archive_forwards.collection,capture_archive_forwards.capture_id)
+         AND c.core_id=? AND c.handling='retain')""",(event["id"],actor,collection,capture_id,request_id)).rowcount
+    if changed!=1:
+        raise IntegrityError("saved capture has no matching Save & forward consent")
+    if duplicate:
+        db.execute("DELETE FROM admission_delivery_blocks WHERE collection=? AND version_id=?",(collection,version))
+        offer_matching(db,collection,event["id"],_stamp(_now()),archived=True,wait=True)
 
 
 def register_accepted(library: Library, collection: str, source: str, version: str,

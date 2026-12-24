@@ -19,14 +19,14 @@ def acquire(library: Library, actor: Actor, command: IntakeRequest) -> Receipt |
 
 def acquire_steps(library: Library, actor: Actor, command: IntakeRequest, *, before_commit=None, tweet_transport=None,
                   allow_staged_revisions: bool=False, capture_at: str | None=None, progress=None,
-                  connector_generation: str | None=None):
+                  connector_generation: str | None=None, archive_forward: tuple[str,str | None] | None=None):
     """Reserve on the writer, produce outside it, and revalidate before admission."""
     if command.admission in {AdmissionPolicy.STAGE, AdmissionPolicy.CLASSIFY}:
         from .staging import Staging
         return Staging(library).stage(actor,command,
             reject_saved=command.admission==AdmissionPolicy.STAGE and not allow_staged_revisions)
     if isinstance(command.input,DocumentPacket):
-        return library.save(actor,command,capture_at=capture_at)
+        return library.save(actor,command,capture_at=capture_at,archive_forward=archive_forward)
     actor.require(command.collection, save=True)
     if command.resave_of is not None and not actor.can_delete:
         raise CoreError("explicit re-save is not authorized")
@@ -39,6 +39,8 @@ def acquire_steps(library: Library, actor: Actor, command: IntakeRequest, *, bef
         raise CoreError("hosted vision is not authorized for this actor")
     profile = validate_request(request)
     multiple = profile in MULTI_PROFILES
+    if archive_forward and multiple:
+        raise ValueError("Save & forward capture requires a single document")
     if multiple:
         capture_at=None
     key = request_fingerprint(request, profile)
@@ -112,7 +114,7 @@ def acquire_steps(library: Library, actor: Actor, command: IntakeRequest, *, bef
             return library.reuse_acquisition(actor, command.collection, command.request_id, binding,
                                              cached["version_id"], DocumentIdentity(cached["observed_namespace"],
                                                                                 cached["observed_external_id"]),
-                                             observation_assets=request.observation_assets)
+                                             observation_assets=request.observation_assets,archive_forward=archive_forward)
     # A legacy-adopted native identity is already saved, even though it
     # predates the acquisition cache. Reuse the verified current version
     # for default same-identity retrieval only; explicit processing options
@@ -125,7 +127,8 @@ def acquire_steps(library: Library, actor: Actor, command: IntakeRequest, *, bef
             and db.execute("SELECT 1 FROM artifacts WHERE version_id=? AND role='legacy_representation'",
                            (existing["current_version_id"],)).fetchone()):
         return library.reuse_acquisition(actor,command.collection,command.request_id,binding,
-                                         existing["current_version_id"],hint,observation_assets=request.observation_assets)
+                                         existing["current_version_id"],hint,observation_assets=request.observation_assets,
+                                         archive_forward=archive_forward)
     if request.vision_model is not None:
         with db:
             db.execute("UPDATE acquisition_requests SET vision_attempted=1 WHERE actor=? AND collection=? AND id=?", args)
@@ -186,4 +189,4 @@ def acquire_steps(library: Library, actor: Actor, command: IntakeRequest, *, bef
     if multiple:
         raise CoreError("expected multi-document acquisition result")
     return library.save(actor, IntakeRequest(command.request_id, command.collection, command.admission, packet,command.resave_of),
-                        acquisition_binding=binding,capture_at=capture_at)
+                        acquisition_binding=binding,capture_at=capture_at,archive_forward=archive_forward)

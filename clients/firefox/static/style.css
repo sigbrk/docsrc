@@ -53,7 +53,7 @@ label.check input{margin:0}
 :root{scroll-padding-top:var(--popup-header-height,0px)}
 .capture-header{position:sticky;top:0;z-index:30;padding-block:8px}
 .capture-actions{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px}
-.capture-actions .primary{grid-column:1/-1}
+#monitorPrimary .primary{grid-column:1/-1}
 .capture-actions button{min-height:40px;padding-inline:8px;text-wrap:balance}
 .capture-header .meter{margin:8px 0 2px}
 .capture-header .meter-heading{flex-wrap:nowrap;align-items:baseline;gap:6px}
@@ -86,9 +86,9 @@ label.check input{margin:0}
 #removeProfile{margin-top:8px}
 @media(max-width:340px){
   .two{grid-template-columns:minmax(0,1fr)}
-  .capture-actions{grid-template-columns:minmax(0,2fr) minmax(0,3fr)}
+  #monitorPrimary{grid-template-columns:minmax(0,2fr) minmax(0,3fr)}
 }
 @media(max-width:260px){
-  .capture-actions{grid-template-columns:minmax(0,1fr)}
+  .capture-actions,#monitorPrimary{grid-template-columns:minmax(0,1fr)}
 }
 #tagSuggestions{position:static;max-height:none;overflow:visible;box-shadow:none;margin-top:4px}

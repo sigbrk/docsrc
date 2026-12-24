@@ -361,15 +361,19 @@ class Staging:
         free = shutil.disk_usage(self.root).free
         evictions=self.db.execute("""SELECT count(*) FROM review_requests
             WHERE collection=? AND actor=? AND action='discard'""",(collection,EVICTION_ACTOR)).fetchone()[0]
-        return {"items": count, "bytes": size, "max_items": limits[0] if limits else DEFAULT_ITEMS,
+        max_items,max_bytes=limits if limits else (DEFAULT_ITEMS,DEFAULT_BYTES)
+        reasons=[reason for reason,reached in (
+            ("items",count>=max_items),("collection_bytes",size>=max_bytes),
+            ("installation_bytes",total>=INSTALLATION_BYTES),("free_disk",free<FREE_RESERVE),
+        ) if reached]
+        return {"items": count, "bytes": size, "max_items": max_items,
                 "inbox_items": states.get("inbox",0), "set_aside_items": states.get("filtered",0),
                 "other_candidate_items": candidates-states.get("inbox",0)-states.get("filtered",0),
                 "overflow_policy":overflow_policy(self.library.installation.state,collection),
                 "evicted_count":evictions,"transient_items":transient_count,"transient_bytes":transient_bytes,
-                "max_bytes": limits[1] if limits else DEFAULT_BYTES,
+                "max_bytes": max_bytes,
                 "installation_bytes": total, "installation_max_bytes": INSTALLATION_BYTES,
-                "free_bytes": free, "backpressure": count >= (limits[0] if limits else DEFAULT_ITEMS)
-                or size >= (limits[1] if limits else DEFAULT_BYTES) or total >= INSTALLATION_BYTES or free < FREE_RESERVE}
+                "free_bytes": free, "capacity_reasons": reasons, "backpressure": bool(reasons)}
 
     def capacity(self, actor: Actor, collection: str = "reference") -> dict:
         self._review_permission(actor, collection)

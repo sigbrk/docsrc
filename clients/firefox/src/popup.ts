@@ -1,5 +1,5 @@
 import { CAPTURE_PHASES, type CapturePhase } from './api.js';
-import { type CaptureMatch, type Mode, type Observation, type Sensitivity, type Target, type Handling, HANDLINGS, locator, recognize, retrievalAvailable } from './contracts.js';
+import { type CaptureMatch, type Mode, type Observation, type Sensitivity, type Target, type Handling, HANDLINGS, locator, recognize, retrievalAvailable, sharesUserContext } from './contracts.js';
 import { attachArticleImages, captureDraft, hasArticleImages } from './capture-draft.js';
 import { syncTagPicker } from './tag-picker.js';
 import { syncMonitoring } from './monitor-editor.js';
@@ -33,7 +33,7 @@ function captureSubject() {
 type Lookup = {key:string; tweet:boolean; match?:CaptureMatch; error?:string};
 let lookup: Lookup | undefined;
 let lookupTimer: ReturnType<typeof setTimeout> | undefined;
-const captureActions = {retain: 'submit', forward: 'forwardSubmit', stage: 'stageSubmit'} as const;
+const captureActions = {retain: 'submit', forward: 'forwardSubmit', stage: 'stageSubmit', save_and_forward: 'saveForwardSubmit'} as const;
 const field = (id: string) => $<HTMLInputElement>(id);
 const group = (id: string) => $<HTMLFieldSetElement>(id);
 const choice = (id: string) => choiceValue(group(id));
@@ -413,12 +413,16 @@ function updateConstraints() {
     const contextUnavailable=!!val('note').trim()&&!state.capabilities?.captureUserContext;
     for(const handling of HANDLINGS)
         $<HTMLButtonElement>(captureActions[handling]).disabled=busy||checkingConnection||restoringDraft||!targetReady||!state.viewBinding||
-            !cap?.handling.includes(handling)||handling==='forward'&&contextUnavailable;
+            !cap?.handling.includes(handling)||sharesUserContext(handling)&&contextUnavailable;
     $('forwardSubmit').title=cap?.handling.includes('forward')&&contextUnavailable
         ? 'Update the Docsrc server to forward with User context'
         : cap?.handling.includes('forward')
         ? 'Forward to consumers in this collection without saving to the Library'
         : 'Update the Docsrc server to enable forwarding';
+    $('saveForwardSubmit').title=!cap?.handling.includes('save_and_forward')
+        ? 'Save & forward requires a compatible Docsrc server and permission to save'
+        : contextUnavailable ? 'Update the Docsrc server to forward with User context'
+        : 'Save to the Library and forward to matching consumers in this collection';
     const profile=monitorProfile(target.url);
     const url=val('url');
     const articlePage=!!target.xArticle && (mode==='page' || mode==='auto' && !target.selectionAvailable);
@@ -526,7 +530,8 @@ async function submitCapture(handling:Handling) {
     const tweetMedia = field('tweetMedia').disabled ? undefined : field('tweetMedia').checked ? 'all' : 'none';
     const largeMediaOverride = !field('largeMediaOverride').disabled && field('largeMediaOverride').checked;
     const bookmarkOnSave=handling!=='forward'&&!field('bookmarkOnSave').disabled&&field('bookmarkOnSave').checked;
-    const operation=handling==='forward'?'Forward':handling==='stage'?'Stage':bookmarkOnSave?'Save and bookmark':'Save';
+    const operation=handling==='forward'?'Forward':handling==='stage'?'Stage':
+        handling==='save_and_forward'?'Save & forward':bookmarkOnSave?'Save and bookmark':'Save';
     const subject=captureSubject();
     localCapture={id:clientKey,operation,message:'Preparing capture in Firefox…',progress:{startedAt:Date.now()}};
     notice('');
@@ -579,7 +584,8 @@ async function submitCapture(handling:Handling) {
         const savedArticle=draft.observation.snapshot?.extractor==='x_article_dom'&&item?.accepted_scope==='article_extract'&&
             item.reference_state==='saved'&&item.native_commit_verified;
         const savedFallback=item?.accepted_scope==='visible_post_fallback'&&item.reference_state==='partially_saved'&&item.native_commit_verified;
-        const feedback=completed?(savedFallback?'Visible X post saved. Native retrieval was unavailable.':
+        const feedback=completed?(handling==='save_and_forward'&&receipt
+            ? receipt.outcome.label+'. '+receipt.outcome.detail : savedFallback?'Visible X post saved. Native retrieval was unavailable.':
             savedArticle?'X Article saved to the Library.':handling==='forward'?'Forwarding receipt received.':'Capture submitted.'):
             (result.statusMessage?result.statusMessage+' ':'')+'Check this capture under Pending submissions.';
         notice(completed?feedback:failure(operation,result.submissionError??feedback,subject,

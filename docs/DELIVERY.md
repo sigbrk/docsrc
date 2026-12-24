@@ -69,6 +69,12 @@ popup reports when delivery is queued, acknowledged, or waiting for a
 consumer. Library cards show forwarding state from retained delivery
 records across versions of each saved document.
 
+**Save & forward** in the Firefox popup records the Library save and queues
+delivery of that version with the same consumer filters. If no consumer
+matches, the forward waits for routing. The popup reports both the Library
+result and the delivery state. User context appears as a separate delivery
+artifact for Forward and Save & forward.
+
 ### Waiting for consumer
 
 An explicit forwarding approval with zero matching subscriptions is shown

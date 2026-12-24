@@ -268,9 +268,14 @@ serve(state, 0)
   assert.equal(await page.locator("#annotations").getByRole("checkbox",{name:"Bookmark when saved",exact:true}).count(),1);
   assert.ok(await bookmarkOnSave.evaluate(input=>!!(input.compareDocumentPosition(document.getElementById("tags"))&Node.DOCUMENT_POSITION_FOLLOWING)));
   await page.setViewportSize({width:300,height:300});
-  const controls=await page.locator("#captureActions button").evaluateAll(items=>items.map(item=>Math.round(item.getBoundingClientRect().height)));
-  assert.equal(controls.length,3);
-  assert.ok(controls.every(height=>height>=35&&height<=55),String(controls));
+  const controls=await page.locator("#captureActions button").evaluateAll(items=>items.map(item=>{
+   const {x,y,height}=item.getBoundingClientRect();return {id:item.id,x,y,height};
+  }));
+  assert.deepEqual(controls.map(control=>control.id),["submit","saveForwardSubmit","forwardSubmit","stageSubmit"]);
+  assert.ok(controls.every(({height})=>height>=40&&height<=58),JSON.stringify(controls));
+  assert.equal(controls[0].y,controls[1].y);
+  assert.equal(controls[2].y,controls[3].y);
+  assert.ok(controls[0].x<controls[1].x&&controls[0].y<controls[2].y);
   await page.evaluate(()=>window.scrollTo(0,document.body.scrollHeight));
   await page.waitForFunction(()=>{
    const toolbar=document.getElementById("captureHeader").getBoundingClientRect();
@@ -582,6 +587,18 @@ serve(state, 0)
   const fallback=await captureAutomatic("https://example.org/browser-fallback","<main></main>");
   assert.equal(fallback.acquisition_policy,"server_if_allowed");
   assert.equal(fallback.snapshot,undefined);
+  await page.reload();
+  await page.locator("#saveForwardSubmit:enabled").waitFor();
+  await pick(mode,"content");
+  await page.locator("#content").fill("Archive and forward this synthetic article.");
+  await page.locator("#note").fill("Send this context with the archive.");
+  await bookmarkOnSave.check();
+  await page.getByRole("button",{name:"Save & forward",exact:true}).click();
+  await page.locator("#notice").filter({hasText:"Forward queued."}).waitFor();
+  assert.equal(await page.locator(".receipt-label").first().innerText(),"Saved");
+  assert.equal(biologyCaptures.at(-1).items[0].handling_intent,"save_and_forward");
+  assert.equal(biologyCaptures.at(-1).items[0].bookmark_on_save,true);
+  assert.deepEqual(biologyCaptures.at(-1).context,{tags:[],user_context:"Send this context with the archive."});
   await page.close();
   for(const [command,handling,outcome] of [["save-article","retain","Saved"],["forward-article","forward","Forward queued"]]){
    tabUrl=`https://example.org/${command}`;
@@ -600,7 +617,7 @@ serve(state, 0)
   await article.close();
   assert.deepEqual(errors,[]);
   globalThis.fetch=originalFetch;
-  console.log("Built Firefox Capture: direct shortcuts, popup capture, forward-only routing and remembered selection passed.");
+  console.log("Built Firefox Capture: direct shortcuts, popup capture, Save & forward and remembered selection passed.");
  }finally{
   if(browser)await browser.close();
   for(const p of children){

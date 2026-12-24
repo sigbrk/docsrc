@@ -43,11 +43,16 @@ export function outcome(i: Receipt['items'][number], requested?: boolean): Outco
             const requestedBody = savedArticleSnapshot ? false : requested;
             if (requestedBody === false && i.retrieval_state !== 'not_requested' || requestedBody === true && i.retrieval_state === 'not_requested') return unknown('Server outcome contradicts the submitted acquisition policy.');
             if (i.reference_state === 'partially_saved' && i.retrieval_state === 'requested') return unknown('Partial commit has no final retrieval outcome.');
-            if (i.reference_state === 'partially_saved') return result('Partially saved',fallback.trim() || `Reference committed at ${scope}; acquisition or extraction incomplete${reason}.`);
+            const delivery = i.handling_intent !== 'save_and_forward' ? '' :
+                i.delivery_state === 'pending' ? ' Forward queued.' :
+                i.delivery_state === 'waiting' ? ' Waiting for consumer. Route this forward from Consumers in Docsrc.' :
+                i.delivery_state === 'acknowledged' ? ' A consumer acknowledged delivery.' :
+                ' The forward has no active or acknowledged consumer delivery.';
+            if (i.reference_state === 'partially_saved') return result('Partially saved',(fallback.trim() || `Reference committed at ${scope}; acquisition or extraction incomplete${reason}.`) + delivery);
             if (requestedBody && (i.retrieval_state !== 'complete' || ['locator_only','link_only','metadata_only','response_only','browser_snapshot','supplied_text'].includes(scope))) return unknown('Requested retrieval not confirmed at a content-bearing scope.');
             if (i.retrieval_state !== 'complete' && i.retrieval_state !== 'not_requested') return unknown('Saved result has inconsistent retrieval state.');
-            return result(i.already_saved ? 'Already saved' : 'Saved', savedArticleSnapshot
-                ? 'Article text from the browser is in the Library.' : `Reference committed at ${scope}${reason}.`);
+            return result(i.already_saved ? 'Already saved' : 'Saved', (savedArticleSnapshot
+                ? 'Article text from the browser is in the Library.' : `Reference committed at ${scope}${reason}.`) + delivery);
         }
         if (i.reference_state === 'vault_not_applicable' && i.state === 'registered' && i.version_id) return result('Registered','Registered without a vault note.');
         if (i.reference_state !== 'not_saved' || i.native_commit_verified) return unknown('Inconsistent processing and reference state.');

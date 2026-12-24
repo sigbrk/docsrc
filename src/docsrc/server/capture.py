@@ -123,7 +123,7 @@ class Item(Strict):
     youtube_audio_fallback: bool=False
     large_media_override: bool=False
     metadata: dict[str,str]=Field(default_factory=dict,max_length=20)
-    handling_intent: Literal["retain","stage","forward"]="retain"
+    handling_intent: Literal["retain","stage","forward","save_and_forward"]="retain"
     bookmark_on_save: bool=False
     user_assessment: Assessment | None=None
     observed_at: str | None=Field(default=None,max_length=80)
@@ -335,7 +335,7 @@ def capabilities(actor: Actor, *, capture_only: bool, names: dict[str, str] | No
             "inputs":["text","explicit_bookmark","browser_snapshot"],
             "acquisition_policies":["none","server_if_allowed"],"retrieval_profiles":profiles[2:],
             "processing_states":["queued","leased","registered","needs_review","needs_reconciliation","failed","dismissed","blocked_clinical"],
-            "stage":True,"forward":actor.can_save,"capture_user_context":actor.can_save,
+            "stage":True,"forward":actor.can_save,"save_and_forward":actor.can_save,"capture_user_context":actor.can_save,
             "capture_bookmark_on_save":True,"capture_progress":True,
             "capture_large_media":actor.can_save,
             "capture_lookup":True,"tweet_preview":True,"tweet_captions":caption_tool_available,
@@ -371,8 +371,8 @@ def _prepare(capture: Capture,actor: Actor, *, received_at: str) -> tuple[Intake
     item=capture.items[0]
     context=capture.context or Context()
     user_context=normalize_context(context.user_context)
-    if user_context and item.handling_intent!="forward":
-        raise ValueError("Shared user context requires Forward")
+    if user_context and item.handling_intent not in {"forward","save_and_forward"}:
+        raise ValueError("Shared user context requires Forward or Save & forward")
     assessment=item.user_assessment or Assessment()
     _bounded(context.user_note,2000)
     _bounded(assessment.rationale,2000)
@@ -470,7 +470,7 @@ def _prepare(capture: Capture,actor: Actor, *, received_at: str) -> tuple[Intake
             raise ValueError("invalid tweet media policy")
         # An explicit media-enabled Save may fill in attachments that were
         # skipped or unavailable in a previously cached rendition.
-        media_save=item.handling_intent=="retain" and item.metadata.get("tweet_media")=="all"
+        media_save=item.handling_intent in {"retain","save_and_forward"} and item.metadata.get("tweet_media")=="all"
         value=AcquisitionRequest(locator,profile="auto",tags=tags,observation_assets=tuple(extras),
                                  reprocess=media_save or item.large_media_override,tweet_media=tweet_media,
                                  tweet_caption_language=item.tweet_caption_language or (
@@ -524,7 +524,9 @@ def _prepare_image(capture: ImageCapture,actor: Actor) -> tuple[IntakeRequest,di
 
 
 def _capture_row(library: Library,actor: Actor,cid: str,collection: str):
-    return library.db.execute("SELECT * FROM capture_requests WHERE actor=? AND collection=? AND capture_id=?",
+    return library.db.execute("""SELECT c.*,f.capture_id IS NOT NULL AS archive_forward,f.event_id AS archive_event_id
+        FROM capture_requests c LEFT JOIN capture_archive_forwards f USING (actor,collection,capture_id)
+        WHERE c.actor=? AND c.collection=? AND c.capture_id=?""",
                               (actor.id,collection,cid)).fetchone()
 
 
@@ -541,7 +543,7 @@ def capture_status(library: Library,actor: Actor,capture_id: str,collection: str
     db=library.db
     args=(actor.id,row["collection"],row["core_id"])
     result={"item_id":str(uuid5(NAMESPACE_URL,actor.id+":"+collection+":"+cid)),"client_item_id":row["client_item_id"],
-            "processing_state":"needs_reconciliation","handling_intent":row["handling"],
+            "processing_state":"needs_reconciliation","handling_intent":"save_and_forward" if row["archive_forward"] else row["handling"],
             "disposition":"staged" if row["handling"]=="stage" else "retained","reference_state":"unknown",
             "already_saved":False,"publication_state":"unknown","accepted_scope":row["accepted_scope"],
             "assessment":{"confidence":row["confidence"]},"retrieval_state":"requested" if row["retrieval"] else "not_requested",
@@ -618,6 +620,10 @@ def capture_status(library: Library,actor: Actor,capture_id: str,collection: str
             if records and any(r["visibility"]!="active" for r in records):
                 result.update(processing_state="dismissed",reference_state="withdrawn",retention="unavailable",
                               reason_code="withdrawn",delivery_state="revoked")
+            elif records and row["archive_forward"] and (len(records)!=1 or not db.execute("""SELECT 1 FROM delivery_events
+                WHERE collection=? AND id=? AND version_id=? AND kind='accepted'""",
+                (collection,row["archive_event_id"],records[0]["version_id"])).fetchone()):
+                result.update(reason_code="integrity_conflict")
             elif records:
                 # Verify exact version manifests before asserting acceptance.
                 try:
@@ -636,6 +642,9 @@ def capture_status(library: Library,actor: Actor,capture_id: str,collection: str
                                   retrieval_state="complete" if row["retrieval"] else "not_requested",
                                   delivery_state=version_delivery_state(db,row["collection"],tuple(r["version_id"] for r in records)),
                                   reason_code=None,payload_available=True,retention="available")
+                    if row["archive_forward"] and db.execute("SELECT 1 FROM delivery_waiting WHERE collection=? AND event_id=?",
+                                                              (collection,row["archive_event_id"])).fetchone():
+                        result["delivery_state"]="waiting"
                     if len(records)==1 and records[0]["producer"]==TWEET_FALLBACK_PRODUCER:
                         result.update(reference_state="partially_saved",accepted_scope=TWEET_FALLBACK_ROLE,
                                       retrieval_state="failed")
@@ -772,7 +781,9 @@ def submit_steps(library: Library,actor: Actor,raw: bytes,*,image: bool=False,pr
     capture_at=min(first_received,submitted).astimezone(timezone.utc).isoformat()
     command,meta=_prepare_image(model,actor) if image else _prepare(model,actor,received_at=received_at)
     forwarding=meta["handling"]=="forward"
-    if forwarding:
+    combined=meta["handling"]=="save_and_forward"
+    retaining=meta["handling"]=="retain" or combined
+    if forwarding or combined:
         actor.require(collection,save=True)
     if row is not None:
         status=capture_status(library,actor,meta["capture_id"],collection)
@@ -797,8 +808,11 @@ def submit_steps(library: Library,actor: Actor,raw: bytes,*,image: bool=False,pr
                 (actor,collection,capture_id,core_id,binding,client_item_id,handling,accepted_scope,retrieval,
                  confidence,note,rationale,received_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                        (actor.id,command.collection,meta["capture_id"],command.request_id,binding,
-                        meta["client_item_id"],meta["handling"],meta["scope"],int(meta["retrieval"]),
+                        meta["client_item_id"],"retain" if combined else meta["handling"],meta["scope"],int(meta["retrieval"]),
                         meta["confidence"],meta["note"],meta["rationale"],received_at))
+            if combined:
+                db.execute("INSERT INTO capture_archive_forwards(actor,collection,capture_id) VALUES (?,?,?)",
+                           (actor.id,collection,cid))
     try:
         with (progress.track(actor,collection,cid,binding) if progress else nullcontext()) as report:
             if meta.get("archive_article_images") and isinstance(command.input,DocumentPacket):
@@ -812,9 +826,10 @@ def submit_steps(library: Library,actor: Actor,raw: bytes,*,image: bool=False,pr
                 yield from _forward_steps(library,actor,command,cid,meta["user_context"],report)
             else:
                 if report:
-                    report("saving" if meta["handling"]=="retain" else "staging")
+                    report("saving" if retaining else "staging")
                 yield from acquire_steps(library,actor,command,progress=report,
-                                         capture_at=capture_at if meta["handling"]=="retain" else None)
+                                         capture_at=capture_at if retaining else None,
+                                         archive_forward=(cid,meta["user_context"]) if combined else None)
     except (CoreError,ValueError,OSError) as exc:
         # A rejected submission keeps only the wire binding. Exact retry
         # can restore annotations from the original submitted bytes.

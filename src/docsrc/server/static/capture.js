@@ -1043,6 +1043,15 @@ function retainedCapacityBreakdown(capacity){
     [capacity.transient_items,"delivery copies"],[capacity.other_candidate_items,"in progress"]]
     .filter(([count])=>count>0).map(([count,label])=>formatNumber(count)+" "+label).join(" · ");
 }
+function stagingCapacityReasons(capacity){
+  const labels={
+    items:"Retained item limit reached",
+    collection_bytes:"Collection storage limit reached",
+    installation_bytes:"Installation staging storage limit reached",
+    free_disk:"Installation disk space is low"
+  };
+  return (capacity.capacity_reasons||[]).map(reason=>labels[reason]).filter(Boolean).join(" · ");
+}
 let overviewDays=1,overviewLifetime=false;
 let overviewRendered=null;
 const ACTIVITY_REFRESH_MS=15000;
@@ -1170,7 +1179,7 @@ function overviewIssues(data,now){
   if(data.uncertain_vision_attempts)add("Uncertain vision requests",formatNumber(data.uncertain_vision_attempts)+" requests require explicit resolution.","Inspect operations",ops,"danger");
   if(index.catalog_missing)add("Library reconciliation needed",index.catalog_missing===1?"One document lacks a verified catalog projection.":
     formatNumber(index.catalog_missing)+" documents lack a verified catalog projection.","Inspect operations",ops,"danger");
-  if(data.staging.backpressure)add("Staging capacity limit reached","New staging work may be blocked.","Staging limits",()=>showPage("settings-page",{tab:"Staging"}));
+  if(data.staging.backpressure)add("Staging capacity",stagingCapacityReasons(data.staging)||"New staging work may be blocked.","Staging limits",()=>showPage("settings-page",{tab:"Staging"}));
   const heartbeat=data.scheduler_status;
   if(data.enabled_connectors&&(heartbeat.error_code||heartbeat.delayed))add("Connector scheduler · "+(heartbeat.error_code?"check failed":"check delayed"),
     heartbeat.delayed?"Last check is delayed; the shared writer may be busy.":"Inspect the current operations and connector status.","Connectors",()=>showPage("connectors-page"),heartbeat.error_code?"danger":"warn");
@@ -7863,12 +7872,12 @@ async function list(offset=0,refresh=false,{background=false}={}){
       }else{
         field("queue-aside").hidden=!data.capacity.set_aside_items;
         field("queue-aside").textContent=formatNumber(data.capacity.set_aside_items||0);
-        const breakdown=retainedCapacityBreakdown(data.capacity);
+        const breakdown=retainedCapacityBreakdown(data.capacity),reason=stagingCapacityReasons(data.capacity);
         field("staging-capacity").textContent=formatNumber(data.capacity.items)+" / "+formatNumber(data.capacity.max_items)+" retained items"+
           (breakdown?" ("+breakdown+")":"")+" · "+formatBytes(data.capacity.bytes)+" / "+formatBytes(data.capacity.max_bytes)+
           (data.capacity.overflow_policy==="oldest-first"?" · Evict Set aside first, then Inbox":" · Reject overflow")+
           (data.capacity.evicted_count?" · "+formatNumber(data.capacity.evicted_count)+" evicted":"")+
-          (data.capacity.backpressure?" · Capacity limit reached":"");
+          (reason?" · "+reason:"");
         const previous=new Map(stageCards),rows=[];
         if(!appendPage)stageCards.clear();
         for(const item of items){

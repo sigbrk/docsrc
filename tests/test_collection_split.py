@@ -801,6 +801,36 @@ class CollectionSplitTest(unittest.TestCase):
             self.assertEqual([row[0] for row in db.execute("SELECT id FROM delivery_events")], [retained["event_id"]])
             self.assertEqual(db.execute("SELECT count(*) FROM delivery_ext_archived").fetchone()[0], 1)
 
+    def test_split_and_transfer_keep_only_the_selected_collections_archive_forward(self):
+        from docsrc.server.capture import capture_status, submit
+        from test_service import envelope
+
+        kept=envelope("Selected archive with forwarding",handling="save_and_forward")
+        omitted=envelope("Unrelated private archive",handling="save_and_forward",requested_destination="unrelated")
+        kept["context"]["user_context"]="Selected delivery context."
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            create_collection(db,"unrelated",library=i.library)
+            for value in (kept,omitted):
+                actor=local_collection_actor(db,value["requested_destination"])
+                submit(lib,actor,json.dumps(value).encode())
+        create_split(self.state,"reference",self.output)
+        bundle=self.root/"archive-forward-bundle"
+        with open_installation(self.output/"state") as (i,db):
+            lib=Library(i,db)
+            plan=plan_transfer(lib,"reference")
+            export_transfer(lib,"reference",bundle,plan["snapshot_digest"])
+        imported=import_transfer(bundle,self.root/"archive-forward-target")
+        with open_read_snapshot(Path(imported["state"])) as (i,db):
+            lib=Library(i,db)
+            status=capture_status(lib,LOCAL_OWNER,kept["capture_id"])
+            self.assertEqual(status["items"][0]["delivery_state"],"waiting")
+            self.assertIsNone(capture_status(lib,LOCAL_OWNER,omitted["capture_id"]))
+            event,=db.execute("SELECT event_id FROM capture_archive_forwards").fetchone()
+            self.assertEqual(delivery.context_for(db,"reference",event)["text"],kept["context"]["user_context"])
+            saved,=lib.list(LOCAL_OWNER)
+            self.assertIn(b"Selected archive with forwarding",(i.library/saved["markdown_path"]).read_bytes())
+
     def test_existing_folder_is_untouched(self):
         with open_installation(self.state) as (source, db):
             self._save(Library(source, db), "first")

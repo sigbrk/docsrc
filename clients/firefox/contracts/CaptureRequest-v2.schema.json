@@ -47,6 +47,12 @@
           "default": null,
           "title": "User Note"
         },
+        "user_context": {
+          "type": ["string", "null"],
+          "maxLength": 16000,
+          "default": null,
+          "title": "User Context"
+        },
         "tags": {
           "items": {
             "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.:-]{0,127}$",
@@ -254,7 +260,9 @@
           "default": "retain",
           "enum": [
             "retain",
-            "stage"
+            "stage",
+            "forward",
+            "save_and_forward"
           ],
           "title": "Handling Intent",
           "type": "string"

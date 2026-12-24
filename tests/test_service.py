@@ -2463,6 +2463,84 @@ serve(Path(sys.argv[1]),0,authentication="required")
         feeds=self.owner_call("GET","/api/v2/consumers")["items"]
         self.assertEqual(next(row for row in feeds if row["name"]=="archive-feed")["counts"].get("pending",0),0)
 
+    def test_capture_save_and_forward_registers_one_archived_delivery(self):
+        from docsrc.core import delivery
+        with open_installation(self.state) as (installed,db):
+            lib=Library(installed,db)
+            sub=delivery.create_subscription(lib,LOCAL_OWNER,"reference","archive-feed","from_now",filter="archived")["id"]
+            token=delivery.issue_token(lib,LOCAL_OWNER,"reference",sub)["token"]
+        self.start()
+        self.login()
+        note="Analyze this synthetic example."
+        value=envelope("Library copy with one consumer delivery",handling="save_and_forward")
+        value["context"]["user_context"]=note
+        value["items"][0]["bookmark_on_save"]=True
+        sent=self.capture_call(value)
+        item,=sent["items"]
+        self.assertEqual((item["handling_intent"],item["reference_state"],item["delivery_state"]),
+                         ("save_and_forward","saved","pending"))
+        self.assertTrue(item["native_commit_verified"])
+        self.assertNotIn(note,json.dumps(sent))
+        self.assertEqual(self.capture_call(value),sent)
+        row,=self.owner_call("GET","/api/v2/library")["items"]
+        self.assertEqual(item["source_version_id"].replace("-",""),row["version_id"])
+        self.assertEqual(self.owner_call("GET","/api/v2/staging")["items"],[])
+        base="/api/v2/delivery/"+sub
+        headers={"Authorization":"Bearer "+token,"X-Docsrc-Installation":self.info["installation_id"]}
+        code,_,raw=self.http("POST",base+"/pull",{},headers)
+        self.assertEqual(code,200,raw)
+        lease=json.loads(raw)
+        event=lease["event"]
+        self.assertEqual(event["version_id"],row["version_id"])
+        self.assertNotIn(note,json.dumps(lease))
+        index=next(n for n,a in enumerate(lease["artifacts"]) if a["role"]=="user_context")
+        code,_,content=self.http("GET",f"{base}/events/{event['id']}/artifacts/{index}",
+                                 headers=headers|{"X-Docsrc-Lease":lease["lease_id"]})
+        self.assertEqual((code,content),(200,delivery.context_bytes(note)))
+        ack={"ack_id":"c"*32,"lease_id":lease["lease_id"],"event_digest":event["event_digest"],
+             "manifest_digest":event["manifest_digest"]}
+        self.assertEqual(self.http("POST",base+"/events/"+event["id"]+"/ack",ack,headers)[0],200)
+        self.assertEqual(self.capture_call(value)["items"][0]["delivery_state"],"acknowledged")
+        self.assertIsNone(json.loads(self.http("POST",base+"/pull",{},headers)[2])["event"])
+
+    def test_capture_save_and_forward_reuses_cached_bookmark_and_waits(self):
+        self.start()
+        def capture(handling):
+            value=envelope(handling=handling)
+            item,=value["items"]
+            item.pop("text")
+            item.update(capture_intent="bookmark",locator="https://example.org/cached")
+            return self.capture_call(value)["items"][0]
+        saved=capture("retain")
+        combined=capture("save_and_forward")
+        self.assertEqual(combined["source_version_id"],saved["source_version_id"])
+        self.assertTrue(combined["already_saved"])
+        self.assertEqual(combined["delivery_state"],"waiting")
+
+    def test_capture_save_and_forward_recovers_the_delivery_with_the_library_save(self):
+        from docsrc.core import delivery
+        from docsrc.server.capture import capture_status
+
+        value=envelope("Combined capture interrupted at publication",handling="save_and_forward")
+        value["context"]["user_context"]="Context from the interrupted submission."
+        raw=json.dumps(value).encode()
+        with open_installation(self.state) as (i, db):
+            lib=Library(i,db)
+            with patch.object(delivery,"record_archive_forward",side_effect=OSError("fixture interruption")):
+                with self.assertRaisesRegex(OSError,"fixture interruption"):
+                    submit(lib,LOCAL_OWNER,raw)
+            self.assertEqual(lib.list(LOCAL_OWNER),[])
+            self.assertFalse(db.execute("SELECT 1 FROM delivery_events").fetchone())
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            lib.recover()
+            status=capture_status(lib,LOCAL_OWNER,value["capture_id"])
+            self.assertEqual(status["items"][0]["delivery_state"],"waiting")
+            event,=db.execute("SELECT id FROM delivery_events").fetchone()
+            self.assertEqual(delivery.context_for(db,"reference",event)["text"],value["context"]["user_context"])
+            self.assertEqual(submit(lib,LOCAL_OWNER,raw),status)
+            self.assertFalse(db.execute("SELECT 1 FROM save_intents").fetchone())
+
     def test_library_dashboard_observes_updates_at_the_same_document_count(self):
         self.start()
         self.login()
