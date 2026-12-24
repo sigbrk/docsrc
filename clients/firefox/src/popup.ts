@@ -584,9 +584,9 @@ async function submitCapture(handling:Handling) {
         const savedArticle=draft.observation.snapshot?.extractor==='x_article_dom'&&item?.accepted_scope==='article_extract'&&
             item.reference_state==='saved'&&item.native_commit_verified;
         const savedFallback=item?.accepted_scope==='visible_post_fallback'&&item.reference_state==='partially_saved'&&item.native_commit_verified;
-        const feedback=completed?(handling==='save_and_forward'&&receipt
+        const feedback=completed?(sharesUserContext(handling)&&receipt
             ? receipt.outcome.label+'. '+receipt.outcome.detail : savedFallback?'Visible X post saved. Native retrieval was unavailable.':
-            savedArticle?'X Article saved to the Library.':handling==='forward'?'Forwarding receipt received.':'Capture submitted.'):
+            savedArticle?'X Article saved to the Library.':'Capture submitted.'):
             (result.statusMessage?result.statusMessage+' ':'')+'Check this capture under Pending submissions.';
         notice(completed?feedback:failure(operation,result.submissionError??feedback,subject,
             result.submissionError?'Check this capture under Pending submissions.':undefined),!completed);

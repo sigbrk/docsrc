@@ -2539,6 +2539,91 @@ serve(Path(sys.argv[1]),0,authentication="required")
         feeds=self.owner_call("GET","/api/v2/consumers")["items"]
         self.assertEqual(next(row for row in feeds if row["name"]=="archive-feed")["counts"].get("pending",0),0)
 
+    def test_capture_forward_waiting_and_full_waiting_queue_have_distinct_outcomes(self):
+        from docsrc.core import delivery
+
+        with open_installation(self.state) as (i,db):
+            delivery.configure_waiting(Library(i,db),LOCAL_OWNER,"reference",0,1)
+        self.start()
+        self.login()
+        first=self.capture_call(envelope("Waiting for a matching consumer",handling="forward"))
+        self.assertEqual(first["items"][0]["delivery_state"],"waiting")
+        self.assertEqual(self.owner_call("GET","/api/v2/consumers/waiting")["total"],1)
+        self.assertEqual(self.owner_call("GET","/api/v2/consumers/audit")["items"],[])
+
+        value=envelope("Cannot enter the full waiting queue",handling="forward")
+        raw=json.dumps(value).encode()
+        route="/api/v2/collections/reference/captures"
+        code,headers,body=self.http("POST",route,raw,self.bearer())
+        self.assertEqual((code,headers.get("X-Docsrc-Error")),(429,"waiting_capacity_exceeded"),body)
+        self.assertIn("Waiting for consumer is full",json.loads(body)["detail"])
+        url=route+"/by-request/"+value["capture_id"]
+        bound=self.bearer()|{"X-Docsrc-Capture-Binding":sha256(raw).hexdigest()}
+        code,_,body=self.http("GET",url,headers=bound)
+        self.assertEqual(code,200,body)
+        item,=json.loads(body)["items"]
+        self.assertEqual((item["processing_state"],item["reason_code"],item["retryable"]),
+                         ("needs_reconciliation","not_finalized",True))
+        self.assertEqual(self.owner_call("GET","/api/v2/consumers/waiting")["total"],1)
+        self.assertEqual(self.owner_call("GET","/api/v2/consumers/audit")["items"],[])
+
+        self.owner_call("POST","/api/v2/consumers",{"name":"fixture-feed","backfill":"from_now"})
+        code,_,body=self.http("POST",route,raw,self.bearer())
+        self.assertEqual(code,202,body)
+        sent=json.loads(body)
+        self.assertEqual(sent["items"][0]["delivery_state"],"pending")
+        self.assertEqual(json.loads(self.http("POST",route,raw,self.bearer())[2]),sent)
+        audit,=self.owner_call("GET","/api/v2/consumers/audit")["items"]
+        self.assertEqual(audit["version_id"],sent["items"][0]["source_version_id"].replace("-",""))
+
+    def test_capture_forward_distinguishes_active_retrieval_from_retryable_failure(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from textwrap import dedent
+
+        launcher=dedent("""
+            from pathlib import Path
+            import sys, time
+            from docsrc.acquisition.tweet_fetch import TweetUnavailable
+            from docsrc.cli import main
+            from docsrc.server import capture
+            state=Path(sys.argv[1])
+            def produce(*args,**kwargs):
+                (state/"retrieving").touch()
+                deadline=time.monotonic()+8
+                while not (state/"finish-retrieval").exists() and time.monotonic()<deadline:
+                    time.sleep(0.02)
+                raise TweetUnavailable("synthetic private provider details")
+            capture.produce=produce
+            main(["--installation",str(state),"serve","--port","0","--auth","required"])
+        """)
+        self.start(launcher=launcher)
+        value=envelope(sensitivity="public",items=[{"item_id":"1","locator":"https://x.com/fixture/status/42",
+            "profile_hint":"tweet","capture_intent":"link_only","acquisition_policy":"server_if_allowed","handling_intent":"forward"}])
+        raw=json.dumps(value).encode()
+        base="/api/v2/collections/reference/captures"
+        by_request=base+"/by-request/"+value["capture_id"]
+        bound=self.bearer()|{"X-Docsrc-Capture-Binding":sha256(raw).hexdigest()}
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            response=executor.submit(self.http,"POST",base,raw,self.bearer())
+            try:
+                deadline=time.monotonic()+4
+                while not (self.state/"retrieving").exists() and time.monotonic()<deadline:
+                    time.sleep(0.02)
+                code,_,data=self.http("GET",by_request,headers=bound)
+                self.assertEqual(code,200,data)
+                item,=json.loads(data)["items"]
+                self.assertEqual((item["reason_code"],item["retryable"]),("capture_in_progress",False))
+            finally:
+                (self.state/"finish-retrieval").touch()
+            code,headers,data=response.result(timeout=4)
+        self.assertEqual((code,headers.get("X-Docsrc-Error")),(422,"capture_source_unavailable"),data)
+        self.assertIn(b"could not retrieve this X post",data)
+        self.assertNotIn(b"private provider details",data)
+        item,=json.loads(self.http("GET",by_request,headers=bound)[2])["items"]
+        self.assertEqual((item["reason_code"],item["retryable"]),("not_finalized",True))
+        self.assertFalse(json.loads(self.http("GET",by_request,headers=self.bearer())[2])["items"][0]["retryable"])
+        self.assertEqual(self.http("GET",by_request,headers=self.bearer()|{"X-Docsrc-Capture-Binding":"0"*64})[0],409)
+
     def test_capture_save_and_forward_registers_one_archived_delivery(self):
         from docsrc.core import delivery
         with open_installation(self.state) as (installed,db):

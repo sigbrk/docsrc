@@ -19,6 +19,7 @@ from urllib.parse import parse_qs,urlsplit
 
 from pydantic import BaseModel,ConfigDict,Field,UUID4,ValidationError
 
+from docsrc.acquisition.tweet_fetch import TweetUnavailable
 from docsrc.acquisition.x_article import ArticleBodyUnavailable
 from docsrc.core.catalog import Catalog,Selection
 from docsrc.core import admission_classifier
@@ -853,7 +854,12 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 result=yield from submit_steps(lib,actor,body,image=path.endswith("/images"),progress=self.server.capture_progress)
             except delivery.WaitingCapacity as exc:
-                raise HttpError(429,str(exc)) from exc
+                self._json(429,{"detail":str(exc)},{"X-Docsrc-Error":"waiting_capacity_exceeded"})
+                return
+            except TweetUnavailable:
+                self._json(422,{"detail":"Docsrc could not retrieve this X post. Retry when the post is available, or capture the visible page in Firefox."},
+                           {"X-Docsrc-Error":"capture_source_unavailable"})
+                return
             self._json(202,result)
             return
         match=re.fullmatch(r"/api/v2/captures/(by-request/)?([0-9a-fA-F-]{36})",path)
@@ -870,6 +876,13 @@ class Handler(BaseHTTPRequestHandler):
             result=capture_status(lib,actor,match[2],binding=binding[0] if binding else None)
             if result is None:
                 raise HttpError(404,"unknown capture")
+            item=result["items"][0]
+            if (binding and item["processing_state"]=="needs_reconciliation" and item["reason_code"]=="not_finalized"
+                    and item["handling_intent"] in {"forward","save_and_forward"}):
+                if self.server.capture_progress.snapshot(actor,match[2],binding[0])["phase"]:
+                    item["reason_code"]="capture_in_progress"
+                else:
+                    item["retryable"]=True
             self._json(200,result,{"X-Docsrc-Capture-Binding":binding[0]} if binding else None)
             return
         if principal.role!="owner":

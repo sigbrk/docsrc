@@ -80,6 +80,10 @@ export function makeMock({trusted=false,collections=['fixture.reference','other.
     records.set(request.capture_id,{body,receipt:r,collection,principal});
   }
   if(controls.loseNext){controls.loseNext=false;return req.socket.destroy();}
+  if(controls.captureRetryError){
+    const {status,code,detail}=controls.captureRetryError;
+    return reply(status,{detail},{'X-Docsrc-Error':code});
+  }
   if(controls.malformedReceipt){controls.malformedReceipt=false;return reply(202,{id:r.capture_id});}
   return reply(202,r,{Location:'/api/v2/captures/'+r.capture_id});
  });return {server,records,requests,statusRequests,discoveries,controls};

@@ -440,6 +440,59 @@ test('A blocked capture can verify the exact receipt without resending',async t=
  await clean();
 });
 
+test('Checking an unfinished forward enables only exact retry after Docsrc confirms it is idle',async t=>{
+ await clean();
+ const m=await fixture(t,{trusted:true,collections:['biology']});
+ m.controls.compatibility.forward=true;
+ const view=await connect(m,'Capture status');
+ m.controls.captureRetryError={status:422,code:'capture_source_unavailable',detail:'Docsrc could not retrieve this X post.'};
+ let result=await send(view,draft(view,crypto.randomUUID(),{handling:'forward',note:''}));
+ const [entry]=result.pendingCaptures,id=entry.id;
+ assert.equal(entry.blocked,true);
+ const {body,receipt}=m.records.get(id),item=receipt.items[0];
+ Object.assign(item,{processing_state:'needs_reconciliation',reason_code:'capture_in_progress',
+   reference_state:'vault_not_applicable',disposition:'forwarded'});
+ result=await msg('checkPending',{id});
+ assert.match(result.statusMessage,/still processing this forward/);
+ assert.equal(result.pendingCaptures[0].blocked,true);
+ assert.equal(m.requests.length,1);
+
+ Object.assign(item,{reason_code:'not_finalized',retryable:true});
+ result=await msg('checkPending',{id});
+ assert.match(result.statusMessage,/Retry same request/);
+ assert.equal(result.pendingCaptures[0].blocked,false);
+ assert.equal(m.requests.length,1);
+ savedPending(id).nextAt=0;
+ delete m.controls.captureRetryError;
+ m.controls.beforeSubmit=()=>Object.assign(item,{processing_state:'registered',reason_code:null,retryable:false,
+   source_version_id:crypto.randomUUID(),delivery_state:'pending'});
+ result=await msg('retry',{id});
+ assert.equal(m.requests.length,2);
+ assert.equal(m.requests[1].body,body);
+ assert.equal(result.last.outcome.label,'Forward queued');
+ assert.deepEqual(result.pendingCaptures,[]);
+ await clean();
+});
+
+test('An explicit forwarding capacity error remains visible after checking status',async t=>{
+ await clean();
+ const m=await fixture(t,{trusted:true,collections:['biology']});
+ m.controls.compatibility.forward=true;
+ const view=await connect(m,'Capture status');
+ const detail='Waiting for consumer is full. Route waiting forwards in Consumers.';
+ m.controls.captureRetryError={status:429,code:'waiting_capacity_exceeded',detail};
+ let result=await send(view,draft(view,crypto.randomUUID(),{handling:'forward',note:''}));
+ assert.ok(result.statusMessage.includes(detail));
+ const [{id}]=result.pendingCaptures;
+ Object.assign(m.records.get(id).receipt.items[0],{processing_state:'needs_reconciliation',reason_code:'not_finalized',
+   disposition:'forwarded',reference_state:'vault_not_applicable',retryable:true});
+ result=await msg('checkPending',{id});
+ assert.match(result.statusMessage,/Waiting for consumer is full.*Retry same request/);
+ assert.equal(result.pendingCaptures[0].blocked,false);
+ assert.equal(m.requests.length,1);
+ await clean();
+});
+
 test('A confirmed save rejection explains the blocker and leaves the popup usable',async t=>{
  await clean();
  const m=await fixture(t,{trusted:true,collections:['biology']});

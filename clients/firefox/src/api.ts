@@ -15,6 +15,9 @@ export async function checkPermissions(base: string) { const p = await browser.p
     fail('Server host permission is missing or revoked. Reconnect in settings.'); }
 export const ROUTES = { capabilities: '/api/v2/capabilities', captures: '/api/v2/captures', captureLookup: '/api/v2/capture-lookup' } as const;
 const CAPTURE_ERRORS=new Set(['already_saved_for_staging','capture_rejected','capture_state_conflict','capture_id_conflict','capture_destination_changed','capture_contract_mismatch']);
+export const CAPTURE_RETRY_ERRORS=new Map([
+    ['staging_capacity_exceeded',422],['waiting_capacity_exceeded',429],['capture_source_unavailable',422],
+]);
 // Give media acquisition time to settle before offering receipt reconciliation.
 const MEDIA_CAPTURE_WAIT_MS = 120_000;
 export const CAPTURE_PHASES = {
@@ -75,8 +78,10 @@ export async function request(options: Options, token: string, path: string, bod
             throw new ApiError(body===undefined?'Firefox could not get a response from this server. Check its address and connection.':
                 'Firefox could not confirm a server response. Check the server and the original submission before sending it again.');
         }
-        const errorCode=r.status===409?r.headers.get('X-Docsrc-Error'):null;
-        const specific=errorCode&&(path.startsWith(ROUTES.captures)&&CAPTURE_ERRORS.has(errorCode)||monitoring&&errorCode==='action_conflict');
+        const errorCode=r.headers.get('X-Docsrc-Error');
+        const specific=errorCode&&(r.status===409 &&
+            (path.startsWith(ROUTES.captures)&&CAPTURE_ERRORS.has(errorCode)||monitoring&&errorCode==='action_conflict') ||
+            body!==undefined&&path===ROUTES.captures&&CAPTURE_RETRY_ERRORS.get(errorCode)===r.status);
         if (!r.ok && !specific) {
             if (r.status===422 && path===ROUTES.captures && r.headers.get('X-Docsrc-Error')==='capture_contract_rejected')
                 throw new ApiError('Docsrc could not read the capture fields. Check the capture options and the add-on and server versions.',422,0,'capture_contract_rejected');
@@ -126,7 +131,7 @@ export async function request(options: Options, token: string, path: string, bod
             const detail=(data as {detail?:unknown}|null)?.detail;
             if(typeof detail!=='string'||!detail||detail.length>512||/[\u0000-\u001f\u007f]/.test(detail))
                 throw new ApiError('Docsrc reported a conflict. Check the status of this attempt.',r.status);
-            throw new ApiError(detail,r.status,0,errorCode!);
+            throw new ApiError(detail,r.status,retryDelay(r.headers.get('Retry-After')),errorCode!);
         }
         return {status:r.status,data};
     }

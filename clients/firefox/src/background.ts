@@ -1,5 +1,5 @@
 import { type Options, type Capabilities, type CaptureMatch, type Receipt, type Target, type Mode, type Observation, type Handling, validateOptions, validateToken, permissionPattern, dashboardUrl, uuid, obj, envelope, safeId, safeCaptureTag, fail, LIMITS, byteLength, locator } from './contracts.js';
-import { discover, send, status, byRequest, captureProgress, CAPTURE_PHASES, MAX_CAPTURE_PHASES, type CapturePhase, ApiError, CompatibilityError, checkPermissions, request, ROUTES } from './api.js';
+import { discover, send, status, byRequest, captureProgress, CAPTURE_RETRY_ERRORS, CAPTURE_PHASES, MAX_CAPTURE_PHASES, type CapturePhase, ApiError, CompatibilityError, checkPermissions, request, ROUTES } from './api.js';
 import { CAPTURE_CONTRACT_REVISION, compatibilityNotice, compatibilityVersions, type CaptureCompatibility } from './compatibility.js';
 import { inspectTab, extract, locatorObservation } from './extraction.js';
 import { attachArticleImages, captureDraft } from './capture-draft.js';
@@ -19,15 +19,16 @@ type Discovery = { live: Connection[]; error?: string; compatibility?: CaptureCo
 type Pending = {
     profileId: string; base: string; binding: string; destination: string; id: string;
     body: string; requestDigest: string; attempts: number; nextAt: number; blocked: boolean; message: string;
-    captureRevision?: number;
+    captureRevision?: number; failureDetail?: string;
 };
-type PendingSummary = Omit<Pending,'body'|'requestDigest'> & {label:string;submittedAt:string;operation:string};
+type PendingSummary = Omit<Pending,'body'|'requestDigest'|'failureDetail'> & {label:string;submittedAt:string;operation:string};
 const session = browser.storage.session, local = browser.storage.local;
 // Only the compact index stays in memory. Each exact submission is stored
 // separately, subject to Firefox storage and the server's per-request limit.
 const outbox=new Map<string,PendingSummary>(), sending=new Map<string,CaptureProgress & {message:string}>();
 const outboxKey=(id:string)=>'pending:'+id;
 const awaitingReceipt='Sending; no durable receipt yet.';
+const forwardInProgress='Docsrc is still processing this forward. Check status again when it finishes.';
 let serial: Promise<unknown> = Promise.resolve();
 function locked<T>(f: () => Promise<T>): Promise<T> { const next=serial.then(f,f); serial=next.catch(()=>{}); return next; }
 const init=Promise.all([session.setAccessLevel?.({accessLevel:'TRUSTED_CONTEXTS'}),loadOutbox()]);
@@ -38,7 +39,7 @@ async function servers(): Promise<Server[]> { return await get<Server[]>(local,'
 async function activeId(): Promise<string|undefined> { return get<string>(local,'activeServer'); }
 async function active(): Promise<Server|undefined> { const id=await activeId(); return (await servers()).find(s=>s.id===id); }
 function indexPending(p:Pending) {
-    const {body,requestDigest,...summary}=p;
+    const {body,requestDigest,failureDetail,...summary}=p;
     let label='Captured content',submittedAt='',operation='Capture';
     try{
         const value=JSON.parse(body) as {submitted_at:string;items:{locator?:string;metadata?:{title?:string};
@@ -362,21 +363,44 @@ async function acceptReceipt(server:Server,a:Connection,p:Pending,r:Receipt) {
     const history=await recentFor(server,a);
     await saveRecent(server,a,[last,...history.filter(e=>e.receipt.id!==r.id)]);
     await removePending(p.id,true);
+    return outcome(r.items[0]!,last.requestedRetrieval);
 }
 async function checkPending(id:string) {
     const p=await pending(id);
     if(!p||sending.has(id)) return state();
     const {opts,a}=await pendingConnection(p);
     const result=await byRequest(opts,a.token,p.id,p.destination,p.requestDigest);
-    if(!result||result.items[0]?.state==='needs_reconciliation')
-        return {...await state(),statusMessage:result?'Docsrc has the request, but it has no confirmed result yet.':
-            'Docsrc has no receipt for this attempt. Check the existing item in the Library before discarding the local request.'};
+    if(!result)return {...await state(),statusMessage:'Docsrc has no receipt for this exact submission.'};
+    const item=result.items[0]!;
+    const forward=item.handling_intent==='forward'||item.handling_intent==='save_and_forward';
     return locked(async()=>{
         const current=await pending(id);
-        if(!current||current.requestDigest!==p.requestDigest||sending.has(id)) return state();
+        if(!current||current.requestDigest!==p.requestDigest||current.attempts!==p.attempts||sending.has(id)) return state();
         const connection=await pendingConnection(current);
-        await acceptReceipt(connection.server,connection.a,current,result);
-        return {...await state(),statusMessage:'Durable receipt verified.'};
+        if(item.state==='needs_reconciliation'){
+            if(!forward)return {...await state(),statusMessage:'Docsrc has the request, but it has no confirmed result yet.'};
+            if(item.reason==='capture_in_progress'){
+                if(!current.blocked){
+                    await savePending({...current,blocked:true,message:forwardInProgress});
+                    outboxChanged();
+                }
+                return {...await state(),statusMessage:forwardInProgress};
+            }
+            const previous=current.failureDetail?current.failureDetail+' ':'';
+            const serverRevision=connection.a.capabilities.compatibility?.serverRevision;
+            const compatible=current.captureRevision===undefined||serverRevision===undefined||current.captureRevision===serverRevision;
+            if(item.retryable&&item.reason==='not_finalized'&&current.attempts<5&&compatible){
+                const message=previous+'No delivery was confirmed for this request. Use Retry same request to try again.';
+                if(current.blocked){
+                    await savePending({...current,blocked:false,message});
+                    outboxChanged();
+                }
+                return {...await state(),statusMessage:message};
+            }
+            return {...await state(),statusMessage:previous+'Docsrc has no confirmed delivery for this request.'};
+        }
+        const confirmed=await acceptReceipt(connection.server,connection.a,current,result);
+        return {...await state(),statusMessage:forward?confirmed.label+'. '+confirmed.detail:'Durable receipt verified.'};
     });
 }
 async function attempt(id:string) {
@@ -389,6 +413,7 @@ async function attempt(id:string) {
         const bound=await pendingConnection(p);
         p.attempts++;
         p.message=awaitingReceipt;
+        delete p.failureDetail;
         await savePending(p);
         sending.set(id,{startedAt:Date.now(),message:p.attempts>1?'Checking for a receipt…':'Waiting for Docsrc…'});
         outboxChanged();
@@ -399,7 +424,13 @@ async function attempt(id:string) {
         // Reconcile the original request before replay after a crash/lost reply.
         const prior=p.attempts>1?await byRequest(opts,a.token,p.id,p.destination,p.requestDigest):undefined;
         if(prior&&prior.items[0]?.state!=='needs_reconciliation')receipt=prior;
-        else receipt=await sendWithProgress(p,opts,a);
+        else if(prior?.items[0]?.reason==='capture_in_progress')throw new ApiError(forwardInProgress,409);
+        else {
+            const response=await sendWithProgress(p,opts,a);
+            if(response.items[0]?.state==='needs_reconciliation')
+                throw new ApiError('Docsrc has no confirmed result for this request. Check its status before retrying.');
+            receipt=response;
+        }
     }catch(e){error=e;}
     return locked(async()=>{
         sending.delete(id);
@@ -422,10 +453,11 @@ async function attempt(id:string) {
         p.blocked=![0,401,403,429,500,502,503,504].includes(e.status)||p.attempts>=5;
         p.nextAt=Date.now()+Math.max(e.retryAfter,Math.min(60000,1000*2**p.attempts)+Math.floor(Math.random()*1000));
         let message=e.message;
+        if(e.code&&CAPTURE_RETRY_ERRORS.has(e.code)) p.failureDetail=e.message;
         if(e instanceof CompatibilityError){
             message+=' '+compatibilityVersions(e.compatibility)+'.';
             if(e.compatibility.update) await publishConnections(server,{live:[],compatibility:e.compatibility});
-        } else if(e.status===422&&a.capabilities.compatibility?.serverRevision===undefined){
+        } else if(e.status===422&&!p.failureDetail&&a.capabilities.compatibility?.serverRevision===undefined){
             const compatibility=a.capabilities.compatibility??{};
             message='Docsrc rejected the capture. '+compatibilityNotice(compatibility)+' '+compatibilityVersions(compatibility)+'.';
         }
