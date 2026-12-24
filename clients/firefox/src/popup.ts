@@ -1,6 +1,6 @@
 import { CAPTURE_PHASES, type CapturePhase } from './api.js';
-import { type CaptureMatch, type Draft, type Mode, type Observation, type Sensitivity, type Target, type Handling, HANDLINGS, byteLength, envelope, locator, recognize, retrievalAvailable } from './contracts.js';
-import { browserArticleImages } from './article-media.js';
+import { type CaptureMatch, type Mode, type Observation, type Sensitivity, type Target, type Handling, HANDLINGS, locator, recognize, retrievalAvailable } from './contracts.js';
+import { attachArticleImages, captureDraft, hasArticleImages } from './capture-draft.js';
 import { syncTagPicker } from './tag-picker.js';
 import { syncMonitoring } from './monitor-editor.js';
 import { monitorProfile, profileTitle } from './monitoring.js';
@@ -9,10 +9,6 @@ import { $, val, notice, action, call, choose, choiceValue, setChoices, text, hi
 let state: ViewState = {connected:false};
 let target: Target = { mode: 'auto' };
 let targetReady = false;
-let shortcutFocusPending = true;
-function keepUserFocus() { shortcutFocusPending = false; }
-document.addEventListener('keydown',keepUserFocus,{once:true});
-document.addEventListener('pointerdown',keepUserFocus,{once:true});
 let checkingConnection = true;
 let connectionCheck = 0;
 let clientKey = crypto.randomUUID();
@@ -456,14 +452,6 @@ function updateConstraints() {
         automaticProfile==='tweet'?'X post and available thread':automaticProfile==='youtube'?'YouTube transcript':
         automaticProfile==='pdf'?'Retrieve PDF':'Visible page text');
     syncCaptureLookup(mode);
-    const shortcut = target.shortcut;
-    if (shortcut && shortcutFocusPending && !$('captureActions').hidden) {
-        const button = $<HTMLButtonElement>(captureActions[shortcut]);
-        if (!button.disabled) {
-            shortcutFocusPending = false;
-            button.focus({preventScroll:true});
-        }
-    }
 }
 field('url').addEventListener('input',()=>{
     const language=field('tweetCaptionLanguage');
@@ -563,35 +551,16 @@ async function submitCapture(handling:Handling) {
                 : await call<Observation>('extract', { target: { tabId: target.tabId, url: target.url, title: target.title,
                     xArticle: target.xArticle, privateSignals: target.privateSignals }, mode, sensitivity });
         }
-        const article=obs.snapshot?.extractor==='x_article_dom';
-        const tweetSnapshot=mode==='auto' && obs.profile_hint==='tweet' && obs.snapshot?.scope==='visible_post';
-        const tweetSnapshotFallback=tweetSnapshot && caps.tweetSnapshotFallback;
-        if(article) mode='page';
-        else if(mode==='auto' && !tweetSnapshotFallback) {
-            if(tweetSnapshot) obs={...obs,snapshot:undefined};
-            mode=obs.snapshot?'page':'url';
-        }
-        const fetch = !!obs.locator && sensitivity === 'public' && (mode==='url' || mode==='paired' || article || tweetSnapshotFallback);
-        const youtubeAudioFallback=(requestedMode==='auto'||largeMediaOverride) && mode==='url' && fetch &&
-            obs.profile_hint==='youtube' && caps.youtubeAudioFallback;
-        const draft: Draft = {
-            destination, mode, sensitivity, acquisition: fetch ? 'server_if_allowed' : 'none',
+        const draft = captureDraft({
+            destination, mode, sensitivity,
             note: val('note'), tags: val('tags').split(/[\s,]+/).filter(Boolean),
-            confidence: 'unassessed', rationale: '', handling,
-            observation: obs, confirmed: true, ...(!article && tweetMedia ? {tweetMedia} : {}),
-            ...(bookmarkOnSave ? {bookmarkOnSave:true} : {}),
-            ...(!article && captionLanguage ? {tweetCaptionLanguage: captionLanguage} : {}),
-            ...(tweetSnapshotFallback ? {tweetSnapshotFallback} : {}),
-            ...(youtubeAudioFallback ? {youtubeAudioFallback} : {}),
-            ...(largeMediaOverride && fetch && !article && ['tweet','youtube'].includes(obs.profile_hint) ? {largeMediaOverride} : {}),
-        };
-        if (article && fetch && caps.xArticleImages && obs.snapshot) {
+            handling, observation: obs, tweetMedia, bookmarkOnSave: bookmarkOnSave || undefined,
+            tweetCaptionLanguage: captionLanguage || undefined, largeMediaOverride,
+        },caps,requestedMode);
+        if (hasArticleImages(draft,caps)) {
             localCapture.message='Collecting X Article images in Firefox…';
             renderProgress();
-            const base = envelope(draft, caps, clientKey, new Date().toISOString());
-            const space = caps.limits.request - byteLength(JSON.stringify(base));
-            const images = await browserArticleImages(obs.snapshot.content, space);
-            if (Object.keys(images).length) draft.articleImages = images;
+            await attachArticleImages(draft,caps,clientKey);
         }
         localCapture.message='Submitting to Docsrc…';
         renderProgress();
@@ -607,7 +576,8 @@ async function submitCapture(handling:Handling) {
         lookup=undefined;
         show(result,!!receipt);
         const item=receipt?.items[0];
-        const savedArticle=article&&item?.accepted_scope==='article_extract'&&item.reference_state==='saved'&&item.native_commit_verified;
+        const savedArticle=draft.observation.snapshot?.extractor==='x_article_dom'&&item?.accepted_scope==='article_extract'&&
+            item.reference_state==='saved'&&item.native_commit_verified;
         const savedFallback=item?.accepted_scope==='visible_post_fallback'&&item.reference_state==='partially_saved'&&item.native_commit_verified;
         const feedback=completed?(savedFallback?'Visible X post saved. Native retrieval was unavailable.':
             savedArticle?'X Article saved to the Library.':handling==='forward'?'Forwarding receipt received.':'Capture submitted.'):

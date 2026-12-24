@@ -51,7 +51,6 @@ export type Target = {
     linkTarget?: boolean;
     selectionAvailable?: boolean;
     xArticle?: 'ready' | 'open_required';
-    shortcut?: 'retain' | 'forward';
 };
 export type Options = {
     base: string;

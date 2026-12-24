@@ -17,7 +17,7 @@ function area(){
 const local=area(),session=area();let listener,tabRemoved,commandListener,activeTab,revoked=false;
 const noop={addListener(){}},ext='moz-extension://test/';
 const version=JSON.parse(readFileSync(new URL('../dist/manifest.json',import.meta.url),'utf8')).version;
-const openedWindows=[];
+const titles=new Map();
 const olderId=crypto.randomUUID();
 const olderCapture={id:olderId,profileId:crypto.randomUUID(),base:'http://127.0.0.1:8765',binding:'fixture-binding',
  destination:'biology',body:'{"items":[{"locator":"https://example.org/older","bookmark_on_save":true}]}',requestDigest:'fixture-digest',
@@ -25,9 +25,9 @@ const olderCapture={id:olderId,profileId:crypto.randomUUID(),base:'http://127.0.
 local.data.pending=structuredClone(olderCapture);
 globalThis.matchMedia=()=>({matches:false});
 globalThis.browser={storage:{local,session},runtime:{id:'test',getManifest:()=>({version}),getURL:p=>ext+p,sendMessage:async()=>{},onMessage:{addListener:f=>listener=f},onInstalled:noop},
- action:{openPopup:async ({windowId})=>{openedWindows.push(windowId);},setIcon:async()=>{}},
+ action:{setTitle:async ({tabId,title})=>{titles.set(tabId,title);},setBadgeText:async()=>{},setIcon:async()=>{}},
  commands:{onCommand:{addListener:f=>commandListener=f}},
- tabs:{query:async()=>activeTab?[activeTab]:[],onRemoved:{addListener:f=>tabRemoved=f}},
+ tabs:{query:async()=>activeTab?[activeTab]:[],get:async()=>activeTab,onRemoved:{addListener:f=>tabRemoved=f}},
  permissions:{getAll:async()=>({data_collection:DATA_TYPES}),contains:async()=>!revoked,remove:async()=>true,onRemoved:noop},menus:{onClicked:noop}};
 await import('../dist/js/background.js');
 const sender={id:'test',url:ext+'popup.html'};
@@ -64,30 +64,65 @@ test('Updating preserves the previous pending request byte for byte',async()=>{
  await clean();
 });
 
-test('Shortcut opens Capture in the originating window and offers an action only to the same tab and URL',async()=>{
- const article={id:9,windowId:2,url:'https://example.org/article'};
+test('Shortcuts submit the active article directly and preserve a lost receipt for exact retry',async t=>{
+ await clean();
+ const m=await fixture(t,{trusted:true,collections:['biology','finance']});
+ m.controls.compatibility.forward=true;
+ const view=await select(await connect(m,'Home'),'biology');
+ const article={id:9,url:'https://example.org/article'};
  activeTab=article;
- commandListener('save-article',article);
- assert.deepEqual(openedWindows,[2]);
- const save=await msg('target');
- assert.equal(save.shortcut,'retain');
- assert.equal(save.url,article.url);
- assert.equal((await msg('target')).shortcut,undefined);
+ browser.scripting={executeScript:async ({args:[url]})=>[{frameId:0,result:{url,privateSignals:false,
+  observed_at:'2026-12-06T06:30:00Z',text:'Visible article body',scope:'article_extract'}}]};
+ const draftKey=`capture-draft:${article.id}:${view.viewBinding}`;
+ await session.set({[draftKey]:{note:'Unsent private note',tags:'draft-tag'}});
+ await session.remove('live:'+view.activeProfile);
+ m.controls.loseNext=true;
 
- commandListener('forward-article',article);
- assert.equal((await msg('target')).shortcut,'forward');
- commandListener('forward-article',article);
- activeTab={...article,id:10};
- assert.equal((await msg('target')).shortcut,undefined);
- commandListener('forward-article',activeTab);
- activeTab={...activeTab,url:'https://example.org/next'};
- assert.equal((await msg('target')).shortcut,undefined);
-
- commandListener('forward-article',{...article,incognito:true});
- commandListener('unknown-command',article);
- assert.deepEqual(openedWindows,[2,2,2,2]);
+ await commandListener('save-article',article);
+ await commandListener('forward-article',article);
+ const bodies=m.requests.map(r=>JSON.parse(r.body));
+ assert.deepEqual(bodies.map(b=>b.items[0].handling_intent),['retain','forward']);
+ for(const sent of bodies){
+  assert.equal(sent.requested_destination,'biology');
+  assert.equal(sent.items[0].locator,article.url);
+  assert.equal(sent.items[0].snapshot.content,'Visible article body');
+  assert.deepEqual(sent.context,{tags:[]});
+ }
+ assert.deepEqual(session.data[draftKey],{note:'Unsent private note',tags:'draft-tag'});
+ const [pending]= (await msg('popupState')).pendingCaptures;
+ assert.equal(pending.id,bodies[0].capture_id);
+ assert.equal(savedPending(pending.id).body,m.requests[0].body);
+ await msg('checkPending',{id:pending.id});
  assert.deepEqual((await msg('popupState')).pendingCaptures,[]);
- activeTab=undefined;
+});
+
+test('Shortcut rejects a changed tab, changed collection, incompatible server and private page',async t=>{
+ await clean();
+ const m=await fixture(t,{trusted:true,collections:['biology','finance']});
+ const view=await select(await connect(m,'Home'),'biology');
+ const article={id:9,url:'https://example.org/article'};
+ activeTab={...article,url:'https://example.org/next'};
+ await commandListener('save-article',article);
+ assert.match(titles.get(9),/tab changed/i);
+
+ activeTab=article;
+ browser.scripting={executeScript:async ({args:[url]})=>[{frameId:0,result:{url,privateSignals:true}}]};
+ await commandListener('save-article',article);
+ assert.match(titles.get(9),/may be private/i);
+ browser.scripting={executeScript:async ({args:[url,mode]})=>{
+  if(mode==='auto') await select(view,'finance');
+  return [{frameId:0,result:{url,privateSignals:false,observed_at:'2026-12-06T06:30:00Z',
+   text:'Visible article body',scope:'article_extract'}}];
+ }};
+ await commandListener('save-article',article);
+ assert.match(titles.get(9),/destination changed/i);
+
+ m.controls.compatibility.capture_contract_revision=3;
+ await commandListener('save-article',article);
+ assert.match(titles.get(9),/update the Docsrc Firefox add-on/i);
+ await commandListener('save-article',{...article,incognito:true});
+ assert.equal(m.requests.length,0);
+ assert.deepEqual((await msg('popupState')).pendingCaptures,[]);
 });
 
 test('Compatibility checks block both directions and keep exact pending bytes if the server changes after discovery',async t=>{

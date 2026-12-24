@@ -2,7 +2,9 @@
 
 Clicking **Save to library** or **Send to staging** sends the validated page URL and any selected browser snapshot to your configured Docsrc destination. Automatic capture sends visible text for readable websites and X Articles, and requests server retrieval for public X posts and YouTube videos. For an individual public X post, it can send the matched visible post alongside its URL so Docsrc can retain that text if native retrieval fails. For a public YouTube video, the server may download audio for local transcription when matching captions are unavailable. You can choose a bookmark, change sensitivity, or add a private note or tags in the popup. Notes remain private capture annotations; they are not classifier feedback or delivery context.
 
-Choosing **Forward** authorizes delivery to matching consumers in the selected Docsrc collection. Docsrc keeps the content in its private delivery queue while it is needed for routing and delivery. The action creates no Library item. The capture note remains private.
+Choosing **Forward** authorizes delivery to matching consumers in the selected Docsrc collection. Docsrc keeps the content in its private delivery queue while it is needed for routing and delivery. The action creates no Library item. **User context** entered for Forward goes with that delivery.
+
+The Save and Forward shortcuts submit the active tab to the selected destination using Automatic capture. They send no popup draft, tags, or User context. If Firefox detects signals that the page may be private, review it in the popup before sending.
 
 Opening the popup on an eligible public page sends its validated URL to the selected Docsrc collection for a read-only saved and forwarding status check. The check sends no page text, skips selections and non-public captures, and does not fetch the upstream page.
 

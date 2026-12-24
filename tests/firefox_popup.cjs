@@ -131,14 +131,14 @@ serve(state, 0)
   const home=await service("home",["biology","finance"]),office=await service("office",["history","physics"]);
   const {DATA_TYPES}=await import(pathToFileURL(path.join(dist,"js/contracts.js")).href);
   const local=area(),session=area();
-  let listener,commandListener,popupWindow;
+  let listener,commandListener,toolbarTitle;
   let tabUrl="https://example.org/article";
-  const activeTab=()=>({id:1,windowId:7,url:tabUrl,title:"Synthetic reference"});
+  const activeTab=()=>({id:1,url:tabUrl,title:"Synthetic reference"});
   const ext="moz-extension://fixture/",noop={addListener(){}};
   global.matchMedia=()=>({matches:false});
   global.browser={storage:{local,session},runtime:{id:"fixture",getManifest:()=>({version:addonVersion}),getURL:p=>ext+p,sendMessage:async()=>{},onMessage:{addListener:f=>listener=f},onInstalled:noop},
    permissions:{getAll:async()=>({data_collection:DATA_TYPES}),contains:async()=>true,remove:async()=>true,onRemoved:noop},
-   action:{openPopup:async ({windowId})=>{popupWindow=windowId;},setIcon:async()=>{}},
+   action:{setTitle:async ({title})=>{toolbarTitle=title;},setBadgeText:async()=>{},setIcon:async()=>{}},
    commands:{onCommand:{addListener:f=>commandListener=f}},
    menus:{onClicked:noop},tabs:{query:async()=>[activeTab()]}};
   await import(pathToFileURL(path.join(dist,"js/background.js")).href);
@@ -332,13 +332,7 @@ serve(state, 0)
   await page.locator("#content").fill("Synthetic browser content routed to biology.");
   await page.locator("#note").fill("Private note from Save");
   dropReceipt=true;
-  commandListener("save-article",activeTab());
-  assert.equal(popupWindow,7);
-  await page.reload();
-  await page.locator("#submit:focus").waitFor();
-  assert.equal(biologyCaptures.length,0);
-  assert.equal(await page.locator("#note").inputValue(),"Private note from Save");
-  await page.keyboard.press("Enter");
+  await page.getByRole("button",{name:"Save to library",exact:true}).click();
   await page.locator("#notice").filter({hasText:"Check this capture under Pending submissions."}).waitFor();
   await page.reload();
   await page.locator("#pendingPanel").waitFor();
@@ -352,12 +346,7 @@ serve(state, 0)
   await page.locator("#content").fill("Forward only from the browser popup.");
   await page.locator("#note").fill("Please analyze this company.");
   await bookmarkOnSave.check();
-  commandListener("forward-article",activeTab());
-  await page.reload();
-  await page.locator("#forwardSubmit:focus").waitFor();
-  assert.equal(biologyCaptures.length,1);
-  assert.equal(await page.locator("#note").inputValue(),"Please analyze this company.");
-  await page.keyboard.press("Enter");
+  await page.getByRole("button",{name:"Forward",exact:true}).click();
   await page.locator(".receipt-label").filter({hasText:/^Forward queued$/}).waitFor();
   assert.deepEqual(biologyCaptures.map(capture=>capture.items[0].bookmark_on_save),[true,undefined]);
   assert.deepEqual(biologyCaptures.map(capture=>capture.context),[
@@ -580,10 +569,25 @@ serve(state, 0)
   const fallback=await captureAutomatic("https://example.org/browser-fallback","<main></main>");
   assert.equal(fallback.acquisition_policy,"server_if_allowed");
   assert.equal(fallback.snapshot,undefined);
+  await page.close();
+  for(const [command,handling,outcome] of [["save-article","retain","Saved"],["forward-article","forward","Forward queued"]]){
+   tabUrl=`https://example.org/${command}`;
+   fixture=`<article><p>Direct shortcut ${handling} from the active tab.</p></article>`;
+   await article.goto(tabUrl);
+   const count=biologyCaptures.length;
+   await commandListener(command,activeTab());
+   assert.equal(toolbarTitle,`Docsrc · ${outcome} · Home / biology`);
+   assert.equal(biologyCaptures.length,count+1);
+   const sent=biologyCaptures.at(-1);
+   assert.equal(sent.items[0].locator,tabUrl);
+   assert.equal(sent.items[0].handling_intent,handling);
+   assert.match(sent.items[0].snapshot.content,/^Direct shortcut/);
+   assert.deepEqual(sent.context,{tags:[]});
+  }
   await article.close();
   assert.deepEqual(errors,[]);
   globalThis.fetch=originalFetch;
-  console.log("Built capture popup: two real servers, saved and forward-only routing, and remembered collection selection passed.");
+  console.log("Built Firefox Capture: direct shortcuts, popup capture, forward-only routing and remembered selection passed.");
  }finally{
   if(browser)await browser.close();
   for(const p of children){
