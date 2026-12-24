@@ -48,7 +48,7 @@ label.check input{margin:0}
 .state-pill[data-tone="good"]{color:var(--good);background:var(--good-soft)}
 .state-pill[data-tone="warn"]{color:var(--warn);background:var(--warn-soft)}
 #sourceLabel{margin:5px 0 12px}
-.form-section{margin-top:14px;border-top:1px solid var(--border);padding-top:12px}
+.form-section,#captureDetails>div+div{margin-top:14px;border-top:1px solid var(--border);padding-top:12px}
 #monitorForm select{width:100%;min-width:0}
 :root{scroll-padding-top:var(--popup-header-height,0px)}
 .capture-header{position:sticky;top:0;z-index:30;padding-block:8px}

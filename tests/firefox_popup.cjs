@@ -132,8 +132,8 @@ serve(state, 0)
   const {DATA_TYPES}=await import(pathToFileURL(path.join(dist,"js/contracts.js")).href);
   const local=area(),session=area();
   let listener,commandListener,toolbarTitle;
-  let tabUrl="https://example.org/article";
-  const activeTab=()=>({id:1,url:tabUrl,title:"Synthetic reference"});
+  let tabUrl="https://example.org/article",tabTitle="Synthetic reference";
+  const activeTab=()=>({id:1,url:tabUrl,title:tabTitle});
   const ext="moz-extension://fixture/",noop={addListener(){}};
   global.matchMedia=()=>({matches:false});
   global.browser={storage:{local,session},runtime:{id:"fixture",getManifest:()=>({version:addonVersion}),getURL:p=>ext+p,sendMessage:async()=>{},onMessage:{addListener:f=>listener=f},onInstalled:noop},
@@ -373,8 +373,21 @@ serve(state, 0)
   await page.locator("#captureLookup").waitFor({state:"hidden"});
   assert.equal(await page.getByRole("button",{name:"Save to library",exact:true}).isEnabled(),true);
   tabUrl="https://mobile.twitter.com/renamed/status/12345?s=20";
+  tabTitle="A long X post to make the source preview wrap across multiple lines. ".repeat(8);
   await page.reload();
   await page.locator("#captureLookup").filter({hasText:/^Already forwarded$/}).waitFor();
+  await page.getByRole("heading",{name:"X post and available thread"}).waitFor();
+  const postLayout=await page.evaluate(()=>{
+   const preview=document.getElementById("sourcePreview"),options=document.getElementById("captureOptions");
+   const {top,height}=preview.getBoundingClientRect();
+   return {previewBelowOptions:top>=options.getBoundingClientRect().bottom,
+    previewBeforeReceipts:preview.parentElement.lastElementChild===preview&&
+     preview.closest("section").nextElementSibling.id==="receiptPanel",height};
+  });
+  assert.equal(postLayout.previewBelowOptions,true);
+  assert.equal(postLayout.previewBeforeReceipts,true);
+  assert.ok(postLayout.height>150,"the preview wraps a long post title");
+  tabTitle="Synthetic reference";
   assert.equal(await page.getByRole("button",{name:"Save to library",exact:true}).isEnabled(),true);
   const media=page.getByLabel("Include images and videos",{exact:true});
   assert.equal(await media.isChecked(),true);

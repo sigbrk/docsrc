@@ -660,6 +660,8 @@ async function init() {
     catch (e) {
         target = { mode: 'auto', error: (e as Error).message };
     }
+    if (target.observation?.profile_hint === 'tweet' && !target.xArticle)
+        $('captureOptions').after($('sourcePreview'));
     field('url').value = target.observation?.locator || target.url || '';
     setChoices(group('mode'),[
         ['auto','Automatic'],['selection','Selected text'],['url','Retrieve a URL'],['page','Page text'],
