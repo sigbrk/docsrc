@@ -924,6 +924,7 @@ const desk=(()=>{
           const {items}=await read("/sources");
           return items.filter(item=>!local||!undoPending("directory:"+item.id))
             .map(item=>({...target(local?sourceDisplayName(item):item.name,sources,{"source-view":"table","source-record":item.id}),
+              keywords:[item.name,...item.aliases,...item.endpoints.map(ep=>ep.label)],
               detail:[...new Set(item.endpoints.map(ep=>sourcePlatforms[ep.platform]))].filter(Boolean).join(" · ")}))
             .sort((a,b)=>a.label.localeCompare(b.label));
         }},
@@ -945,7 +946,7 @@ const desk=(()=>{
           if(isWatchKind(kind))modes.push(target("Source details",connectors,{...route,section:"details"}));
           provider.children=[...modes,...entries.filter(entry=>entry.kind===kind).sort((a,b)=>a.name.localeCompare(b.name))
             .map(entry=>({...target(entry.name,connectors,{...route,"connector-entry":entry.generation,
-              ...(entry.author_key?{"connector-locator":entry.author_key}:{})}),detail:entry.secondary}))];
+              ...(entry.author_key?{"connector-locator":entry.author_key}:{})}),detail:entry.secondary,keywords:entry.terms}))];
           return provider;
         })];
       },
