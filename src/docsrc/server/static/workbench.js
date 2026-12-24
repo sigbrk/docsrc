@@ -500,8 +500,12 @@ const desk=(()=>{
     const controls=field("undo-controls");
     if(q?.loaded&&["focus","split"].includes(q.page.dataset.reading)){
       if(controls.parentElement!==q.bar)q.space.before(controls);
-    }else if(q?.prefix==="library"){
+    }else if(q?.prefix==="library"&&q.page.dataset.reading!=="feed"&&!mobileReader()){
       if(controls.parentElement!==q.tools.parentElement)q.tools.before(controls);
+    }else if(q?.prefix==="library"&&mobile.matches){
+      // Feed headings scroll away. Keep the existing Undo group in the fixed navigation.
+      const shortcuts=field("dashboard-shortcuts");
+      if(controls.parentElement!==shortcuts)shortcuts.append(controls);
     }else if(mobile.matches){
       const menu=field("section-picker");
       if(controls.parentElement!==menu.parentElement)menu.before(controls);

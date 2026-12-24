@@ -250,7 +250,7 @@ def check(page):
     search.press("Enter")
     expect(find("#library-match-count")).to_contain_text("6 matching")
     expect(find("#library-facets")).to_contain_text("Fixture Author")
-    expect(page).to_have_url(re.compile("library-indexed=false"))
+    expect(page).to_have_url(re.compile(r"library-query=[^&]*indexed%3Afalse"))
     find("#library-filter-toggle").click()
     find("#library-sort").select_option("title")
     expect(find("#library-page .desk-row").first).to_contain_text("Entry 00")
@@ -294,7 +294,7 @@ def check(page):
     expect(find(".current-item .library-bookmark")).to_have_attribute("aria-pressed","true")
     press("Escape")
     expect(find("#library-page .reader-heading #undo-controls")).to_be_visible()
-    find('#library-page [title="Pin applied view"]').click()
+    find('#library-page [title="Save search"]').click()
     find("#desk-content input").fill("To index")
     find("#desk-content button.primary").click()
     nav("overview")
@@ -370,7 +370,8 @@ def check(page):
     check_dialog_rows(page)
     press("Escape")
     tier = group.get_by_role("columnheader",name="Tier",exact=True).get_by_role("button")
-    tiers = group.locator(".monitor-table tbody td:nth-child(4)")
+    column = tier.evaluate("el => el.closest('th').cellIndex + 1")
+    tiers = group.locator(f".monitor-table tbody td:nth-child({column})")
     original = tiers.all_text_contents()
     tier.click()
     assert tiers.all_text_contents() == ["high","standard","low"]
@@ -409,10 +410,22 @@ def check(page):
     first = group.locator(".monitor-table tbody button").first
     panel = group.locator("dialog.source-inspector")
     url = page.url
+    assert page.evaluate("""() => [
+        watchSiteUrl("twitter",{author_url:"https://x.com/Fixture"}),
+        watchSiteUrl("reddit",{author_url:"https://www.reddit.com/user/fixture"}),
+        watchSiteUrl("youtube",{channel_id:"UCfixture"}),
+        watchSiteUrl("rss",{endpoint:"https://fixture.example.org/feed.xml"}),
+        watchSiteUrl("substack",{endpoint:"https://fixture.substack.com/feed"})
+    ]""")==["https://x.com/Fixture","https://www.reddit.com/user/fixture",
+        "https://www.youtube.com/channel/UCfixture","https://fixture.example.org/","https://fixture.substack.com/"]
     for close in ("keyboard", "button", "backdrop"):
         first.click()
         expect(panel).to_be_visible()
         expect(group.locator(".watched-author:visible")).to_have_count(1)
+        site=panel.locator("a.watch-site")
+        expect(site).to_have_attribute("href",first.get_attribute("title"))
+        expect(site).to_have_attribute("target","_blank")
+        expect(site).to_have_attribute("rel","noopener noreferrer")
         assert page.url == url
         if close == "keyboard":
             page.set_viewport_size({"width":390,"height":620})
@@ -569,6 +582,25 @@ def check_library_selection(page, origin):
         target = "#library-results" if mode == "feed" else ".reader-rows"
         assert selection.evaluate("(el,target)=>el.nextElementSibling.matches(target)", target)
 
+    for width in (1280,390):
+        page.set_viewport_size({"width":width,"height":680})
+        card=find("#library-results .library-card").nth(3)
+        card.get_by_role("button",name="Delete",exact=True).click()
+        expect(card).to_be_hidden()
+        expect(find("#undo-latest")).to_be_enabled()
+        expect(find("#undo-latest")).to_be_in_viewport(ratio=1)
+        expect(find("#undo-count")).to_be_in_viewport(ratio=1)
+        assert page.evaluate("document.documentElement.scrollWidth<=innerWidth")
+        find("#undo-latest").click()
+        expect(card).to_be_visible()
+        expect(find("#undo-count")).to_have_text("0")
+    page.set_viewport_size({"width":1280,"height":850})
+    find("#library-select-page").check()
+    find("#library-delete-selected").click()
+    expect(find("#undo-count")).to_have_text("1")
+    page.keyboard.press("u")
+    expect(find("#undo-count")).to_have_text("0")
+    expect(find("#library-results .library-card:visible")).to_have_count(5)
     find('[data-library-tab="tags"]').click()
     search = find("#library-tag-search")
     master = page.get_by_role("checkbox", name="Select matching tag branches", exact=True)
@@ -894,7 +926,7 @@ def check_collection_management(page, origin):
     search=staging.locator("#stage-keyword")
     search.fill('author:"Fixture Author"')
     search.press("Enter")
-    expect(page).to_have_url(re.compile(r"stage-author=Fixture\+Author"))
+    expect(page).to_have_url(re.compile(r"stage-query=from%3A%22Fixture\+Author"))
     rows = staging.locator(".desk-row")
     rows.nth(8).get_by_role("button",name=re.compile("Read ")).click()
     selection = staging.locator('.desk-row[aria-current="true"] strong')
@@ -906,7 +938,7 @@ def check_collection_management(page, origin):
     expect(chip).to_have_text("Fixture workspace")
     page.locator("body").press("Shift+C")
     expect(chip).to_have_text("reference")
-    expect(page).to_have_url(re.compile(r"stage-author=Fixture\+Author"))
+    expect(page).to_have_url(re.compile(r"stage-query=from%3A%22Fixture\+Author"))
     expect(selection).to_have_text(shown)
     assert abs(scroll_list.evaluate("list=>list.scrollTop")-list_scroll)<2
 

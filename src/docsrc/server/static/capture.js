@@ -5308,7 +5308,22 @@ function watchAddControl(item,row,position,container=row,anchor=container){
   if(draft?.position===position){row.append(draft.panel);refreshWatchDraft(draft);}
   return add;
 }
+function watchSiteUrl(kind,member){
+  const endpoint=kind==="youtube"?youtubeEndpoint(member):
+    {platform:kind,locator:isFeedKind(kind)?member.endpoint:member.author_url};
+  const site=isFeedKind(kind)?sourceProfile(endpoint).profile_url||new URL(endpoint.locator).origin:
+    sourceEndpointUrl(endpoint);
+  const url=new URL(site);
+  if(!["http:","https:"].includes(url.protocol)||url.username||url.password)return null;
+  return url.href;
+}
 function watchEditControl(item,member,card,header,available=true){
+  const site=watchSiteUrl(item.definition.kind,member);
+  if(site){
+    const profile=link(card,site,site);
+    profile.className="watch-site";
+    profile.title="Open source website in a new tab";
+  }
   const edit=button(header,"Edit",()=>authorEditor(item,member,card,header.nextSibling));
   const key=authorDraftKey(item,member.author_url);
   edit.classList.add("author-edit-trigger");edit.dataset.scrollKey="author-edit:"+key;
@@ -6066,10 +6081,6 @@ function renderConnectorsContent(items,force=false){
         if(channel.gap_detected)badge(heading,"Possible missed uploads","warn");
         const desiredChannel=desired.settings[memberField].find(a=>sameWatchMember(definition.kind,a,channel));
         watchEditControl(item,channel,section,header,!!desiredChannel);
-        const endpoint=rss?{platform:definition.kind,locator:channel.endpoint,label:channel.endpoint}:
-          reddit?{platform:"reddit",locator:channel.author_url,label:name}:youtubeEndpoint(channel);
-        const url=sourceEndpointUrl(endpoint);
-        link(section,url,url);
         if(channel.monitoring_reason)append(section,"p",channel.monitoring_reason).className="monitoring-reason";
         if(!channel.queued_addition){
           quietText(section,[(channel.initial_mode==="backfill"?"Backfill "+channel.backfill_days+" days":channel.initial_mode==="available"?(rss?"All available feed items":channel.backfill_uploads?"Backfill "+channel.backfill_uploads+" uploads":"Backfill all available uploads"):humanLabel(channel.initial_mode)),

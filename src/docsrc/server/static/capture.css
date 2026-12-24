@@ -649,6 +649,13 @@ label.classifier-check{display:flex;flex-direction:row;align-items:center;justif
 #undo-dialog{width:min(460px,95vw)}
 #undo-actions .undo-action strong{display:block;font:600 1rem/1.35 var(--desk-prose);margin-block:3px}
 .screen-reader-status{position:absolute;inline-size:1px;block-size:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+#dashboard #undo-latest:enabled{color:var(--accent);background:var(--accent-soft);border-color:var(--accent)}
+#dashboard-shortcuts #undo-controls:has(#undo-count:disabled){display:none}
+@media(max-width:780px){
+  #dashboard-shortcuts:has(#undo-count:enabled){grid-template-columns:repeat(3,minmax(0,1fr)) auto}
+  #dashboard-shortcuts #undo-controls button{min-width:44px;padding-inline:4px}
+  #dashboard-shortcuts:has(#undo-count:enabled) .nav-count{display:none}
+}
 #undo-home:empty,#undo-home:has(#undo-count:disabled){display:none}
 #undo-home .desk-undo{width:100%}
 #undo-home #undo-latest{flex:1}
@@ -1084,6 +1091,7 @@ select option:disabled{color:var(--muted)}
 #connector-navigation .connector-finder{flex:1 1 230px;max-width:330px}
 #connector-list .connector-group{gap:12px}
 #dashboard .source-inspector{width:min(920px,calc(100% - 24px));padding:clamp(12px,2vw,20px);container:metrics / inline-size}
+.watched-author .watch-site{overflow-wrap:anywhere}
 #dashboard .source-inspector>.desk-label{margin:0 0 14px;line-height:36px}
 #dashboard .source-inspector>.inspector-error:empty{display:none}
 #dashboard .source-inspector>.inspector-error{position:sticky;top:0;background:var(--surface);padding:8px 44px 8px 0;color:var(--danger);z-index:1}
