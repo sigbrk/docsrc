@@ -346,7 +346,7 @@ class BookmarkInput(Strict):
 # previews, and synchronized in-memory session operations. Arbitrary GETs
 # (including downloads and destructive-operation planning) are not included.
 _METADATA_GET={"/api/v2/saved-searches","/api/v2/capture-tags","/api/v2/access","/api/v2/session","/api/v2/capabilities",
-               "/api/v2/collections","/api/v2/name","/api/v2/overview","/api/v2/navigation-counts","/api/v2/operations","/api/v2/models/codex",
+               "/api/v2/collections","/api/v2/name","/api/v2/overview","/api/v2/tool-health","/api/v2/navigation-counts","/api/v2/operations","/api/v2/models/codex",
                "/api/v2/settings","/api/v2/settings/credentials","/api/v2/settings/server-transfers","/api/v2/sources","/api/v2/sources/profiles","/api/v2/sources/library-authors","/api/v2/connectors","/api/v2/connectors/status","/api/v2/connectors/activity","/api/v2/connectors/classifier","/api/v2/consumers",
                "/api/v2/connectors/substack/session-check","/api/v2/consumers/audit","/api/v2/consumers/waiting","/api/v2/library","/api/v2/library/tags","/api/v2/library/suggestions","/api/v2/library/withdrawn","/api/v2/staging","/api/v2/staging/suggestions","/api/v2/staging/examples","/api/v2/staging/classifier-audit",
                "/api/v2/index/status","/api/v2/index/activity","/api/v2/index/topics","/api/v2/index/authors","/api/v2/index/author-review",
@@ -1380,6 +1380,11 @@ class Handler(BaseHTTPRequestHandler):
                                             for candidate in dict.fromkeys(options.staging_delivery)}
             self._json(200,counts)
             return
+        if path=="/api/v2/tool-health" and not parsed.query:
+            if post:
+                self._model(EmptyInput)
+            self._json(200,app.tool_health.view(refresh=post))
+            return
         if path=="/api/v2/overview" and not post:
             from docsrc.core.overview import activity, activity_periods
             from docsrc.core.semantic_registry import SemanticRegistry
@@ -1394,7 +1399,7 @@ class Handler(BaseHTTPRequestHandler):
             catalog=Catalog(lib)
             index.update(catalog_missing=catalog.missing_count(actor,collection),
                          manual_run=app.semantic_scheduler.manual_status(actor,collection) if app.semantic_scheduler else None)
-            self._json(200,{**health,"scheduler":"enabled" if health["enabled_connectors"] else "idle",
+            self._json(200,{**health,"tool_health":app.tool_health.view(),"scheduler":"enabled" if health["enabled_connectors"] else "idle",
                             "delivery":"configured" if health["consumer_subscriptions"] else "not_configured",
                             "scheduler_status":connector_heartbeat(),
                             **(activity_periods(lib,actor,collection) if days=="all" else

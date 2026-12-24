@@ -1663,6 +1663,25 @@ serve(Path(sys.argv[1]),0,authentication="required")
         self.login()
         self.assertIsNone(self.owner_call("GET",path)["retention_days"])
 
+    def test_tool_checks_are_owner_only_and_include_model_remedy(self):
+        with patch.dict(os.environ,{"DOCSRC_WHISPER_MODEL":str(self.root/"private-missing")}):
+            self.start()
+        path="/api/v2/tool-health"
+        self.assertEqual(self.http("GET",path,headers=self.bearer())[0],403)
+        self.assertEqual(self.http("POST",path,{},self.bearer())[0],403)
+        self.login()
+        self.assertTrue(self.owner_call("POST",path,{})["checking"])
+        deadline=time.monotonic()+30
+        while time.monotonic()<deadline:
+            check=self.owner_call("GET",path)
+            if not check["checking"]:
+                break
+            time.sleep(.1)
+        self.assertFalse(check["checking"])
+        self.assertEqual(check,self.owner_call("GET","/api/v2/overview")["tool_health"])
+        self.assertIn("doc model prepare",str(check))
+        self.assertNotIn("private-missing",str(check))
+
     def test_manual_media_settings_persist_and_report_effective_capture_limits(self):
         from docsrc.core.filesystem import manual_media_limits
         from docsrc.core.manual_media import manual_audio_seconds

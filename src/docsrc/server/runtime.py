@@ -37,6 +37,7 @@ from docsrc.core.server_transfer import expire_workspaces
 from .auth import Credentials,Sessions
 from .local import DESCRIPTOR,SOCKET,LocalServer,private_file
 from .http import HttpServer
+from .tool_health import ToolHealth
 from .capture import acquire_pending_capture_steps
 from .address import listener_address
 from .inbox_classification import InboxClassifications
@@ -276,6 +277,7 @@ class Application:
     source_profiles: SourceProfileCache=field(default_factory=SourceProfileCache)
     live_polls: LivePolls=field(default_factory=LivePolls)
     inbox_classifications: InboxClassifications | None = None
+    tool_health: ToolHealth = field(default_factory=ToolHealth)
 
 
 def serve(state: Path,port: int=8765, *, lan: str | None=None, authentication: str | None=None,
@@ -476,6 +478,7 @@ def serve(state: Path,port: int=8765, *, lan: str | None=None, authentication: s
             if http is not None:
                 http.server_close()
             app.source_profiles.close()
+            app.tool_health.close()
             if local is not None:
                 local.server_close()
                 private_file(socket_path,socket_file=True)

@@ -23,7 +23,7 @@ from .native_io import NativeOutputLimit, bounded_stdout, conversion_budget, req
 from .network import fetch
 from .progress import report
 from .render import markdown_text
-from .transcripts import MAX_CAPTION_BYTES, _caption_text, transcribe
+from .transcripts import MAX_CAPTION_BYTES, TranscriptionFailure, _caption_text, transcribe
 from .tweet_broadcast import focal_broadcast, replay_host, replay_metadata, replay_for_transcription
 from .tweet_identity import live_status_id
 
@@ -150,6 +150,17 @@ CAPTION_DETAILS = {
     "metadata_failed": "yt-dlp could not read public video metadata. Update yt-dlp and retry.",
     "output_limit": "Caption retrieval exceeded the server output limit.",
     "video_not_downloaded": "No matching captions found. Local transcription needs a downloaded video.",
+    "whisper_failed": "MLX Whisper could not start or produce a transcript. Check server tools on Overview.",
+    "model_failed": "Whisper model unavailable or invalid. Check the model on Overview.",
+    "ffprobe_failed": "FFprobe could not inspect the video. Check FFmpeg on Overview.",
+    "decode_failed": "FFmpeg could not decode the audio. Check the media and server tools on Overview.",
+    "no_audio": "The downloaded video contains no audio track.",
+    "duration_limit": "Audio exceeds the transcription limit. Check Settings → Acquisition.",
+    "no_speech": "Whisper found no readable speech.",
+    "invalid_transcript": "Whisper returned invalid transcript data or segment timing.",
+    "transcription_timeout": "Local transcription timed out. Check server load and retry.",
+    "transcription_disk_full": "Local transcription ran out of disk space. Free temporary storage on the server.",
+    "transcription_output_limit": "Local transcription exceeded the server output budget.",
     "transcription_failed": "Local transcription failed. Check Whisper and FFmpeg on the server.",
     "caption_retrieval_failed": "Public caption retrieval failed.",
 }
@@ -201,9 +212,13 @@ def retrieve(focal: dict, locator: str, language: str | None,
             return
         detail = caption_detail(item) if language else "Caption lookup was disabled."
         failure = "exceeded the download size limit" if item.get("video") == "size_limit" else "was not downloaded"
+        if item.get("status") == "transcription_failed":
+            failure = "was downloaded temporarily, but transcription failed"
+        retry = ("Retry with Allow larger media for this capture, or turn off Include images and videos for the post only."
+                 if downloaded_videos is None else "Turn off Include images and videos for the post only.")
         raise TweetVideoUnavailable(
             f"Video {item['media_index']} {failure}. {detail} Nothing saved or forwarded. "
-            "Retry with Allow larger media for this capture, or turn off Include images and videos for the post only."
+            f"{retry}"
         )
 
     if language is None:
@@ -378,11 +393,16 @@ def retrieve(focal: dict, locator: str, language: str | None,
         try:
             request = AcquisitionRequest(file=replace(video, role="original"), profile="video", language=language.split("-")[0])
             packet = transcribe(request, "video", max_seconds=manual_audio_seconds())
-        except (CoreError, OSError, TimeoutError, ValueError):
-            outcomes.append({**outcome, "status": "transcription_failed"})
-            body.append(f"> Video {index}: No matching captions. Local transcription failed. Check Whisper and FFmpeg on the server.")
+        except (CoreError, OSError, ValueError) as exc:
+            code = exc.code if isinstance(exc, TranscriptionFailure) else "transcription_failed"
+            outcomes.append({**outcome, "status": "transcription_failed", "reason": code})
+            body.append(f"> Video {index}: No matching captions. " + CAPTION_DETAILS[code])
         else:
-            body.append(f"### Video {index} — local transcription\n\n{packet.markdown.decode().strip()}")
+            transcript = packet.markdown.decode().strip()
+            if broadcast:
+                # The temporary replay is discarded. Only link to retained transcript assets.
+                transcript = transcript.replace(f"[Original media](docsrc-asset:{video.digest}) · ", "", 1)
+            body.append(f"### Video {index} — local transcription\n\n{transcript}")
             assets.extend(replace(asset,name=f"x-video-{index}-{asset.name}") for asset in packet.assets if asset.role!="original")
             outcomes.append({**outcome, "status": "transcribed", "video_sha256": video.digest})
     if broadcast:

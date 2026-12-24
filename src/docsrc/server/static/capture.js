@@ -1172,6 +1172,51 @@ function overviewConnectorState(item,now){
   return ["OK","good"];
 }
 const overviewIndexFailures=new Set(["provider_error","invalid_response","prepare_failed","publication_failed","blocked_sources","missing_credential","interrupted"]);
+let toolCheckTimer;
+function watchToolCheck(){
+  clearTimeout(toolCheckTimer);
+  const scope=undoScope();
+  toolCheckTimer=setTimeout(async()=>{
+    if(scope!==undoScope()||activePage!=="overview-page"||sessionSuspended)return;
+    try{
+      const health=await call("/api/v2/tool-health");
+      if(scope!==undoScope()||activePage!=="overview-page")return;
+      if(health.checking)watchToolCheck();
+      else await overview();
+    }catch{/* The next overview update will retry. */}
+  },2000);
+}
+function showToolRemedy(issue,checked){
+  const body=desk.dialog(issue.tool+" · "+issue.feature,"tool-health"),scope=undoScope();
+  append(body,"strong",issue.problem);
+  if(checked)quietText(body,"Checked "+new Date(checked).toLocaleString());
+  const list=append(body,"ol","");
+  append(list,"li","Use the account and environment that run the Docsrc server.");
+  append(list,"li",issue.remedy);
+  if(issue.verify){
+    const step=append(list,"li","Verify the command runs successfully with ");
+    append(step,"code",issue.verify);
+  }
+  append(list,"li","Restart Docsrc if you changed its environment or PATH. Then check again.");
+  const status=quietText(body,"");status.setAttribute("role","status");
+  const retry=button(body,"Check again",async()=>{
+    retry.disabled=true;
+    status.textContent="Checking server tools…";
+    try{
+      let result=await call("/api/v2/tool-health",{});
+      while(result.checking){
+        await new Promise(resolve=>setTimeout(resolve,1000));
+        if(scope!==undoScope()||!status.isConnected||!field("desk-dialog").open)return;
+        result=await call("/api/v2/tool-health");
+      }
+      const current=result.issues.find(i=>i.tool===issue.tool);
+      status.textContent=current?current.problem:issue.tool+" passed the availability check.";
+      if(scope===undoScope())await overview();
+    }catch{
+      status.textContent="Could not check the server. Reconnect and try again.";
+    }finally{retry.disabled=false;}
+  });
+}
 function overviewIssues(data,now){
   const pulse=data.activity,index=data.index,issues=[];
   const add=(title,detail,action,run,tone="warn",provider=null)=>issues.push({title,detail,action,run,tone,provider});
@@ -1218,10 +1263,15 @@ function overviewIssues(data,now){
   for(const consumer of pulse.consumers)if(overviewConsumerDelayed(consumer,now)){
     add(consumer.name+" · delivery backlog aging",formatNumber(consumer.counts.pending||0)+" pending · oldest eligible item "+overviewDue(consumer.oldest_due_at,now),"Consumers",()=>showPage("consumers-page"));
   }
+  for(const issue of data.tool_health?.issues||[]){
+    issues.push({tool:issue.tool,title:issue.tool,detail:issue.feature+" · "+issue.problem,action:"How to fix",
+      tone:"warn",run:()=>showToolRemedy(issue,data.tool_health.checked_at)});
+  }
   return issues.sort((a,b)=>Number(b.tone==="danger")-Number(a.tone==="danger"));
 }
 function renderOverviewHealth(parent,data,now){
   const issues=overviewIssues(data,now);
+  if(data.tool_health?.checking)watchToolCheck();
   desk.overviewStatus(data,issues,parent);
   const {panel,identity}=overviewPanel(parent,"health",issues.length?"Needs attention":"No operational alerts",["Inspect operations",()=>showPage("operations-page")]);
   panel.classList.add("overview-health");panel.dataset.tone=issues.length?"warn":"good";
@@ -1231,7 +1281,15 @@ function renderOverviewHealth(parent,data,now){
     const row=append(panel,"div","");row.className="overview-alert";row.dataset.tone=issue.tone;
     const marker=append(row,"span","!");marker.className="overview-alert-marker";marker.setAttribute("aria-hidden","true");
     const body=append(row,"div","");
-    if(issue.provider){
+    if(issue.tool){
+      const action=button(body,issue.title,issue.run,"quiet");
+      action.dataset.overviewFocus="tool-"+issue.title;
+      action.title="How to fix "+issue.title;
+      row.dataset.tool=issue.title;
+      const fix=button(row,issue.action,issue.run,"quiet");
+      fix.setAttribute("aria-label","How to fix "+issue.title);
+      fix.dataset.overviewFocus="fix-"+issue.title;
+    }else if(issue.provider){
       row.dataset.provider=issue.provider;
       const title=append(body,"div","");title.className="status-title";
       const action=connectorProviderButton(title,issue.provider,issue.run);
@@ -1554,6 +1612,11 @@ function renderOverview(data){
       ["Staging cleanup",data.pending_stage_payload_cleanup],["Pending staging reviews",data.pending_reviews],
       ["Independent reviews",data.pending_independent_reviews],["Transient cleanup",data.pending_transient_cleanup],
       ["Frozen connector batches",data.pending_connector_batches],["Semantic note intents",data.pending_semantic_note_intents]]);
+    if(data.tool_health){
+      const tools=data.tool_health;
+      quietText(technical,tools.checking?"Checking server tools…":
+        "Server tools · "+tools.issues.length+" issues · Checked "+new Date(tools.checked_at).toLocaleString());
+    }
     quietText(technical,"Open operations can be normal in-flight work. Activity reflects retained receipts; deleted connector history and purged evidence are not reconstructed.");
     overviewAction(technical,"Inspect operations","operations-page");
     restoreOverviewFocus(root,focused);

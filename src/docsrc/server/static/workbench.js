@@ -1446,7 +1446,7 @@ const desk=(()=>{
     const {state}=currentProvider();
     if(state&&state.mode!=="sources")params.set("section",state.mode);
   }
-  return {mount,leave,navigate,collection,stageSubject,advanceStage,cancelStageAdvance,libraryDeleteSubject,returnOnUndo,saved,route,settingsView,activity,overviewStatus,shortcutControl,undoSeconds,
+  return {dialog,mount,leave,navigate,collection,stageSubject,advanceStage,cancelStageAdvance,libraryDeleteSubject,returnOnUndo,saved,route,settingsView,activity,overviewStatus,shortcutControl,undoSeconds,
     restoreProvider,inspectedSource,restoreSource,captureReaderPosition,restoreReaderPosition,cancelFeedRestore,
     rememberOrder,loading,loaded,queueChanged,ready,openItem,provider,providerState,showSource,sortTable,directory,setDirectory,preference};
 })();

@@ -1206,6 +1206,7 @@ def check_undo_settings(page, origin):
 
     nav("staging")
     page.locator("#staging-page .desk-row button.open-item").first.click()
+    expect(page.locator("#results .current-item footer").get_by_role("button",name="Set aside",exact=True)).to_be_enabled()
     page.keyboard.press("d")
     expect(history).to_have_count(2)
     first, second = pending()
@@ -1230,6 +1231,20 @@ def check_undo_settings(page, origin):
     expect(budget).to_have_value("512")
     expect(minutes).to_have_value("210")
     expect(page.locator("#manual-media-effective")).to_contain_text("504 MiB")
+
+
+def check_tool_health(page, origin):
+    page.goto(origin+"/#collection=reference&page=overview-page")
+    issue=page.locator('#overview .overview-alert[data-tool="Whisper model"]')
+    expect(issue).to_be_visible(timeout=30000)
+    issue.get_by_role("button",name="Whisper model",exact=True).click()
+    dialog=page.locator('#desk-dialog[data-kind="tool-health"]')
+    expect(dialog).to_contain_text("doc model prepare")
+    expect(dialog).to_contain_text("DOCSRC_WHISPER_MODEL")
+    dialog.get_by_role("button",name="Check again").click()
+    expect(dialog.get_by_role("status")).to_have_text("Missing or invalid model files",timeout=30000)
+    page.keyboard.press("Escape")
+    expect(dialog).to_be_hidden()
 
 
 def check_overview_cache(page, origin):
@@ -1308,7 +1323,8 @@ with tempfile.TemporaryDirectory() as tmp:
     for path in (stale_workspace, stale_workspace/"selection.json", stale_workspace/"instance.lock"):
         os.utime(path, (aged, aged))
     service = subprocess.Popen([os.environ.get("DOCSRC_PYTHON",sys.executable),"-m","docsrc",
-        "--installation",str(state),"serve","--port","0","--auth","trusted"],stdout=subprocess.DEVNULL)
+        "--installation",str(state),"serve","--port","0","--auth","trusted"],stdout=subprocess.DEVNULL,
+        env=dict(os.environ,DOCSRC_WHISPER_MODEL=str(state/"unavailable-model")))
     try:
         for _ in range(150):
             if (state/"service.json").exists():
@@ -1327,6 +1343,9 @@ with tempfile.TemporaryDirectory() as tmp:
             overview_page = browser.new_page(viewport={"width":1280,"height":850})
             check_overview_cache(overview_page,origin)
             overview_page.close()
+            tool_page = browser.new_page(viewport={"width":390,"height":680})
+            check_tool_health(tool_page,origin)
+            tool_page.close()
             selection_page = browser.new_page(viewport={"width":1280,"height":850})
             check_library_selection(selection_page,origin)
             selection_page.close()

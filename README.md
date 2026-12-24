@@ -77,6 +77,10 @@ For **OpenRouter vision on Linux**, convert HEIC or TIFF inputs to JPEG or PNG f
 
 Put the installed executables on the `PATH` of the account or service unit running Docsrc. Run `doc --installation /path/to/state doctor` as that user and check `dependencies`. Keep credentials on the server and provision them separately after a transfer.
 
+**Overview → Needs attention** lists unavailable server tools, including those used by optional features. Select a tool for repair steps and **Check again**. Docsrc checks local startup, MP4 demuxer support, Whisper CLI options and local model files without downloading weights, running inference or contacting providers. A passing check cannot guarantee that a particular recording will decode or transcribe.
+
+Overview starts background checks on demand and shares the results across collections. To tune checks, set `DOCSRC_TOOL_CHECK_INTERVAL` (default 300 seconds, range 30–86400) or `DOCSRC_TOOL_CHECK_TIMEOUT` (per command, default 10 seconds, range 1–60) in the service environment and restart Docsrc. Diagnostic output is limited to 128 KiB per command to bound memory use.
+
 The unified CLI now supports a private installation, saving UTF-8 Markdown/text, PDF text layers, WebVTT, supplied HTML, public websites and explicit bookmarks, deterministic local batches, verified Markdown reads, and registry status:
 
 ```sh

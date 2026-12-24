@@ -1,9 +1,11 @@
 """Typed media adapters around the extracted native caption and Whisper functions."""
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from functools import lru_cache
+import errno
 import json
 import math
 import os
@@ -421,15 +423,18 @@ def _model_digest(files: tuple[tuple[Path, tuple[int, ...]], ...]) -> str:
     return fingerprint(items)
 
 
-def local_model(requested: str | None = None) -> LocalModel:
+def _model_files(requested: str | None = None, *, prepare: bool):
+    """Validate the same inventory for read-only diagnostics and transcription."""
     location = os.environ.get("DOCSRC_WHISPER_MODEL")
     if location:
         path = Path(location).expanduser()
     else:
-        from .model_download import DEFAULT_MODEL, ensure_default_model
+        from .model_download import DEFAULT_MODEL, default_model_path, ensure_default_model
         if requested is not None and requested != DEFAULT_MODEL:
             raise CoreError("requested transcription model is not configured")
-        path = ensure_default_model()
+        path = ensure_default_model() if prepare else default_model_path()
+        if path.is_symlink():
+            raise CoreError("unsafe default model cache path")
         default_name = DEFAULT_MODEL
     if not path.is_absolute() or not path.is_dir():
         raise CoreError("Whisper model must be an existing absolute local directory; use doc model prepare for the default")
@@ -447,6 +452,27 @@ def local_model(requested: str | None = None) -> LocalModel:
         files = tuple((p, _signature(p)) for p in (config, *weights))
         if files[0][1][2] > 1024 * 1024 or sum(sig[2] for _, sig in files) > 16 * 1024**3:
             raise CoreError("configured model exceeds local verification budget")
+        return path, name, files
+    except OSError as exc:
+        raise CoreError("configured local model is not readable") from exc
+
+
+def check_model_files() -> None:
+    """No inference, model downloads or multi-gigabyte hashes on dashboard reads."""
+    from .model_download import WEIGHT_BYTES
+    _, _, files = _model_files(prepare=False)
+    if not isinstance(json.loads(read_regular(files[0][0], 1024**2)), dict):
+        raise CoreError("invalid Whisper configuration")
+    if not os.environ.get("DOCSRC_WHISPER_MODEL") and (len(files) != 2 or files[1][1][2] != WEIGHT_BYTES):
+        raise CoreError("incomplete default Whisper model")
+    for weight, _ in files[1:]:
+        with weight.open("rb") as stream:
+            stream.read(1)
+
+
+def local_model(requested: str | None = None) -> LocalModel:
+    path, name, files = _model_files(requested, prepare=True)
+    try:
         revision = _model_digest(files)
     except OSError as exc:
         raise CoreError("configured local model is not readable") from exc
@@ -465,26 +491,51 @@ def transcription_language(request: AcquisitionRequest) -> str:
     raise ValueError("Whisper language must be auto, a language code or a language name")
 
 
+class TranscriptionFailure(CoreError):
+    def __init__(self, code: str, message: str):
+        self.code = code
+        super().__init__(message)
+
+
+@contextmanager
+def _transcription_step(code: str):
+    """Keep the failed stage for browser diagnostics without exposing native output."""
+    try:
+        yield
+    except TranscriptionFailure:
+        raise
+    except (CoreError, ValueError, OSError) as exc:
+        if isinstance(exc, TimeoutError):
+            code = "transcription_timeout"
+        elif isinstance(exc, NativeOutputLimit):
+            code = "transcription_output_limit"
+        elif isinstance(exc, OSError) and exc.errno == errno.ENOSPC:
+            code = "transcription_disk_full"
+        raise TranscriptionFailure(code, str(exc) if isinstance(exc, CoreError) else "Local transcription failed") from exc
+
+
 def _decode_audio(source: Path, target: Path, profile: str, *, max_seconds: int = MAX_AUDIO_SECONDS) -> float:
     """Validate the original container and decode only its first audio track."""
-    require("ffprobe", "Install FFmpeg for local media validation.")
+    with _transcription_step("ffprobe_failed"):
+        require("ffprobe", "Install FFmpeg for local media validation.")
     require("ffmpeg", "Install FFmpeg for local audio extraction.")
     demuxer = DEMUXERS[source.suffix.lower()]
     options = ["-protocol_whitelist", "file,pipe", "-f", demuxer]
     if demuxer == "mov":
         options += ["-enable_drefs", "0", "-use_absolute_path", "0"]
-    result = json.loads(bounded_stdout([
-        "ffprobe", "-v", "error", *options, "-i", str(source),
-        "-show_entries", "format=duration:stream=index,codec_type,duration", "-of", "json",
-    ], timeout=30, limit=1024*1024))
-    if not isinstance(result, dict):
-        raise CoreError("invalid media stream inventory")
+    with _transcription_step("ffprobe_failed"):
+        result = json.loads(bounded_stdout([
+            "ffprobe", "-v", "error", *options, "-i", str(source),
+            "-show_entries", "format=duration:stream=index,codec_type,duration", "-of", "json",
+        ], timeout=30, limit=1024*1024))
+        if not isinstance(result, dict):
+            raise CoreError("invalid media stream inventory")
     streams = result.get("streams")
     if not isinstance(streams, list) or len(streams) > 64 or any(not isinstance(s, dict) for s in streams):
         raise CoreError("invalid or excessive media stream inventory")
     audio = next((s for s in streams if s.get("codec_type") == "audio"), None)
     if audio is None:
-        raise CoreError("media contains no audio track")
+        raise TranscriptionFailure("no_audio", "media contains no audio track")
     if profile == "video" and not any(s.get("codec_type") == "video" for s in streams):
         raise CoreError("video profile requires a video stream; use the audio profile for audio-only containers")
     fmt = result.get("format") or {}
@@ -500,7 +551,7 @@ def _decode_audio(source: Path, target: Path, profile: str, *, max_seconds: int 
     if duration is None:
         raise CoreError("media duration is unavailable")
     if not math.isfinite(duration) or not 0 < duration <= max_seconds:
-        raise CoreError(f"media duration is invalid or exceeds the {max_seconds // 60}-minute transcription limit")
+        raise TranscriptionFailure("duration_limit", f"media duration is invalid or exceeds the {max_seconds // 60}-minute transcription limit")
     wav_bytes = (max_seconds + 1) * SAMPLE_RATE * 2 + 65536
     bounded_stdout([
         "ffmpeg", "-nostdin", "-v", "error", "-xerror", *options, "-i", str(source),
@@ -528,7 +579,7 @@ def _transcript_result(raw: bytes, duration: float) -> tuple[str, str | None, in
         raise ValueError("invalid Whisper transcript object")
     text = result["text"].strip()
     if not text or "\x00" in text:
-        raise CoreError("no readable speech recognized; nothing saved")
+        raise TranscriptionFailure("no_speech", "no readable speech recognized; nothing saved")
     segments = result.get("segments")
     if not isinstance(segments, list) or not segments or len(segments) > 20000:
         raise ValueError("invalid or excessive Whisper segment inventory")
@@ -552,15 +603,18 @@ def transcribe(request: AcquisitionRequest, profile: str, *, max_seconds: int = 
     assert request.file is not None
     report("preparing_audio")
     original = request.file
-    model = local_model(request.transcription_model)
+    with _transcription_step("whisper_failed"):
+        require("mlx_whisper", "Install mlx-whisper and provision a local model before transcription.")
+    with _transcription_step("model_failed"):
+        model = local_model(request.transcription_model)
     language = transcription_language(request)
-    require("mlx_whisper", "Install mlx-whisper and provision a local model before transcription.")
     with tempfile.TemporaryDirectory(prefix="docsrc-transcribe-") as folder, conversion_budget(1800):
         scratch = Path(folder)
         source = scratch / ("input" + PurePath(original.name).suffix.lower())
         source.write_bytes(original.data)
         audio = scratch / "audio.wav"
-        duration = _decode_audio(source, audio, profile, max_seconds=max_seconds)
+        with _transcription_step("decode_failed"):
+            duration = _decode_audio(source, audio, profile, max_seconds=max_seconds)
         env = dict(os.environ, HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1", HF_DATASETS_OFFLINE="1")
 
         def runner(argv: list[str], *, capture: bool = False):
@@ -570,12 +624,15 @@ def transcribe(request: AcquisitionRequest, profile: str, *, max_seconds: int = 
             return subprocess.CompletedProcess(argv, 0, output.decode("utf-8", "replace") if capture else None, "")
 
         report("transcribing")
-        path = transcribe_file(audio, scratch, model=str(model.path), language=language,
-                               continuous_context=request.continuous_context, runner=runner)
-        raw = read_regular(path, MAX_ARTIFACT_BYTES)
-        if local_model(request.transcription_model) != model:
-            raise CoreError("configured model changed during transcription")
-    text, detected, count = _transcript_result(raw, duration)
+        with _transcription_step("whisper_failed"):
+            path = transcribe_file(audio, scratch, model=str(model.path), language=language,
+                                   continuous_context=request.continuous_context, runner=runner)
+            raw = read_regular(path, MAX_ARTIFACT_BYTES)
+        with _transcription_step("model_failed"):
+            if local_model(request.transcription_model) != model:
+                raise CoreError("configured model changed during transcription")
+    with _transcription_step("invalid_transcript"):
+        text, detected, count = _transcript_result(raw, duration)
     transcript = Artifact("transcript", "transcript.json", "application/json", raw)
     info = _json_artifact("transcript-info.json", "provenance", {
         "model": model.name, "model_revision": model.revision, "source_profile": profile,

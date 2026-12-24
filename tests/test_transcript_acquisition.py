@@ -439,6 +439,31 @@ class TranscriptIntakeTest(unittest.TestCase):
             with self.assertRaisesRegex(CoreError, "no audio track"):
                 acquire(lib, LOCAL_OWNER, self.command("silent", file=Artifact("original", "silent.mp4", "video/mp4", silent.read_bytes()), profile="video"))
             self.assertEqual(len(calls), 2)
+            # A replay is temporary. Exercise the real FFprobe/FFmpeg path,
+            # and retain transcript bytes without an orphaned original link.
+            from docsrc.acquisition.tweet_captions import retrieve, TweetVideoUnavailable
+            from test_tweet_broadcast import POST, URL as post_url, INFO, BID
+            def replay(argv, **kwargs):
+                if "--dump-single-json" in argv:
+                    return json.dumps(INFO)
+                (kwargs["cwd"] / (BID+".mp4")).write_bytes(data)
+                return b""
+            with (patch("docsrc.acquisition.tweet_broadcast.require"),
+                  patch("docsrc.acquisition.tweet_captions.fetch",return_value=b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=100\nstream.m3u8")):
+                def capture():
+                    return retrieve(POST,post_url,"en",runner=replay,downloaded_videos={},require_video=True)
+                text,assets=capture()
+                self.assertIn("Local fixture speech",text)
+                self.assertNotIn(asset.digest,text)
+                self.assertTrue(any(a.role=="transcript" for a in assets))
+                data=silent.read_bytes()
+                with self.assertRaisesRegex(TweetVideoUnavailable,"downloaded temporarily.*no audio track") as failure:
+                    capture()
+                self.assertNotIn("Retry with Allow",str(failure.exception))
+                with patch.dict(os.environ,{"DOCSRC_WHISPER_MODEL":str(self.root/"private-missing")}):
+                    with self.assertRaisesRegex(TweetVideoUnavailable,"Whisper model unavailable") as failure:
+                        capture()
+                    self.assertNotIn("private-missing",str(failure.exception))
 
     @unittest.skipUnless(MEDIA_TOOLS, "FFmpeg not installed")
     def test_no_success_for_invalid_media_or_missing_transcript(self):
