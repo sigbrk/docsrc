@@ -1,5 +1,8 @@
 // Keep only known diagnostic codes in session history, never provider text or URLs.
 const captions = {
+    broadcast_lookup_failed: 'Could not resolve the public X broadcast replay. Check replay availability and update yt-dlp.',
+    broadcast_not_ended: 'Retry once X makes the completed replay available.',
+    broadcast_media_failed: 'Replay download for transcription failed. Check FFmpeg, Whisper and manual media limits.',
     retrieved: 'Captions downloaded.',
     transcribed: 'Transcribed locally with Whisper.',
     no_matching_caption: 'No public captions matched the requested language.',
@@ -23,7 +26,7 @@ const captions = {
     caption_retrieval_failed: 'Public caption retrieval failed.',
 };
 const video = {
-    not_detected:'not detected', downloaded:'downloaded', skipped:'detected · download off', detected:'detected',
+    broadcast:'X broadcast detected', not_detected:'not detected', downloaded:'downloaded', skipped:'detected · download off', detected:'detected',
     failed:'detected · download failed. Check the server media limit or retry.',
 };
 type Code = keyof typeof captions;
@@ -46,7 +49,7 @@ export function videoSteps(results:VideoResult[]=[]) {
         const detail=v.captions.map(c=>captions[c]).join(' ')+(v.http_status?' HTTP '+v.http_status+'.':'')+
             (v.timeout?' Request timed out.':'');
         if(v.video==='not_detected')return [{text:detail,tone:v.captions.includes('no_video')?'neutral':'warn'}];
-        return [{text:name+' '+video[v.video],tone:v.video==='failed'?'warn':v.video==='downloaded'?'good':'neutral'},
+        return [{text:v.video==='broadcast'?video.broadcast:name+' '+video[v.video],tone:v.video==='failed'?'warn':v.video==='downloaded'?'good':'neutral'},
             {text:detail,tone:v.captions.some(c=>c==='retrieved'||c==='transcribed')?'good':'warn'}];
     });
 }

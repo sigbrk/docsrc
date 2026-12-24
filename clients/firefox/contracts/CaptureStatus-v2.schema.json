@@ -41,7 +41,7 @@
             "additionalProperties": false,
             "required": ["video", "captions"],
             "properties": {
-              "video": {"enum": ["not_detected", "detected", "downloaded", "failed", "skipped"]},
+              "video": {"enum": ["not_detected", "detected", "broadcast", "downloaded", "failed", "skipped"]},
               "captions": {
                 "type": "array",
                 "minItems": 1,

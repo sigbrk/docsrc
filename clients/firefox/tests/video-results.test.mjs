@@ -16,3 +16,10 @@ test('video and caption diagnostics are independent and exclude provider data',(
     assert.equal(videoResults([{video:'failed',captions:['constructor']}]),undefined);
     assert.equal(videoSteps(videoResults([{video:'not_detected',captions:['no_video']}]))[0].tone,'neutral');
 });
+
+test('broadcast replay outcomes are distinct from missing video attachments',()=>{
+    const steps=videoSteps(videoResults([{video:'broadcast',captions:['broadcast_not_ended']}]));
+    assert.equal(steps[0].text,'X broadcast detected');
+    assert.equal(steps[1].tone,'warn');
+    assert.match(steps[1].text,/replay available/);
+});

@@ -210,7 +210,9 @@ def post(item: dict, *, quoted: bool = False) -> dict:
         node.update(replying_to_status=str(item.get("in_reply_to") or ""),
                     replying_to=item.get("in_reply_to_screen_name") or "")
     for link in item.get("urls") or []:
-        if isinstance(link, str) and re.fullmatch(r"https://(?:x|twitter)\.com/i/article/\d+", link):
+        if isinstance(link, dict):
+            link = link.get("expanded_url")
+        if isinstance(link, str) and re.fullmatch(r"https://(?:x|twitter)\.com/i/(?:article/\d+|broadcasts/[A-Za-z0-9_]{1,64})", link):
             if link not in node["text"]:
                 node["text"] += " " + link
     if not quoted and isinstance(item.get("quote"), dict):

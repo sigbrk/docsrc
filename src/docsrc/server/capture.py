@@ -551,7 +551,7 @@ def _caption_results(result: dict, raw: bytes) -> None:
         if not isinstance(item, dict) or not (codes := caption_codes(item)):
             continue
         video = item.get("video")
-        entry = {"video": video if video in ("downloaded", "skipped", "failed") else "detected",
+        entry = {"video": video if video in ("downloaded", "skipped", "failed", "broadcast") else "detected",
                  "captions": codes}
         status = item.get("http_status")
         if "retrieved" not in codes and type(status) is int and 300 <= status <= 599:
