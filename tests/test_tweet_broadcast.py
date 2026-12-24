@@ -14,7 +14,7 @@ from docsrc.acquisition.tweet_captions import retrieve
 from docsrc.core.commands import LOCAL_OWNER
 from docsrc.core.installation import initialize, open_installation
 from docsrc.core.library import Library
-from docsrc.server.capture import submit
+from docsrc.server.capture import CaptureConflict, submit
 from test_transcript_acquisition import VTT
 
 BID = "2DemoReplayABC"
@@ -62,16 +62,18 @@ class BroadcastTest(TestCase):
                   patch("docsrc.acquisition.tweet_captions.retrieve",
                         side_effect=lambda *a,**kw:retrieve(*a,runner=runner,**kw)) as lookup):
                 library=Library(installation,db)
-                with patch("docsrc.acquisition.tweet_broadcast.require",side_effect=OSError()):
-                    missed=submit(library,LOCAL_OWNER,capture("none"))
-                    self.assertEqual(missed["items"][0]["video_results"],[{"video":"broadcast","captions":["yt_dlp_missing"]}])
                 with patch("docsrc.acquisition.tweet_broadcast.require"):
-                    for mode in ("none","all"):
-                        raw=capture(mode)
-                        receipt=submit(library,LOCAL_OWNER,raw)
-                        self.assertEqual(receipt["items"][0]["video_results"],[{"video":"broadcast","captions":["retrieved"]}])
-                        self.assertEqual(submit(library,LOCAL_OWNER,raw),receipt)
-                self.assertEqual(lookup.call_count,3)
+                    with patch("docsrc.acquisition.tweet_captions.fetch",return_value=b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=100\nstream.m3u8"):
+                        with self.assertRaisesRegex(CaptureConflict,"playlist listed no subtitles"):
+                            submit(library,LOCAL_OWNER,capture("all"))
+                        self.assertFalse(library.list(LOCAL_OWNER))
+                    status=submit(library,LOCAL_OWNER,capture("none"))
+                    self.assertNotIn("video_results",status["items"][0])
+                    raw=capture("all")
+                    receipt=submit(library,LOCAL_OWNER,raw)
+                    self.assertEqual(receipt["items"][0]["video_results"],[{"video":"broadcast","captions":["retrieved"]}])
+                    self.assertEqual(submit(library,LOCAL_OWNER,raw),receipt)
+                self.assertEqual(lookup.call_count,2)
                 current,=library.list(LOCAL_OWNER)
                 text=library.read_markdown(LOCAL_OWNER,current["document_id"])
                 for part in (URL.encode(),LINK.encode(),b"A conversation",b"We will begin"):

@@ -26,6 +26,7 @@ from docsrc.acquisition.progress import with_progress
 from docsrc.acquisition.images import validate_image
 from docsrc.acquisition.identity_hint import reference_identity
 from docsrc.acquisition.network import clean_url, failure_detail
+from docsrc.acquisition.tweet_captions import TweetVideoUnavailable
 from docsrc.acquisition.supplied import TWEET_FALLBACK_PRODUCER, TWEET_FALLBACK_ROLE, snapshot_packet
 from docsrc.acquisition.tweet_identity import live_status_id
 from docsrc.acquisition.x_article import (EXTRACTOR as X_ARTICLE_EXTRACTOR, MAX_BROWSER_IMAGES,
@@ -473,7 +474,7 @@ def _prepare(capture: Capture,actor: Actor, *, received_at: str) -> tuple[Intake
         media_save=item.handling_intent in {"retain","save_and_forward"} and item.metadata.get("tweet_media")=="all"
         value=AcquisitionRequest(locator,profile="auto",tags=tags,observation_assets=tuple(extras),
                                  reprocess=media_save or item.large_media_override,tweet_media=tweet_media,
-                                 tweet_caption_language=item.tweet_caption_language or (
+                                 tweet_caption_language=None if tweet_media=="none" else item.tweet_caption_language or (
                                      "en" if item.large_media_override and item.profile_hint=="tweet" else None),
                                  youtube_audio_fallback=item.youtube_audio_fallback or (
                                      item.large_media_override and item.profile_hint=="youtube"),
@@ -550,7 +551,7 @@ def _caption_results(result: dict, raw: bytes) -> None:
     for item in data["outcomes"][:MAX_VIDEOS]:
         if not isinstance(item, dict) or not (codes := caption_codes(item)):
             continue
-        video = item.get("video")
+        video = "failed" if item.get("video") == "size_limit" else item.get("video")
         entry = {"video": video if video in ("downloaded", "skipped", "failed", "broadcast") else "detected",
                  "captions": codes}
         status = item.get("http_status")
@@ -892,7 +893,7 @@ def submit_steps(library: Library,actor: Actor,raw: bytes,*,image: bool=False,pr
         with db:
             db.execute("UPDATE capture_requests SET note=NULL,rationale=NULL WHERE actor=? AND collection=? AND capture_id=?",
                        (actor.id,command.collection,meta["capture_id"]))
-        if isinstance(exc,(IntakeBlocked,YouTubeAcquisitionError)):
+        if isinstance(exc,(IntakeBlocked,YouTubeAcquisitionError,TweetVideoUnavailable)):
             current=_capture_row(library,actor,cid,collection)
             has_result=current["delivery_event_id"] or any(db.execute(
                 f"SELECT 1 FROM {table} WHERE actor=? AND collection=? AND id=?",args).fetchone()

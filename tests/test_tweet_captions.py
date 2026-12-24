@@ -19,7 +19,7 @@ from docsrc.core.library import Library, packet_fingerprint
 from docsrc.core.models import AcquisitionRequest, Artifact, sha256
 from docsrc.core.prepared import encode_packets, encode_request
 from docsrc.core.representation import read_packet
-from docsrc.server.capture import capabilities, submit
+from docsrc.server.capture import CaptureConflict, capabilities, submit
 from test_transcript_acquisition import VTT
 
 STATUS="1234567890123456789"
@@ -88,7 +88,7 @@ class XCaptionTest(unittest.TestCase):
                 return post
             self.assertEqual(url,VIDEO_URL)
             if limit<len(video_bytes):
-                raise ProviderResponseError("fixture: media exceeds budget")
+                raise ProviderResponseError("fixture: provider response exceeds byte limit")
             events.append("video")
             return video_bytes
 
@@ -121,8 +121,9 @@ class XCaptionTest(unittest.TestCase):
                 os.environ.pop("DOCSRC_MAX_ARTIFACT_MIB",None)
                 os.environ.pop("DOCSRC_MAX_PACKET_MIB",None)
                 lib = Library(i,db)
-                normal = submit(lib,LOCAL_OWNER,json.dumps({**body,"capture_id":str(uuid4()),"items":[item]}).encode())
-                self.assertEqual(normal["items"][0]["processing_state"],"registered")
+                with self.assertRaisesRegex(CaptureConflict,"size limit.*Caption lookup was disabled"):
+                    submit(lib,LOCAL_OWNER,json.dumps({**body,"capture_id":str(uuid4()),"items":[item]}).encode())
+                self.assertFalse(lib.list(LOCAL_OWNER))
                 self.assertEqual(events,[])
                 large = {**body,"capture_id":str(uuid4()),"items":[{**item,"large_media_override":True}]}
                 response = submit(lib,LOCAL_OWNER,json.dumps(large).encode())
@@ -140,7 +141,7 @@ class XCaptionTest(unittest.TestCase):
     def test_firefox_capture_saves_focal_video_captions(self):
         item={"item_id":"1","kind":"web_capture","locator":URL,"profile_hint":"tweet",
               "capture_intent":"link_only","acquisition_policy":"server_if_allowed",
-              "tweet_caption_language":"en","metadata":{"status_id":STATUS,"tweet_media":"none"}}
+              "tweet_caption_language":"en","metadata":{"status_id":STATUS,"tweet_media":"all"}}
         body={"schema_version":2,"capture_id":str(uuid4()),"source_channel":"firefox",
               "sensitivity":"public","items":[item]}
         focal={**self.fixture(),"url":URL,"text":"Fixture post","author":{"screen_name":"fixture"},"lang":"en"}
@@ -168,7 +169,7 @@ class XCaptionTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError,"individual public X post"):
                     submit(library,LOCAL_OWNER,json.dumps({**body,"items":[
                         {**item,"acquisition_policy":"none","capture_intent":"bookmark"}]}).encode())
-                with (patch("docsrc.acquisition.tweet.live_http",return_value=post),
+                with (patch("docsrc.acquisition.tweet.live_http",side_effect=lambda url,media,**kw:b"invalid" if media else post),
                       patch("docsrc.acquisition.tweet_captions.require"),
                       patch("docsrc.acquisition.tweet_captions.retrieve",
                             side_effect=lambda *args,**opts:retrieve(*args,runner=runner,**opts)) as captions):
@@ -179,20 +180,21 @@ class XCaptionTest(unittest.TestCase):
                     self.assertEqual(submit(library,LOCAL_OWNER,json.dumps(body).encode()),receipt)
                     captions.assert_called_once()
 
-    def test_save_again_recovers_public_hls_captions_with_video_download_off(self):
+    def test_status_only_then_save_again_recovers_public_hls_captions_without_video(self):
         master="https://video.twimg.com/amplify_video/123/pl/master.m3u8"
         track="https://video.twimg.com/amplify_video/123/pl/s0/captions.m3u8"
         segment="https://video.twimg.com/subtitles/amplify_video/123/0/fixture.vtt"
         item={"item_id":"1","locator":URL,"profile_hint":"tweet","capture_intent":"link_only",
               "acquisition_policy":"server_if_allowed","tweet_caption_language":"en",
-              "metadata":{"status_id":STATUS,"tweet_media":"none"}}
+              "metadata":{"status_id":STATUS,"tweet_media":"all"}}
         body={"schema_version":2,"capture_id":str(uuid4()),"source_channel":"firefox",
               "sensitivity":"public","items":[item]}
         focal={**self.fixture(),"url":URL,"text":"Fixture post","author":{"screen_name":"fixture"},"lang":"en"}
         focal.pop("quote")
 
         def provider(url, *, media, **kwargs):
-            self.assertFalse(media, "capturing captions must not fetch the video")
+            if media:
+                raise OSError("fixture download failed")
             return json.dumps({"code":200,"status":focal,"thread":[focal]}).encode()
 
         def captions(url, limit, host, **kwargs):
@@ -212,18 +214,19 @@ class XCaptionTest(unittest.TestCase):
                   patch("docsrc.acquisition.tweet.live_http",side_effect=provider),
                   patch("docsrc.acquisition.tweet_captions.fetch",side_effect=captions) as network):
                 library=Library(installation,db)
-                with patch("docsrc.acquisition.tweet_captions.require",side_effect=OSError("yt-dlp unavailable")):
-                    missed=submit(library,LOCAL_OWNER,json.dumps(body).encode())
-                    self.assertEqual(missed["items"][0]["video_results"],
-                                     [{"video":"skipped","captions":["no_master","yt_dlp_missing"]}])
-                self.assertFalse(db.execute("SELECT 1 FROM artifacts WHERE role='caption'").fetchone())
+                item["metadata"]["tweet_media"]="none"
+                with patch("docsrc.acquisition.tweet_captions.retrieve") as lookup:
+                    status=submit(library,LOCAL_OWNER,json.dumps(body).encode())
+                    lookup.assert_not_called()
+                    self.assertNotIn("video_results",status["items"][0])
+                item["metadata"]["tweet_media"]="all"
                 focal["media"]["all"][1]["formats"]=[{"container":"m3u8","url":master}]
                 raw=json.dumps({**body,"capture_id":str(uuid4())}).encode()
                 with patch("docsrc.acquisition.tweet_captions.require",side_effect=AssertionError("unexpected yt-dlp")):
                     receipt=submit(library,LOCAL_OWNER,raw)
                     self.assertEqual(submit(library,LOCAL_OWNER,raw),receipt)
                 self.assertEqual(receipt["items"][0]["video_results"],
-                                 [{"video":"skipped","captions":["retrieved"]}])
+                                 [{"video":"failed","captions":["retrieved"]}])
                 self.assertEqual([call.args[0] for call in network.call_args_list],[master,track,segment])
                 self.assertEqual(db.execute("SELECT sha256 FROM artifacts WHERE role='caption'").fetchone()[0],sha256(VTT))
                 current,=library.list(LOCAL_OWNER)
@@ -235,7 +238,7 @@ class XCaptionTest(unittest.TestCase):
                 self.assertEqual(missing["items"][0]["video_results"],
                                  [{"video":"not_detected","captions":["no_video"]}])
 
-    def test_failed_track_keeps_verified_receipt_and_diagnostic_without_provider_data(self):
+    def test_failed_video_and_track_reject_before_save_or_forward_without_provider_data(self):
         from docsrc.acquisition.progress import with_progress
         focal={**self.fixture(),"url":URL,"text":"Fixture post","author":{"screen_name":"fixture"},"lang":"en"}
         focal.pop("quote")
@@ -266,17 +269,22 @@ class XCaptionTest(unittest.TestCase):
                     raw=json.dumps({"schema_version":2,"capture_id":str(uuid4()),"source_channel":"firefox",
                                     "sensitivity":"public","items":[item]}).encode()
                     phases=[]
-                    receipt=with_progress(lambda:submit(library,LOCAL_OWNER,raw),phases.append)
-                    self.assertEqual(receipt,submit(library,LOCAL_OWNER,raw))
-                    result=receipt["items"][0]
-                    self.assertEqual(result["processing_state"],"registered")
-                    self.assertEqual(result["video_results"],[{"video":"failed","http_status":403,
-                        "captions":["download_failed","yt_dlp_missing"]}])
-                    self.assertNotIn("private",json.dumps(result))
+                    with self.assertRaisesRegex(CaptureConflict,"HTTP 403") as error:
+                        with_progress(lambda:submit(library,LOCAL_OWNER,raw),phases.append)
+                    self.assertEqual(error.exception.code,"capture_rejected")
+                    self.assertNotIn("private",str(error.exception))
                     self.assertIn("caption_track",phases)
                     self.assertIn("caption_warning",phases)
-                current,=library.list(LOCAL_OWNER)
-                self.assertIn(b"HTTP 403",library.read_markdown(LOCAL_OWNER,current["document_id"]))
+                    self.assertFalse(library.list(LOCAL_OWNER))
+                    self.assertFalse(db.execute("SELECT 1 FROM delivery_events").fetchone())
+                # A verified archived video makes missing subtitles a warning.
+                def archived(url, *, media, **kwargs):
+                    return b"\x00\x00\x00\x18ftypmp42" if media else post
+                with patch("docsrc.acquisition.tweet.live_http",side_effect=archived):
+                    receipt=submit(library,LOCAL_OWNER,raw)
+                    self.assertEqual(receipt["items"][0]["processing_state"],"registered")
+                    self.assertEqual(receipt["items"][0]["video_results"][0]["video"],"downloaded")
+                    self.assertTrue(db.execute("SELECT 1 FROM artifacts WHERE role='media'").fetchone())
 
     def test_twex_ordered_attachments_keep_caption_playlist_and_silent_segments(self):
         from docsrc.acquisition.twex import post

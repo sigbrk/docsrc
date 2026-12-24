@@ -423,11 +423,12 @@ serve(state, 0)
   const saveTweet=page.getByRole("button",{name:"Save to library",exact:true});
   await saveTweet.click();
   await page.locator("#notice").filter({hasText:"Fixture recorded the tweet draft"}).waitFor();
-  assert.equal(tweetDrafts[0].tweetCaptionLanguage,"en");
+  assert.equal(tweetDrafts[0].tweetCaptionLanguage,undefined);
+  assert.equal(await language.isVisible(),false);
   assert.equal(tweetDrafts[0].tweetMedia,"none");
   assert.equal(tweetDrafts[0].largeMediaOverride,undefined);
-  await language.fill("");
   await media.check();
+  await language.fill("");
   await largeMedia.check();
   await saveTweet.click();
   await page.locator("#notice").filter({hasText:"Fixture recorded the tweet draft"}).waitFor();
@@ -597,14 +598,13 @@ serve(state, 0)
   assert.equal(thread.snapshot.scope,"visible_post");
   assert.equal(thread.snapshot.content,"Only the focal post is visible.");
   const failedTrack=await captureAutomatic("https://x.com/example/status/47",`<article data-testid="tweet">
-   <a href="/example/status/47"><time>Dec 1</time></a><div data-testid="tweetText">Video fixture</div></article>`,{notice:"Saved. Check the video and caption warnings above."});
+   <a href="/example/status/47"><time>Dec 1</time></a><div data-testid="tweetText">Video fixture</div></article>`,{notice:"Nothing saved or forwarded."});
   assert.equal(failedTrack.tweet_caption_language,"en");
   await page.locator("#captureSteps [data-tone=warn]").filter({hasText:"HTTP 403"}).waitFor();
-  assert.match(await page.locator("#captureSteps").innerText(),/Video detected · download failed/);
-  assert.match(await page.locator("#captureSteps").innerText(),/Captions detected/);
-  await page.getByRole("button",{name:"Save again",exact:true}).waitFor();
-  await page.reload();
-  await page.locator("#recentReceipts .receipt-detail").filter({hasText:"HTTP 403"}).waitFor({state:"attached"});
+  assert.match(await page.locator("#captureSteps").innerText(),/Video 1 was not downloaded/);
+  assert.doesNotMatch(await page.locator("#notice").innerText(),/Pending submissions/);
+  await page.getByRole("button",{name:"Save to library",exact:true}).waitFor();
+  assert.equal(await page.locator("#recentReceipts .receipt-detail").filter({hasText:"HTTP 403"}).count(),0);
   const visiblePost=await captureAutomatic("https://x.com/example/status/46",`<article data-testid="tweet">
    <a href="/example/status/46"><time>Dec 1</time></a><div data-testid="tweetText">The post from Firefox.</div></article>`,
    {notice:"Visible X post saved. Native retrieval was unavailable."});

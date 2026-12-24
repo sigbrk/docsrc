@@ -174,12 +174,16 @@ def caption_detail(item: dict) -> str:
     return " ".join(details)
 
 
-def retrieve(focal: dict, locator: str, language: str,
-             *, runner: Callable = bounded_stdout, video_states: dict[str, str] | None = None,
+class TweetVideoUnavailable(CoreError):
+    """No usable video or transcript for a requested browser capture."""
+
+
+def retrieve(focal: dict, locator: str, language: str | None,
+             *, runner: Callable = bounded_stdout, require_video: bool = False, video_states: dict[str, str] | None = None,
              downloaded_videos: dict[str, Artifact] | None = None) -> tuple[str, tuple[Artifact, ...]]:
     """Transcribe only an exact focal attachment after confirming no matching captions."""
     sid = live_status_id(locator)
-    if str(focal.get("id")) != sid or not CAPTION_LANGUAGE.fullmatch(language):
+    if str(focal.get("id")) != sid or (language is not None and not CAPTION_LANGUAGE.fullmatch(language)):
         raise ValueError("invalid focal caption request")
     targets = focal_video_targets(focal)
     broadcast = focal_broadcast(focal)
@@ -189,6 +193,23 @@ def retrieve(focal: dict, locator: str, language: str,
     else:
         broadcast = None
     if not targets:
+        return "", ()
+
+    def check_video(item: dict) -> None:
+        if item.get("video") == "downloaded" or item.get("status") in {"retrieved", "transcribed"}:
+            return
+        detail = caption_detail(item) if language else "Caption lookup was disabled."
+        failure = "exceeded the download size limit" if item.get("video") == "size_limit" else "was not downloaded"
+        raise TweetVideoUnavailable(
+            f"Video {item['media_index']} {failure}. {detail} Nothing saved or forwarded. "
+            "Retry with Allow larger media for this capture, or turn off Include images and videos for the post only."
+        )
+
+    if language is None:
+        if not require_video:
+            return "", ()
+        for index, video in targets:
+            check_video({"media_index": index, "video": (video_states or {}).get(video.get("url"))})
         return "", ()
     body, assets, outcomes = [], [], []
     total_bytes, processed = 0, set()
@@ -367,6 +388,9 @@ def retrieve(focal: dict, locator: str, language: str,
         body.insert(0, f"[X broadcast replay]({broadcast.url})")
     if any(o["status"] not in {"retrieved", "transcribed"} for o in outcomes):
         report("caption_warning")
+    if require_video:
+        for item in outcomes:
+            check_video(item)
     assets.append(Artifact("provenance", "x-caption-info.json", "application/json",
                            json.dumps({"status_id": sid, "outcomes": sorted(outcomes,key=lambda o:o["media_index"])},
                                       sort_keys=True, separators=(",", ":")).encode()))

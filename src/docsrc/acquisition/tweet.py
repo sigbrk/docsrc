@@ -228,17 +228,19 @@ def tweet(locator: str, *, record: Artifact | None = None, include_thread: bool 
     if not body.strip():
         raise CoreError("tweet has no readable content or archived media")
     caption_assets=()
-    if caption_language is not None and not preview and fetcher.focal is not None:
+    require_video = "video" in kinds and any(a.role == "capture_observation" for a in article_observations)
+    if (caption_language or require_video) and not preview and fetcher.focal is not None:
         from .tweet_captions import retrieve
         downloaded = {}
-        if large_media_override and "video" in kinds:
-            for attachment in capture["media"]:
-                key = attachment.get("local_path", "").removeprefix("docsrc-asset:")
-                if key in media and media[key].media_type.startswith("video/"):
-                    downloaded[attachment["url"]] = media[key]
-        video_states = {m["url"]: "downloaded" if m.get("local_path") else
+        for attachment in capture["media"]:
+            digest = attachment.get("local_path", "").removeprefix("docsrc-asset:")
+            if digest in media and media[digest].media_type.startswith("video/"):
+                downloaded[attachment["url"]] = media[digest]
+        video_states = {m["url"]: "downloaded" if m["url"] in downloaded else
+                        "size_limit" if "exceeds byte limit" in m.get("error", "") else
                         "skipped" if m.get("skipped") else "failed" for m in capture["media"]}
         caption_body,caption_assets=retrieve(fetcher.focal,url,caption_language,video_states=video_states,
+            require_video=require_video,
             **({"downloaded_videos": downloaded} if large_media_override and "video" in kinds else {}))
         if caption_body:
             body+="\n\n## Video transcripts\n\n"+caption_body

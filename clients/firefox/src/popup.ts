@@ -93,6 +93,7 @@ const pendingFeedback=new Map<string,string>();
 let pendingSignature='';
 let pendingRefresh=0;
 let completedId:string|undefined;
+let rejectedCapture:string|undefined;
 let localCapture: {id:string;operation:string;message:string;progress:CaptureProgress} | undefined;
 let elapsedSince: number | undefined;
 let elapsedTimer: ReturnType<typeof setInterval> | undefined;
@@ -265,6 +266,10 @@ function renderProgress(entries=state.pendingCaptures??[]) {
     const aggregate=count>1&&!foreground;
     const receipt=!current&&completedId&&state.last?.id===completedId&&!state.last.stale?state.last:undefined;
     const results=videoSteps(receipt?.items[0]?.video_results);
+    if(!current&&!receipt&&rejectedCapture){
+        text('capturePhase','Capture failed');
+        results.push({text:rejectedCapture,tone:'warn'});
+    }
     if(receipt&&results.length)text('capturePhase',receipt.outcome.label+' · Video and captions');
     const inLadder=renderCaptureSteps(aggregate?[]:current?.progress?.phases??[],
         aggregate?undefined:current?.progress?.phase,results);
@@ -466,7 +471,7 @@ function updateConstraints() {
     hide('largeMediaOption',!canOverride);
     hide('largeMediaHint',!largeMedia.checked);
     text('tweetCaptionHint',largeMedia.checked?'Leave blank to look for English captions.':'Leave blank to skip captions.');
-    const canRequestCaptions=canRetrieveTweet&&!!state.capabilities?.tweetCaptions;
+    const canRequestCaptions=canRetrieveTweet&&field('tweetMedia').checked&&!!state.capabilities?.tweetCaptions;
     hide('tweetCaptions', !canRequestCaptions);
     field('tweetCaptionLanguage').disabled = !canRequestCaptions;
     const pageTitle=target.title || (profile ? '@'+profile.handle : target.linkTarget ? 'Selected link' : 'Capture input');
@@ -559,6 +564,7 @@ async function submitCapture(handling:Handling) {
         handling==='save_and_forward'?'Save & forward':bookmarkOnSave?'Save and bookmark':'Save';
     const subject=captureSubject();
     completedId=undefined;
+    rejectedCapture=undefined;
     localCapture={id:clientKey,operation,message:'Preparing capture in Firefox…',progress:{startedAt:Date.now()}};
     notice('');
     renderProgress();
@@ -599,6 +605,7 @@ async function submitCapture(handling:Handling) {
         const completed=result.completedCapture===clientKey;
         const receipt=completed&&result.last?.id===clientKey?result.last:undefined;
         completedId=receipt?.id;
+        rejectedCapture=result.submissionError;
         if(completed||result.pendingCaptures?.some(p=>p.id===clientKey)){
             await forgetDraft();
             field('bookmarkOnSave').checked=false;
@@ -618,8 +625,7 @@ async function submitCapture(handling:Handling) {
             ? receipt.outcome.label+'. '+receipt.outcome.detail : savedFallback?'Visible X post saved. Native retrieval was unavailable.':
             savedArticle?'X Article saved to the Library.':'Capture submitted.'):
             (result.statusMessage?result.statusMessage+' ':'')+'Check this capture under Pending submissions.';
-        notice(completed?feedback:failure(operation,result.submissionError??feedback,subject,
-            result.submissionError?'Check this capture under Pending submissions.':undefined),!completed);
+        notice(completed?feedback:failure(operation,result.submissionError??feedback,subject),!completed);
     } finally {
         localCapture=undefined;
         renderProgress();
