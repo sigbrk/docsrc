@@ -1042,7 +1042,9 @@ class Staging:
                 available.update(self._candidate_types(row))
         choices={sx_key(value):value for value in sorted(authors.values(),key=lambda name:name.startswith("@"))}
         aliases=search_aliases(self.library,actor,collection,choices,variants,handles,profile_names)
-        return {"authors":sorted(authors.values(),key=str.casefold),"author_labels":labels,"author_aliases":aliases,
+        from .search_query import sources
+        options=sources(self.db,actor,collection)
+        return {**({"sources":options} if options else {}),"authors":sorted(authors.values(),key=str.casefold),"author_labels":labels,"author_aliases":aliases,
                 "tags":sorted(tags,key=str.casefold),
                 "kinds":list(KINDS),"file_types":list(FILE_TYPES),
                 "available_kinds":sorted(available.intersection(KINDS)),
@@ -1121,7 +1123,7 @@ class Staging:
         from .admission_classifier import assessment_order,CANDIDATE_ASSESSMENT_ORDER
         order=assessment_order(sort,"assessment","c.updated_at DESC,c.id")
         source="stage_candidates c"
-        if sort!="newest":
+        if sort not in ("newest","oldest"):
             # Rank the retained decision metadata once, rather than scan all
             # linked assessments per candidate or read staged payloads to sort.
             scope=""
@@ -1145,45 +1147,73 @@ class Staging:
             args[0:0]=sort_args
         return "SELECT c.* FROM "+source+" WHERE "+" AND ".join(clauses)+" ORDER BY "+order,args
 
-    def _search_rows(self, collection: str,state: str,query: str,author: str,kind: str="",*,tag: str="",selection: bool=False,sort: str="newest",source_filter=None):
+    def _search_rows(self, actor: Actor, collection: str,state: str,query: str,author: str,kind: str="",*,tag: str="",selection: bool=False,sort: str="newest",source_filter=None):
         """Search retained focal tweet text/display names in addition to metadata.
 
         No index or additional copy of private content. An explicit search
         may inspect bounded verified timeline records in the requested view;
         exact handle searches use the registered author/locator directly.
         """
-        query=query.strip()
-        author=author.strip()
-        sql,args=self._matching_rows(collection,state,"","",tag=tag,selectable=selection,sort=sort,source_filter=source_filter)
-        if not query and not author:
-            yield from (row for row in self.db.execute(sql,args) if self._matches_kind(row,kind))
-            return
-        def matching_ids(keyword,name):
-            stmt,params=self._matching_rows(collection,state,keyword,name,selectable=selection,source_filter=source_filter)
-            return {r[0] for r in self.db.execute(stmt.replace("SELECT c.*","SELECT c.id",1),params)}
-        query_matches=matching_ids(query,"") if query else set()
-        author_matches=matching_ids("",author) if author else set()
-        handle_search=author.startswith(("@","https://x.com/","https://twitter.com/"))
+        from .search_query import parse, source_id
+        from .source_filter import load_source_filter
+        fields = parse(query,stage=True)
+        sort = fields.pop("sort",[sort])[0]
+        if author.strip():
+            fields["from"].append(author.strip())
+        if kind:
+            fields["type"].append(kind)
+        if tag:
+            fields["tag"].append(tag)
+        sql,args=self._matching_rows(collection,state,"","",selectable=selection,sort=sort,source_filter=source_filter)
+        # Evaluate metadata once per clause, then inspect at most one focal
+        # tweet per candidate when registered fields cannot decide the match.
+        groups = []
+        for field, values in fields.items():
+            key = field.lstrip("-")
+            matches = []
+            for value in values:
+                ids = set()
+                if key=="type":
+                    if value not in FILTER_KINDS:
+                        raise ValueError("invalid staging kind")
+                else:
+                    scope = load_source_filter(self.db,actor,collection,source_id(self.db,collection,value)) if key=="source" else None
+                    stmt,params=self._matching_rows(collection,state,value if key=="text" else "",
+                        value if key=="from" else "",tag=value if key=="tag" else "",
+                        selectable=selection,source_filter=scope)
+                    ids = {r[0] for r in self.db.execute(stmt.replace("SELECT c.*","SELECT c.id",1),params)}
+                matches.append((value,ids))
+            groups.append((key,field.startswith("-"),matches))
+
         for row in self.db.execute(sql,args):
-            if not self._matches_kind(row,kind):continue
-            keyword_ok=not query or row["id"] in query_matches
-            author_ok=not author or row["id"] in author_matches
-            if keyword_ok and author_ok:
-                yield row
-                continue
-            if (handle_search and not author_ok) or not row["input_payload"]:
-                continue
-            directory,plan=self._payload(row,"input_payload")
-            if plan["kind"]!="request" or plan["request"].get("profile")!="tweet":
-                continue
-            tweet=_timeline_preview(directory,plan["request"],detail=False)
-            if tweet is None:
-                continue
-            if not author_ok:
-                author_ok=author.casefold() in (tweet["author"]+" "+tweet["handle"]).casefold()
-            if not keyword_ok:
-                keyword_ok=query.casefold() in (tweet["text"]+" "+tweet["author"]+" "+tweet["handle"]).casefold()
-            if keyword_ok and author_ok:
+            preview = None
+            def hit(key,value,ids):
+                nonlocal preview
+                if key=="type":
+                    return self._matches_kind(row,value)
+                if row["id"] in ids:
+                    return True
+                if key not in {"text","from"} or not row["input_payload"]:
+                    return False
+                if key=="from" and value.startswith(("@","https://x.com/","https://twitter.com/")):
+                    return False
+                if preview is None:
+                    directory,plan=self._payload(row,"input_payload")
+                    preview = {}
+                    if plan["kind"]=="request" and plan["request"].get("profile")=="tweet":
+                        preview=_timeline_preview(directory,plan["request"],detail=False) or {}
+                if not preview:
+                    return False
+                text = preview["author"]+" "+preview["handle"]
+                if key=="text":
+                    text += " "+preview["text"]
+                return value.casefold() in text.casefold()
+
+            for key,negative,choices in groups:
+                combine = all if key in {"text","tag"} and not negative else any
+                if combine(hit(key,value,ids) for value,ids in choices)==negative:
+                    break
+            else:
                 yield row
 
     def classification_snapshot(self, actor: Actor, collection: str, *, reclassify: bool,
@@ -1197,7 +1227,7 @@ class Staging:
         from .source_filter import load_source_filter
         eligible=classification_candidates(self.db,collection)
         source_filter=load_source_filter(self.db,actor,collection,monitored_source) if monitored_source else None
-        return tuple((row["id"],row["revision"]) for row in self._search_rows(collection,"inbox",query,author,kind,
+        return tuple((row["id"],row["revision"]) for row in self._search_rows(actor,collection,"inbox",query,author,kind,
                      tag=tag,selection=True,sort=sort,source_filter=source_filter)
                      if eligible.get(row["id"]) is reclassify and row["id"] not in exclude)
 
@@ -1209,7 +1239,7 @@ class Staging:
             raise ValueError("invalid staging page")
         from .source_filter import load_source_filter
         source_filter=load_source_filter(self.db,actor,collection,monitored_source) if monitored_source else None
-        sql,args=self._matching_rows(collection,state,query,author,tag=tag,selectable=selection,sort=sort,source_filter=source_filter)
+        sql,args=self._matching_rows(collection,state,"",author,tag=tag,selectable=selection,sort=sort,source_filter=source_filter)
         filtered=bool(query.strip() or author.strip() or kind or tag or source_filter)
         from .admission_classifier import classification_candidates
         retry_states=classification_candidates(self.db,collection) if state=="inbox" else {}
@@ -1217,7 +1247,7 @@ class Staging:
             # One read snapshot across all matching pages. Return only fields
             # needed for eligibility and fenced batch actions, not excerpts.
             items=[]
-            for row in self._search_rows(collection,state,query,author,kind,tag=tag,selection=True,sort=sort,source_filter=source_filter):
+            for row in self._search_rows(actor,collection,state,query,author,kind,tag=tag,selection=True,sort=sort,source_filter=source_filter):
                 item=self._summary(row,include_delivery=False)
                 item["classified"]=any(a["proposed"] is not None for a in item.pop("classifications",[]))
                 assessed=retry_states.get(row["id"])
@@ -1233,7 +1263,7 @@ class Staging:
                     "reclassifiable_total":sum(item["reclassifiable"] for item in items)}
         if filtered:
             rows=[];total=0;unclassified_total=0;reclassifiable_total=0
-            for row in self._search_rows(collection,state,query,author,kind,tag=tag,sort=sort,source_filter=source_filter):
+            for row in self._search_rows(actor,collection,state,query,author,kind,tag=tag,sort=sort,source_filter=source_filter):
                 if offset<=total<offset+limit:rows.append(row)
                 total+=1
                 assessed=retry_states.get(row["id"])

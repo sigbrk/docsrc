@@ -181,7 +181,7 @@ AUDIT_OUTCOMES={
 }
 
 
-ASSESSMENT_SORTS = {"newest", "relevance_desc", "relevance_asc", "confidence_asc", "confidence_desc"}
+ASSESSMENT_SORTS = {"newest", "oldest", "relevance_desc", "relevance_asc", "confidence_asc", "confidence_desc"}
 CANDIDATE_ASSESSMENT_ORDER = "d.created_at DESC,d.request_id,d.actor"
 
 
@@ -193,8 +193,8 @@ def assessment_order(sort: str, alias: str, newest: str) -> str:
     """
     if sort not in ASSESSMENT_SORTS:
         raise ValueError("invalid classifier sort")
-    if sort=="newest":
-        return newest
+    if sort in {"newest","oldest"}:
+        return newest if sort=="newest" else newest.replace(" DESC"," ASC")
     direction="DESC" if sort.endswith("_desc") else "ASC"
     proposed=f"{alias}.proposed"
     def value(dimension: str, key: str) -> str:

@@ -112,6 +112,30 @@ class CatalogExportTest(unittest.TestCase):
             self.assertEqual([r["document_id"] for r in catalog.search(LOCAL_OWNER,Selection(kind=("book",)))["items"]],[second.document_id])
             self.assertEqual(len(catalog.search(LOCAL_OWNER,Selection(kind=("file:.txt","tweet")))["items"]),4)
 
+    def test_combined_query_terms_exclusions_and_paging(self):
+        from dataclasses import replace
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            for key,author,text in [("a","Alice Smith","blue sky"),("b","Bob","blue ocean sky"),("c","Chris","sky")]:
+                item=packet(key,key,text,authors=(author,),tags=("news","daily"),published="2025-02-01")
+                item=replace(item,metadata=replace(item.metadata,source_url="https://sub.example.org/"+key))
+                self.save(lib,key,item)
+            def count(query):
+                return Catalog(lib).search(LOCAL_OWNER,query=query,limit=1)["total"]
+            self.assertEqual(count('blue sky'),2)
+            self.assertEqual(count('"blue sky"'),1)
+            self.assertEqual(count('from:"Alice Smith" from:Bob -from:Chris site:example.org'),2)
+            self.assertEqual(count('sky -blue'),1)
+            self.assertEqual(count('sky -from:Bob -tag:other type:document tag:daily tag:news'),2)
+            self.assertEqual(count('indexed:false since:2025-02-01 until:2025-02-01 sort:oldest'),3)
+            self.assertEqual(count('website:https://sub.example.org/a -site:other.net -is:repost'),3)
+            self.assertEqual(count('-type:document'),0)
+            self.assertEqual(count('is:bookmarked'),0)
+            self.assertEqual(count('added:7d'),3)
+            for invalid in ('unknown:field','since:2025-02-30','indexed:maybe','sort:random','from:'):
+                with self.assertRaises(ValueError):
+                    count(invalid)
+
     def test_search_current_only_scope_nested_tags_and_date_precision(self):
         with open_installation(self.state) as (i,db):
             lib=Library(i,db)

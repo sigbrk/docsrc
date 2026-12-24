@@ -1,0 +1,99 @@
+"""Shared Library and Staging query syntax. Bound values never become SQL."""
+from __future__ import annotations
+
+from collections import defaultdict
+from datetime import datetime, timedelta, timezone
+import json
+import re
+import sqlite3
+from urllib.parse import urlsplit
+
+from .commands import Actor
+
+ALIASES = {"author":"from", "website":"site", "after":"since", "before":"until", "to":"until", "kind":"type"}
+FIELDS = {"from","tag","type","site","platform","source","origin","is","has","indexed","sort","since","until","added"}
+TOKEN = re.compile(r'(-?)(?:([a-zA-Z]+):(?!//))?("(?:\\.|[^"\\])*"|[^\s"]+)(?=\s|$)')
+
+
+def parse(query: str, *, stage: bool = False) -> dict[str, list[str]]:
+    fields = defaultdict(list)
+    if len(query.encode()) > 4096:
+        raise ValueError("Search exceeds 4096 bytes")
+    pos = 0
+    while pos < len(query):
+        if query[pos].isspace():
+            pos += 1
+            continue
+        match = TOKEN.match(query, pos)
+        if not match:
+            if query[pos]=='"':
+                fields["text"].append(query[pos:])
+                break
+            raise ValueError("Finish the quoted search value")
+        pos = match.end()
+        sign, name, raw = match.groups()
+        name = (name or "").lower()
+        name = ALIASES.get(name, name)
+        value = json.loads(raw) if raw.startswith('"') else raw
+        if not value.strip() or (not name and re.fullmatch(r"[a-zA-Z]+:", value)):
+            raise ValueError("Supply a search value")
+        if name and name not in ({"from","tag","type","sort","source"} if stage else FIELDS):
+            raise ValueError("Unknown filter for this view: "+name)
+        if name in {"sort","origin","since","until","added","indexed"}:
+            if sign:
+                raise ValueError("Use an explicit value for "+name)
+            fields[name].clear()
+        if name in {"site","platform"}:
+            value = {"x":"x.com","twitter":"x.com","youtube":"youtube.com","reddit":"reddit.com",
+                     "substack":"substack.com"}.get(value.lower(),value)
+            value = urlsplit(value if "://" in value else "//"+value).hostname or ""
+            if not re.fullmatch(r"[a-zA-Z0-9.:-]{1,253}", value):
+                raise ValueError("Use a valid website host")
+            name = "site"
+        if name == "from" and not stage:
+            value = value.removeprefix("@")
+        if name == "from" and value.startswith("-"):
+            sign, value = "-", value[1:]
+        if not value:
+            raise ValueError("Missing filter value")
+        if name == "indexed" and value not in ("true","false"):
+            raise ValueError("Use indexed:true or indexed:false")
+        if name == "is" and value not in ("bookmarked","repost"):
+            raise ValueError("Use is:bookmarked or is:repost")
+        if name == "has" and value not in ("video","image","audio"):
+            raise ValueError("Use has:video, has:image or has:audio")
+        if name in {"since","until","added"}:
+            op = value[0] if name == "added" and value[0] in "<>" else ""
+            value = value[len(op):]
+            if name=="added" and not op and value in ("today","yesterday"):
+                op = "="
+            relative = re.fullmatch(r"(\d{1,4})([dwmy])", value)
+            if relative or value in ("today","yesterday"):
+                days = (int(relative[1])*dict(d=1,w=7,m=30,y=365)[relative[2]]
+                        if relative else int(value=="yesterday"))
+                value = (datetime.now(timezone.utc).date()-timedelta(days=days)).isoformat()
+            value = op + datetime.strptime(value, "%Y-%m-%d").date().isoformat()
+        key = sign + (name or "text")
+        if value not in fields[key]:
+            fields[key].append(value)
+        if sum(map(len, fields.values())) > 32:
+            raise ValueError("Use up to 32 search clauses")
+    return fields
+
+
+def source_id(db: sqlite3.Connection, collection: str, value: str) -> str:
+    rows = db.execute("""SELECT id FROM sources WHERE collection=? AND
+        (id=? OR name=? COLLATE NOCASE OR EXISTS (
+            SELECT 1 FROM json_each(sources.aliases) WHERE value=? COLLATE NOCASE)) LIMIT 2""",
+        (collection,value,value,value)).fetchall()
+    if len(rows) != 1:
+        raise ValueError("Choose one matching monitored source")
+    return rows[0][0]
+
+
+def sources(db: sqlite3.Connection, actor: Actor, collection: str) -> list[dict]:
+    actor.require(collection)
+    if not actor.can_manage_identity or not actor.can_review:
+        return []
+    return [{"value":r[0],"label":r[1],"aliases":json.loads(r[2])}
+            for r in db.execute("SELECT id,name,aliases FROM sources WHERE collection=? ORDER BY name",(collection,))]

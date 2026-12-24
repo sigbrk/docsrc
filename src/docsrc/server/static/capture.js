@@ -2468,7 +2468,7 @@ async function visitDashboardView(change,{restore=true}={}){
   }
 }
 const dashboardTagOrigins=["all","manual","automated","semantic"];
-const searchRouteLimits={query:200,author:200,kind:32,tag:512};
+const searchRouteLimits={query:4096,author:200,kind:32,tag:512};
 function readSearchRoute(route,prefix){
   return Object.fromEntries(Object.entries(searchRouteLimits).map(([name,length])=>[name,(route.get(prefix+"-"+name)||"").slice(0,length)]));
 }
@@ -7460,8 +7460,11 @@ function setStageView(view,{navigate=true}={}){
   field("classifier-audit-outcome-field").hidden=view!=="audit";
   field("stage-keyword").placeholder=view==="audit"?"Keyword, author or type":"Keyword, author, tag or type";
   field("stage-selection").hidden=view==="audit";
-  if(view==="audit"&&(stageApplied.tag||queueSearches.stage.facets.tag)){
-    stageApplied.tag="";
+  if(changed&&navigate){
+    const state=queueSearches.stage;
+    if(view==="audit"){
+      stageApplied={query:state.text||"",author:chipValue("stage","author"),kind:chipValue("stage","kind"),tag:""};
+    }
     restoreQueueSearch("stage",stageApplied);
   }
   if(navigate&&activePage==="staging-page")rememberNavigation();
@@ -8152,14 +8155,8 @@ async function list(offset=0,refresh=false,{background=false}={}){
       stageReclassifiable=view==="inbox"?data.reclassifiable_total||0:0;
       matchCount("stage-match-count",data.total);
       appliedQueueFilters("stage",[
-        stageApplied.query&&"Keyword: "+stageApplied.query,
-        stageApplied.author&&"Author: "+stageApplied.author,
-        !audit&&stageApplied.tag&&"Tag: "+stageApplied.tag,
-        stageApplied.kind&&"Type: "+searchTypeLabel(stageApplied.kind),
-        stageSort!=="newest"&&"Sort: "+selectedOption("stage-sort"),
-        audit&&field("classifier-audit-days").selectedIndex>0&&selectedOption("classifier-audit-days"),
-        audit&&field("classifier-audit-outcome").selectedIndex>0&&selectedOption("classifier-audit-outcome")
-      ]);
+        queueSearches.stage.text&&"Keyword: "+queueSearches.stage.text
+      ],!!queueSearches.stage.chips.length);
       if(audit){
         if(!appendPage)panel.replaceChildren();
         const existing=new Set([...panel.children].map(row=>row.dataset.scrollKey));
@@ -8931,16 +8928,16 @@ function updateBulkContent(){
   }
 }
 field("filters").onsubmit=report(async()=>{
-  desk.parse("stage");
-  stageApplied=readQueueSearch("stage");
+  const applied=commitQueue("stage");if(!applied)return;
+  stageApplied=applied;
   clearStageSelection();rememberNavigation();await list();
   if(activePage==="staging-page")closeQueueFilters("stage");
 });
 function resetStageFilters(){
   stageApplied={query:"",author:"",kind:"",tag:""};stageSort="newest";
+  for(const id of ["classifier-audit-days","classifier-audit-outcome"])field(id).selectedIndex=0;
   restoreQueueSearch("stage",stageApplied);
   field("stage-sort").value=stageSort;
-  for(const id of ["classifier-audit-days","classifier-audit-outcome"])field(id).selectedIndex=0;
   setMonitoredScope("stage",null);clearStageSelection();
 }
 field("stage-clear-filters").onclick=report(async()=>{
@@ -8948,7 +8945,8 @@ field("stage-clear-filters").onclick=report(async()=>{
   resetStageFilters();desk.rememberOrder("stage");closeQueueFilters("stage");rememberNavigation();await list();
 });
 field("stage-sort").onchange=report(async()=>{
-  stageSort=field("stage-sort").value;rememberNavigation();await list();
+  const value=field("stage-sort").value;
+  queueControl("stage","sort",value==="newest"?"":value);
 });
 field("stage-select-all").onchange=report(()=>{
   if(field("stage-select-all").checked)return selectAllStage();
@@ -9083,8 +9081,14 @@ function classifyInbox(reclassify){
 for(const tab of document.querySelectorAll("[data-stage-view]"))tab.onclick=report(()=>visitDashboardView(async()=>{
   setStageView(tab.dataset.stageView);await list();
 }));
-field("classifier-audit-days").onchange=report(()=>{rememberNavigation();return list();});
-field("classifier-audit-outcome").onchange=report(()=>{rememberNavigation();return list();});
+field("classifier-audit-days").onchange=event=>{
+  const days=event.target.value;
+  queueControl("stage","period",days==="1"?"":days?days+"d":"all");
+};
+field("classifier-audit-outcome").onchange=event=>{
+  const outcome=event.target.value;
+  queueControl("stage","outcome",outcome==="all"?"":outcome);
+};
 setInterval(async()=>{
   if(activePage!=="staging-page"||!stagePending||stageListBusy||stageSelecting||document.hidden||sessionSuspended)return;
   try{await list(stageOffset,true);}catch{/* Keep the last committed view; Refresh remains available. */}
@@ -9754,78 +9758,262 @@ function queueSearchMatches(prefix,term,facet=null){
   }
   return ranked.sort((a,b)=>a.position-b.position).slice(0,12).map(match=>match.choice);
 }
-function renderQueueFacets(prefix){
-  const {facets,choices}=queueSearches[prefix],container=field(prefix+"-facets");
-  container.replaceChildren();
-  for(const [key,detail] of Object.entries(queueFacetNames)){
-    const value=facets[key];
-    if(!value)continue;
-    const label=choices.find(option=>option.facet===key&&option.value===value)?.label||(key==="kind"?searchTypeLabel(value):value);
-    const control=button(container,detail+": "+label+" ×",()=>{
-      delete facets[key];renderQueueFacets(prefix);
-      if(key==="website")syncLibraryWebsite();
-      const input=field(prefix+"-keyword");
-      input.focus({preventScroll:true});
-      input.form.requestSubmit();
-    },"quiet");
-    control.setAttribute("aria-label","Remove "+detail.toLowerCase()+" filter: "+label);
+const operatorNames={in:"in",author:"from",website:"site",kind:"type",tag:"tag",source:"source",
+  period:"period",outcome:"outcome",indexed:"indexed",sort:"sort",since:"since",until:"until",origin:"origin",is:"is",has:"has",added:"added",platform:"platform"};
+const operatorAliases={author:"from",website:"site",after:"since",before:"until",to:"until",kind:"type"};
+function facetFor(name){
+  return Object.keys(operatorNames).find(key=>operatorNames[key]===(operatorAliases[name]||name));
+}
+function operatorToken({facet,value,negative}){
+  return (negative?"-":"")+operatorNames[facet]+":"+(/[\s"\\]/.test(value)?JSON.stringify(value):value);
+}
+function queueOptions(prefix){
+  const options={in:["library","staging","bookmarks","inbox","filtered"],sort:[...field(prefix+"-sort").options].map(o=>o.value).filter(Boolean)};
+  if(prefix==="stage"&&stageView==="audit"){
+    options.period=["1d","7d","14d","30d","all"];
+    options.outcome=[...field("classifier-audit-outcome").options].map(o=>o.value);
   }
-  container.hidden=!container.children.length;
+  if(prefix==="library")Object.assign(options,{origin:["manual","automated","semantic"],indexed:["true","false"],
+    is:["repost","bookmarked"],has:["video","image","audio"],platform:["x","substack","youtube","reddit"],
+    since:["7d","30d","1y"],until:["today","yesterday"],added:["today","yesterday","7d","30d"]});
+  return options;
+}
+function querySuggestions(prefix,term){
+  const match=term.match(/(?:^|\s)(-?)([a-z]+):"?((?:(?!\s-?[a-z]+:)[^"])*)$/i);
+  if(!match){
+    const options=queueSearchMatches(prefix,term).filter(c=>prefix!=="stage"||stageView!=="audit"||["author","kind"].includes(c.facet));
+    const last=term.match(/(?:^|\s)(-?)([a-z]+)$/i);
+    if(last)for(const facet of ["author","kind",...(prefix==="stage"&&stageView==="audit"?[]:["tag","source"]),...(prefix==="library"?["website"]:[]),...Object.keys(queueOptions(prefix))]){
+      const name=operatorNames[facet];
+      if(name.startsWith(last[2].toLowerCase()))options.push({label:last[1]+name+":",detail:"Filter",start:last.index});
+    }
+    return options;
+  }
+  const facet=facetFor(match[2].toLowerCase()),key=match[3].toLowerCase();
+  if(!facet||prefix==="stage"&&stageView==="audit"&&["source","tag"].includes(facet))return [];
+  const values=queueOptions(prefix)[facet];
+  const choices=values?values.filter(v=>v.startsWith(key)).map(value=>({facet,value,label:value,detail:operatorNames[facet]})):
+    queueSearchMatches(prefix,match[3],facet);
+  return choices.map(choice=>({...choice,negative:!!match[1],query:term.slice(0,match.index).trim()}));
+}
+function putChip(chips,chip){
+  const {facet,value,negative=false}=chip;
+  if(["in","period","outcome","sort","since","until","origin","added","indexed"].includes(facet))
+    chips=chips.filter(c=>c.facet!==facet);
+  if(value&&!chips.some(c=>c.facet===facet&&c.value===value&&c.negative===negative))
+    chips.push({facet,value,negative});
+  return chips;
+}
+function splitQuery(prefix,text,initial=[],restore=false){
+  let chips=initial.slice(),words=[];
+  const options=queueOptions(prefix),stage=prefix==="stage",audit=stage&&stageView==="audit";
+  const tokens=/(?:^|\s)(-?)(?:([a-z]+):(?!\/\/))?("(?:\\.|[^"\\])*"|[^\s"]+)(?=\s|$)/gi;
+  let end=0;
+  for(const match of text.matchAll(tokens)){
+    if(text.slice(end,match.index).trim())throw Error("Finish the quoted value.");
+    end=match.index+match[0].length;
+    if(!match[2]){
+      if(/^-?[a-z]+:$/i.test(match[3]))throw Error("Supply a filter value.");
+      words.push(match[0].trim());continue;
+    }
+    const facet=facetFor(match[2].toLowerCase());
+    if(!facet||facet!=="in"&&stage&&!(audit?["author","kind","sort","period","outcome"]:["author","kind","tag","sort","source"]).includes(facet))
+      throw Error("Unknown filter in this view: "+match[2]);
+    let value=match[3].startsWith('"')?JSON.parse(match[3]):match[3],negative=!!match[1];
+    if(facet==="author"&&value.startsWith("-")){value=value.slice(1);negative=true;}
+    if(!value.trim())throw Error("Supply a filter value.");
+    if(negative&&(["in","sort","origin","since","until","added","indexed"].includes(facet)||audit))
+      throw Error("Choose a positive value for "+match[2]+".");
+    if(!restore){
+      const choices=queueSearches[prefix].choices.filter(c=>c.facet===facet);
+      const exact=choices.find(c=>c.value===value);
+      const matches=choices.filter(c=>[c.value,c.label,...c.aliases].some(v=>queueSearchKey(v)===queueSearchKey(value)));
+      if(!exact&&matches.length>1)throw Error("Choose a specific "+match[2]+" from suggestions.");
+      value=exact?.value||matches[0]?.value||value;
+    }
+    if(["in","period","outcome","sort","indexed","origin","is","has"].includes(facet)&&!options[facet]?.includes(value))
+      throw Error("Choose a valid "+match[2]+" value.");
+    if(["since","until","added"].includes(facet)){
+      const date=facet==="added"?value.replace(/^[<>]/,""):value;
+      if(!/^(today|yesterday|\d{1,4}[dwmy])$/.test(date)&&
+         (!/^\d{4}-\d\d-\d\d$/.test(date)||!Number.isFinite(Date.parse(date))||new Date(date).toISOString().slice(0,10)!==date))
+        throw Error("Use YYYY-MM-DD, today, yesterday or a period such as 7d.");
+    }
+    if(audit)chips=chips.filter(c=>c.facet!==facet);
+    chips=putChip(chips,{facet,value,negative});
+  }
+  if(text.slice(end).trim())throw Error("Finish the quoted value.");
+  return {chips,text:words.join(" ")};
+}
+function chipValue(prefix,facet){
+  return queueSearches[prefix].chips.findLast(c=>c.facet===facet&&!c.negative)?.value||"";
+}
+function syncQueueControls(prefix){
+  const get=facet=>chipValue(prefix,facet);
+  field(prefix+"-sort").value=get("sort")||(prefix==="stage"?"newest":"");
+  if(prefix==="stage"){
+    stageSort=field("stage-sort").value;
+    if(stageView==="audit"){
+      const period=get("period")||"1d";
+      field("classifier-audit-days").value=period==="all"?"":period.slice(0,-1);
+      field("classifier-audit-outcome").value=get("outcome")||"all";
+    }
+    return;
+  }
+  for(const facet of ["indexed","since","until"])field("library-"+facet).value=get(facet);
+  field("library-reposts").value=queueSearches.library.chips.some(c=>c.facet==="is"&&!c.negative&&c.value==="repost")?"only":"";
+  field("library-source-tag-origin").value=get("origin")||"all";
+  syncLibraryWebsite();
+}
+function commitQueue(prefix){
+  const input=field(prefix+"-keyword"),state=queueSearches[prefix];
+  let chips=state.editing==="all"?[]:state.chips.filter(c=>c!==state.editing);
+  if(prefix==="library"){
+    const host=readLibraryWebsite();
+    if(host!==chipValue(prefix,"website"))
+      chips=putChip(chips.filter(c=>c.facet!=="website"||c.negative),{facet:"website",value:host});
+    for(const facet of ["since","until"]){
+      const value=field("library-"+facet).value.trim();
+      if(value!==chipValue(prefix,facet)){
+        chips=chips.filter(c=>c.facet!==facet);
+        if(value)chips=splitQuery(prefix,facet+":"+value,chips).chips;
+      }
+    }
+  }
+  const targetView=input.value.match(/(?:^|\s)in:(library|bookmarks|staging|inbox|filtered)(?=\s|$)/i)?.[1]?.toLowerCase();
+  const parsePrefix=targetView?(["library","bookmarks"].includes(targetView)?"library":"stage"):prefix;
+  const parsed=splitQuery(parsePrefix,input.value,chips,parsePrefix!==prefix);
+  const destination=parsed.chips.find(c=>c.facet==="in")?.value;
+  parsed.chips=parsed.chips.filter(c=>c.facet!=="in");
+  if(state.editing&&state.editing!=="all"){
+    parsed.text=[state.draft,parsed.text].filter(Boolean).join(" ");
+    if(parsed.chips.length===state.chips.length){
+      const index=state.chips.indexOf(state.editing);
+      if(index>=0)parsed.chips.splice(index,0,parsed.chips.pop());
+    }
+  }
+  const query=[...parsed.chips.map(operatorToken),parsed.text].filter(Boolean).join(" ");
+  if(new TextEncoder().encode(query).length>4096)throw Error("Search exceeds 4096 bytes.");
+  if(destination){
+    const libraryView=["library","bookmarks"].includes(destination);
+    const target=libraryView?"library":"stage";
+    const route=new URLSearchParams({collection:selectedCollection,page:libraryView?"library-page":"staging-page"});
+    route.set(target,({library:"sources",staging:"all"})[destination]||destination);
+    route.set(target+"-query",query);
+    route.set(target+"-sort",libraryView?"":"newest");
+    const order=parsed.chips.find(c=>c.facet==="sort");
+    if(order&&!queueOptions(target).sort.includes(order.value))throw Error("Remove the current sort before switching views.");
+    if(!libraryView&&parsed.chips.some(c=>!["author","kind","tag","sort","source"].includes(c.facet)))
+      throw Error("Staging supports from:, type:, tag:, source: and sort:.");
+    input.value=state.text||"";state.editing=null;state.suggestions.close();
+    location.hash=route.toString();
+    return null;
+  }
+  state.chips=parsed.chips;state.editing=null;input.value=state.text=parsed.text;
+  state.suggestions.close();syncQueueControls(prefix);renderQueueFacets(prefix);
+  desk.rememberOrder(prefix);
+  if(prefix==="stage"&&stageView==="audit")
+    return {query:parsed.text,author:chipValue(prefix,"author"),kind:chipValue(prefix,"kind"),tag:""};
+  return {query,author:"",kind:"",tag:""};
+}
+function queueControl(prefix,facet,value){
+  const state=queueSearches[prefix];
+  if(facet==="is")state.chips=state.chips.filter(c=>c.facet!=="is"||c.value!=="repost");
+  state.chips=putChip(state.chips,{facet,value});
+  field(prefix+"-keyword").form.requestSubmit();
+}
+function renderQueueFacets(prefix){
+  const state=queueSearches[prefix],container=field(prefix+"-facets"),input=field(prefix+"-keyword");
+  container.replaceChildren();
+  for(const chip of state.chips){
+    const {facet,value}=chip,token=operatorToken(chip);
+    const label=state.choices.find(c=>c.facet===facet&&c.value===value)?.label||
+      (facet==="source"?"Monitored source":value);
+    const group=append(container,"span","");group.className="desk-tools";
+    const edit=button(group,(chip.negative?"−":"")+operatorNames[facet]+":"+label,()=>{
+      if(!state.editing)state.draft=input.value;
+      state.editing=chip;input.value=token;
+      input.focus();input.setSelectionRange(token.indexOf(":")+1,token.length);state.suggestions.refresh();
+    },"quiet");
+    edit.title="Edit "+token;edit.setAttribute("aria-label","Edit "+token);
+    const remove=button(group,"×",()=>{
+      if(state.editing===chip){input.value=state.draft;state.editing=null;}
+      state.chips=state.chips.filter(c=>c!==chip);
+      syncQueueControls(prefix);input.focus({preventScroll:true});input.form.requestSubmit();
+    },"quiet");
+    remove.setAttribute("aria-label","Remove "+(chip.negative?"excluded ":"")+(queueFacetNames[facet]||facet).toLowerCase()+" filter: "+label);
+  }
+  container.hidden=!state.chips.length;
 }
 for(const prefix of ["stage","library"]){
-  const input=field(prefix+"-keyword"),state={choices:[],facets:{}};
+  const input=field(prefix+"-keyword"),state={choices:[],chips:[]};
   queueSearches[prefix]=state;
   state.suggestions=DardaUI.bindSearchSuggestions(input,field(prefix+"-suggestions"),{
-    suggest:term=>desk.suggestions(prefix,term),
+    suggest:term=>querySuggestions(prefix,term),
     choose:choice=>{
-      state.facets[choice.facet]=choice.value;
-      if(choice.facet==="website")syncLibraryWebsite();
-      input.value=choice.query??(prefix==="stage"?stageApplied:librarySearch).query;
-      renderQueueFacets(prefix);
+      if(choice.start!=null){
+        input.value=(input.value.trim().slice(0,choice.start)+" "+choice.label).trim();
+        state.suggestions.refresh();return;
+      }
+      const text=choice.query??(state.editing?"":state.text||"");
+      input.value=(text+" "+operatorToken(choice)).trim();
       input.form.requestSubmit();
     },
+  });
+  input.addEventListener("input",event=>{
+    if(!event.isComposing&&/\s$/.test(input.value)&&input.selectionStart===input.value.length&&
+       /(?:^|\s)-?[a-z]+:(?:"(?:\\.|[^"\\])+"|[^\s"]+)\s+$/i.test(input.value))input.form.requestSubmit();
+  });
+  input.addEventListener("keydown",event=>{
+    if(event.isComposing)return;
+    if(event.key==="Escape"&&state.editing){
+      event.preventDefault();input.value=state.draft;state.editing=null;state.suggestions.close();
+    }else if(event.key==="Backspace"&&!input.value&&!state.editing&&state.chips.length){
+      event.preventDefault();field(prefix+"-facets").lastElementChild.firstElementChild.click();
+    }else if((event.metaKey||event.ctrlKey)&&event.key==="a"&&state.chips.length&&!state.editing){
+      event.preventDefault();state.draft=input.value;state.editing="all";
+      input.value=[...state.chips.map(operatorToken),input.value].join(" ").trim();input.select();
+    }
   });
 }
 const libraryWebsiteInput=field("library-website");
 const libraryWebsiteSuggestions=DardaUI.bindSearchSuggestions(libraryWebsiteInput,field("library-website-suggestions"),{
   suggest:term=>queueSearchMatches("library",term,"website"),
   choose:choice=>{
-    queueSearches.library.facets.website=choice.value;
-    syncLibraryWebsite();
+    libraryWebsiteInput.value=choice.value;
     libraryWebsiteInput.form.requestSubmit();
   },
 });
-function libraryWebsiteLabel(value=queueSearches.library.facets.website||""){
+function libraryWebsiteLabel(value=chipValue("library","website")){
   return queueSearches.library.choices.find(choice=>choice.facet==="website"&&choice.value===value)?.label||value;
 }
-function syncLibraryWebsite(){
-  libraryWebsiteInput.value=libraryWebsiteLabel();
-}
+function syncLibraryWebsite(){libraryWebsiteInput.value=libraryWebsiteLabel();}
 function readLibraryWebsite(){
-  const current=queueSearches.library.facets.website||"",term=queueSearchKey(libraryWebsiteInput.value);
+  const current=chipValue("library","website"),term=queueSearchKey(libraryWebsiteInput.value);
   if(field("library-filter-options").hidden||term===queueSearchKey(libraryWebsiteLabel(current)))return current;
   if(!term)return "";
   const matches=queueSearches.library.choices.filter(choice=>choice.facet==="website"&&
     [choice.label,choice.value,...choice.aliases].some(value=>queueSearchKey(value)===term));
-  const selected=matches.find(choice=>choice.value===term)||(matches.length===1?matches[0]:null);
-  if(!selected)throw Error("Choose a website from the suggestions or clear the Website field.");
-  return selected.value;
-}
-function readQueueSearch(prefix){
-  const {author="",tag="",kind=""}=queueSearches[prefix].facets;
-  return {query:field(prefix+"-keyword").value.trim(),author,tag,kind};
+  return matches.find(choice=>choice.value===term)?.value||(matches.length===1?matches[0].value:term);
 }
 function restoreQueueSearch(prefix,filters){
-  const state=queueSearches[prefix];
-  state.facets={author:filters.author,tag:filters.tag,kind:filters.kind};
-  if(prefix==="library"){
-    state.facets.website=filters.website;
-    libraryWebsiteSuggestions.close();
-    syncLibraryWebsite();
+  const state=queueSearches[prefix],input=field(prefix+"-keyword");
+  const legacy=[];
+  for(const facet of ["author","tag","kind","website","since","until","indexed","origin","sort"]){
+    const value=filters[facet]||(prefix==="stage"&&facet==="sort"?stageSort:"");
+    if(value&&!(facet==="origin"&&value==="all")&&!(prefix==="stage"&&facet==="sort"&&value==="newest"))legacy.push({facet,value,negative:false});
   }
-  field(prefix+"-keyword").value=filters.query;
-  state.suggestions.close();
-  renderQueueFacets(prefix);
+  if(prefix==="stage"&&stageView==="audit"){
+    const days=field("classifier-audit-days").value,outcome=field("classifier-audit-outcome").value;
+    if(days!=="1")legacy.push({facet:"period",value:days?days+"d":"all",negative:false});
+    if(outcome!=="all")legacy.push({facet:"outcome",value:outcome,negative:false});
+  }
+  if(filters.reposts)legacy.push({facet:"is",value:"repost",negative:false});
+  let parsed;
+  try{parsed=splitQuery(prefix,filters.query,legacy,true);}
+  catch{parsed={chips:legacy,text:filters.query};}
+  state.chips=parsed.chips;state.editing=null;input.value=state.text=parsed.text;
+  state.suggestions.close();syncQueueControls(prefix);renderQueueFacets(prefix);
 }
 function updateQueueSuggestions(prefix,data){
   const state=queueSearches[prefix],choices=[];
@@ -9839,6 +10027,7 @@ function updateQueueSuggestions(prefix,data){
     choices.push({facet:"kind",detail:type.startsWith("file:")?"File format":"Document type",value:type,label:searchTypeLabel(type),aliases:[]});
   if(prefix==="library")for(const {value,label,aliases} of data.websites||[])
     choices.push({facet:"website",detail:"Website",value,label,aliases});
+  for(const source of data.sources||[])choices.push({...source,facet:"source",detail:"Source"});
   state.choices=choices;
   if(prefix==="library"){
     if(syncWebsite)syncLibraryWebsite();
@@ -9977,17 +10166,8 @@ async function library(offset=0,keepSelection=false,refreshTags=true) {
     const panel=field("library-results"),scrollPosition=appendPage?window.scrollY:null;
     preserveViewport(()=>{
     matchCount("library-match-count",data.total);
-    if(!appendPage)appliedQueueFilters("library",tagMode?[]:[
-      filters.query&&"Keyword: "+filters.query,
-      filters.author[0]&&"Author: "+filters.author[0],
-      filters.tags[0]&&"Tag: "+filters.tags[0],
-      filters.kind[0]&&"Type: "+searchTypeLabel(filters.kind[0]),
-      origin!=="all"&&selectedOption("library-source-tag-origin"),
-      filters.reposts&&selectedOption("library-reposts","only"),
-      filters.indexed!=null&&selectedOption("library-indexed",String(filters.indexed)),
-      filters.sort&&filters.sort!=="default"&&selectedOption("library-sort",filters.sort),
-      filters.since&&"Since "+filters.since,filters.until&&"Until "+filters.until
-    ],Boolean(filters.website));
+    if(!appendPage)appliedQueueFilters("library",tagMode?[]:[queueSearches.library.text&&"Keyword: "+queueSearches.library.text],
+      !!filters.query||!!queueSearches.library.chips.length);
     if(!appendPage){
       closeLibraryAction();panel.replaceChildren();libraryRows=[];
     }
@@ -10110,13 +10290,8 @@ function renderLibraryCard(row,origin,historical=false){
 }
 function submitLibrarySearch(){
   if(libraryBatchBusy)return;
-  desk.parse("library");
-  const website=readLibraryWebsite();
-  queueSearches.library.facets.website=website;
-  syncLibraryWebsite();renderQueueFacets("library");
-  librarySearch={...readQueueSearch("library"),website,sort:field("library-sort").value,indexed:field("library-indexed").value,reposts:field("library-reposts").value,
-    since:field("library-since").value.trim(),
-    until:field("library-until").value.trim(),origin:field("library-source-tag-origin").value};
+  const applied=commitQueue("library");if(!applied)return;
+  librarySearch={...applied,origin:"all",website:"",since:"",until:"",sort:field("library-sort").value};
   rememberNavigation();
   return library();
 }
@@ -10128,7 +10303,10 @@ field("library-filters").onsubmit=report(async()=>{
     if(advancedFocused)field("library-keyword").focus({preventScroll:true});
   }
 });
-field("library-source-tag-origin").onchange=report(submitLibrarySearch);
+for(const [id,facet] of [["sort","sort"],["indexed","indexed"],["reposts","is"],["source-tag-origin","origin"]]){
+  const select=field("library-"+id);
+  select.onchange=()=>queueControl("library",facet,select.value==="all"?"":select.value==="only"?"repost":select.value);
+}
 field("library-clear-filters").onclick=report(()=>{
   if(libraryBatchBusy)return;
   field("library-keyword").focus({preventScroll:true});
@@ -12184,10 +12362,6 @@ function setMonitoredScope(prefix,scope){
 }
 function restoreLibrarySearch(){
   restoreQueueSearch("library",librarySearch);
-  for(const name of ["sort","indexed","reposts"])field("library-"+name).value=librarySearch[name]||"";
-  field("library-since").value=librarySearch.since;
-  field("library-until").value=librarySearch.until;
-  field("library-source-tag-origin").value=librarySearch.origin;
 }
 function resetLibraryFilters(){
   librarySearch={query:"",author:"",tag:"",kind:"",website:"",since:"",until:"",origin:"all"};

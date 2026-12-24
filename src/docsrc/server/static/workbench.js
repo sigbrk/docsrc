@@ -92,10 +92,29 @@ const desk=(()=>{
     toggle.title=value?"Expand navigation":"Collapse navigation";
     toggle.setAttribute("aria-label",toggle.title);
   }
-  function savedViews(){
+  let stored=null,saveEpoch=0;
+  function localViews(){
     const pins=read(scoped("views"),[]);
     return Array.isArray(pins)?pins.filter(p=>typeof p?.name==="string"&&typeof p.hash==="string"&&
       new URLSearchParams(p.hash.slice(1)).get("collection")===selectedCollection):[];
+  }
+  function savedViews(){
+    return [...(stored?.views||[]),...localViews().map(pin=>({...pin,local:true}))];
+  }
+  async function loadViews(){
+    const scope=undoScope(),epoch=++saveEpoch;
+    stored=null;renderPins();
+    if(!selectedCollection)return;
+    try{
+      const data=await call("/api/v2/saved-searches");
+      if(epoch===saveEpoch&&scope===undoScope()){stored=data;renderPins();}
+    }catch{ /* The save dialog offers a retry if storage is unavailable. */ }
+  }
+  async function saveViews(views){
+    const scope=undoScope(),epoch=++saveEpoch;
+    const result=await call("/api/v2/saved-searches",{revision:stored.revision,views});
+    if(epoch!==saveEpoch||scope!==undoScope())return;
+    stored=result;renderPins();
   }
   function visit(pin){
     if(pin.hash===location.hash)return restoreDashboardRoute(new URLSearchParams(pin.hash.slice(1)));
@@ -104,15 +123,12 @@ const desk=(()=>{
   function renderPins(){
     const panel=field("pins"),pins=savedViews();panel.replaceChildren();panel.hidden=!pins.length;
     if(!pins.length)return;
-    el(panel,"span","nav-group","Saved views");
+    el(panel,"span","nav-group","Saved searches");
     for(const pin of pins){
       const row=el(panel,"div","desk-tools");
       const go=button(row,pin.name,()=>visit(pin),"desk-fill");go.title=pin.name;
       go.setAttribute("aria-pressed",String(viewHash()===pin.hash));
-      icon(row,"Unpin "+pin.name,"×",()=>{
-        if(!write(scoped("views"),savedViews().filter(p=>p.name!==pin.name)))throw Error("Cannot update saved views in this browser.");
-        renderPins();
-      });
+      icon(row,"Manage "+pin.name,"…",()=>pinView(pin));
     }
   }
   function viewHash(){
@@ -120,25 +136,48 @@ const desk=(()=>{
     if(q)params.set(q.prefix+"-sort",q.stage?stageSort:librarySearch.sort||"");
     return "#"+params;
   }
-  function pinView(){
-    if(!currentQueue()?.loaded)return;
-    const scope=undoScope(),hash=viewHash();
-    const body=dialog("Pin this view");
+  async function pinView(pin=null){
+    const scope=undoScope(),hash=currentQueue()?.loaded?viewHash():null;
+    if(!stored)await loadViews();
+    if(scope!==undoScope())return;
+    if(!stored)throw Error("Cannot load saved searches. Check the connection and retry.");
+    const body=dialog(pin?"Manage saved search":"Save search");
     const form=append(body,"form","");
     const name=append(append(form,"label","Name "), "input","");
-    name.required=true;name.maxLength=60;name.autocomplete="off";
-    name.placeholder="Saved view";
-    const save=append(form,"button","Pin view");save.className="primary";
-    quietText(body,"Saves the applied filters in this browser for this collection.");
+    name.required=true;name.maxLength=60;name.autocomplete="off";name.value=pin?.name||"";
+    const params=new URLSearchParams((pin?.hash||hash||"").slice(1));
+    quietText(body,params.get("library-query")||params.get("stage-query")||"Current view");
     const error=quietText(body,"");
-    form.onsubmit=event=>{
-      event.preventDefault();
-      const value=name.value.trim(),pins=savedViews();
-      if(!value||scope!==undoScope())return;
-      if(pins.some(p=>p.name===value)){error.textContent="Pin view · "+value+". That name is already pinned. Choose a different name.";return;}
-      if(!write(scoped("views"),[...pins,{name:value,hash}])){error.textContent="Pin view · "+value+". Browser storage is unavailable. Allow site storage and try again.";return;}
-      renderPins();field("desk-dialog").close();
+    const apply=async action=>{
+      if(scope!==undoScope())return;
+      const value=name.value.trim();
+      if(!value&&action!=="delete")return;
+      const views=stored.views.slice();
+      const index=views.indexOf(pin);
+      const next={name:value,hash:action==="update"?hash:pin?.hash||hash};
+      if(action!=="delete"&&views.some((p,i)=>p.name.toLowerCase()===value.toLowerCase()&&(i!==index||action==="copy"))){
+        error.textContent="Choose a different search name.";return;
+      }
+      if(action==="delete"&&index>=0)views.splice(index,1);
+      else if(action!=="delete"){
+        if(!next.hash){error.textContent="Wait for the results to load.";return;}
+        if(index<0||action==="copy")views.push(next);else views[index]=next;
+      }
+      try{
+        if(index>=0||action!=="delete")await saveViews(views);
+        if(scope!==undoScope())return;
+        if(pin?.local&&action!=="copy")write(scoped("views"),localViews().filter(p=>p.name!==pin.name));
+        renderPins();field("desk-dialog").close();
+      }catch(exc){error.textContent=exc.message;}
     };
+    const save=append(form,"button",pin&&!pin.local?"Rename":"Save search");save.className="primary";
+    if(pin){
+      if(hash&&hash!==pin.hash)button(form,"Update with current filters",()=>apply("update"));
+      button(form,"Save a copy",()=>apply("copy"));
+      button(form,"Delete search",()=>apply("delete"),"danger");
+    }
+    quietText(body,pin?.local?"This browser pin can be saved to the collection.":"Saved on the server for this collection. Changes to filters do not overwrite saved searches.");
+    form.onsubmit=event=>{event.preventDefault();void apply("save");};
     name.focus();
   }
   const settingGroups=new Map();
@@ -226,39 +265,6 @@ const desk=(()=>{
     settingsView(group,false);
   }
   // Use the same canonical vocabulary, chips and form handlers as the visual filters.
-  const token=/^(author|tag|type|website|after|before|indexed):/i;
-  function suggestions(prefix,term){
-    const match=term.match(/(?:^|\s)(author|tag|type|website):"?([^"]*)$/i);
-    if(!match)return queueSearchMatches(prefix,term);
-    const type=match[1].toLowerCase(),facet=type==="type"?"kind":type;
-    return queueSearchMatches(prefix,match[2],facet).map(choice=>({...choice,query:term.slice(0,match.index).trim()}));
-  }
-  function parse(prefix){
-    const input=field(prefix+"-keyword"),state=queueSearches[prefix],facets={...state.facets},extra={};
-    const typedWebsite=/(^|\s)website:/i.test(input.value);
-    const query=input.value.replace(/(^|\s)((?:author|tag|type|website|after|before|indexed):)("[^"]+"|\S+)/gi,(all,gap,key,raw)=>{
-      const name=key.match(token)[1].toLowerCase(),value=raw.replace(/^"|"$/g,"");
-      if(prefix==="stage"&&(!["author","type","tag"].includes(name)||stageView==="audit"&&name==="tag"))return all;
-      if(name==="indexed"){
-        if(!/^(true|false)$/i.test(value))throw Error("Use indexed:true or indexed:false.");
-        extra.indexed=value.toLowerCase();
-      }else if(["after","before"].includes(name)){
-        if(!/^\d{4}-\d{2}-\d{2}$/.test(value))throw Error("Use YYYY-MM-DD for dates.");
-        extra[name==="after"?"since":"until"]=value;
-      }else{
-        const facet=name==="type"?"kind":name;
-        const matches=state.choices.filter(choice=>choice.facet===facet&&
-          [choice.value,choice.label,...choice.aliases].some(v=>queueSearchKey(v)===queueSearchKey(value)));
-        if(matches.length>1)throw Error("Choose a specific "+name+" from suggestions.");
-        facets[facet]=matches[0]?.value||value;
-      }
-      return gap;
-    });
-    state.facets=facets;input.value=query.trim();
-    for(const [name,value] of Object.entries(extra))field(prefix+"-"+name).value=value;
-    if(prefix==="library"&&typedWebsite)syncLibraryWebsite();
-    renderQueueFacets(prefix);
-  }
   function queuePage(prefix){return prefix==="stage"?"staging-page":"library-page";}
   const currentQueue=()=>activePage==="staging-page"?queues.stage:activePage==="library-page"?queues.library:null;
   const mobileReader=()=>mobile.matches||document.documentElement.clientWidth<960;
@@ -275,11 +281,11 @@ const desk=(()=>{
     const tools=el(heading,"div","desk-tools");
     const mode=append(tools,"select","");mode.setAttribute("aria-label","Reading layout");
     for(const layout of ["Split","List","Feed"])mode.add(new Option(layout,layout.toLowerCase()));
-    icon(tools,"Pin applied view","☆",pinView);
+    icon(form.querySelector(".queue-search"),"Save search","☆",()=>pinView());
     const summary=field(prefix+"-match-count").parentElement;
     form.querySelector(".queue-search").append(summary);
     const search=field(prefix+"-keyword");
-    search.title="Search with author:, tag: or type:"+(stage?"":" and website:, indexed:, after: or before:");
+    search.title="Stack filters with Space. Click to edit. Select all to edit the full query. Use from:, -from:, tag:, type:, source:, sort:"+(stage?"":" site:, indexed:, origin:, has:, is:, since:, until:, added:");
     const container=el(panel.parentElement,"div","desk-split reading-queue");
     panel.before(container);
     const list=el(container,"div","desk-list");list.setAttribute("role","region");list.setAttribute("aria-label",stage?"Staging items":"Documents");
@@ -327,9 +333,7 @@ const desk=(()=>{
     }
     const sort=field(prefix+"-sort");
     sort.addEventListener("change",()=>rememberOrder(prefix));
-    if(!stage){
-      sort.onchange=field("library-reposts").onchange=field("library-indexed").onchange=report(submitLibrarySearch);
-    }else{
+    if(stage){
       const toolbar=form.querySelector(".queue-search");
       toolbar.append(field("stage-classify"),field("stage-reclassify"));
       const status=field("staging-capacity");
@@ -754,7 +758,7 @@ const desk=(()=>{
     const sort=restoreRouteOption("library-sort",preference("library-sort"));
     librarySearch.sort=sort;
     stageSort=restoreRouteOption("stage-sort",preference("stage-sort"));
-    renderPins();activity();
+    void loadViews();activity();
     field("activity").hidden=!selectedCollection;
     if(!selectedCollection){
       field("settings-tabs").hidden=true;
@@ -1433,7 +1437,7 @@ const desk=(()=>{
     const {state}=currentProvider();
     if(state&&state.mode!=="sources")params.set("section",state.mode);
   }
-  return {mount,leave,navigate,collection,stageSubject,advanceStage,cancelStageAdvance,libraryDeleteSubject,returnOnUndo,saved,parse,suggestions,route,settingsView,activity,overviewStatus,shortcutControl,undoSeconds,
+  return {mount,leave,navigate,collection,stageSubject,advanceStage,cancelStageAdvance,libraryDeleteSubject,returnOnUndo,saved,route,settingsView,activity,overviewStatus,shortcutControl,undoSeconds,
     restoreProvider,inspectedSource,restoreSource,captureReaderPosition,restoreReaderPosition,cancelFeedRestore,
     rememberOrder,loading,loaded,queueChanged,ready,openItem,provider,providerState,showSource,sortTable,directory,setDirectory,preference};
 })();

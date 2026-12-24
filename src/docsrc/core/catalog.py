@@ -407,15 +407,81 @@ class Catalog:
                 (*args,max_sources if max_sources is not None else -1)))
         return result
 
+    def _query_conditions(self, actor: Actor, collection: str, fields: dict[str,list[str]],
+                          origin: str) -> tuple[list[str],list[Any]]:
+        """OR alternatives in a facet, AND independent clauses, veto exclusions."""
+        from .source_filter import load_source_filter
+        from .search_query import source_id
+        predicates, params = [], []
+        for field, values in fields.items():
+            key = field.lstrip("-")
+            exclude = field.startswith("-")
+            alternatives = []
+            # Resolve all author aliases in one pass, even for many exclusions.
+            groups = [tuple(values)] if key in ("from","type") else [(v,) for v in values]
+            for group in groups:
+                value = group[0]
+                if key in ("from","tag","type"):
+                    prop = {"from":"author","tag":"tags","type":"kind"}[key]
+                    selection = Selection(**{prop:group})
+                    if not getattr(selection, prop):
+                        raise ValueError("Invalid "+key+" filter")
+                    clauses, args = self._scope(selection, collection, tag_origin=origin if key=="tag" else "all")
+                    clause = " AND ".join(clauses[2:])
+                    params.extend(args[1:])
+                elif key == "source":
+                    source = load_source_filter(self.db, actor, collection, source_id(self.db,collection,value))
+                    clause, args = source.document(collection)
+                    params.extend(args)
+                elif key == "site":
+                    self.db.create_function("docsrc_website",2,_website,deterministic=True)
+                    host = WEBSITE_ALIASES.get(value.removeprefix("www."),value.removeprefix("www."))
+                    clause = """EXISTS (SELECT 1 FROM (SELECT """+WEBSITE_SQL+""" AS site,
+                        docsrc_website(NULL,json_extract(v.metadata,'$.source_url')) AS host)
+                        WHERE site=? OR site LIKE ? OR host=? OR host LIKE ?)"""
+                    params.extend((collection,collection,host,"%."+host,host,"%."+host))
+                elif key == "has":
+                    clause = "EXISTS (SELECT 1 FROM artifacts f WHERE f.version_id=v.id AND f.media_type LIKE ?)"
+                    params.append(value+"/%")
+                elif key == "is" and value == "bookmarked":
+                    clause = "EXISTS (SELECT 1 FROM library_bookmarks b WHERE b.collection=s.collection AND b.document_id=s.id)"
+                elif key == "is":
+                    from docsrc.acquisition.tweet_identity import repost_text
+                    self.db.create_function("docsrc_repost",1,repost_text,deterministic=True)
+                    clause = """s.namespace='tweet_status' AND EXISTS (
+                        SELECT 1 FROM tweet_match_index rt WHERE rt.document_id=s.id
+                        AND rt.status_id=s.external_id AND docsrc_repost(rt.text))"""
+                elif key == "added":
+                    op = value[0] if value[0] in "<>=" else ">="
+                    clause = "substr(v.accepted_at,1,10) "+op+" ?"
+                    params.append(value.lstrip("<>="))
+                elif field == "-text":
+                    phrase = '"'+value.replace('"','""')+'"'
+                    clause = """c.rowid IN (SELECT rowid FROM library_keywords WHERE library_keywords MATCH ?)
+                        OR sc.rowid IN (SELECT rowid FROM semantic_summary_keywords WHERE semantic_summary_keywords MATCH ?)"""
+                    params.extend((phrase,phrase))
+                else:
+                    continue
+                alternatives.append("("+clause+")")
+            if alternatives:
+                join = " AND " if key in ("tag","has","is") and not exclude else " OR "
+                expr = join.join(alternatives)
+                predicates.append(("NOT coalesce(("+expr+"),0)") if exclude else "("+expr+")")
+        return predicates, params
+
     def _rows_sql(self, actor: Actor, selection: Selection, collection: str = "reference",
              *, query: str | None = None, limit: int = 100, offset: int = 0,
              semantic_unindexed: bool = False,
              version_ids: tuple[str, ...] | None = None, tag_origin: str = "all", source_filter: SourceFilter | None = None,
-             bookmarked: bool = False, website: str = "", indexed: bool | None = None, sort: str = "default", reposts: bool = False):
+             bookmarked: bool = False, website: str = "", indexed: bool | None = None, sort: str = "default", reposts: bool = False, fields=None):
         actor.require(collection)
         if not 1 <= limit <= 10001 or not 0 <= offset <= 1_000_000:
             raise ValueError("invalid library page")
         conditions,args=self._scope(selection,collection,tag_origin=tag_origin,source_filter=source_filter,website=website)
+        if fields:
+            predicates, params = self._query_conditions(actor, collection, fields, tag_origin)
+            conditions.extend(predicates)
+            args.extend(params)
         if reposts:
             from docsrc.acquisition.tweet_identity import repost_text
             self.db.create_function("docsrc_repost",1,repost_text,deterministic=True)
@@ -454,7 +520,14 @@ class Catalog:
             if not 1<=len(terms)<=32:
                 raise ValueError("query needs 1–32 searchable terms")
             match=" OR ".join('"'+t+'"' for t in terms)
-            ids=sorted({child for tid in taxonomy.query_topics(query) for child in taxonomy.descendants(tid)})
+            if fields:
+                match=" AND ".join('"'+v.replace('"','""')+'"' for v in fields["text"])
+            # A partial topic match must not bypass a multi-term conjunction.
+            if fields and len(terms)>1:
+                topics = taxonomy.exact(query) if len(query.encode())<=512 else ()
+            else:
+                topics = taxonomy.query_topics(query)
+            ids=sorted({child for tid in topics for child in taxonomy.descendants(tid)})
             # Separate materialized hit sets allow the FTS virtual tables to
             # use MATCH and BM25 directly, without an unsupported outer OR.
             # Source identity/scope and current-version joins are checked
@@ -538,7 +611,29 @@ class Catalog:
             raise ValueError("search limit must be 1–100")
         from .source_filter import load_source_filter
         source_filter=load_source_filter(self.db,actor,collection,monitored_source) if monitored_source else None
-        sql,args,count_sql,count_args=self._rows_sql(actor,selection,collection,query=query,
+        from .search_query import parse
+        actor.require(collection)
+        fields = parse(query or "")
+        if ("source" in fields or "-source" in fields) and not (actor.can_manage_identity and actor.can_review):
+            raise CoreError("source directory requires owner access")
+        query = " ".join(fields.get("text",[])) or None
+        if "origin" in fields:
+            tag_origin = fields["origin"][0]
+        if "sort" in fields:
+            sort = fields["sort"][0]
+        if "indexed" in fields:
+            indexed = fields["indexed"][0]=="true"
+        # Keep explicit API restrictions independent of the query. Fold
+        # ordinary positive facets into the existing indexed selection.
+        authors = selection.author or tuple(fields.pop("from",()))
+        kinds = selection.kind or tuple(fields.pop("type",()))
+        tags = selection.tags + tuple(fields.pop("tag",()))
+        since = max(filter(None,(selection.since,*fields.get("since",()))),default=None)
+        until = min(filter(None,(selection.until,*fields.get("until",()))),default=None)
+        selection = Selection(authors,tags,kinds,since,until,selection.topics)
+        if (authors and not selection.author) or (tags and not selection.tags):
+            raise ValueError("Invalid author or tag")
+        sql,args,count_sql,count_args=self._rows_sql(actor,selection,collection,query=query,fields=fields,
             limit=limit+1,offset=offset,tag_origin=tag_origin,source_filter=source_filter,bookmarked=bookmarked,website=website,
             indexed=indexed,sort=sort,reposts=reposts)
         rows=self._page_rows(sql,args)
@@ -662,7 +757,9 @@ class Catalog:
                 sites[site].add(alias)
         websites=[{"value":site,"label":WEBSITE_LABELS.get(site,site),"aliases":sorted(sites[site])}
                   for site in sorted(sites,key=lambda key:WEBSITE_LABELS.get(key,key).casefold())]
-        return {"authors":authors,"tags":sorted(tags,key=str.casefold),"kinds":list(KINDS),"file_types":list(FILE_TYPES),
+        from .search_query import sources
+        options=sources(self.db,actor,collection)
+        return {**({"sources":options} if options else {}),"authors":authors,"tags":sorted(tags,key=str.casefold),"kinds":list(KINDS),"file_types":list(FILE_TYPES),
                 "available_kinds":available_kinds,"available_file_types":available_files,"websites":websites,
                 **({"author_aliases":aliases} if aliases else {}),**({"author_values":values} if values else {})}
 

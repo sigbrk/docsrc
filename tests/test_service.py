@@ -136,6 +136,27 @@ class ServiceTest(unittest.TestCase):
         self.assertEqual(code,202,body)
         return json.loads(body)
 
+    def test_saved_searches_are_scoped_fenced_and_survive_restart(self):
+        from docsrc.core.collections import create_collection
+        with open_installation(self.state) as (i,db):
+            create_collection(db,"other",library=i.library)
+        self.start()
+        headers=self.login()
+        path="/api/v2/collections/reference/saved-searches"
+        other="/api/v2/collections/other/saved-searches"
+        initial=self.owner_call("GET",path)
+        view={"name":"Daily","hash":"#collection=reference&page=library-page&library-query=since%3A1d"}
+        change={**initial,"views":[view]}
+        saved=self.owner_call("POST",path,change)
+        self.assertEqual(self.http("POST",path,change,headers)[0],409)
+        self.assertEqual(self.http("POST",other,change,headers)[0],422)
+        self.assertEqual(self.owner_call("GET",other)["views"],[])
+        self.stop()
+        self.start()
+        self.login()
+        self.assertEqual(self.owner_call("GET",path),saved)
+        self.assertEqual(self.owner_call("POST",path,{**saved,"views":[]}),initial)
+
     def test_provider_credentials_owner_only_and_write_only(self):
         from docsrc.acquisition import twex, substack
         endpoint="/api/v2/settings/credentials"

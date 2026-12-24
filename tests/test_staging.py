@@ -209,6 +209,10 @@ class StagingTest(unittest.TestCase):
             self.assertEqual(stage.suggestions(LOCAL_OWNER,state="filtered")["tags"],["field-notes/archived"])
             tagged=stage.list(LOCAL_OWNER,query="research",author="fixture",tag="field-notes",limit=5,offset=5)
             self.assertEqual((tagged["total"],len(tagged["items"]),tagged["next_offset"]),(15,5,10))
+            expr='from:Fixture from:Other -from:Other tag:field-notes research type:file:.txt'
+            self.assertEqual(stage.list(LOCAL_OWNER,query=expr,limit=1)["total"],15)
+            self.assertEqual(stage.list(LOCAL_OWNER,query=expr,selection=True),
+                             stage.list(LOCAL_OWNER,tag="field-notes",selection=True))
             exact=stage.list(LOCAL_OWNER,tag="field-notes",selection=True)
             self.assertEqual({item["candidate_id"] for item in exact["items"]},{r.candidate_id for r in matches[1::2]})
             self.assertEqual(stage.suggestions(LOCAL_OWNER)["authors"],["Fixture Author","Other Author"])

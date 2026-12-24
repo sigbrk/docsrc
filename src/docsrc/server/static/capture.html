@@ -95,7 +95,7 @@
 </div>
 <div class="queue-search">
 <div class="search-suggestions-field"><label for="stage-keyword">Search staging</label>
-<input id="stage-keyword" type="search" maxlength="200" placeholder="Keyword, author, tag or type" autocomplete="off">
+<input id="stage-keyword" type="search" maxlength="4096" placeholder="Keyword, author, tag or type" autocomplete="off">
 <ul id="stage-suggestions" class="search-suggestions" aria-label="Staging search suggestions" hidden></ul></div>
 <button class="primary" type="submit">Search</button>
 <button type="button" class="disclosure-trigger queue-filter-toggle" id="stage-filter-toggle" aria-expanded="false" aria-controls="stage-filter-options">Filters</button>
@@ -104,6 +104,7 @@
 <div class="toolbar filter-form queue-filter-options" id="stage-filter-options" hidden>
 <label>Sort by <select id="stage-sort" title="Relevance uses the percentage shown on the card. Confidence uses the lowest confidence across relevance, archival value and time sensitivity. Unclassified items come last when sorting by either.">
 <option value="newest">Newest first</option>
+<option value="oldest">Oldest first</option>
 <option value="relevance_desc">Relevance ↓</option>
 <option value="relevance_asc">Relevance ↑</option>
 <option value="confidence_asc">Confidence ↑ (lowest first)</option>
@@ -166,7 +167,7 @@
 <form id="library-filters" class="queue-toolbar">
 <div class="queue-search">
 <div class="search-suggestions-field"><label for="library-keyword">Search library</label>
-<input id="library-keyword" type="search" maxlength="200" placeholder="Keyword, author, tag, type or website" autocomplete="off">
+<input id="library-keyword" type="search" maxlength="4096" placeholder="Keyword, author, tag, type or website" autocomplete="off">
 <ul id="library-suggestions" class="search-suggestions" aria-label="Library search suggestions" hidden></ul></div>
 <button class="primary" type="submit">Search</button>
 <button type="button" class="disclosure-trigger queue-filter-toggle" id="library-filter-toggle" aria-expanded="false" aria-controls="library-filter-options">Filters</button>

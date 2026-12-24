@@ -227,6 +227,8 @@ def _delete_blocker(library: Library, collection: str, keys: dict[str, str], tra
     state = library.installation.state
     root = library.installation.library
     folder = root / keys[collection]
+    if os.path.lexists(state / ("saved-searches-"+collection+".json")):
+        return "Delete this collection's saved searches before removing the collection."
     for path in (rule_path(state, collection), _manifest_path(library, collection),
                  diagnostics_path(library, collection), _manual_config_path(state, collection),
                  preferences_path(library, collection), overflow_policy_path(state, collection),

@@ -256,7 +256,7 @@ class StagedImageInput(ReplyContextInput):
 
 
 class InboxClassificationFilters(Strict):
-    query: str=Field(default="",max_length=200)
+    query: str=Field(default="",max_length=4096)
     author: str=Field(default="",max_length=200)
     kind: str=Field(default="",max_length=32)
     tag: str=Field(default="",max_length=512)
@@ -344,7 +344,7 @@ class BookmarkInput(Strict):
 # Explicit read-only allowlist: committed metadata, verified bounded
 # previews, and synchronized in-memory session operations. Arbitrary GETs
 # (including downloads and destructive-operation planning) are not included.
-_METADATA_GET={"/api/v2/capture-tags","/api/v2/access","/api/v2/session","/api/v2/capabilities",
+_METADATA_GET={"/api/v2/saved-searches","/api/v2/capture-tags","/api/v2/access","/api/v2/session","/api/v2/capabilities",
                "/api/v2/collections","/api/v2/name","/api/v2/overview","/api/v2/navigation-counts","/api/v2/operations","/api/v2/models/codex",
                "/api/v2/settings","/api/v2/settings/credentials","/api/v2/settings/server-transfers","/api/v2/sources","/api/v2/sources/profiles","/api/v2/sources/library-authors","/api/v2/connectors","/api/v2/connectors/status","/api/v2/connectors/activity","/api/v2/connectors/classifier","/api/v2/consumers",
                "/api/v2/connectors/substack/session-check","/api/v2/consumers/audit","/api/v2/consumers/waiting","/api/v2/library","/api/v2/library/tags","/api/v2/library/suggestions","/api/v2/library/withdrawn","/api/v2/staging","/api/v2/staging/suggestions","/api/v2/staging/examples","/api/v2/staging/classifier-audit",
@@ -925,6 +925,10 @@ class Handler(BaseHTTPRequestHandler):
             return
         collection=select_collection(actor.collections)
         actor=replace(actor,collections=frozenset({collection}))
+        if path == "/api/v2/saved-searches" and scoped and not parsed.query:
+            from .saved_searches import Save, preferences
+            self._json(200,preferences(lib,actor,collection,self._model(Save) if post else None))
+            return
         if path == "/api/v2/delete" and scoped and post and not parsed.query:
             model = self._model(CollectionDeleteInput)
             try:

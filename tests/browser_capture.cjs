@@ -270,7 +270,7 @@ async function assertLibraryWebsiteFilters(page) {
   const options=page.getByRole("listbox",{name:"Library search suggestions"});
   const advanced=page.getByRole("combobox",{name:"Website",exact:true});
   const chip=(name)=>page.getByRole("button",{name:"Remove website filter: "+name,exact:true});
-  const requestFor=website=>page.waitForRequest(request=>request.url().endsWith("/library/search")&&request.postDataJSON()?.website===website);
+  const requestFor=website=>page.waitForRequest(request=>request.url().endsWith("/library/search")&&(website?request.postDataJSON()?.query?.includes("site:"+website):!request.postDataJSON()?.query?.includes("site:")));
   try{
     await page.getByRole("button",{name:"Library",exact:true}).click();
     await page.getByRole("button",{name:"Documents",exact:true}).click();
@@ -286,8 +286,7 @@ async function assertLibraryWebsiteFilters(page) {
     await search.press("ArrowDown");
     await search.press("Enter");
     const combined=(await request).postDataJSON();
-    assert.deepEqual(combined.author,["Fixture Writer"]);
-    assert.deepEqual(combined.tags,["economics/credit"]);
+    assert.equal(combined.query,'from:"Fixture Writer" tag:economics/credit site:youtube.com');
     await chip("YouTube").waitFor();
     await openQueueFilters(page,"library");
     assert.equal(await advanced.inputValue(),"YouTube");
@@ -318,11 +317,55 @@ async function assertLibraryWebsiteFilters(page) {
     await page.getByRole("button",{name:"Clear filters",exact:true}).click();
     await openQueueFilters(page,"library");
     const reposts=page.locator("#library-reposts");
-    const matches=page.waitForResponse(r=>r.url().endsWith("/library/search")&&r.request().postDataJSON()?.reposts);
+    const matches=page.waitForResponse(r=>r.url().endsWith("/library/search")&&r.request().postDataJSON()?.query?.includes("is:repost"));
     await reposts.selectOption("only");
     assert.equal((await matches).status(),200);
     await page.getByRole("button",{name:"Clear filters",exact:true}).click();
     assert.equal(await reposts.inputValue(),"");
+    const incremental=[];
+    const track=request=>{if(request.url().endsWith("/library/search"))incremental.push(request.postDataJSON().query);};
+    page.on("request",track);
+    await search.pressSequentially("from:Fixture",{delay:25});
+    await options.getByRole("option",{name:"Fixture Writer Author",exact:true}).waitFor();
+    assert.deepEqual(incremental,[]);
+    page.off("request",track);
+    const applied=page.waitForResponse(r=>r.url().endsWith("/library/search")&&
+      r.request().postDataJSON().query==='from:"Fixture Writer" -from:other indexed:false sort:oldest');
+    await search.fill('from:"Fixture Writer" -from:other indexed:false sort:oldest ');
+    assert.equal((await applied).status(),200);
+    await page.getByRole("button",{name:"Edit indexed:false",exact:true}).click();
+    await search.fill("indexed:true");
+    const edited=page.waitForResponse(r=>r.url().endsWith("/library/search")&&
+      r.request().postDataJSON().query?.includes("indexed:true"));
+    await search.press("Enter");
+    assert.equal((await edited).status(),200);
+    await search.press("Control+a");
+    assert.equal(await search.inputValue(),'from:"Fixture Writer" -from:other indexed:true sort:oldest');
+    await search.press("Escape");
+    await page.getByRole("button",{name:"Save search",exact:true}).click();
+    const dialog=page.locator("#desk-dialog");
+    await dialog.locator("input").fill("Stacked filters");
+    await dialog.getByRole("button",{name:"Save search",exact:true}).click();
+    const saved=page.locator("#pins").getByRole("button",{name:"Stacked filters",exact:true});
+    await saved.waitFor();
+    await page.getByRole("button",{name:"Clear filters",exact:true}).click();
+    await page.reload();
+    await saved.click();
+    await page.getByRole("button",{name:"Edit indexed:true",exact:true}).waitFor();
+    await page.getByRole("button",{name:"Edit -from:other",exact:true}).waitFor();
+    await page.getByRole("button",{name:"Clear filters",exact:true}).click();
+    const staging=page.waitForResponse(r=>r.url().includes("/staging?")&&
+      new URL(r.url()).searchParams.get("query")==="from:alice tag:news sort:oldest");
+    await search.fill("in:inbox from:alice tag:news sort:oldest");
+    await search.press("Enter");
+    assert.equal((await staging).status(),200);
+    await page.getByRole("button",{name:"Edit tag:news",exact:true}).click();
+    await page.locator("#stage-keyword").press("Escape");
+    await page.getByRole("button",{name:"Edit tag:news",exact:true}).waitFor();
+    await page.locator("#stage-clear-filters").click();
+    await page.locator("#pins").getByRole("button",{name:"Manage Stacked filters",exact:true}).click();
+    await dialog.getByRole("button",{name:"Delete search",exact:true}).click();
+    await saved.waitFor({state:"hidden"});
   }finally{
     await page.unroute(suggestions);
     await page.getByRole("button",{name:"Overview",exact:true}).click();

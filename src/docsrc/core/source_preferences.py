@@ -61,7 +61,13 @@ def _save(library, collection: str, value: dict) -> dict:
     data=json.dumps(value,ensure_ascii=True,sort_keys=True,indent=2).encode()+b"\n"
     if len(data)>LIMIT:
         raise ValueError("source preference configuration exceeds byte limit")
-    fd,name=tempfile.mkstemp(prefix=".source-preferences-",dir=path.parent)
+    write_preferences(path,data)
+    return value
+
+
+def write_preferences(path: Path, data: bytes) -> None:
+    """Atomically publish private installation preferences under the writer lock."""
+    fd,name=tempfile.mkstemp(prefix="."+path.name+"-",dir=path.parent)
     tmp=Path(name)
     try:
         with os.fdopen(fd,"wb") as stream:
@@ -72,7 +78,6 @@ def _save(library, collection: str, value: dict) -> dict:
         fsync_dir(path.parent)
     finally:
         tmp.unlink(missing_ok=True)
-    return value
 
 
 def set_value(library,collection: str,key: str,raw: str) -> dict:
