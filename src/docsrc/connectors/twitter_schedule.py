@@ -13,6 +13,7 @@ import json
 from math import ceil
 
 from docsrc.acquisition.tweet_timeline import canonical_author
+from docsrc.acquisition.twex import STARTER_GAP
 from docsrc.core.models import fingerprint
 from .base import ScheduleDefinition
 from .twitter import (TwitterAccount,TwitterSettings,DEFAULT_PAGE_GAP_SECONDS,
@@ -98,11 +99,17 @@ def provider_backoff(db,now: datetime) -> str|None:
     return until if until and until>stamp(now) else None
 
 
-def provider_timing(db,now: datetime) -> tuple[str,str|None]:
+def provider_timing(db,now: datetime,provider: str="twitter") -> tuple[str,str|None]:
     """Return the next allowed discovery time and any active rate-limit cooldown."""
     current=stamp(now)
     result=current
     pause=None
+    if provider=="twexapi":
+        row=db.execute("SELECT pause_until FROM archive_provider_quota WHERE provider='twexapi'").fetchone()
+        pause=row[0] if row and row[0] and row[0]>current else None
+        last=db.execute("""SELECT max(json_extract(counts,'$.twex_request_at')) FROM connector_runtime""").fetchone()[0]
+        gate=stamp(datetime.fromisoformat(last)+timedelta(seconds=STARTER_GAP)) if last else current
+        return max(current,gate,pause or current),pause
     gap=provider_pacing(db).page_gap_seconds
     for row in db.execute("""SELECT r.counts FROM connector_runtime r
         JOIN connector_instances i ON i.id=r.instance_id WHERE json_extract(i.definition,'$.kind')='twitter'"""):
@@ -125,12 +132,15 @@ def provider_timing(db,now: datetime) -> tuple[str,str|None]:
     return max(result,backoff or current),pause
 
 
-def note_request(db, instance_id: str, now: datetime, *, live: bool=False) -> None:
+def note_request(db, instance_id: str, now: datetime, *, live: bool=False, provider: str="twitter") -> None:
     """Persist a shared provider pacing reservation in the caller's transaction."""
     row=db.execute("SELECT counts FROM connector_runtime WHERE instance_id=?",(instance_id,)).fetchone()
     root=json.loads(row["counts"])
-    root["provider_request_at"]=stamp(now)
-    root["provider_next_at"]=stamp(now+timedelta(seconds=provider_pacing(db).page_gap_seconds))
+    if provider=="twexapi":
+        root["twex_request_at"]=stamp(now)
+    else:
+        root["provider_request_at"]=stamp(now)
+        root["provider_next_at"]=stamp(now+timedelta(seconds=provider_pacing(db).page_gap_seconds))
     if live:
         window=root["window"]
         attempts=window["request_attempts"]=window.get("request_attempts",0)+1
@@ -151,6 +161,7 @@ class PollDemand:
     desired: int
     maximum: int
     requests: float=1
+    provider: str="twitter"
 
 
 def demand(db,override: tuple[str,str,dict]|None=None) -> list[PollDemand]:
@@ -169,7 +180,8 @@ def demand(db,override: tuple[str,str,dict]|None=None) -> list[PollDemand]:
             desired=interval(definition,config,account,state)
             # The longer batching ceilings must never stretch a High author.
             maximum=desired if account.priority or account.poll_interval_seconds is not None else interval_bounds(config,account)[1]
-            result.append(PollDemand(row["id"],key,account.tier,desired,maximum,state.get("requests_per_poll",1)))
+            result.append(PollDemand(row["id"],key,account.tier,desired,maximum,state.get("requests_per_poll",1),
+                                     "twexapi" if config.uses_twex(account) else "twitter"))
     return result
 
 
@@ -199,15 +211,16 @@ def allocation(rows: list[PollDemand],regular_budget: float) -> dict[PollDemand,
     return plan
 
 
-def regular_budget(db,now: datetime,pacing: ProviderPacing) -> float:
+def regular_budget(db,now: datetime,pacing: ProviderPacing,provider: str="twitter") -> float:
     # Leave room for an enabled archive when all adaptive monitors can fit.
     # Its requests still yield at dispatch to eligible live work.
     from .archive import quota
     active=db.execute("""SELECT 1 FROM connector_archives a JOIN connector_instances i ON i.id=a.instance_id
         WHERE a.status='running' AND i.enabled=1 AND json_extract(i.definition,'$.kind')='twitter'
-        AND NOT EXISTS (SELECT 1 FROM collection_transfers t WHERE t.collection=i.collection) LIMIT 1""").fetchone()
+        AND coalesce(json_extract(a.state,'$.quota_provider'),'twitter')=?
+        AND NOT EXISTS (SELECT 1 FROM collection_transfers t WHERE t.collection=i.collection) LIMIT 1""",(provider,)).fetchone()
     if active:
-        settings=quota(db,"twitter",now)
+        settings=quota(db,provider,now)
         capacity=min(settings["requests_per_hour"],int(pacing.page_budget))
         reserved=capacity*settings["share_percent"]//100
         if reserved:
@@ -218,8 +231,10 @@ def regular_budget(db,now: datetime,pacing: ProviderPacing) -> float:
 def allocated_interval(db,now: datetime,definition: ScheduleDefinition,config: TwitterSettings,
                        account: TwitterAccount,state: dict) -> int:
     key=canonical_author(account.author_url)
-    rows=demand(db,(definition.id,key,state))
-    plan=allocation(rows,regular_budget(db,now,provider_pacing(db)))
+    provider="twexapi" if config.uses_twex(account) else "twitter"
+    rows=[row for row in demand(db,(definition.id,key,state)) if row.provider==provider]
+    pacing=provider_pacing(db) if provider=="twitter" else ProviderPacing(STARTER_GAP,0,0)
+    plan=allocation(rows,regular_budget(db,now,pacing,provider))
     return next((seconds for row,seconds in plan.items() if (row.instance_id,row.author)==(definition.id,key)),
                 interval(definition,config,account,state))
 
@@ -229,16 +244,25 @@ def provider_capacity(db,now: datetime) -> dict:
     minimum=sum(3600/row.maximum for row in rows)
     requested=sum(3600/row.desired for row in rows)
     pacing=provider_pacing(db)
-    budget=regular_budget(db,now,pacing)
-    plan=allocation(rows,budget)
+    budget=capacity=0
+    plan={}
+    shortfall=over=False
+    for provider in {row.provider for row in rows} or {"twitter"}:
+        group=[row for row in rows if row.provider==provider]
+        limits=pacing if provider=="twitter" else ProviderPacing(STARTER_GAP,0,0)
+        available=regular_budget(db,now,limits,provider)
+        assigned=allocation(group,available)
+        budget+=available
+        capacity+=limits.page_budget
+        shortfall|=sum(3600*row.requests/row.maximum for row in group)>limits.page_budget
+        over|=sum(3600*row.requests/seconds for row,seconds in assigned.items())>available+1e-6
+        plan.update(assigned)
     target=sum(3600/seconds for seconds in plan.values())
     requests=sum(3600*row.requests/seconds for row,seconds in plan.items())
-    capacity=pacing.page_budget
     return {"active_authors":len(rows),"requested_polls_per_hour":round(requested,2),
             "target_polls_per_hour":round(target,2),"minimum_polls_per_hour":round(minimum,2),
             "target_requests_per_hour":round(requests,2),
             "regular_budget_per_hour":int(budget),"page_budget_per_hour":int(capacity),
             "page_gap_seconds":pacing.page_gap_seconds,"backoff_initial_seconds":pacing.backoff_initial_seconds,
             "backoff_max_seconds":pacing.backoff_max_seconds,
-            "capacity_shortfall":sum(3600*row.requests/row.maximum for row in rows)>capacity,
-            "target_exceeds_budget":requests>budget+1e-6}
+            "capacity_shortfall":shortfall,"target_exceeds_budget":over}

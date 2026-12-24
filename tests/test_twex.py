@@ -8,6 +8,7 @@ from unittest.mock import patch
 from urllib.error import HTTPError
 
 from docsrc.acquisition import twex
+from docsrc.connectors import archive, twitter_schedule
 from docsrc.connectors.base import ScheduleDefinition
 from docsrc.connectors.scheduler import Scheduler
 from docsrc.core.commands import LOCAL_OWNER
@@ -23,6 +24,14 @@ def tweet(sid="42"):
 
 
 class KeyTest(unittest.TestCase):
+    def test_starter_spacing_inside_one_poll(self):
+        state=Path("synthetic-pacing")
+        with patch.dict(twex._next_request,{},clear=True), patch.object(twex.time,"monotonic",side_effect=[10,11]), \
+                patch.object(twex.time,"sleep") as wait:
+            twex._pace(state)
+            twex._pace(state)
+            wait.assert_called_once_with(4)
+
     def test_key_is_private_and_never_follows_symlinks(self):
         from docsrc.acquisition.cookies import CookieAccessError
         with TemporaryDirectory() as tmp, patch.dict("os.environ",DOCSRC_TWEXAPI_KEY_FILE=""):
@@ -54,6 +63,7 @@ class TwexTest(unittest.TestCase):
         self.calls = []
         self.balance = 500
         self.deny = None
+        self.enterContext(patch.object(twex, "_pace"))
         self.enterContext(patch.object(twex, "key", return_value="synthetic"))
         self.enterContext(patch.object(twex.network, "fetch", self.read))
         self.s = Scheduler(Library(install,self.db), get=self.fx, clock=lambda:self.now)
@@ -95,6 +105,8 @@ class TwexTest(unittest.TestCase):
         result=self.poll()
         self.assertEqual(self.calls,[twex.BALANCE,twex.PAGE,twex.THREAD])
         self.assertEqual(result["twexapi"]["credits"],500)
+        self.assertEqual(archive.quota(self.db,"twexapi",self.now)["live_attempts"],3)
+        self.assertEqual(archive.quota(self.db,"twitter",self.now)["live_attempts"],0)
         self.assertEqual(self.db.execute("SELECT count(*) FROM documents").fetchone()[0],1)
 
     def test_staged_save_uses_selected_author(self):
@@ -151,6 +163,49 @@ class TwexTest(unittest.TestCase):
         self.assertEqual(job["counts"]["saved"],1,job)
         self.assertEqual(self.calls,[twex.BALANCE,twex.PAGE,twex.THREAD])
 
+        self.assertEqual(job["last_backend"],"twexapi")
+        self.assertEqual(archive.quota(self.db,"twexapi",self.now)["archive_attempts"],3)
+
+    def test_archive_override_restarts_old_fx_cursor_under_twex_quota(self):
+        item=self.configure("fxtwitter","twexapi",enabled=False)
+        item=self.s.control(LOCAL_OWNER,item["id"],item["revision"],enabled=True)
+        self.s.archives.control(LOCAL_OWNER,item["id"],"https://x.com/Fixture","archive_start",
+                                item["revision"],item["generation"],None,None)
+        with self.db:
+            self.db.execute("""UPDATE connector_archives SET state=json_set(state,'$.cursor','old-fx',
+                '$.pages',1,'$.seen',json_array('old'))""")
+        archive.set_quota(self.db,"twitter",self.now,120,0)
+        archive.set_quota(self.db,"twexapi",self.now,720,0)
+        self.s.run_due(LOCAL_OWNER)
+        self.assertEqual(self.calls,[])
+        archive.set_quota(self.db,"twexapi",self.now,720,10)
+        for _ in range(2):
+            self.now+=timedelta(seconds=6)
+            self.s.run_due(LOCAL_OWNER)
+        self.assertEqual(self.calls,[twex.BALANCE,twex.PAGE])
+        self.assertEqual(archive.quota(self.db,"twitter",self.now)["archive_attempts"],0)
+        self.assertEqual(archive.quota(self.db,"twexapi",self.now)["archive_attempts"],2)
+
+    def test_mixed_live_schedule_selects_author_outside_cooldown(self):
+        item=self.s.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="backfill",
+            backfill_days=1,admission_default="stage",settings={"backend":"twexapi","accounts":[
+                {"author_url":"https://x.com/TwexAuthor","media":"none"},
+                {"author_url":"https://x.com/Fixture","backend":"fxtwitter","media":"none"}]}))
+        self.s.control(LOCAL_OWNER,item["id"],item["revision"],enabled=True)
+        self.now+=timedelta(minutes=10)  # Both staggered authors are due.
+        archive.cooldown(self.db,"twexapi",self.now,HTTPError(twex.PAGE,429,"",{},None))
+        self.s.run_due(LOCAL_OWNER)
+        self.assertEqual(len(self.calls),1)
+        self.assertIn("/profile/Fixture/statuses",self.calls[0])
+        self.assertEqual(archive.quota(self.db,"twitter",self.now)["live_attempts"],1)
+        self.assertEqual(archive.quota(self.db,"twexapi",self.now)["live_attempts"],0)
+
+    def test_fx_cooldown_does_not_block_twex(self):
+        self.configure()
+        archive.cooldown(self.db,"twitter",self.now,HTTPError("https://api.fxtwitter.com",429,"",{},None))
+        self.s.poll(LOCAL_OWNER,"reference-twitter")
+        self.assertEqual(self.calls,[twex.BALANCE,twex.PAGE,twex.THREAD])
+
     def test_history_credit_failure_reserves_fx_attempt_separately(self):
         self.deny=HTTPError(twex.PAGE,403,"Forbidden",{},None)
         self.deny.body_json='{"detail":"No credits left"}'
@@ -164,7 +219,8 @@ class TwexTest(unittest.TestCase):
             self.assertEqual(len(self.calls),count)
         self.assertIn(twex.FX,self.calls[-1])
         self.assertTrue(self.s.list(LOCAL_OWNER)[0]["twexapi"]["exhausted"])
-        self.assertEqual(self.db.execute("SELECT archive_attempts FROM archive_provider_quota WHERE provider='twitter'").fetchone()[0],3)
+        self.assertEqual(dict(self.db.execute("SELECT provider,archive_attempts FROM archive_provider_quota")),
+                         {"twitter":1,"twexapi":2})
 
     def test_rate_limit_is_not_a_credit_error(self):
         self.configure()
@@ -173,6 +229,8 @@ class TwexTest(unittest.TestCase):
         self.assertEqual(item["error_code"],"rate_limited")
         self.assertFalse(item["twexapi"]["exhausted"])
         self.assertEqual(self.calls,[twex.BALANCE,twex.PAGE])
+        self.assertIsNone(twitter_schedule.provider_timing(self.db,self.now)[1])
+        self.assertIsNotNone(twitter_schedule.provider_timing(self.db,self.now,"twexapi")[1])
 
     def test_media_reply_and_quote(self):
         value=twex.post(dict(tweet(),in_reply_to="41",in_reply_to_screen_name="other",

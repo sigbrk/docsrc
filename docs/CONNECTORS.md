@@ -214,7 +214,7 @@ API word counts are only corroborating evidence. Until a live paid session is te
 ### X backend and TwexAPI credits
 
 Under **Connectors → X / Twitter → Connector settings**, choose **Default X backend**.
-FxTwitter remains the default. To use a different provider for one watched author,
+FxTwitter remains the default. TwexAPI becomes selectable when Docsrc can read a key. To use a different provider for one watched author,
 choose **Edit → Author X backend**. Choose **Inherit** to follow future connector
 changes. In a definition, set `backend = "twexapi"` or `backend = "fxtwitter"`
 in `[settings]` or on an individual `[[settings.accounts]]` entry. Omit the
@@ -230,11 +230,23 @@ definition. The installation shares one balance across collections.
 TwexAPI reads use Bearer authentication over HTTPS. Timeline pages include up to
 20 posts and replies. Reply discovery settings still filter live intake. Thread
 and status lookups use the thread and batch lookup endpoints. Article bodies
-still require FxTwitter. Each request, including fallback and balance reads,
-uses the existing X request capacity. TwexAPI continuations use their own cursor.
-Switching to FxTwitter mid-scan replays from the head within the same window,
-so a long archive may need a higher page limit. FxTwitter continuations stay
-on FxTwitter until the next window.
+still require FxTwitter. **Historical archival → Last request** shows the backend
+used for the most recent archive request. On a backend change, history processes
+retained evidence and restarts pagination from the head under the original time
+cutoff. Saved identities and the page count are preserved, so a long archive may
+need a higher page limit. A failed TwexAPI page can continue on FxTwitter for
+the rest of the scan. Pause and resume to retry TwexAPI. A live FxTwitter
+continuation stays on FxTwitter until the next window.
+
+**Scheduler** tracks separate live and historical attempts, archive allocations,
+cutoffs and HTTP 429 cooldowns for FxTwitter and TwexAPI. A balance check counts
+against TwexAPI. A failed request and its fallback count against their respective
+backends. Existing X quota settings stay with FxTwitter. Docsrc uses the
+[TwexAPI Starter rate](https://docs.twexapi.io/guides/rate-limits) of one request
+per five seconds, including calls within a poll, even for higher plans. The
+default TwexAPI archive cutoff is 720 combined requests per hour, with 10% (72)
+allocated to history plus elapsed unused live slots. Credits are billed separately
+by endpoint. Archive cutoffs limit historical work and leave live polling enabled.
 
 The X status card shows the last observed balance for this service process.
 Fresh polls check [GET /balance](https://docs.twexapi.io/api-reference/balance-endpoints/get-balance-api-balance-get)
@@ -591,7 +603,7 @@ Open an error from **Live polling**, **Recent polls**, the activity chart or a s
 
 The poll timeline links to the existing owner-only HTTP record. The service keeps at most 256 HTTP records per connector for up to 24 hours. An unresolved archive failure remains visible after its response expires. Error previews are limited to 16 KiB each, with request secrets, cursors and credential fields redacted. The inspector supports JSON and plain-text FxTwitter errors. It reports when the body is empty, too large or unsuitable for preview. No additional provider request is made when opening a failure.
 
-- Historical requests run only when no live polling step needs that scheduler slot. The Scheduler card's installation-wide local capacity and historical share default to 120 requests/hour and 10% (12 hourly requests for Substack history and a base allocation of 12 for X at default pacing). Each archive listing, public preview verification and subscriber-body request consumes one reservation, including failed attempts. Request counts and spacing survive restarts. Live requests have priority and can continue after the local capacity for archival is exhausted. Substack archive listing requests use the provider’s default page size. Docsrc keeps the remaining rows from each page until the configured item budget allows processing them. A zero share suspends historical network requests. HTTP 429 (including FxTwitter's embedded JSON rate-limit response) applies a shared cooldown to both lanes. Transient archive failures retry with bounded backoff independently of the live interval; quota edits preserve attempts, update spacing and re-evaluate quota-dependent retries.
+- Historical requests run only when no live polling step needs that scheduler slot. The Scheduler card defaults to 120 requests/hour and a 10% historical share for Substack and FxTwitter (12 archive requests per hour at default pacing). TwexAPI has a separate 720 requests/hour cutoff and 10% historical share. Each archive listing, public preview verification and subscriber-body request consumes one reservation, including failed attempts. Request counts and spacing survive restarts. Live requests have priority and can continue after the local capacity for archival is exhausted. Substack archive listing requests use the provider’s default page size. Docsrc keeps the remaining rows from each page until the configured item budget allows processing them. A zero share suspends historical network requests. HTTP 429 (including FxTwitter's embedded JSON rate-limit response) applies a shared cooldown to both lanes. Transient archive failures retry with bounded backoff independently of the live interval; quota edits preserve attempts, update spacing and re-evaluate quota-dependent retries.
 - Listing uses the publication's unofficial archive API, with the scoped session only when Subscriber retrieval is enabled; article retrieval uses the existing same-publication validation, byte/item/time limits and subscriber cookie rules. Only full-body-corroborated articles are admitted, with truthful partial coverage. Enable Subscriber retrieval for gated posts; otherwise those entries are skipped, not saved as previews. An invalid or unverified subscriber response pauses the job; update the cookie or check the browser, then resume. No separate credentials or cookie configuration.
 - Substack pagination follows the cursor returned by the archive API. The publication’s **Maximum archive pages** setting (default 900) bounds the scan. Increase it and resume if needed. If the archive pauses because pagination stops advancing or the checkpoint is from the older offset API, cancel the job and start **Archive history** again. The new job reuses verified articles already in the library. Completion means the archive traversed the provider’s available article listing.
 - Archive imports use the normal local Save path without admission classification, staging or downstream offers (including later subscription backfill). Matching existing saved RSS previews are upgraded via verified publication URL and feed-record evidence. Verified previously acquired article bodies are reused, not downgraded. Existing clips with unrelated identities are not merged automatically. Verified archived article aliases appear in the publication’s Library source filter even without a live receipt. Unchanged articles are not re-delivered merely because a public preview changes; verified body and provider-metadata revisions can enter normal live monitoring after checking their native ID. Public-only Substack RSS revalidates changed previously acquired articles anonymously (within the live request budget); gated responses are skipped without cookies or replacing the saved full body. Existing staged material is not silently consumed. No delivery already offered by live monitoring is retracted.

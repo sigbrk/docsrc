@@ -786,12 +786,23 @@ class Scheduler:
             extra.update(authors=authors,classifier_revision=policy_revision,
                          removed_author_intake={k:v for k,v in removed.items() if v>0})
             if definition["kind"]=="twitter":
-                gate,pause=ts.provider_timing(self.db,now)
+                providers=set()
+                timings={}
+                key_ready=any(config.uses_twex(a) for a in config.accounts) and twex.configured(self.library.installation.state)
+                for source,account in zip(authors,config.accounts):
+                    provider=self._x_provider(config,account,schedules[ws.member_key(account)]) if key_ready else "twitter"
+                    if provider not in timings:
+                        timings[provider]=ts.provider_timing(self.db,now,provider)
+                    source["backend"]="twexapi" if provider=="twexapi" else "fxtwitter"
+                    source["provider_next_at"],source["provider_pause_until"]=timings[provider]
+                    if account.enabled:
+                        providers.add(provider)
+                gate,pause=min((timings[p] for p in providers or timings),key=lambda t:t[0])
                 health=twitter_health.coverage(authors,now,enabled=bool(row["enabled"]),
                     scheduler_error=bool(accounting.get("scheduler_error")),rate_limited=bool(pause))
                 extra.update(poll_health=health,timeline_reliability=twitter_health.reliability(accounting,now))
                 extra.update(provider_schedule=ts.provider_capacity(self.db,now), provider_next_at=gate,
-                             provider_pause_until=pause,provider_backoff_until=ts.provider_backoff(self.db,now))
+                             provider_pause_until=pause,provider_backoff_until=ts.provider_backoff(self.db,now) if providers=={"twitter"} else None)
         intake_progress=_intake_progress(totals,_pending_total(pages),waiting_total)
         acceptance["discovered"]=intake_progress["discovered"]
         view={"id":row["id"],"definition":definition,"revision":row["config_revision"],
@@ -816,6 +827,8 @@ class Scheduler:
             settings=definition["settings"]
             if any((a.get("backend") or settings.get("backend"))=="twexapi" for a in settings["accounts"]):
                 view["twexapi"]=twex.status(self.library.installation.state)
+                if not key_ready:
+                    view["twexapi"]["problem"]="key"
         return view
 
     def list(self,actor: Actor) -> list[dict]:
@@ -1120,6 +1133,8 @@ class Scheduler:
                             (_json(definition.model_dump(mode="json")),pending["revision"],instance_id))
             if definition.kind in archive.PROVIDERS:
                 self.archives.remove_missing(instance_id,config)
+                if definition.kind=="twitter":
+                    archive.wake_waiters(self.db,"twitter",pacing_at)
             if active:
                 # Keep the in-flight lease's original revision binding for
                 # scheduling-only changes proven compatible above.
@@ -1300,7 +1315,7 @@ class Scheduler:
             args.extend(sorted(collections))
         results=[]
         twitter_candidates=[]
-        twitter_timing=None
+        twitter_timing={}
         for candidate in self.db.execute(sql+" ORDER BY r.due_at,i.id",args).fetchall():
             row=self._row(candidate[0])
             try:
@@ -1311,14 +1326,10 @@ class Scheduler:
                 _,config,accounts,_=self._watch_state(row)
                 pending=self._pending_sources(row["id"])
                 if kind=="twitter":
-                    if twitter_timing is None:
-                        twitter_timing=ts.provider_timing(self.db,instant)
-                    gate,pause=twitter_timing
-                    if pause:
-                        continue
+                    key,_=self._x_choice(config,accounts,instant,pending,timings=twitter_timing)
                 else:
                     gate=archive.live_gate(self.db,kind,instant)
-                key=ws.choose(config,accounts,instant,pending=pending,paced=gate>now)
+                    key=ws.choose(config,accounts,instant,pending=pending,paced=gate>now)
                 if key is None:
                     continue
                 if kind=="twitter":
@@ -1333,6 +1344,38 @@ class Scheduler:
             _,id,due=min(twitter_candidates)
             results.append((due,id))
         return [id for _,id in sorted(results)[:limit]]
+
+    @staticmethod
+    def _x_provider(config,account,state):
+        cursor=(json.loads(state["cursor"]) or {}).get("cursor") if state.get("cursor") else None
+        if config.uses_twex(account) and (not cursor or cursor.startswith(twex.PREFIX)):
+            return "twexapi"
+        return "twitter"
+
+    def _x_choice(self,config,accounts,instant,pending,*,manual=False,requested=None,timings=None):
+        timings={} if timings is None else timings
+        current=_stamp(instant)
+        eligible=[]
+        waits=[]
+        ready=any(config.uses_twex(a) for a in config.accounts) and twex.configured(self.library.installation.state)
+        for account in config.accounts:
+            key=ws.member_key(account)
+            if requested and key!=requested:
+                continue
+            provider=self._x_provider(config,account,accounts[key]) if ready else "twitter"
+            if provider not in timings:
+                timings[provider]=ts.provider_timing(self.db,instant,provider)
+            gate,pause=timings[provider]
+            if gate<=current or (key in pending and not pause):
+                eligible.append(account)
+            elif requested or account.enabled or key in pending:
+                waits.append(gate)
+        if requested:
+            return requested, min(waits,default=current)
+        selection=config.model_copy(update={"accounts":eligible})
+        key=ws.choose(selection,accounts,instant,manual=manual,
+                      pending=pending.intersection(ws.member_key(a) for a in eligible))
+        return key,current if key else min(waits,default=current)
 
     def _claim(self,actor: Actor,instance_id: str,expected_revision: int | None,expected_generation: str | None=None,
                *,author_key: str | None=None) -> Lease:
@@ -1359,7 +1402,10 @@ class Scheduler:
             if definition.kind=="twitter" and author_key not in self._pending_sources(instance_id):
                 # Reserve before yielding so a concurrent manual poll in
                 # another collection cannot race the first transport call.
-                accounting["provider_request_at"]=_stamp(now)
+                selected=next(a for a in config.accounts if ws.member_key(a)==author_key)
+                provider=self._x_provider(config,selected,accounts[author_key])
+                is_twex=provider=="twexapi" and twex.configured(self.library.installation.state)
+                accounting["twex_request_at" if is_twex else "provider_request_at"]=_stamp(now)
             state=accounts[author_key]
             account=next(a for a in config.accounts if ws.member_key(a)==author_key)
             mode,days=ws.effective_initial(definition,account)
@@ -2002,7 +2048,8 @@ class Scheduler:
             self._fence(lease,deadline=False)
             root=_poll_counts(self._row(lease.instance_id)["counts"])
             now=self.clock()
-            root["provider_health"]=ts.discovery_outcome(self.db,now,success,lease.author_key)
+            if root.get("last_timeline_backend")!="twexapi":
+                root["provider_health"]=ts.discovery_outcome(self.db,now,success,lease.author_key)
             if success:
                 # A verified page counts even while intake is blocked. Replaying
                 # a retained batch later cannot establish network progress.
@@ -2017,18 +2064,19 @@ class Scheduler:
             def commit():
                 self._fence(lease)
                 now=self.clock()
-                _,pause=ts.provider_timing(self.db,now)
+                provider="twexapi" if urlsplit(_url).hostname==twex.HOST else "twitter"
+                _,pause=ts.provider_timing(self.db,now,provider)
                 if pause:
-                    raise HTTPError("https://api.fxtwitter.com",429,"rate limited",None,None)
-                archive.live_attempt(self.db,"twitter",now,lease.instance_id)
+                    raise HTTPError(_url,429,"rate limited",None,None)
+                archive.live_attempt(self.db,provider,now,lease.instance_id)
             mutate(commit)
         def failed(_url,error):
             def commit():
                 self._fence(lease,deadline=False)
-                archive.cooldown(self.db,"twitter",self.clock(),error)
+                archive.cooldown(self.db,"twexapi" if urlsplit(_url).hostname==twex.HOST else "twitter",self.clock(),error)
             mutate(commit)
         config=ws.settings(lease.definition)
-        if config.uses_twex(config.accounts[0]):
+        if config.uses_twex(config.accounts[0]) and twex.configured(self.library.installation.state):
             return lease.live.wrap(twex.tweet_transport(self.library.installation.state,live_http,
                                                         on_attempt=attempt,on_error=failed))
         def transport(url,*,media=False,retries=2,limit=None):
@@ -2040,10 +2088,16 @@ class Scheduler:
                       *, subscriber: bool=False, payload=None) -> bytes:
         # The discovery worker may request short writer-owned reservations
         # and accounting commits, but never touches the SQLite connection.
+        provider="twexapi" if host==twex.HOST else lease.definition.kind
         def reserve():
             self._fence(lease)
-            if lease.definition.kind in archive.PROVIDERS:
-                archive.live_attempt(self.db,lease.definition.kind,self.clock(),lease.instance_id)
+            if provider in archive.QUOTA_PROVIDERS:
+                now=self.clock()
+                if provider in ("twitter","twexapi"):
+                    _,pause=ts.provider_timing(self.db,now,provider)
+                    if pause:
+                        raise HTTPError(url,429,"rate limited",None,None)
+                archive.live_attempt(self.db,provider,now,lease.instance_id)
         mutate(reserve)
         started=time.monotonic()
 
@@ -2055,7 +2109,7 @@ class Scheduler:
                 "phase":"credentials" if isinstance(error,SubstackCookieError) else "discovery"}
             def commit():
                 self._fence(lease,deadline=False)
-                archive.cooldown(self.db,lease.definition.kind,self.clock(),error)
+                archive.cooldown(self.db,provider,self.clock(),error)
                 with self.db:
                     root=_poll_counts(self._row(lease.instance_id)["counts"])
                     now=self.clock()
@@ -2065,11 +2119,12 @@ class Scheduler:
                         record_http_failure(root,response,now)
                         error.response_id=response["id"]
                         diagnostic["response_id"]=response["id"]
-                    if lease.definition.kind=="twitter" and isinstance(error,HTTPError) and error.code==429:
+                    if provider=="twitter" and isinstance(error,HTTPError) and error.code==429:
                         delay=min(ts.MAX_RETRY_AFTER_SECONDS,max(300,archive.retry_after_seconds(error,now)))
                         pause=_stamp(now+timedelta(seconds=delay))
                         root["provider_pause_until"]=max(pause,root.get("provider_pause_until") or pause)
                     if lease.definition.kind=="twitter" and (url==twex.PAGE or urlsplit(url).path.endswith("/statuses")):
+                        root["last_timeline_backend"]=provider
                         twitter_health.record_request(root,now,diagnostic["code"] if diagnostic else None,
                             continuation=bool(lease.cursor and lease.cursor.get("cursor")))
                     _record_activity(root,now,ok=int(error is None),failed=int(error is not None),
@@ -2166,7 +2221,8 @@ class Scheduler:
                             WHERE instance_id=?""",(failures,code,retry_at,_json(accounting),lease.instance_id))
             if lease.author_key is not None:
                 self._checkpoint_author(lease,failure=failure,
-                    provider_pause=retry_at if lease.definition.kind=="twitter" and code=="rate_limited" else None)
+                    provider_pause=retry_at if lease.definition.kind=="twitter" and code=="rate_limited"
+                    and urlsplit(getattr(exc,"url","") or "").hostname!=twex.HOST else None)
         if lease.live:
             lease.live.finish("failed",code=code,detail=detail,phase=phase,retained=admitting,due_at=retry_at,
                               failure_count=failures,response_id=response_id,**context)
@@ -2216,10 +2272,16 @@ class Scheduler:
                     raise CoreError("unknown or ineligible watched author")
             instant=self.clock()
             kind=json.loads(row["definition"])["kind"]
-            gate,pause=(ts.provider_timing(self.db,instant) if kind=="twitter" else (archive.live_gate(self.db,kind,instant),None))
-            paced=gate>_stamp(instant)
-            author_key=requested or ws.choose(config,accounts,instant,manual=manual,pending=pending,paced=paced)
-            if (paced and (author_key not in pending or pause)) or author_key is None:
+            if kind=="twitter":
+                author_key,gate=self._x_choice(config,accounts,instant,pending,manual=manual,requested=requested)
+                paced=gate>_stamp(instant)
+                blocked=paced
+            else:
+                gate=archive.live_gate(self.db,kind,instant)
+                paced=gate>_stamp(instant)
+                author_key=requested or ws.choose(config,accounts,instant,manual=manual,pending=pending,paced=paced)
+                blocked=paced and author_key not in pending
+            if blocked or author_key is None:
                 reason="provider_pacing" if paced else "no_author_due"
                 due=gate if paced else ws.schedule_due(config,accounts,instant)
                 if manual:
@@ -2248,7 +2310,8 @@ class Scheduler:
                         subscriber=subscriber and urlsplit(url).path.startswith("/api/v1/posts/"),**options)
                 get=scoped_fetch(adapter.hosts(config),transport,limits,time.monotonic()+limits.seconds)
                 if lease.definition.kind=="twitter":
-                    get=twex.route(self.library.installation.state,config.uses_twex(config.accounts[0]),get,
+                    enabled=config.uses_twex(config.accounts[0]) and twex.configured(self.library.installation.state)
+                    get=twex.route(self.library.installation.state,enabled,get,
                                    check_balance=limits.requests>=3 and limits.bytes>twex.MAX_PAGE_BYTES+twex.BALANCE_BYTES)
                 classification=classifier.settings(self.db,lease.definition.collection)
                 policy=lease.definition.resolve_policy(classification[1].defaults)

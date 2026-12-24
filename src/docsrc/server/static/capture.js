@@ -1960,6 +1960,7 @@ async function loadProviderCredentials(message=""){
   try{
     const data=await call(providerCredentialPath);
     if(generation!==providerCredentialLoad||scope!==undoScope()||sessionSuspended)return;
+    setTwexReady(data.twexapi_ready);
     const direct=field("direct-key-list");
     keys.replaceChildren();direct.replaceChildren();cookies.replaceChildren();
     quietText(cookies,"Service state directory · "+data.state_directory).style.overflowWrap="anywhere";
@@ -3013,6 +3014,11 @@ let connectorCatalogue=null,connectorViewScope=null;
 let connectorTabScope=null,activeConnectorTab="overview";
 let connectorEditPanel=null,classifierEditPanel=null,connectorScheduler=null,connectorClassifier=null,classifierSignature="";
 let connectorArchiveQuotas=[];
+let twexReady=false;
+function setTwexReady(ready){
+  twexReady=!!ready;
+  for(const option of document.querySelectorAll("option[value='twexapi']"))option.disabled=!twexReady;
+}
 let readCollectionDraft=null;
 const authorDrafts=new Map();
 let authorSaveBusy=null;
@@ -3100,14 +3106,19 @@ function renderConnectorSchedulerContent(status,stale=false){
   if(stale)quietText(panel,"Could not refresh status. Showing last confirmed information.");
   else if(current?.delayed)quietText(panel,"Check delayed by at least 60 seconds; the shared writer may be busy.");
   if(current?.error_code)quietText(panel,"Scheduler check failed. Inspect recovery status.");
-  const quotas=connectorArchiveQuotas.filter(q=>visibleConnectors().some(i=>i.definition.kind===q.provider));
+  const quotas=connectorArchiveQuotas.filter(q=>visibleConnectors().some(i=>i.definition.kind===q.provider||(q.provider==="twexapi"&&i.definition.kind==="twitter"&&(twexReady||i.twexapi))));
   if(!quotas.length)return;
   quietText(panel,"Request counts cover this installation. Live requests have priority. The cutoff pauses archival when live and archive requests together reach it.");
   const now=Date.now();
   const rows=quotas.map(q=>{
-    const twitter=q.provider==="twitter";
-    const label=connectorProviderName(q.provider),provider=document.createElement("div");
-    const action=connectorProviderButton(provider,q.provider,()=>openConnectorProvider(q.provider));
+    const twitter=q.provider==="twitter"||q.provider==="twexapi";
+    const kind=twitter?"twitter":q.provider;
+    const label=twitter?(q.provider==="twexapi"?"TwexAPI":"FxTwitter"):connectorProviderName(kind),provider=document.createElement("div");
+    const action=connectorProviderButton(provider,kind,()=>openConnectorProvider(kind));
+    if(twitter){
+      action.querySelector("span.icon-label-button-label").textContent=label;
+      action.title=label;action.setAttribute("aria-label",label);
+    }
     action.dataset.overviewFocus="quota-provider-"+q.provider;
     const capacity=formatNumber(q.effective_requests_per_hour??q.requests_per_hour);
     const allocation=document.createElement("div");
@@ -3137,11 +3148,11 @@ function editArchiveQuota(q,label){
   const dialog=append(document.body,"dialog","");dialog.className="dashboard-dialog-wide";
   dialog.setAttribute("aria-label",label+" archive quota");
   append(dialog,"h3",label+" archive quota");
-  const twitter=q.provider==="twitter";
+  const twitter=q.provider==="twitter"||q.provider==="twexapi";
   quietText(dialog,"The cutoff pauses archive requests when live and archive requests together reach it. Live monitoring continues within provider limits."+
     (twitter?" X history can also use unused live request slots.":""));
   const form=append(dialog,"form","");form.className="form-grid";
-  const capacity=choiceSlider(form,"Hourly archive cutoff",[1,5,10,20,30,60,120,240,480,960,1800,3600],q.requests_per_hour,v=>formatNumber(v)+"/h");
+  const capacity=choiceSlider(form,"Hourly archive cutoff",[1,5,10,20,30,60,120,240,480,720,960,1800,3600],q.requests_per_hour,v=>formatNumber(v)+"/h");
   const share=choiceSlider(form,"Archive allocation",[0,1,2,5,10,15,20,25,30,40,50,75,100],q.share_percent,v=>v+"%");
   const summary=quietText(form,"");
   const update=()=>{
@@ -3196,6 +3207,7 @@ function archiveStatus(parent,item,source){
   const status=archiveProgressStatus(item,job);
   const next=job.wait?job.wait.until:job.last_error?job.due_at:null;
   connectorFacts(section,[["Status",status],
+    ...(job.last_backend?[["Last request",job.last_backend==="twexapi"?"TwexAPI":"FxTwitter"]]:[]),
     ["Archived",formatNumber(job.counts.saved)+" saved · "+formatNumber(job.counts.existing)+" already saved · "+formatNumber(job.counts.skipped)+" skipped"],
     ...(job.oldest_at?[["Oldest processed",dateStamp(job.oldest_at)]]:[]),
     ...(job.status==="running"&&item.enabled&&Date.parse(next)>Date.now()?[["Next check",dateStamp(next)]]:[])]);
@@ -3336,6 +3348,7 @@ async function refreshConnectors({background=false}={}){
       });
     connectorItems=items;
     connectorArchiveQuotas=data.archive_quotas||[];
+    setTwexReady(data.twexapi_ready);
     syncConnectorProgressNotices(items);
     if(activePage!=="connectors-page")return;
     preserveViewport(()=>{
@@ -3475,6 +3488,7 @@ async function connectors() {
   connectorKinds=data.kinds;
   connectorItems=data.items.map(next=>newestConnectorSnapshot(connectorItems.find(item=>item.generation===next.generation),next));
   connectorArchiveQuotas=data.archive_quotas||[];
+  setTwexReady(data.twexapi_ready);
   connectorSourceChoices=data.source_choices||[];
   syncConnectorProgressNotices(connectorItems);
   connectorSignature="";
@@ -4477,11 +4491,13 @@ function connectorDue(item,source,inProgress=false){
   if(inProgress)return [label,"In progress","warn"];
   if(!item.enabled||(source.enabled===false&&!source.pending_batch))return [label,"Paused"];
   if(item.scheduler_error)return ["Scheduler retry",shortDate(item.scheduler_error.retry_at),"warn"];
-  const now=connectorNow(item),due=Date.parse(source.due_at),gate=Date.parse(item.provider_next_at);
-  const cooldown=Date.parse(item.provider_pause_until||item.provider_backoff_until);
+  const now=connectorNow(item),due=Date.parse(source.due_at),gate=Date.parse(source.provider_next_at||item.provider_next_at);
+  const pause=source.backend?source.provider_pause_until:item.provider_pause_until;
+  const until=pause||item.provider_backoff_until;
+  const cooldown=Date.parse(until);
   if(!Number.isFinite(due))return [label,"Not scheduled"];
-  if((!source.pending_batch||item.provider_pause_until)&&cooldown>now&&cooldown>=due)
-    return [label,"Cooldown until "+shortDate(item.provider_pause_until||item.provider_backoff_until),"warn"];
+  if((!source.pending_batch||pause)&&cooldown>now&&cooldown>=due)
+    return [label,"Cooldown until "+shortDate(until),"warn"];
   if(due>now)return [label,shortDate(source.due_at)];
   if(source.author_url&&["discovering","admitting"].includes(item.progress?.phase))
     return [label,"Waiting for current poll","warn"];
@@ -6669,7 +6685,7 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
       twitterSetting(values,"page_size"),formatNumber);
     help(pageSize.input,"FxTwitter may return a different count. Until the first capacity sample, batching uses the requested size within the poll item budget. This hint also applies to archive pages.");
     numericFields.push({key:"page_size",...pageSize});
-    const shared="All configured X connectors on this installation use the most conservative setting. ";
+    const shared="FxTwitter uses the most conservative settings across this installation. TwexAPI uses a separate five-second request gap. ";
     timing("page_gap_seconds","Minimum gap between polls (seconds)",1,shared+
       "Longer spacing reduces provider request pressure and available page slots.");
     const readInitialBackoff=timing("backoff_initial_seconds","Initial backoff (seconds)",1,shared+
@@ -6687,8 +6703,9 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
     numericFields.push({key:"archive_max_pages",...historyPages});
     const mediaOptions=[["none","None"],["images","Images"],["videos","Videos"],["all","All"]];
     const backends=[["fxtwitter","FxTwitter"],["twexapi","TwexAPI with FxTwitter fallback"]];
-    const backendHelp="For polling and historical archives. Add your TwexAPI dashboard key in Settings → Credentials → API keys. TwexAPI returns up to 20 posts per page. A fresh poll checks credits when the request budget permits.";
+    const backendHelp="For polling and historical archives. To enable TwexAPI, add a key in Settings → Credentials → API keys. Each backend has its own quota in Scheduler. TwexAPI returns up to 20 posts per page. A fresh poll checks credits when the request budget permits.";
     const backend=control(panel,"Default X backend",values.backend||"fxtwitter",{choices:backends});
+    backend.querySelector("option[value=twexapi]").disabled=!twexReady;
     help(backend,backendHelp);
     const defaultMedia=control(panel,"Default download media",values.default_media||"images",{choices:mediaOptions});
     if(focused)for(const input of [adaptive,backend,defaultMedia,...numericFields.map(x=>x.input)]){
@@ -6726,6 +6743,7 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
       const interval=control(row,"Author poll override (minutes)",value.poll_interval_seconds==null?"":value.poll_interval_seconds/60,
         {type:"number",min:5,max:10080});interval.step="any";interval.placeholder="Automatic";
       const authorBackend=control(row,"Author X backend",value.backend??"",{choices:[["","Inherit default"],...backends]});
+      authorBackend.querySelector("option[value=twexapi]").disabled=!twexReady;
       help(authorBackend,backendHelp);
       const media=control(row,"Download media",value.media??"",{choices:[["","Inherit default"],...mediaOptions]});
       const captionLanguage=control(row,"Video caption language",value.caption_language??"",{maxLength:32});

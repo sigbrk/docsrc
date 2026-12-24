@@ -1335,7 +1335,15 @@ async function assertArchiveHttpInspector(page,publication){
       await page.getByRole("tab",{name:"X / Twitter",exact:true}).click();
       const card=page.locator('#connector-list > [data-connector-kind="twitter"]');
       await card.getByRole("button",{name:"Connector settings",exact:true}).click();
-      await card.getByLabel("Default X backend",{exact:true}).selectOption("twexapi");
+      const backend=card.getByLabel("Default X backend",{exact:true});
+      const option=backend.locator('option[value="twexapi"]');
+      assert.equal(await option.evaluate(el=>el.disabled),true);
+      assert.equal(await backend.locator('option[value="fxtwitter"]').evaluate(el=>el.disabled),false);
+      fs.mkdirSync(path.join(state,"api-keys"),{mode:0o700});
+      fs.writeFileSync(path.join(state,"api-keys","twexapi.key"),"synthetic-key",{mode:0o600});
+      await page.evaluate(()=>refreshConnectors());
+      await page.waitForFunction(()=>document.querySelector('option[value="twexapi"]:enabled'));
+      await backend.selectOption("twexapi");
       await card.getByRole("button",{name:"Save connector",exact:true}).click();
       await card.getByLabel("Default X backend",{exact:true}).waitFor({state:"detached"});
       await providerView(card,"telemetry");
@@ -1358,6 +1366,9 @@ async function assertArchiveHttpInspector(page,publication){
       await card.locator(".watched-author").getByRole("button",{name:"Edit",exact:true}).click();
       const authorBackend=card.getByLabel("Author X backend",{exact:true});
       assert.equal(await authorBackend.locator("option").first().textContent(),"Inherit · TwexAPI with FxTwitter fallback");
+      fs.unlinkSync(path.join(state,"api-keys","twexapi.key"));
+      await page.evaluate(()=>refreshConnectors());
+      assert.equal(await authorBackend.locator('option[value="twexapi"]').evaluate(el=>el.disabled),true);
       await authorBackend.selectOption("fxtwitter");
       await card.getByRole("button",{name:"Save changes",exact:true}).click();
       await card.getByLabel("Author X backend",{exact:true}).waitFor({state:"detached"});

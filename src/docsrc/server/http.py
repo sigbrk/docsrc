@@ -1240,7 +1240,9 @@ class Handler(BaseHTTPRequestHandler):
         if path=="/api/v2/connectors" and not post:
             from docsrc.core.source_directory import source_choices
             from docsrc.connectors import archive
-            self._json(200,{"archive_quotas":[archive.quota_view(lib.db,p,scheduler.clock()) for p in sorted(archive.PROVIDERS)],
+            from docsrc.acquisition import twex
+            self._json(200,{"twexapi_ready":twex.configured(lib.installation.state),
+                            "archive_quotas":[archive.quota_view(lib.db,p,scheduler.clock()) for p in sorted(archive.QUOTA_PROVIDERS)],
                             "items":connector_items(),"kinds":scheduler.catalogue(),"source_choices":source_choices(lib.db,collection),
                             "classifier":admission_classifier.status(lib,actor,collection),
                             "scheduler":connector_heartbeat()})
@@ -1260,7 +1262,9 @@ class Handler(BaseHTTPRequestHandler):
         if path=="/api/v2/connectors/status" and not post:
             from docsrc.core.source_directory import source_choices
             from docsrc.connectors import archive
-            self._json(200,{"archive_quotas":[archive.quota_view(lib.db,p,scheduler.clock()) for p in sorted(archive.PROVIDERS)],
+            from docsrc.acquisition import twex
+            self._json(200,{"twexapi_ready":twex.configured(lib.installation.state),
+                            "archive_quotas":[archive.quota_view(lib.db,p,scheduler.clock()) for p in sorted(archive.QUOTA_PROVIDERS)],
                             "items":connector_items(),"source_choices":source_choices(lib.db,collection),"scheduler":connector_heartbeat(),
                             "classifier":admission_classifier.status(lib,actor,collection)})
             return

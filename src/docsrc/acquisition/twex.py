@@ -6,6 +6,8 @@ from decimal import Decimal, InvalidOperation
 import json
 from pathlib import Path
 import re
+from threading import Lock
+import time
 from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlencode, urlsplit
 
@@ -26,6 +28,29 @@ PREFIX = "twexapi:"
 # Schedulers are short-lived. Share the last observation within this service
 # process, scoped to the installation that owns the credential.
 _status: dict[Path, dict] = {}
+
+
+# Starter allows one request every five seconds, including adjacent calls
+# inside a single poll. The writer owns scheduling, workers wait here.
+STARTER_GAP = 5
+_pacing_lock = Lock()
+_next_request: dict[Path, float] = {}
+
+
+def _pace(state: Path) -> None:
+    with _pacing_lock:
+        now = time.monotonic()
+        start = max(now, _next_request.get(state, now))
+        _next_request[state] = start + STARTER_GAP
+    if start > now:
+        time.sleep(start - now)
+
+
+def configured(state: Path) -> bool:
+    try:
+        return bool(key(state))
+    except (OSError, CookieAccessError):
+        return False
 
 
 def status(state: Path) -> dict:
@@ -82,6 +107,7 @@ def fetch(state: Path, url: str, size: int, host: str, *, payload=None) -> bytes
         _update(state, problem="key")
         raise network.ProviderResponseError("Check the TwexAPI key in Settings → Credentials.") from None
     try:
+        _pace(state)
         raw = network.fetch(url, size, HOST, bearer=token, json_body=payload,
                             http_errors=True, capture_error_json=True, accept="application/json")
     except HTTPError as error:
@@ -208,6 +234,11 @@ def refresh(get) -> None:
             raise
 
 
+def supports_lookup(url: str) -> bool:
+    parts = urlsplit(url)
+    return parts.hostname == FX and bool(re.fullmatch(r"/(2/thread|i/status)/(\d+)", parts.path))
+
+
 def route(state: Path, enabled: bool, get, *, history: bool = False, check_balance: bool = False):
     """Route shared fetcher requests. A continuation always belongs to one provider."""
     def request(url: str, size: int, host: str) -> bytes:
@@ -236,7 +267,7 @@ def route(state: Path, enabled: bool, get, *, history: bool = False, check_balan
         else:
             return get(url, size, host)
         retry_balance = bool(timeline and not cursor and not history and not check_balance)
-        if enabled and (retry_balance or not status(state).get("exhausted")):
+        if enabled and (history or retry_balance or not status(state).get("exhausted")):
             try:
                 return get(endpoint, size, HOST, payload=payload)
             except (OSError, network.ProviderResponseError) as error:

@@ -30,7 +30,9 @@ from .base import HistoricalStep, PollBudgetExceeded, PollLimits, history_reques
 from .twitter import TwitterSettings
 
 
-FOCAL_ONLY_DETAIL="fxtwitter-timeline; historical thread unavailable"
+FOCAL_SUFFIX="; historical thread unavailable"
+FOCAL_DETAILS=tuple(provider+FOCAL_SUFFIX+kind for provider in ("fxtwitter-timeline","twexapi-timeline")
+                    for kind in ("","; type=post","; type=reply"))
 
 
 def _encode_blob(data: bytes) -> str:
@@ -73,14 +75,32 @@ class TwitterHistory:
         check_api_retryable_status(url,raw)
         return raw
 
-    def _route(self,state):
-        return twex.route(self.lib.installation.state,self.config.uses_twex(self.account)
-                          and not state.get("retry_fx"),self._get,history=True)
+    def _provider(self, state):
+        if (not self.config.uses_twex(self.account) or state.get("retry_fx")
+                or twex.status(self.lib.installation.state).get("exhausted")
+                or not twex.configured(self.lib.installation.state)):
+            return "twitter"
+        return "twexapi"
+
+    def _route(self,provider):
+        # Use the exact backend reserved on the writer, even if a concurrent
+        # poll changes the observed balance before the worker runs.
+        return twex.route(self.lib.installation.state,provider=="twexapi",self._get,history=True)
 
     def _page(self, state):
         if state["pages"]>=self.config.archive_max_pages:
             raise PollBudgetExceeded("Historical timeline page limit reached. Increase the maximum archive pages and resume.")
+        provider=self._provider(state)
         current=cursor_value(state["cursor"])
+        # A failed TwexAPI page can otherwise bounce between two first
+        # pages forever when the providers issue different cursors.
+        if state.get("fallback_scan") and current and not current.startswith(twex.PREFIX):
+            provider="twitter"
+        if current and current.startswith(twex.PREFIX)!=(provider=="twexapi"):
+            # Provider cursors are opaque. Replay under the same anchor and
+            # page cap. The existing identity ledger skips previously saved posts.
+            current=None
+            state.update(cursor=None,seen=[])
         def get():
             try:
                 page=fetch_page(self.account.author_url,begin=datetime(1970,1,1,tzinfo=timezone.utc),
@@ -88,7 +108,7 @@ class TwitterHistory:
                     cursor=current,include_replies=True,include_thread=self.account.include_thread,
                     media=self.account.media or self.config.default_media,image_max_bytes=self.account.image_max_bytes,
                     video_max_bytes=self.account.video_max_bytes,caption_language=self.account.caption_language,
-                    get=self._route(state),max_page_bytes=min(MAX_PAGE_BYTES,self.definition.budget.bytes),
+                    get=self._route(provider),max_page_bytes=min(MAX_PAGE_BYTES,self.definition.budget.bytes),
                     max_results=self.definition.budget.items,retry_not_found=False)
             except twex.RetryFx:
                 return ("retry_fx",None)
@@ -99,7 +119,7 @@ class TwitterHistory:
                     return ("retry_page",None)
                 raise
             return ("page",page)
-        return HistoricalStep(get)
+        return HistoricalStep(get,quota_provider=provider)
 
     def _identity(self, entry):
         return DocumentIdentity("tweet_status",entry["id"])
@@ -128,9 +148,8 @@ class TwitterHistory:
                            (self.collection,self.actor.id,rid)).fetchone():
             receipt=self.lib.receipt(self.actor,self.collection,rid)
             if receipt.status=="saved" and self.db.execute("""SELECT 1 FROM observations
-                WHERE actor=? AND collection=? AND request_id=? AND detail IN (?,?,?)""",
-                (self.actor.id,self.collection,rid,FOCAL_ONLY_DETAIL,
-                 FOCAL_ONLY_DETAIL+"; type=post",FOCAL_ONLY_DETAIL+"; type=reply")).fetchone():
+                WHERE actor=? AND collection=? AND request_id=? AND detail IN (?,?,?,?,?,?)""",
+                (self.actor.id,self.collection,rid,*FOCAL_DETAILS)).fetchone():
                 state["focal_only"]=state.get("focal_only",0)+1
             self._settle(state,"saved" if receipt.status=="saved" else "existing")
             return True
@@ -143,16 +162,23 @@ class TwitterHistory:
         return False
 
     def prepare(self,state):
+        selected="twexapi" if self.config.uses_twex(self.account) else "twitter"
+        if state.get("selected_backend")!=selected:
+            state["selected_backend"]=selected
+            state.pop("fallback_scan",None)
+            state.pop("retry_fx",None)
+            state.pop("balance_checked",None)
         if not state["pending"]:
             if state["exhausted"]:
                 state["finished"]=True
                 return None
             if (self.config.uses_twex(self.account) and not state.get("balance_checked")
+                    and twex.configured(self.lib.installation.state)
                     and self.definition.budget.bytes>=twex.BALANCE_BYTES):
                 def balance():
                     twex.refresh(self._get)
                     return ("balance",None)
-                return HistoricalStep(balance)
+                return HistoricalStep(balance,quota_provider="twexapi")
             return self._page(state)
         if self._existing(state):
             return None
@@ -177,9 +203,10 @@ class TwitterHistory:
             url=need["url"]
             live_check_http_url(url)
             host=urlsplit(url).hostname
+            provider=self._provider(state) if twex.supports_lookup(url) else "twitter"
             def get():
                 try:
-                    return ("response",(url,self._route(state)(url,cap,host)))
+                    return ("response",(url,self._route(provider)(url,cap,host)))
                 except twex.RetryFx:
                     return ("retry_fx",None)
                 except HTTPError as error:
@@ -188,7 +215,7 @@ class TwitterHistory:
                     if error.code in (400,401,403,404,410,422):
                         return ("unavailable",(url,error.code))
                     raise
-            return HistoricalStep(get)
+            return HistoricalStep(get,quota_provider=provider)
 
         def render():
             request=replace(decode_request_bytes(entry["request"],{k:_decode_blob(v) for k,v in entry["blobs"].items()}),
@@ -235,7 +262,7 @@ class TwitterHistory:
                     # to an unverified oEmbed excerpt or a permanently
                     # stalled job. The shared producer labels partial coverage.
                     packet=produce(replace(request,tweet_thread=False),tweet_transport=transport,tweet_replay=True)
-                    packet=replace(packet,provenance=replace(packet.provenance,detail=FOCAL_ONLY_DETAIL))
+                    packet=replace(packet,provenance=replace(packet.provenance,detail=packet.provenance.detail+FOCAL_SUFFIX))
                     focal_only=True
                 else:
                     return ("need",{"url":need.url,"limit":need.limit})
@@ -257,6 +284,8 @@ class TwitterHistory:
             state["balance_checked"]=True
             return
         if phase=="retry_fx":
+            if not state["pending"] and not twex.status(self.lib.installation.state).get("exhausted"):
+                state["fallback_scan"]=True
             state["retry_fx"]=True
             return
         state.pop("retry_fx",None)

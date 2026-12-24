@@ -25,6 +25,7 @@ class HistoricalStep:
     """One off-writer historical operation; only network lookups reserve API quota."""
     work: Callable[[], object]
     provider_request: bool = True
+    quota_provider: str | None = None
 
 
 def history_request_id(entry: dict, page: int | None = None, ordinal: int = 0) -> str:
