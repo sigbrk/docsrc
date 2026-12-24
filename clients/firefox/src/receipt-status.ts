@@ -1,10 +1,13 @@
+import { videoResults, videoSteps } from './video-results.js';
 import type { Receipt } from './contracts.js';
 export const RECENT_LIMIT = 5;
 export type CaptureLabel = 'Submitted' | 'Processing' | 'Saved' | 'Already saved' | 'Staged' | 'Partially saved' | 'Failed' | 'Status unknown' | 'Dismissed' | 'Filtered' | 'Deleted' | 'Withdrawn' | 'Unavailable' | 'Registered' | 'Review required' | 'Forward queued' | 'Forwarded' | 'Waiting for consumer';
 export type Outcome = { label: CaptureLabel; detail: string };
 export type ReceiptEntry = { base: string; binding: string; historyBinding?: string; clientKey: string; submittedAt?: string; requestDigest?: string; receipt: Receipt; checkedAt?: number; stale?: boolean; requestedRetrieval?: boolean };
 export function outcome(i: Receipt['items'][number], requested?: boolean): Outcome {
-    const result = (label: CaptureLabel, detail: string): Outcome => ({ label, detail });
+    const result = (label: CaptureLabel, detail: string): Outcome => ({
+        label, detail:[detail,...videoSteps(i.video_results).map(step=>step.text)].join(' '),
+    });
     const scope = i.coverage || i.accepted_scope || 'unspecified scope';
     const reasons: Record<string, string> = {
         yt_dlp_missing: 'yt-dlp is missing on the bridge',
@@ -73,6 +76,7 @@ export function outcome(i: Receipt['items'][number], requested?: boolean): Outco
 // Explicit whitelist: no source bytes, locator, title, note, rationale or arbitrary response fields.
 export function redactReceipt(r: Receipt): Receipt {
     return { id:r.id, destination:r.destination, request_key:r.request_key, received_at:r.received_at, items:r.items.map(i=>({
+        ...(i.video_results?{video_results:videoResults(i.video_results)}:{}),
         id:i.id,client_id:i.client_id,state:i.state,reason:i.reason,version_id:i.version_id,handling_intent:i.handling_intent,user_assessment:i.user_assessment?{confidence:i.user_assessment.confidence}:undefined,coverage:i.coverage,retrieval_state:i.retrieval_state,delivery_state:i.delivery_state,reference_state:i.reference_state,disposition:i.disposition,retention:i.retention,native_commit_verified:i.native_commit_verified,already_saved:i.already_saved,retryable:i.retryable,payload_available:i.payload_available,accepted_scope:i.accepted_scope,updated_at:i.updated_at,revision:i.revision,publication_state:i.publication_state
     })) };
 }

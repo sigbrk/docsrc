@@ -218,7 +218,7 @@ def post(item: dict, *, quoted: bool = False) -> dict:
     for media in item.get("media") or []:
         kind = media["type"]
         if kind == "photo":
-            asset = {"url": media["media_url"]}
+            asset = {"url": media["media_url"], "type": "photo"}
             group = "photos"
         elif kind in ("video", "animated_gif"):
             variants = (media.get("video_info") or {}).get("variants") or media.get("streams") or []
@@ -227,10 +227,19 @@ def post(item: dict, *, quoted: bool = False) -> dict:
             if not videos:
                 raise ValueError
             asset = {"url": max(videos, key=lambda v: int(v.get("bitrate") or 0))["url"]}
+            # Preserve the focal attachment order and public subtitle master
+            # independently of the MP4 selected for optional media downloads.
+            asset["type"] = kind
+            identity = media.get("id_str") or media.get("media_key") or media.get("id")
+            if identity:
+                asset["id"] = str(identity)
+            asset["formats"] = [{"url": v["url"]} for v in variants
+                                if isinstance(v.get("url"), str) and ".m3u8" in v["url"]]
             group = "videos"
         else:
             raise ValueError
         node.setdefault("media", {}).setdefault(group, []).append(asset)
+        node["media"].setdefault("all", []).append(asset)
     return validate_status(node)
 
 

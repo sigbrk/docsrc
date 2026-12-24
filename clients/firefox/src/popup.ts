@@ -1,3 +1,4 @@
+import { videoSteps } from './video-results.js';
 import { CAPTURE_PHASES, type CapturePhase } from './api.js';
 import { type CaptureMatch, type Mode, type Observation, type Sensitivity, type Target, type Handling, HANDLINGS, locator, recognize, retrievalAvailable, sharesUserContext } from './contracts.js';
 import { attachArticleImages, captureDraft, hasArticleImages } from './capture-draft.js';
@@ -91,6 +92,7 @@ const pendingActions=new Set<string>();
 const pendingFeedback=new Map<string,string>();
 let pendingSignature='';
 let pendingRefresh=0;
+let completedId:string|undefined;
 let localCapture: {id:string;operation:string;message:string;progress:CaptureProgress} | undefined;
 let elapsedSince: number | undefined;
 let elapsedTimer: ReturnType<typeof setInterval> | undefined;
@@ -106,7 +108,9 @@ browser.runtime.onMessage?.addListener((message,sender)=>{
     if(change.completed&&!localCapture){
         void call<ViewState>('popupState').then(s=>{
             if(s.activeProfile!==state.activeProfile||s.viewBinding!==state.viewBinding)return;
+            completedId=s.last?.id;
             state={...state,recent:s.recent,last:s.last};
+            renderProgress();
             renderReceipts(state);
             lookup=undefined;
             updateConstraints();
@@ -129,7 +133,7 @@ async function updatePending(id:string,kind:PendingAction) {
             (kind==='discard'?'Local submission discarded.':'Durable receipt received.');
         if(s.pendingCaptures?.some(p=>p.id===id))pendingFeedback.set(id,feedback);
         else{pendingFeedback.delete(id);notice(feedback,!!s.submissionError);}
-        if(kind!=='discard'&&!s.pendingCaptures?.some(p=>p.id===id))lookup=undefined;
+        if(kind!=='discard'&&!s.pendingCaptures?.some(p=>p.id===id)){lookup=undefined;completedId=id;}
         show(s);
     }catch(e){pendingFeedback.set(id,failure(label,e,item,'Check the connection and use this submission’s controls to try again.'));}
     finally{pendingActions.delete(id);renderPending();}
@@ -198,13 +202,13 @@ function showElapsed(startedAt?:number) {
     update();
     elapsedTimer=setInterval(update,1000);
 }
-const retrievalPhases=new Set<CapturePhase>(['acquiring','media','captions','preparing_audio','transcribing']);
+const retrievalPhases=new Set<CapturePhase>(['acquiring','media','video_detected','captions','caption_track','caption_warning','preparing_audio','transcribing']);
 let captureStepsSignature='';
-function renderCaptureSteps(phases:CapturePhase[],phase?:CapturePhase) {
+function renderCaptureSteps(phases:CapturePhase[],phase?:CapturePhase,results:ReturnType<typeof videoSteps>=[]) {
     const list=$('captureSteps');
     const steps=phases.filter(value=>retrievalPhases.has(value));
     const current=phase!==undefined&&phase===steps.at(-1);
-    const signature=JSON.stringify([steps,phase]);
+    const signature=JSON.stringify([steps,phase,results]);
     if(captureStepsSignature!==signature){
         captureStepsSignature=signature;
         list.replaceChildren(...steps.map((value,index)=>{
@@ -214,10 +218,16 @@ function renderCaptureSteps(phases:CapturePhase[],phase?:CapturePhase) {
             const label=document.createElement('strong');
             label.textContent=CAPTURE_PHASES[value].replace(/…$/,'');
             const last=index===steps.length-1;
-            if(last&&current){
+            if(value==='caption_warning'){
+                row.dataset.tone='warn';
+                marker.textContent='!';
+            }else if(last&&current){
                 row.dataset.tone='info';
                 row.setAttribute('aria-current','step');
                 marker.textContent='●';
+            }else if(['caption_track','media'].includes(value)&&steps.includes('video_detected')){
+                row.dataset.tone='neutral';
+                marker.textContent='·';
             }else if(last&&phase===undefined){
                 row.dataset.tone='neutral';
                 marker.textContent='↻';
@@ -230,10 +240,21 @@ function renderCaptureSteps(phases:CapturePhase[],phase?:CapturePhase) {
             row.append(marker,label);
             return row;
         }));
-        list.hidden=!steps.length;
-        if(steps.length)requestAnimationFrame(()=>{list.scrollTop=list.scrollHeight;});
+        for(const {text,tone} of results){
+            const row=document.createElement('li');
+            row.dataset.tone=tone;
+            const marker=document.createElement('span');
+            marker.setAttribute('aria-hidden','true');
+            marker.textContent=tone==='warn'?'!':tone==='good'?'✓':'·';
+            const label=document.createElement('strong');
+            label.textContent=text;
+            row.append(marker,label);
+            list.append(row);
+        }
+        list.hidden=!steps.length&&!results.length;
+        if(!list.hidden)requestAnimationFrame(()=>{list.scrollTop=list.scrollHeight;});
     }
-    hide('captureWait',!!steps.length);
+    hide('captureWait',!!steps.length||!!results.length);
     return current;
 }
 function renderProgress(entries=state.pendingCaptures??[]) {
@@ -242,8 +263,11 @@ function renderProgress(entries=state.pendingCaptures??[]) {
     const current=foreground??active[0];
     const count=active.length+Number(!!localCapture&&!active.some(p=>p.id===localCapture?.id));
     const aggregate=count>1&&!foreground;
+    const receipt=!current&&completedId&&state.last?.id===completedId&&!state.last.stale?state.last:undefined;
+    const results=videoSteps(receipt?.items[0]?.video_results);
+    if(receipt&&results.length)text('capturePhase',receipt.outcome.label+' · Video and captions');
     const inLadder=renderCaptureSteps(aggregate?[]:current?.progress?.phases??[],
-        aggregate?undefined:current?.progress?.phase);
+        aggregate?undefined:current?.progress?.phase,results);
     if (current) {
         const concurrent=count>1?' · +'+(count-1)+' active':'';
         const message=aggregate?count+' captures in progress · See Pending submissions':current.message+concurrent;
@@ -254,7 +278,7 @@ function renderProgress(entries=state.pendingCaptures??[]) {
     $('capturePhase').classList.toggle('current-in-ladder',inLadder);
     hide('captureOperation',!inLadder);
     showElapsed(aggregate?undefined:localCapture?.progress.startedAt??current?.progress?.startedAt);
-    hide('captureProgress',!current);
+    hide('captureProgress',!current&&!results.length);
     hide('captureHeader',$('captureActions').hidden&&$('monitorActions').hidden&&!current);
 }
 new ResizeObserver(([entry])=>{
@@ -534,6 +558,7 @@ async function submitCapture(handling:Handling) {
     const operation=handling==='forward'?'Forward':handling==='stage'?'Stage':
         handling==='save_and_forward'?'Save & forward':bookmarkOnSave?'Save and bookmark':'Save';
     const subject=captureSubject();
+    completedId=undefined;
     localCapture={id:clientKey,operation,message:'Preparing capture in Firefox…',progress:{startedAt:Date.now()}};
     notice('');
     renderProgress();
@@ -573,6 +598,7 @@ async function submitCapture(handling:Handling) {
         const result = await call<ViewState>('submit', { draft: { ...draft, clientKey },profileId,viewBinding:binding });
         const completed=result.completedCapture===clientKey;
         const receipt=completed&&result.last?.id===clientKey?result.last:undefined;
+        completedId=receipt?.id;
         if(completed||result.pendingCaptures?.some(p=>p.id===clientKey)){
             await forgetDraft();
             field('bookmarkOnSave').checked=false;
@@ -586,7 +612,9 @@ async function submitCapture(handling:Handling) {
         const savedArticle=draft.observation.snapshot?.extractor==='x_article_dom'&&item?.accepted_scope==='article_extract'&&
             item.reference_state==='saved'&&item.native_commit_verified;
         const savedFallback=item?.accepted_scope==='visible_post_fallback'&&item.reference_state==='partially_saved'&&item.native_commit_verified;
-        const feedback=completed?(sharesUserContext(handling)&&receipt
+        const videoWarning=videoSteps(item?.video_results).some(step=>step.tone==='warn');
+        const feedback=completed&&videoWarning&&receipt?receipt.outcome.label+'. Check the video and caption warnings above.':
+            completed?(sharesUserContext(handling)&&receipt
             ? receipt.outcome.label+'. '+receipt.outcome.detail : savedFallback?'Visible X post saved. Native retrieval was unavailable.':
             savedArticle?'X Article saved to the Library.':'Capture submitted.'):
             (result.statusMessage?result.statusMessage+' ':'')+'Check this capture under Pending submissions.';
@@ -620,6 +648,7 @@ async function refreshRecent(reportFailure=false) {
             // Do not reset destination, draft, preview or capture form on a status-only refresh.
             state = { ...state, recent: s.recent, last: s.last };
             renderReceipts(state);
+            renderProgress();
         }
     } catch(error) {
         if(mark===connectionCheck&&state.activeProfile===profileId&&state.viewBinding===binding){

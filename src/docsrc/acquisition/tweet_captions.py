@@ -9,13 +9,14 @@ import re
 import tempfile
 from time import monotonic
 from typing import Callable
+from urllib.error import HTTPError
 from urllib.parse import urljoin, urlsplit
 
 from docsrc.core.commands import CoreError
 from docsrc.core.filesystem import read_regular
 from docsrc.core.models import AcquisitionRequest, Artifact
 from .media_native import YTDLP, CAPTION_LANGUAGE, choose_caption
-from .native_io import bounded_stdout, conversion_budget, require
+from .native_io import NativeOutputLimit, bounded_stdout, conversion_budget, require
 from .network import fetch
 from .progress import report
 from .render import markdown_text
@@ -70,15 +71,17 @@ def _playlist(url: str, get: Callable) -> list[str]:
     return lines[1:]
 
 
-def _hls_caption(video: dict, language: str, get: Callable, remaining_bytes: int) -> tuple[str, list[bytes]] | None:
+def _hls_caption(video: dict, language: str, get: Callable, remaining_bytes: int, outcome: dict) -> tuple[str, list[bytes]] | None:
     # FxTwitter exposes the HLS master on the verified focal attachment.
     # Read only the master, the selected subtitle playlist and WebVTT segments.
     urls = [fmt.get("url") for fmt in video.get("formats", []) or [] if isinstance(fmt, dict)]
     master = next((url for url in (*urls, video.get("url"))
                    if isinstance(url, str) and _cdn_path(url, ".m3u8")), None)
     if master is None:
+        outcome["hls"] = "no_master"
         return None
     tracks: dict[str, dict[str, str]] = {"subtitles": {}, "automatic_captions": {}}
+    outcome["hls"] = "master_failed"
     for line in _playlist(master, get):
         if not line.startswith("#EXT-X-MEDIA:"):
             continue
@@ -89,15 +92,23 @@ def _hls_caption(video: dict, language: str, get: Callable, remaining_bytes: int
         kind = "automatic_captions" if "twitter.auto-generated" in fields.get("CHARACTERISTICS", "").split(",") else "subtitles"
         tracks[kind].setdefault(fields["LANGUAGE"], urljoin(master, fields["URI"]))
     if (selected := choose_caption(tracks, language)) is None:
+        outcome["hls"] = "language_unavailable" if any(tracks.values()) else "no_public_track"
         return None
     kind, actual = selected
     track = tracks["subtitles" if kind == "manual" else "automatic_captions"][actual]
+    report("caption_track")
+    outcome["hls"] = "playlist_failed"
+    if _cdn_path(track, ".vtt"):
+        outcome["hls"] = "download_failed"
+        return actual, [get(track, remaining_bytes)]
     lines = _playlist(track, get)
+    outcome["hls"] = "unsupported_playlist"
     if any(line.startswith(("#EXT-X-KEY:", "#EXT-X-BYTERANGE:", "#EXT-X-MAP:")) for line in lines):
         raise ValueError("unsupported X subtitle playlist")
     segments = [urljoin(track, line) for entry in lines if (line := entry.strip()) and not line.startswith("#")]
     if not 1 <= len(segments) <= MAX_SEGMENTS or not all(_cdn_path(url, ".vtt") for url in segments):
         raise ValueError("invalid X subtitle segment list")
+    outcome["hls"] = "download_failed"
     raws = []
     for url in segments:
         if remaining_bytes <= 0:
@@ -108,8 +119,51 @@ def _hls_caption(video: dict, language: str, get: Callable, remaining_bytes: int
     return actual, raws
 
 
+CAPTION_DETAILS = {
+    "retrieved": "Captions downloaded.",
+    "transcribed": "Transcribed locally with Whisper.",
+    "no_matching_caption": "No public captions matched the requested language.",
+    "no_public_track": "The public video playlist listed no subtitles.",
+    "language_unavailable": "The public playlist had no matching language.",
+    "no_master": "The provider supplied no public video playlist.",
+    "master_failed": "Could not read the public video playlist.",
+    "playlist_failed": "Caption track detected, but its playlist could not be read.",
+    "unsupported_playlist": "Caption track detected, but its segment list was unsupported or too long.",
+    "download_failed": "Caption track detected, but the download failed.",
+    "invalid_vtt": "Downloaded captions had no usable WebVTT cues in the requested language.",
+    "unverified_media_identity": "Could not verify the video ID for caption lookup.",
+    "identity_mismatch": "The caption provider returned a different post or video.",
+    "yt_dlp_missing": "Install yt-dlp on the server to enable fallback lookup.",
+    "metadata_failed": "yt-dlp could not read public video metadata. Update yt-dlp and retry.",
+    "output_limit": "Caption retrieval exceeded the server output limit.",
+    "video_not_downloaded": "No matching captions found. Local transcription needs a downloaded video.",
+    "transcription_failed": "Local transcription failed. Check Whisper and FFmpeg on the server.",
+    "caption_retrieval_failed": "Public caption retrieval failed.",
+}
+
+
+def caption_codes(item: dict) -> list[str]:
+    status = item.get("status")
+    if status in ("retrieved", "transcribed"):
+        return [status]
+    reason = item.get("reason", status)
+    codes = [item.get("hls"), reason]
+    if codes[0] in ("no_public_track", "language_unavailable") and reason == "no_matching_caption":
+        codes.pop()
+    return list(dict.fromkeys(c for c in codes if isinstance(c, str) and c in CAPTION_DETAILS))
+
+
+def caption_detail(item: dict) -> str:
+    details = [CAPTION_DETAILS[code] for code in caption_codes(item)]
+    if item.get("http_status"):
+        details.append(f"X returned HTTP {item['http_status']}.")
+    if item.get("timeout"):
+        details.append("The request timed out.")
+    return " ".join(details)
+
+
 def retrieve(focal: dict, locator: str, language: str,
-             *, runner: Callable = bounded_stdout,
+             *, runner: Callable = bounded_stdout, video_states: dict[str, str] | None = None,
              downloaded_videos: dict[str, Artifact] | None = None) -> tuple[str, tuple[Artifact, ...]]:
     """Transcribe only an exact focal attachment after confirming no matching captions."""
     sid = live_status_id(locator)
@@ -127,13 +181,16 @@ def retrieve(focal: dict, locator: str, language: str,
         remaining = deadline - monotonic()
         if remaining <= 0:
             raise TimeoutError("X captions exceeded their retrieval budget")
-        return fetch(url, limit, CDN, timeout=min(5, remaining), read_seconds=min(5, remaining))
+        return fetch(url, limit, CDN, http_errors=True, timeout=min(5, remaining), read_seconds=min(5, remaining))
 
     with tempfile.TemporaryDirectory(prefix="docsrc-x-captions-") as folder, conversion_budget(180):
         scratch = Path(folder)
         for index, video in targets:
             expected_id, media_url = _media_id(video.get("id")), video.get("url")
             outcome = {"media_index": index, "media_id": expected_id, "requested_language": language}
+            if video_states is not None and isinstance(media_url, str):
+                outcome["video"] = video_states.get(media_url, "detected")
+            report("video_detected")
             if not video or expected_id in processed:
                 outcomes.append({**outcome, "status": "unverified_media_identity"})
                 continue
@@ -141,14 +198,21 @@ def retrieve(focal: dict, locator: str, language: str,
                 processed.add(expected_id)
             report("captions")
             try:
-                track = _hls_caption(video, language, get, MAX_CAPTION_BYTES - total_bytes)
+                track = _hls_caption(video, language, get, MAX_CAPTION_BYTES - total_bytes, outcome)
                 if track is not None:
                     actual, raws = track
+                    outcome["hls"] = "invalid_vtt"
                     media_key = expected_id or f"attachment-{index}"
                     entries = [Artifact("caption", f"x-video-{media_key}-{actual}"+
                                (f"-{n}" if len(raws)>1 else "")+".vtt", "text/vtt", raw)
                                for n, raw in enumerate(raws, 1)]
-                    prose = [_caption_text(entry, actual)[0] for entry in entries]
+                    # HLS permits empty WebVTT segments during silence. Keep
+                    # their bytes, but require readable cues somewhere in the track.
+                    prose = ["" if b"-->" not in entry.data and entry.data.decode("utf-8-sig").strip().startswith("WEBVTT")
+                             else _caption_text(entry, actual)[0] for entry in entries]
+                    if not any(prose):
+                        raise ValueError("empty caption track")
+                    outcome.pop("hls")
                     body.append(f"### Video {index} — available captions ({markdown_text(actual)})\n\n"+
                                 "\n\n".join(f"[Original WebVTT](docsrc-asset:{entry.digest})\n\n{text}"
                                             for entry, text in zip(entries, prose, strict=True)))
@@ -157,9 +221,13 @@ def retrieve(focal: dict, locator: str, language: str,
                     outcomes.append({**outcome, "status": "retrieved", "language": actual, "provider": "x_hls",
                                      "sha256": entries[0].digest, "segments": [entry.digest for entry in entries]})
                     continue
-            except (CoreError, OSError, ValueError):
-                # Native X extraction can still resolve a missing or unreadable master.
-                pass
+            except (CoreError, OSError, ValueError) as exc:
+                # Keep the failed step even when the fallback finds no track.
+                outcome.setdefault("hls", "master_failed")
+                if isinstance(exc, HTTPError):
+                    outcome["http_status"] = exc.code
+                elif isinstance(exc, TimeoutError):
+                    outcome["timeout"] = True
             if expected_id is None:
                 outcomes.append({**outcome, "status": "unverified_media_identity"})
                 continue
@@ -174,12 +242,15 @@ def retrieve(focal: dict, locator: str, language: str,
                               env=dict(os.environ, YTDLP_NO_PLUGINS="1"), cwd=scratch,
                               watch_directory=scratch, file_budget=MAX_CAPTION_BYTES)
 
+            reason = "yt_dlp_missing"
             try:
                 require("yt-dlp", "Install current yt-dlp for public X caption retrieval.")
+                reason = "metadata_failed"
                 info = json.loads(run(["--dump-single-json"]))
                 if (not isinstance(info, dict) or info.get("_type", "video") != "video"
                         or str(info.get("display_id")) != sid or str(info.get("id")) != expected_id
                         or info.get("extractor_key") != "Twitter"):
+                    reason = "identity_mismatch"
                     raise ValueError("X caption metadata identity mismatch")
                 selected = choose_caption(info, language)
                 if selected is None:
@@ -190,6 +261,8 @@ def retrieve(focal: dict, locator: str, language: str,
                         fallbacks.append((outcome, video))
                     continue
                 kind, actual = selected
+                report("caption_track")
+                reason = "download_failed"
                 path = scratch / f"{expected_id}.{actual}.vtt"
                 run(["--write-subs" if kind == "manual" else "--write-auto-subs",
                      "--sub-langs", actual, "--sub-format", "vtt",
@@ -198,6 +271,7 @@ def retrieve(focal: dict, locator: str, language: str,
                     raise ValueError("no unique matching X subtitle track downloaded")
                 raw = read_regular(path, MAX_CAPTION_BYTES - total_bytes)
                 asset = Artifact("caption", f"x-video-{expected_id}-{actual}.vtt", "text/vtt", raw)
+                reason = "invalid_vtt"
                 prose, declared = _caption_text(asset, actual)
                 # X HLS subtitles may be platform-generated or creator
                 # uploaded; yt-dlp's subtitles field doesn't distinguish them.
@@ -208,9 +282,12 @@ def retrieve(focal: dict, locator: str, language: str,
                 outcomes.append({**outcome, "status": "retrieved", "language": actual,
                                  "declared_language": declared, "sha256": asset.digest,
                                  "caption_origin": "platform_track_creator_or_automatic_unknown"})
-            except (CoreError, OSError, ValueError):
-                # A missing or inaccessible track never poisons the tweet.
-                outcomes.append({**outcome, "status": "caption_retrieval_failed"})
+            except (CoreError, OSError, ValueError) as exc:
+                if isinstance(exc, NativeOutputLimit):
+                    reason = "output_limit"
+                elif isinstance(exc, TimeoutError):
+                    outcome["timeout"] = True
+                outcomes.append({**outcome, "status": "caption_retrieval_failed", "reason": reason})
             finally:
                 # Preserve only the exact validated caption bytes in memory;
                 # prevent another attachment from inheriting stale output.
@@ -229,9 +306,12 @@ def retrieve(focal: dict, locator: str, language: str,
             body.append(f"### Video {index} — local transcription\n\n{packet.markdown.decode().strip()}")
             assets.extend(replace(asset,name=f"x-video-{index}-{asset.name}") for asset in packet.assets if asset.role!="original")
             outcomes.append({**outcome, "status": "transcribed", "video_sha256": video.digest})
+    if any(o["status"] not in {"retrieved", "transcribed"} for o in outcomes):
+        report("caption_warning")
     assets.append(Artifact("provenance", "x-caption-info.json", "application/json",
                            json.dumps({"status_id": sid, "outcomes": sorted(outcomes,key=lambda o:o["media_index"])},
                                       sort_keys=True, separators=(",", ":")).encode()))
-    if any(outcome["status"] not in {"retrieved", "transcribed", "transcription_failed"} for outcome in outcomes):
-        body.append("> Some focal video captions were unavailable or could not be verified.")
+    for item in outcomes:
+        if item["status"] not in {"retrieved", "transcribed", "transcription_failed"}:
+            body.append(f"> Video {item['media_index']}: Captions unavailable. " + caption_detail(item))
     return "\n\n".join(body), tuple(assets)

@@ -6,6 +6,7 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
+from urllib.error import HTTPError
 from uuid import uuid4
 
 from docsrc.acquisition.network import ProviderResponseError
@@ -170,7 +171,7 @@ class XCaptionTest(unittest.TestCase):
                 with (patch("docsrc.acquisition.tweet.live_http",return_value=post),
                       patch("docsrc.acquisition.tweet_captions.require"),
                       patch("docsrc.acquisition.tweet_captions.retrieve",
-                            side_effect=lambda *args:retrieve(*args,runner=runner)) as captions):
+                            side_effect=lambda *args,**opts:retrieve(*args,runner=runner,**opts)) as captions):
                     receipt=submit(library,LOCAL_OWNER,json.dumps(body).encode())
                     self.assertEqual(receipt["items"][0]["processing_state"],"registered")
                     self.assertEqual(captions.call_args.args[-1],"en")
@@ -212,18 +213,85 @@ class XCaptionTest(unittest.TestCase):
                   patch("docsrc.acquisition.tweet_captions.fetch",side_effect=captions) as network):
                 library=Library(installation,db)
                 with patch("docsrc.acquisition.tweet_captions.require",side_effect=OSError("yt-dlp unavailable")):
-                    submit(library,LOCAL_OWNER,json.dumps(body).encode())
+                    missed=submit(library,LOCAL_OWNER,json.dumps(body).encode())
+                    self.assertEqual(missed["items"][0]["video_results"],
+                                     [{"video":"skipped","captions":["no_master","yt_dlp_missing"]}])
                 self.assertFalse(db.execute("SELECT 1 FROM artifacts WHERE role='caption'").fetchone())
                 focal["media"]["all"][1]["formats"]=[{"container":"m3u8","url":master}]
                 raw=json.dumps({**body,"capture_id":str(uuid4())}).encode()
                 with patch("docsrc.acquisition.tweet_captions.require",side_effect=AssertionError("unexpected yt-dlp")):
                     receipt=submit(library,LOCAL_OWNER,raw)
                     self.assertEqual(submit(library,LOCAL_OWNER,raw),receipt)
+                self.assertEqual(receipt["items"][0]["video_results"],
+                                 [{"video":"skipped","captions":["retrieved"]}])
                 self.assertEqual([call.args[0] for call in network.call_args_list],[master,track,segment])
                 self.assertEqual(db.execute("SELECT sha256 FROM artifacts WHERE role='caption'").fetchone()[0],sha256(VTT))
                 current,=library.list(LOCAL_OWNER)
                 self.assertIn(b"We will begin",library.read_markdown(LOCAL_OWNER,current["document_id"]))
                 self.assertFalse(db.execute("SELECT 1 FROM artifacts WHERE role='media'").fetchone())
+                focal.pop("media")
+                item["metadata"]["tweet_media"]="all"
+                missing=submit(library,LOCAL_OWNER,json.dumps({**body,"capture_id":str(uuid4())}).encode())
+                self.assertEqual(missing["items"][0]["video_results"],
+                                 [{"video":"not_detected","captions":["no_video"]}])
+
+    def test_failed_track_keeps_verified_receipt_and_diagnostic_without_provider_data(self):
+        from docsrc.acquisition.progress import with_progress
+        focal={**self.fixture(),"url":URL,"text":"Fixture post","author":{"screen_name":"fixture"},"lang":"en"}
+        focal.pop("quote")
+        focal["media"]["all"][1]["formats"]=[{"url":"https://video.twimg.com/master.m3u8"}]
+        post=json.dumps({"code":200,"status":focal,"thread":[focal]}).encode()
+        def provider(url, *, media, **kwargs):
+            if media:
+                raise OSError("private fixture failure")
+            return post
+        def fetch(url, *args, **kwargs):
+            if url.endswith("master.m3u8"):
+                return b'#EXTM3U\n#EXT-X-MEDIA:TYPE=SUBTITLES,LANGUAGE="en",URI="subs.m3u8"'
+            if url.endswith("subs.m3u8"):
+                return b'#EXTM3U\n#EXTINF:5,\nprivate.vtt\n'
+            raise HTTPError(url,403,"private fixture error",{},None)
+        with TemporaryDirectory() as folder:
+            state=Path(folder)/"state"
+            initialize(state,Path(folder)/"notes")
+            with (open_installation(state) as (installation,db),
+                  patch("docsrc.acquisition.tweet.live_http",side_effect=provider),
+                  patch("docsrc.acquisition.tweet_captions.fetch",side_effect=fetch),
+                  patch("docsrc.acquisition.tweet_captions.require",side_effect=OSError("private"))):
+                library=Library(installation,db)
+                for handling in ("forward","retain","save_and_forward"):
+                    item={"item_id":"1","locator":URL,"profile_hint":"tweet","capture_intent":"link_only",
+                          "handling_intent":handling,"acquisition_policy":"server_if_allowed",
+                          "tweet_caption_language":"en","metadata":{"tweet_media":"all"}}
+                    raw=json.dumps({"schema_version":2,"capture_id":str(uuid4()),"source_channel":"firefox",
+                                    "sensitivity":"public","items":[item]}).encode()
+                    phases=[]
+                    receipt=with_progress(lambda:submit(library,LOCAL_OWNER,raw),phases.append)
+                    self.assertEqual(receipt,submit(library,LOCAL_OWNER,raw))
+                    result=receipt["items"][0]
+                    self.assertEqual(result["processing_state"],"registered")
+                    self.assertEqual(result["video_results"],[{"video":"failed","http_status":403,
+                        "captions":["download_failed","yt_dlp_missing"]}])
+                    self.assertNotIn("private",json.dumps(result))
+                    self.assertIn("caption_track",phases)
+                    self.assertIn("caption_warning",phases)
+                current,=library.list(LOCAL_OWNER)
+                self.assertIn(b"HTTP 403",library.read_markdown(LOCAL_OWNER,current["document_id"]))
+
+    def test_twex_ordered_attachments_keep_caption_playlist_and_silent_segments(self):
+        from docsrc.acquisition.twex import post
+        from test_twex import tweet
+        focal=post(dict(tweet(STATUS),media=[{"type":"photo","media_url":"https://pbs.twimg.com/media/img.jpg"},
+            {"type":"video","media_key":"7_"+MEDIA,"streams":[{"url":VIDEO_URL,"bitrate":3000},
+             {"url":"https://video.twimg.com/master.m3u8"}]}]))
+        with patch("docsrc.acquisition.tweet_captions.fetch",side_effect=[
+            b'#EXTM3U\n#EXT-X-MEDIA:TYPE=SUBTITLES,LANGUAGE="en",URI="subs.m3u8"',
+            b'#EXTM3U\n#EXTINF:5,\nsilent.vtt\n#EXTINF:5,\nspoken.vtt\n', b"WEBVTT\n\n", VTT]):
+            text,assets=retrieve(focal,URL,"en",runner=lambda *a,**k:self.fail("unexpected fallback"))
+        self.assertIn("Video 2",text)
+        self.assertIn("We will begin",text)
+        self.assertEqual(assets[1].data,VTT)
+        self.assertEqual(json.loads(assets[-1].data)["outcomes"][0]["media_id"],MEDIA)
 
     def test_hls_rejects_untrusted_subtitle_segment_before_fetching_it(self):
         focal=self.fixture()

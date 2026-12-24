@@ -236,10 +236,17 @@ def tweet(locator: str, *, record: Artifact | None = None, include_thread: bool 
                 key = attachment.get("local_path", "").removeprefix("docsrc-asset:")
                 if key in media and media[key].media_type.startswith("video/"):
                     downloaded[attachment["url"]] = media[key]
-        caption_body,caption_assets=retrieve(fetcher.focal,url,caption_language,
+        video_states = {m["url"]: "downloaded" if m.get("local_path") else
+                        "skipped" if m.get("skipped") else "failed" for m in capture["media"]}
+        caption_body,caption_assets=retrieve(fetcher.focal,url,caption_language,video_states=video_states,
             **({"downloaded_videos": downloaded} if large_media_override and "video" in kinds else {}))
         if caption_body:
             body+="\n\n## Video transcripts\n\n"+caption_body
+    if caption_language and not preview and not caption_assets:
+        # An empty provider inventory differs from a failed subtitle download.
+        info = {"status_id":status_id, "outcomes":[], "media_inventory":capture["media_inventory"]}
+        caption_assets = (Artifact("provenance", "x-caption-info.json", "application/json",
+                                   json.dumps(info,sort_keys=True,separators=(",",":")).encode()),)
     body += f"\n\n[View source]({url})\n"
 
     assets: list[Artifact] = []

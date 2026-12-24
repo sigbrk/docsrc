@@ -33,6 +33,26 @@
           "title": "Client Item Id",
           "type": "string"
         },
+        "video_results": {
+          "type": "array",
+          "maxItems": 4,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["video", "captions"],
+            "properties": {
+              "video": {"enum": ["not_detected", "detected", "downloaded", "failed", "skipped"]},
+              "captions": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 2,
+                "items": {"type": "string", "pattern": "^[a-z_]{1,64}$"}
+              },
+              "http_status": {"type": "integer", "minimum": 300, "maximum": 599},
+              "timeout": {"type": "boolean"}
+            }
+          }
+        },
         "processing_state": {
           "enum": [
             "queued",

@@ -1,3 +1,4 @@
+import { videoResults, type VideoResult } from './video-results.js';
 import { monitorProfile } from './author-profile.js';
 import { ARTICLE_IMAGES_MAX, articleImageUrls } from './article-media.js';
 /* Browser-facing contract boundary. v1 is the inspected API; v2 follows Unisink CaptureRequest/v2 and CaptureStatus/v2. */
@@ -159,6 +160,7 @@ export type Receipt = {
             rationale?: string;
         };
         coverage?: string | null;
+        video_results?: VideoResult[];
         retrieval_state?: string;
         delivery_state?: string;
         reference_state?: string;
@@ -578,6 +580,7 @@ export function receipt(value: unknown, destination: string, expectedId?: string
             handling_intent: enumValue(i.handling_intent, HANDLINGS),
             user_assessment: { confidence: enumValue(obj(i.assessment).confidence, CONFIDENCES) },
             coverage: nullable(i.coverage, v => safeId(v)), accepted_scope: safeId(i.accepted_scope),
+            video_results: videoResults(i.video_results),
             retrieval_state: enumValue(i.retrieval_state, ['requested','complete','failed','blocked','not_requested'] as const),
             delivery_state: enumValue(i.delivery_state, ['not_released','not_configured','pending','waiting','quarantined','acknowledged','revoked','unavailable'] as const),
             reference_state: enumValue(i.reference_state, ['saved','partially_saved','unknown','not_saved','staged','withdrawn','unavailable','vault_not_applicable'] as const),

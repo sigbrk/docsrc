@@ -1,3 +1,4 @@
+import { videoSteps } from './video-results.js';
 import { type Options, type Capabilities, type CaptureMatch, type Receipt, type Target, type Mode, type Observation, type Handling, validateOptions, validateToken, permissionPattern, dashboardUrl, uuid, obj, envelope, safeId, safeCaptureTag, fail, LIMITS, byteLength, locator } from './contracts.js';
 import { discover, send, status, byRequest, captureProgress, CAPTURE_RETRY_ERRORS, CAPTURE_PHASES, MAX_CAPTURE_PHASES, type CapturePhase, ApiError, CompatibilityError, checkPermissions, request, ROUTES } from './api.js';
 import { CAPTURE_CONTRACT_REVISION, compatibilityNotice, compatibilityVersions, type CaptureCompatibility } from './compatibility.js';
@@ -218,7 +219,7 @@ function publicReceipt(entry:ReceiptEntry) {
         outcome:outcome(r.items[0]!,entry.requestedRetrieval),
         items:r.items.map(i=>({id:i.id,client_id:i.client_id,state:i.state,reason:i.reason,version_id:i.version_id,
             handling_intent:i.handling_intent,confidence:i.user_assessment?.confidence,coverage:i.coverage,
-            retrieval_state:i.retrieval_state,delivery_state:i.delivery_state,reference_state:i.reference_state,
+            video_results:i.video_results,retrieval_state:i.retrieval_state,delivery_state:i.delivery_state,reference_state:i.reference_state,
             disposition:i.disposition,retention:i.retention,accepted_scope:i.accepted_scope,native_commit_verified:i.native_commit_verified,
             retryable:i.retryable,payload_available:i.payload_available}))};
 }
@@ -603,9 +604,11 @@ async function captureShortcut(command: string, tab?: Tab) {
         });
         const result=await attempt(clientKey);
         if('completedCapture' in result && result.completedCapture===clientKey) {
-            const label=result.last?.id===clientKey ? result.last.outcome.label : 'Receipt received';
-            const badge=['Saved','Already saved','Forward queued','Forwarded'].includes(label)?'✓':'!';
-            shortcutFeedback(tabId,badge,label+destination);
+            const receipt=result.last?.id===clientKey?result.last:undefined;
+            const label=receipt?.outcome.label??'Receipt received';
+            const warning=videoSteps(receipt?.items[0]?.video_results).find(step=>step.tone==='warn');
+            const badge=!warning&&['Saved','Already saved','Forward queued','Forwarded'].includes(label)?'✓':'!';
+            shortcutFeedback(tabId,badge,label+destination+(warning?' · '+warning.text:''));
         } else {
             const message='submissionError' in result ? result.submissionError :
                 ('statusMessage' in result?result.statusMessage+' ':'')+'Check Pending submissions in the popup.';

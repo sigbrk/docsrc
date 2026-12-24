@@ -1,0 +1,52 @@
+// Keep only known diagnostic codes in session history, never provider text or URLs.
+const captions = {
+    retrieved: 'Captions downloaded.',
+    transcribed: 'Transcribed locally with Whisper.',
+    no_matching_caption: 'No public captions matched the requested language.',
+    no_public_track: 'The public playlist listed no captions.',
+    language_unavailable: 'The playlist had no captions in the requested language.',
+    no_master: 'The provider supplied no public video playlist.',
+    no_video: 'No video listed for the focal post. Caption lookup skipped.',
+    inventory_unavailable: 'X returned no media inventory. Could not check for captions.',
+    master_failed: 'Could not read the public video playlist.',
+    playlist_failed: 'Captions detected, but the subtitle playlist could not be read.',
+    unsupported_playlist: 'Captions detected, but the segment list was unsupported or too long.',
+    download_failed: 'Captions detected, but the download failed.',
+    invalid_vtt: 'Downloaded captions had no usable WebVTT cues in the requested language.',
+    unverified_media_identity: 'Could not verify the video ID for caption lookup.',
+    identity_mismatch: 'The caption provider returned a different post or video.',
+    yt_dlp_missing: 'Install yt-dlp on the server for fallback lookup.',
+    metadata_failed: 'yt-dlp could not read public video metadata. Update yt-dlp and retry.',
+    output_limit: 'Caption retrieval exceeded the server output limit.',
+    video_not_downloaded: 'Local transcription needs a downloaded video.',
+    transcription_failed: 'Local transcription failed. Check Whisper and FFmpeg on the server.',
+    caption_retrieval_failed: 'Public caption retrieval failed.',
+};
+const video = {
+    not_detected:'not detected', downloaded:'downloaded', skipped:'detected · download off', detected:'detected',
+    failed:'detected · download failed. Check the server media limit or retry.',
+};
+type Code = keyof typeof captions;
+export type VideoResult = {video:keyof typeof video; captions:Code[]; http_status?:number; timeout?:boolean};
+export function videoResults(raw:unknown):VideoResult[]|undefined {
+    if(!Array.isArray(raw))return;
+    const results:VideoResult[]=[];
+    for(const item of raw.slice(0,4)){
+        if(typeof item?.video!=='string'||!Object.hasOwn(video,item.video)||!Array.isArray(item.captions))continue;
+        const codes=item.captions.slice(0,2).filter((c:unknown)=>typeof c==='string'&&Object.hasOwn(captions,c));
+        if(codes.length)results.push({video:item.video,captions:codes,
+            http_status:Number.isInteger(item.http_status)&&item.http_status>=300&&item.http_status<=599?item.http_status:undefined,
+            timeout:item.timeout===true});
+    }
+    return results.length?results:undefined;
+}
+export function videoSteps(results:VideoResult[]=[]) {
+    return results.flatMap((v,index)=>{
+        const name=results.length>1?'Video '+(index+1):'Video';
+        const detail=v.captions.map(c=>captions[c]).join(' ')+(v.http_status?' HTTP '+v.http_status+'.':'')+
+            (v.timeout?' Request timed out.':'');
+        if(v.video==='not_detected')return [{text:detail,tone:v.captions.includes('no_video')?'neutral':'warn'}];
+        return [{text:name+' '+video[v.video],tone:v.video==='failed'?'warn':v.video==='downloaded'?'good':'neutral'},
+            {text:detail,tone:v.captions.some(c=>c==='retrieved'||c==='transcribed')?'good':'warn'}];
+    });
+}

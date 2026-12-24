@@ -92,6 +92,23 @@ def fixture_media(url, limit, *, transport):
 x_article.fetch_staged_tweet_image = fixture_media
 x_article._bounded_transport = lambda budget: bounded_transport(budget,request_transport=fixture_status)
 def fixture_tweet(url, **options):
+    if url == "https://x.com/example/status/47":
+        from docsrc.acquisition.tweet import tweet
+        from unittest.mock import patch
+        from urllib.error import HTTPError
+        def transport(url, *, media, **kwargs):
+            if media:
+                raise OSError("failed video")
+            node={"id":"47","url":"https://x.com/example/status/47","text":"Video fixture",
+                  "author":{"screen_name":"example"},"lang":"en","media":{"all":[{"id":"123","type":"video",
+                  "url":"https://video.twimg.com/fixture.mp4","formats":[{"url":"https://video.twimg.com/master.m3u8"}]}]}}
+            return json.dumps({"code":200,"status":node,"thread":[node]}).encode()
+        def track(url, *args, **kwargs):
+            if url.endswith("master.m3u8"):
+                return b'#EXTM3U\\n#EXT-X-MEDIA:TYPE=SUBTITLES,LANGUAGE="en",URI="subs.m3u8"'
+            raise HTTPError(url,403,"denied",{},None)
+        with patch("docsrc.acquisition.tweet_captions.fetch",side_effect=track), patch("docsrc.acquisition.tweet_captions.require",side_effect=OSError()):
+            return tweet(url,**{**options,"request_transport":transport})
     assert url == "https://x.com/example/status/46"
     raise TweetUnavailable("Fixture native post unavailable")
 dispatch.tweet = fixture_tweet
@@ -579,6 +596,15 @@ serve(state, 0)
   assert.equal(thread.metadata.status_id,"44");
   assert.equal(thread.snapshot.scope,"visible_post");
   assert.equal(thread.snapshot.content,"Only the focal post is visible.");
+  const failedTrack=await captureAutomatic("https://x.com/example/status/47",`<article data-testid="tweet">
+   <a href="/example/status/47"><time>Dec 1</time></a><div data-testid="tweetText">Video fixture</div></article>`,{notice:"Saved. Check the video and caption warnings above."});
+  assert.equal(failedTrack.tweet_caption_language,"en");
+  await page.locator("#captureSteps [data-tone=warn]").filter({hasText:"HTTP 403"}).waitFor();
+  assert.match(await page.locator("#captureSteps").innerText(),/Video detected · download failed/);
+  assert.match(await page.locator("#captureSteps").innerText(),/Captions detected/);
+  await page.getByRole("button",{name:"Save again",exact:true}).waitFor();
+  await page.reload();
+  await page.locator("#recentReceipts .receipt-detail").filter({hasText:"HTTP 403"}).waitFor({state:"attached"});
   const visiblePost=await captureAutomatic("https://x.com/example/status/46",`<article data-testid="tweet">
    <a href="/example/status/46"><time>Dec 1</time></a><div data-testid="tweetText">The post from Firefox.</div></article>`,
    {notice:"Visible X post saved. Native retrieval was unavailable."});

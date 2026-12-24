@@ -24,6 +24,9 @@ export const CAPTURE_PHASES = {
     preparing: 'Preparing capture on Docsrc…',
     acquiring: 'Retrieving source…',
     media: 'Downloading media…',
+    video_detected: 'Video detected',
+    caption_track: 'Captions detected · downloading…',
+    caption_warning: 'Captions unavailable · checking final result…',
     captions: 'Looking for captions…',
     preparing_audio: 'Preparing audio for Whisper…',
     transcribing: 'Transcribing with Whisper…',
@@ -153,7 +156,7 @@ export async function send(options: Options, token: string, body: string, dest: 
     const archivesArticleImages = item?.snapshot?.extractor === 'x_article_dom' && item.acquisition_policy === 'server_if_allowed';
     const retrievesYoutube = item?.profile_hint === 'youtube' && item.acquisition_policy === 'server_if_allowed';
     const r = await request(options, token, ROUTES.captures, body, undefined,
-        archivesArticleImages || retrievesYoutube ? MEDIA_CAPTURE_WAIT_MS : undefined, {active,captureRevision});
+        archivesArticleImages || retrievesYoutube || item?.tweet_caption_language || item?.large_media_override ? MEDIA_CAPTURE_WAIT_MS : undefined, {active,captureRevision});
     if (r.status !== 202) throw new ApiError('No durable HTTP 202 receipt; reconcile before retry.');
     return receipt(r.data,dest,id,id);
 }

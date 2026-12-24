@@ -530,6 +530,46 @@ def _capture_row(library: Library,actor: Actor,cid: str,collection: str):
                               (actor.id,collection,cid)).fetchone()
 
 
+def _caption_results(result: dict, raw: bytes) -> None:
+    """Only bounded outcome codes may leave the verified capture artifact."""
+    from docsrc.acquisition.tweet_captions import MAX_VIDEOS, caption_codes
+
+    if len(raw) > 64 * 1024:
+        return
+    try:
+        data = json.loads(raw)
+    except (ValueError, RecursionError):
+        return
+    if not isinstance(data, dict) or not isinstance(data.get("outcomes"), list):
+        return
+    if not data["outcomes"]:
+        reason = "inventory_unavailable" if data.get("media_inventory") == "unavailable" else "no_video"
+        result["video_results"] = [{"video":"not_detected", "captions":[reason]}]
+        return
+    videos = []
+    for item in data["outcomes"][:MAX_VIDEOS]:
+        if not isinstance(item, dict) or not (codes := caption_codes(item)):
+            continue
+        video = item.get("video")
+        entry = {"video": video if video in ("downloaded", "skipped", "failed") else "detected",
+                 "captions": codes}
+        status = item.get("http_status")
+        if "retrieved" not in codes and type(status) is int and 300 <= status <= 599:
+            entry["http_status"] = status
+        if "retrieved" not in codes and item.get("timeout") is True:
+            entry["timeout"] = True
+        videos.append(entry)
+    if videos:
+        result["video_results"] = videos
+
+
+def _version_captions(library: Library, result: dict, version: str) -> None:
+    asset = library.db.execute("""SELECT path,sha256,size FROM artifacts
+        WHERE version_id=? AND role='provenance' AND name='x-caption-info.json'""",(version,)).fetchone()
+    if asset:
+        _caption_results(result, verify(library._path(asset["path"]), asset["sha256"], asset["size"]))
+
+
 def capture_status(library: Library,actor: Actor,capture_id: str,collection: str | None = None,
                    *, binding: str | None = None) -> dict | None:
     collection=select_collection(actor.collections,collection)
@@ -566,6 +606,16 @@ def capture_status(library: Library,actor: Actor,capture_id: str,collection: str
                           retrieval_state="complete" if row["retrieval"] else "not_requested",reason_code=None,
                           payload_available=bool(forward["in_custody"]),
                           retention="available" if forward["in_custody"] else "unavailable")
+            if forward["in_custody"] and not forward["revoked"]:
+                from docsrc.core import transient
+                transient_row = db.execute("""SELECT * FROM delivery_ext_transients
+                    WHERE collection=? AND event_id=? AND state='owned'""", (collection,event_id)).fetchone()
+                if transient_row:
+                    for entry in transient.manifest(transient_row):
+                        if entry["role"] == "provenance" and entry["name"] == "x-caption-info.json":
+                            _caption_results(result, transient.read(library, transient_row, entry))
+            elif not forward["revoked"]:
+                _version_captions(library, result, forward["version_id"])
             if row["accepted_scope"]==TWEET_FALLBACK_ROLE:
                 result.update(retrieval_state="failed")
     elif db.execute("SELECT 1 FROM revoked_requests WHERE actor=? AND collection=? AND id=?",args).fetchone():
@@ -598,6 +648,9 @@ def capture_status(library: Library,actor: Actor,capture_id: str,collection: str
                         if plan["kind"]=="packets":
                             for item in plan["packets"]:
                                 packet=decode_packet(directory,item)
+                                for asset in packet.assets:
+                                    if asset.role == "provenance" and asset.name == "x-caption-info.json":
+                                        _caption_results(result, asset.data)
                                 if packet.provenance.producer==TWEET_FALLBACK_PRODUCER:
                                     result.update(accepted_scope=TWEET_FALLBACK_ROLE,retrieval_state="failed",coverage=packet.coverage)
                         else:
@@ -629,10 +682,13 @@ def capture_status(library: Library,actor: Actor,capture_id: str,collection: str
                 try:
                     for r in records:
                         library._verify_version(r["version_id"])
+                        if len(records) == 1:
+                            _version_captions(library, result, r["version_id"])
                         for asset in db.execute("""SELECT path,sha256,size FROM observation_artifacts
                             WHERE actor=? AND collection=? AND request_id=?""",(receipt_args[0],row["collection"],r["id"])):
                             verify(library._path(asset["path"]),asset["sha256"],asset["size"])
                 except (CoreError,OSError):
+                    result.pop("video_results", None)
                     result.update(reason_code="integrity_conflict")
                 else:
                     result.update(processing_state="registered",reference_state="saved",disposition="retained",
