@@ -217,7 +217,9 @@ Hackerman is the default on a new browser. **Settings → Appearance** keeps you
 
 Press **c** or choose **Navigate** to browse the current collection from its root. Use **j** and **k** to move, **l** to enter a directory, **h** to go up, and **Enter** to open the highlighted destination. The arrow keys also work. From the collection root, **h** shows your collections. You can browse into another collection and open a destination such as **Connectors → X / Twitter → @author** in one step. Use **Esc** to close the navigator.
 
-On wider screens the left pane shows the parent directory, the middle pane holds the cursor, and the right pane previews the highlighted destination. Press **f** in the navigator to find a destination by name or path. For example, type `conn x aleabi` to find the configured X source `@aleabitoreddit`. Use the arrow keys to select a match and **Enter** to open it. **Esc** returns to your previous row. Find searches the collection you are browsing, or all available collections when you start from **Collections**.
+On wider screens the left pane shows the parent directory, the middle pane holds the cursor, and the right pane previews the highlighted destination. Press **f** from the dashboard or the navigator to start typing in Find. It searches all available collections and puts matches from the active collection first unless the query names another collection. Type `biology conn x aleabi` or `aleabi conn biology` to find the configured X source `@aleabitoreddit` in Biology. When an author matches equally well in Connectors and Sources, the connector entry comes first.
+
+Use **↑** and **↓** while typing, or press **Tab** into the results to move with **j** and **k**. **Shift+Tab** returns to the search field. Press **Enter** to open the match or **Esc** to return to your previous row.
 
 **Staging** and **Library** open in Split. Drag the divider or focus it and use the arrow keys. Double-click to reset its width. List gives the whole screen to the queue, and Feed shows consecutive documents. Unread titles are bold. When a document appears in the reader or feed, its list title switches to regular weight. This browser remembers up to 10,000 recent IDs per queue, installation and collection. A new Library version starts unread. On a phone, tap a row to read it and use **Back** to return to the list.
 
@@ -227,14 +229,15 @@ Use the search field or Filters. For example, enter `author:"Ada Lovelace" tag:r
 
 | Shortcut | Action |
 | --- | --- |
-| c | Find a page, collection, setting, saved view or action |
+| c | Browse pages, collections, settings and saved views |
+| f | Open the navigator in Find mode |
 | / | Focus the page search |
 | Shift+Down / Shift+Up | Next / previous item |
 | Space or Enter / Esc | Toggle the fullscreen reader / exit fullscreen |
 | o | Open the current document’s original URL in a new tab |
 | x | Toggle selection |
 | s | Save the open Staging item to Library |
-| f | Forward the open item in Staging or Library |
+| Shift+f | Forward the open item in Staging or Library |
 | d | Set aside the open Inbox item or schedule deletion of the open Library document |
 | b | Toggle the Library bookmark |
 | u | Use the most recent available Undo |

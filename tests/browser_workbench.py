@@ -265,11 +265,11 @@ def check(page):
     requests = []
     page.route("**/library/forward",lambda route: requests.append(route))
     with page.expect_request("**/library/forward"):
-        press("f")
+        press("Shift+f")
     expect(forward_status).to_have_text("Forwarding…")
     expect(forward).to_have_attribute("aria-busy","true")
     forward.click()
-    press("f")
+    press("Shift+f")
     assert len(requests)==1
     requests[0].continue_()
     page.unroute("**/library/forward")
@@ -831,10 +831,8 @@ def check_collection_management(page, origin):
     page.locator("body").press("Shift+C")
     expect(chip).to_have_text("Fixture workspace")
     page.locator("body").press("c")
-    page.keyboard.press("h")
-    expect(directory).to_have_attribute("aria-label","Collections")
     page.keyboard.press("f")
-    popup.get_by_role("combobox",name="Find a destination").fill("ref conn x fixt0")
+    popup.get_by_role("combobox",name="Find a destination").fill("fixt0 conn x ref")
     expect(directory.get_by_role("option",selected=True)).to_contain_text(re.compile(r"@fixture0",re.IGNORECASE))
     expect(chip).to_have_text("Fixture workspace")
     page.keyboard.press("Enter")
@@ -935,6 +933,60 @@ def check_collection_management(page, origin):
         confirm.get_by_role("button",name="Delete collection",exact=True).click()
         expect(target).to_have_count(0)
     expect(chip).to_be_disabled()
+
+
+def check_global_find(page, origin):
+    page.goto(origin+"/#collection=reference&page=overview-page")
+    chip = page.locator("#current-collection")
+    expect(chip).to_have_text("reference")
+    health = page.evaluate("""async () => {
+        const {id}=await call("/api/v2/collections",{display_name:"Health fixture"});
+        await call("/api/v2/collections/"+id+"/connectors/configure",{
+            definition:{kind:"twitter",settings:{accounts:[
+                {author_url:"https://x.com/Fixture0",enabled:false},
+                {author_url:"https://x.com/ZedziesFixture",enabled:false}
+            ]}}
+        });
+        localStorage.setItem("docsrc-shortcuts",JSON.stringify({forward:["f"],next:["Shift+n"]}));
+        return id;
+    }""")
+    page.reload()
+    expect(chip).to_have_text("reference")
+    press = page.keyboard.press
+    press("?")
+    help = page.get_by_role("dialog",name="Keyboard shortcuts")
+    expect(help.locator(".shortcut-line").filter(has_text="Forward item").locator("kbd")).to_have_text("Shift+f")
+    expect(help.locator(".shortcut-line").filter(has_text="Next item").locator("kbd")).to_have_text("Shift+n")
+    press("Escape")
+    press("f")
+    popup = page.get_by_role("dialog",name="Navigate")
+    query = popup.get_by_role("combobox",name="Find a destination")
+    directory = popup.get_by_role("listbox")
+    selected = directory.get_by_role("option",selected=True)
+    expect(query).to_be_focused()
+    expect(query).to_have_value("")
+    query.fill("fixture0 conn")
+    expect(directory.get_by_role("option").filter(has_text="Health fixture / Connectors")).to_be_visible()
+    expect(selected).to_contain_text("reference / Connectors")
+    press("Tab")
+    expect(directory).to_be_focused()
+    press("j")
+    expect(selected).to_contain_text("Health fixture / Connectors")
+    press("k")
+    expect(selected).to_contain_text("reference / Connectors")
+    press("Shift+Tab")
+    expect(query).to_be_focused()
+    query.fill("fixture0")
+    expect(directory.get_by_role("option").filter(has_text="reference / Sources")).to_be_visible()
+    expect(selected).to_contain_text("reference / Connectors")
+    query.fill("heal conn zedzies")
+    expect(selected).to_contain_text("Health fixture / Connectors / X / Twitter")
+    query.fill("zedz conn")
+    expect(selected).to_contain_text("Health fixture / Connectors / X / Twitter")
+    expect(chip).to_have_text("reference")
+    press("Enter")
+    expect(page).to_have_url(re.compile(r"collection="+re.escape(health)+r"&page=connectors-page"))
+    expect(page.get_by_role("dialog",name="Source details",exact=True)).to_contain_text(re.compile("zedziesfixture",re.IGNORECASE))
 
 
 def check_sources_from_library(page, origin):
@@ -1253,6 +1305,7 @@ with tempfile.TemporaryDirectory() as tmp:
             check_site_navigation(browser.new_page(viewport={"width":1280,"height":850}),origin)
             check_collection_management(browser.new_page(viewport={"width":1280,"height":850}),origin)
             check_staging_refresh(browser.new_page(viewport={"width":1280,"height":850}),browser,origin)
+            check_global_find(browser.new_page(viewport={"width":1280,"height":850}),origin)
             browser.close()
             print("Workbench browser checks passed")
     finally:

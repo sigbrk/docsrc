@@ -461,7 +461,7 @@ async function assertForwardReader(page){
     const forward=row(first).getByRole("button",{name:"Forward",exact:true});
     await forward.waitFor();
     assert.equal(await forward.textContent(),"Forward");
-    assert.equal(await forward.locator("kbd").getAttribute("data-key"),"f");
+    assert.equal(await forward.locator("kbd").getAttribute("data-key"),"Shift+f");
     await stage.locator(".reader-heading h2").focus();
     await page.keyboard.press("Space");
     assert.equal(await stage.getAttribute("data-reading"),"focus","Space enters fullscreen from the normal reader");
@@ -473,14 +473,14 @@ async function assertForwardReader(page){
     assert.equal(await active(),second);
     await page.keyboard.press("ArrowUp");
     assert.equal(await active(),first);
-    await page.keyboard.press("f");
+    await page.keyboard.press("Shift+f");
     await waitUntil(()=>requests.length===1,"first forward is in flight");
     assert.equal(await active(),second,"the reader advances before forwarding responds");
     await strip.waitFor();
     assert.equal(await strip.getAttribute("value"),null);
     assert.equal(await stage.locator(".desk-bar #undo-controls").isVisible(),true);
     await row(second).getByRole("button",{name:"Forward",exact:true}).waitFor();
-    await page.keyboard.press("f");
+    await page.keyboard.press("Shift+f");
     await waitUntil(()=>requests.length===2,"second forward starts independently");
     nextPage.release();
     await waitUntil(async()=>await active()===third,"reader advances when the next batch arrives");

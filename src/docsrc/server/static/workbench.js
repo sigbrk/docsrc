@@ -20,26 +20,34 @@ const desk=(()=>{
   }
   const shortcutStorage="docsrc-shortcuts";
   const shortcutActions={
-    commands:["Navigate the site","c"],collections:["Switch collection","Shift+c"],search:["Search this page","/"],
+    commands:["Navigate the site","c"],find:["Find a destination","f"],collections:["Switch collection","Shift+c"],search:["Search this page","/"],
     next:["Next item","ArrowDown"],previous:["Previous item","ArrowUp"],
     fullscreen:["Toggle fullscreen reader","Space","Enter"],exit:["Exit fullscreen or close navigation","Escape"],
     original:["Open original in a new tab","o"],select:["Select item","x"],save:["Save to Library","s"],
-    forward:["Forward item","f"],setAside:["Set aside in Staging or delete in Library","d"],
+    forward:["Forward item","Shift+f"],setAside:["Set aside in Staging or delete in Library","d"],
     bookmark:["Toggle Library bookmark","b"],undo:["Undo latest available action","u"],help:["Show keyboard shortcuts","?"]
   };
   const defaults=()=>Object.fromEntries(Object.entries(shortcutActions).map(([action,[, ...keys]])=>[action,keys]));
   function loadShortcuts(){
     const saved=read(shortcutStorage),bindings=defaults();
+    const assigned=new Set(),pending=[];
     for(const [action,keys] of Object.entries(bindings)){
       const stored=saved?.[action];
-      if(!Array.isArray(stored))continue;
-      keys.forEach((_,slot)=>{
-        const key=stored[slot];
-        if(key===null||typeof key==="string"&&key.length>0&&key.length<=60)keys[slot]=key;
+      keys.forEach((fallback,slot)=>{
+        const key=Array.isArray(stored)?stored[slot]:undefined;
+        // The old default used f to forward. Existing custom keys take
+        // precedence over new defaults, including when Shift+f is in use.
+        const legacyForward=action==="forward"&&key==="f"&&!Array.isArray(saved?.find);
+        if(!legacyForward&&(key===null||typeof key==="string"&&key.length>0&&key.length<=60)){
+          keys[slot]=key;
+          if(key)assigned.add(key);
+        }else pending.push({keys,slot,fallback});
       });
     }
-    if(!Array.isArray(saved?.collections)&&Object.entries(bindings).some(([action,keys])=>
-      action!=="collections"&&keys.includes(bindings.collections[0])))bindings.collections[0]=null;
+    for(const {keys,slot,fallback} of pending){
+      keys[slot]=assigned.has(fallback)?null:fallback;
+      if(keys[slot])assigned.add(keys[slot]);
+    }
     const all=Object.values(bindings).flat().filter(Boolean);
     return new Set(all).size===all.length?bindings:defaults();
   }
@@ -946,7 +954,7 @@ const desk=(()=>{
           if(isWatchKind(kind))modes.push(target("Source details",connectors,{...route,section:"details"}));
           provider.children=[...modes,...entries.filter(entry=>entry.kind===kind).sort((a,b)=>a.name.localeCompare(b.name))
             .map(entry=>({...target(entry.name,connectors,{...route,"connector-entry":entry.generation,
-              ...(entry.author_key?{"connector-locator":entry.author_key}:{})}),detail:entry.secondary,keywords:entry.terms}))];
+              ...(entry.author_key?{"connector-locator":entry.author_key}:{})}),detail:entry.secondary,keywords:entry.terms,searchPriority:1}))];
           return provider;
         })];
       },
@@ -976,27 +984,30 @@ const desk=(()=>{
     return entries;
   }
   function setupSiteNavigation(){
-    const open=DardaUI.bindDirectoryBrowser(field("site-navigation"));
-    function browse(collections=false){
+    const open=DardaUI.bindDirectoryBrowser(field("site-navigation"),{searchAll:true});
+    function browse({collections=false,find=false}={}){
       const choices=collectionChoices();
       const branch=choices.findIndex(({id})=>id===selectedCollection);
       const children=choices.map(({id,label})=>({
         ...navigationEntry(label,()=>switchCollection(id)),
         detail:id===selectedCollection?"Current collection":"",
+        keywords:[id],
         children:()=>collectionDirectory(id),
       }));
       const selected=[...field("dashboard-nav").querySelectorAll("[data-panel]")].findIndex(control=>control.dataset.panel===activePage);
       const other=choices.findIndex(({id})=>id!==selectedCollection);
-      open({label:"Collections",children},{branch:collections?-1:branch,selected,rootSelected:collections?Math.max(0,other):Math.max(0,branch)});
+      open({label:"Collections",children},{branch:collections?-1:branch,preferredBranch:branch,selected,
+        rootSelected:collections?Math.max(0,other):Math.max(0,branch),startFinding:find});
     }
     field("site-navigator").onclick=()=>browse();
     shortcutControl(field("current-collection"),"collections","Switch collection").onclick=report(()=>{
       const alternatives=collectionChoices().filter(({id})=>id!==selectedCollection);
       if(alternatives.length===1)return switchCollection(alternatives[0].id);
-      if(alternatives.length>1)browse(true);
+      if(alternatives.length>1)browse({collections:true});
     });
+    return browse;
   }
-  function keydown(event){
+  function keydown(event,browseSite){
     if(event.defaultPrevented||event.isComposing||
         sessionSuspended||field("dashboard").hidden||document.querySelector("dialog[open]"))return;
     if(event.key==="Escape"&&event.target.matches("#library-keyword,#stage-keyword,#find-setting,#connector-source-finder")){
@@ -1006,7 +1017,7 @@ const desk=(()=>{
     const key=DardaUI.shortcutFromEvent(event);
     if(!key)return;
     const action=Object.keys(shortcutsByAction).find(name=>shortcutsByAction[name].includes(key));
-    if(!action||(!selectedCollection&&!["commands","collections"].includes(action)))return;
+    if(!action||(!selectedCollection&&!["commands","collections","find"].includes(action)))return;
     const step=action==="next"?1:action==="previous"?-1:0;
     if(event.repeat&&!step)return;
     const q=currentQueue(),item=active(q);
@@ -1016,6 +1027,7 @@ const desk=(()=>{
     }
     let run;
     if(action==="commands")run=()=>field("site-navigator").click();
+    if(action==="find")run=()=>browseSite({find:true});
     if(action==="collections"&&!field("current-collection").disabled)run=()=>field("current-collection").click();
     if(action==="help")run=shortcuts;
     if(action==="exit"&&field("section-picker").getAttribute("aria-expanded")==="true")run=()=>field("section-picker").click();
@@ -1373,7 +1385,9 @@ const desk=(()=>{
       setDirectory(key);
       if(key==="library")return loadSourceLibrary();
     }).dataset.directory=key;
-    setupSettings();setupSiteNavigation();document.addEventListener("keydown",keydown);
+    setupSettings();
+    const browseSite=setupSiteNavigation();
+    document.addEventListener("keydown",event=>keydown(event,browseSite));
     window.addEventListener("resize",()=>{const q=currentQueue();if(q?.loaded)layout(q);else placeUndo();});
   }
   function currentProvider(){
