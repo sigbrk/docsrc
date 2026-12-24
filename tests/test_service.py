@@ -184,7 +184,8 @@ class ServiceTest(unittest.TestCase):
         current=inventory()
         self.assertEqual(twex.key(self.state),"synthetic-2")
         for pair in (("twexapi",""),("substack","fixture.substack.com")):
-            self.owner_call("POST",endpoint,{**current[pair],"action":"remove"})
+            self.owner_call("POST",endpoint,{"provider":pair[0],"host":pair[1],
+                                             "revision":current[pair]["revision"],"action":"remove"})
         self.assertFalse(path.exists())
         self.assertEqual(shared.read_bytes(),original)
         self.assertEqual(substack.session_cookie("fixture.substack.com",installation_state=self.state),

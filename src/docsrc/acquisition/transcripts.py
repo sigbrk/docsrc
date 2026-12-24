@@ -17,7 +17,7 @@ import wave
 from docsrc.core.commands import CoreError
 from docsrc.core.filesystem import MAX_ARTIFACT_BYTES, manual_media_limits, read_regular
 from docsrc.core.models import AcquisitionRequest, Artifact, DocumentMetadata, DocumentPacket, Provenance, DocumentIdentity, fingerprint
-from .cookies import CookieAccessError, CookieMissingError, cookie_directory, read_private_cookie
+from .cookies import CookieAccessError, CookieMissingError, cookie_directory, read_cookie_snapshot
 from .documents import subtitles, _timestamp
 from .media_native import (
     CAPTION_LANGUAGE, NoCaptionTrack, YouTubeAcquisitionError, YouTubeOutputLimit, canonical_video_url,
@@ -144,22 +144,29 @@ def validate_youtube_cookies(raw: bytes) -> None:
         raise CookieAccessError("The file contains no YouTube cookies.")
 
 
+def youtube_cookie_snapshot(state: Path | None) -> tuple[bytes, os.stat_result]:
+    configured = os.environ.get(YOUTUBE_COOKIES_ENV)
+    if configured is not None:
+        raw, info = read_cookie_snapshot(Path(configured), MAX_YOUTUBE_COOKIE_BYTES)
+    else:
+        with cookie_directory("youtube.com", state=state) as directory:
+            raw, info = read_cookie_snapshot("youtube.com.cookie", MAX_YOUTUBE_COOKIE_BYTES, directory=directory)
+    validate_youtube_cookies(raw)
+    return raw, info
+
+
 def _youtube_cookie_copy(scratch: Path, *, installation_state: Path | None = None) -> Path | None:
     """A private default file opts in, or an explicit host-only override."""
     configured = os.environ.get(YOUTUBE_COOKIES_ENV)
     if configured == "":
         return None
     try:
-        if configured is not None:
-            raw = read_private_cookie(Path(configured), MAX_YOUTUBE_COOKIE_BYTES)
-        else:
-            try:
-                with cookie_directory("youtube.com", state=installation_state) as directory:
-                    raw = read_private_cookie("youtube.com.cookie", MAX_YOUTUBE_COOKIE_BYTES, directory=directory)
-            except FileNotFoundError:
-                # Without an opted-in default file, continue public-only.
-                return None
-        validate_youtube_cookies(raw)
+        try:
+            raw, _ = youtube_cookie_snapshot(installation_state)
+        except FileNotFoundError:
+            if configured is not None:
+                raise
+            return None  # No default file, continue public-only.
         # yt-dlp can rewrite its cookie jar. Never pass the operator's file
         # directly, or carry updated cookies into the corpus or another job.
         target = scratch / "youtube.cookies"

@@ -598,9 +598,14 @@
 </div></section>
 <section class="card" id="provider-keys">
 <div class="panel-heading"><h4>API keys</h4><button type="button" class="quiet" id="refresh-provider-credentials">Refresh credentials</button></div>
-<p class="muted">Shared across this installation. Saving a key leaves provider selection and hosted processing permissions unchanged.</p>
+<p class="muted">Keys are shared across this installation. Codex uses its own CLI sign-in.</p>
 <p role="status" id="provider-credential-status"></p>
 <div id="provider-key-list" class="rows"></div>
+<details id="direct-api-keys">
+<summary>Optional OpenAI and OpenRouter API keys</summary>
+<p class="muted">Only needed for direct API calls. OpenAI and OpenRouter models use these keys independently of CLI sign-in. OpenRouter also supports hosted vision and author resolution. Saving a key leaves provider selection and permissions unchanged.</p>
+<div id="direct-key-list" class="rows"></div>
+</details>
 </section>
 <section class="card" id="provider-cookies">
 <h4>Site cookies</h4>

@@ -98,7 +98,12 @@ def private_directory(state: Path, *parts: str, create: bool = False) -> Iterato
 
 
 def read_private_cookie(path: str | Path, limit: int, *, directory: int | None = None) -> bytes:
-    """Read one owner-only, bounded regular file using its verified descriptor."""
+    return read_cookie_snapshot(path, limit, directory=directory)[0]
+
+
+def read_cookie_snapshot(path: str | Path, limit: int, *,
+                         directory: int | None = None) -> tuple[bytes, os.stat_result]:
+    """Return content and metadata from the same verified private file descriptor."""
     if directory is None and not Path(path).is_absolute():
         raise CookieAccessError("The cookie file override must be an absolute filesystem path.")
     fd = _open_cookie(path, _FILE_FLAGS, "The cookie file", directory=directory)
@@ -120,6 +125,6 @@ def read_private_cookie(path: str | Path, limit: int, *, directory: int | None =
         if (len(raw) != info.st_size or (info.st_size, info.st_mtime_ns, info.st_ctime_ns)
                 != (after.st_size, after.st_mtime_ns, after.st_ctime_ns)):
             raise CookieAccessError("The cookie file changed while being read. Finish editing it and retry.")
-        return raw
+        return raw, after
     finally:
         os.close(fd)

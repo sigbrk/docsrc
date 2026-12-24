@@ -1960,16 +1960,21 @@ async function loadProviderCredentials(message=""){
   try{
     const data=await call(providerCredentialPath);
     if(generation!==providerCredentialLoad||scope!==undoScope()||sessionSuspended)return;
-    keys.replaceChildren();cookies.replaceChildren();
+    const direct=field("direct-key-list");
+    keys.replaceChildren();direct.replaceChildren();cookies.replaceChildren();
+    quietText(cookies,"Service state directory · "+data.state_directory).style.overflowWrap="anywhere";
     for(const item of data.items){
       const cookie=["youtube","substack"].includes(item.provider);
       const label=({twexapi:"TwexAPI",openai:"OpenAI",openrouter:"OpenRouter",youtube:"YouTube",
         substack:item.host==="substack.com"?"Substack · shared":item.host})[item.provider];
       const saved=item.revision&&item.revision!=="missing";
-      const row=append(cookie?cookies:keys,"section",""),heading=append(row,"div","");
+      const group=cookie?cookies:item.provider==="twexapi"?keys:direct;
+      const row=append(group,"section",""),heading=append(row,"div","");
       heading.className="status-title";
       append(heading,"strong",label);
-      badge(heading,item.blocked?"read only":saved?"saved":"not configured");
+      const state=item.status||(item.blocked?"read only":saved?"saved":"not configured");
+      badge(heading,state,state==="readable"?"good":state==="unreadable"?"danger":undefined);
+      if(cookie&&item.location)quietText(row,item.location).style.overflowWrap="anywhere";
       if(item.blocked){quietText(row,item.blocked);continue;}
       const actions=panelActions(row);
       const edit=(saved?"Replace ":"Add ")+label+(cookie?" cookies":" key");

@@ -1227,7 +1227,9 @@ async function assertArchiveHttpInspector(page,publication){
       if(service.exitCode!==null)throw Error("Fixture service exited");
       try {
         const descriptor=JSON.parse(fs.readFileSync(path.join(state,"service.json"),"utf8"));
-        if((await fetch(descriptor.http_origin+"/",{signal:AbortSignal.timeout(1000)})).ok) {
+        const probe=await fetch(descriptor.http_origin+"/",{signal:AbortSignal.timeout(1000)});
+        await probe.arrayBuffer();
+        if(probe.ok) {
           origin=descriptor.http_origin;break;
         }
       }catch{}
@@ -1263,6 +1265,13 @@ async function assertArchiveHttpInspector(page,publication){
     assert.equal(await page.locator("#session-label").textContent(),trusted?"Trusted local access":"Owner session");
     await assertConnectorCache(page,catalogue);
     if(process.argv.includes("--provider-credentials")){
+      const shared=path.join(state,"cookies","substack.com","substack.com.cookie");
+      const youtube=path.join(state,"cookies","youtube.com","youtube.com.cookie");
+      const existing="# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t0\tSID\texisting-youtube\n";
+      for(const [name,body] of [[shared,"substack.sid=existing-shared"],[youtube,existing]]){
+        fs.mkdirSync(path.dirname(name),{recursive:true,mode:0o700});
+        fs.writeFileSync(name,body,{mode:0o600});
+      }
       await page.getByRole("button",{name:"Settings",exact:true}).click();
       await settingsTab(page,"Credentials");
       const action=name=>page.getByRole("button",{name,exact:true});
@@ -1271,6 +1280,13 @@ async function assertArchiveHttpInspector(page,publication){
         await action("Save credential").click();
         await dialog.waitFor({state:"detached"});
       };
+      await action("Replace YouTube cookies").waitFor();
+      await action("Replace Substack · shared cookies").waitFor();
+      assert.equal(await page.locator("#provider-cookie-list").getByText("Readable",{exact:true}).count(),2);
+      assert.equal(await action("Add OpenAI key").isVisible(),false);
+      await page.locator("#direct-api-keys summary").click();
+      await action("Add OpenAI key").waitFor();
+      await page.locator("#direct-api-keys summary").click();
       await action("Add TwexAPI key").click();
       const key=dialog.getByLabel("API key");
       assert.equal(await key.getAttribute("type"),"password");
@@ -1282,12 +1298,16 @@ async function assertArchiveHttpInspector(page,publication){
       await save();
       const filename=path.join(state,"api-keys","twexapi.key");
       assert.equal(fs.readFileSync(filename,"utf8"),"synthetic-rotated");
+      await action("Add publication cookie").waitFor();
+      assert.equal(await page.locator("#provider-cookie-list").getByText("Readable",{exact:true}).count(),2);
       await action("Add publication cookie").click();
       await dialog.getByLabel("Publication hostname").fill("fixture.example.org");
       await dialog.getByLabel("Session cookie").fill("substack.sid=synthetic-session");
       await save();
       await action("Remove fixture.example.org").waitFor();
-      await action("Add YouTube cookies").click();
+      assert.equal(fs.readFileSync(shared,"utf8"),"substack.sid=existing-shared");
+      assert.equal(fs.readFileSync(youtube,"utf8"),existing);
+      await action("Replace YouTube cookies").click();
       const jar="# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t0\tSID\tsynthetic-youtube\n";
       await dialog.getByLabel("YouTube cookie file").setInputFiles({
         name:"cookies.txt",mimeType:"text/plain",buffer:Buffer.from(jar)});

@@ -16,7 +16,7 @@ from urllib.parse import unquote_plus, urlencode, urlsplit
 
 from .network import clean_url, fetch, ProviderResponseError, configured_mib
 from .render import plain_html
-from .cookies import CookieAccessError, CookieMissingError, cookie_directory, read_private_cookie
+from .cookies import CookieAccessError, CookieMissingError, cookie_directory, read_cookie_snapshot
 
 COOKIES_ENV = "DOCSRC_SUBSTACK_COOKIES_DIR"
 DEFAULT_POST_BYTES = 1024 * 1024
@@ -78,6 +78,12 @@ def check_session_cookie(host: str, *, installation_state: Path) -> dict:
             "Retry the failed operation to check subscriber access with Substack."}
 
 
+def session_directory(state: Path | None):
+    override = os.environ.get(COOKIES_ENV)
+    return cookie_directory("substack.com", state=state,
+                            override=Path(override) if override is not None else None)
+
+
 def _read_session_cookie(host: str, installation_state: Path | None) -> tuple[str, str, str]:
     if not publication_host(host):
         raise SubstackAccessError("Invalid Substack publication hostname.")
@@ -92,17 +98,16 @@ def _read_session_cookie(host: str, installation_state: Path | None) -> tuple[st
     expected = (f"{host_file} or {SHARED_COOKIE}" if native_host(host) else host_file)
     filename = expected
     try:
-        with cookie_directory("substack.com", state=installation_state,
-                              override=Path(configured) if configured is not None else None) as parent:
+        with session_directory(installation_state) as parent:
             filename = host_file
             try:
-                raw = read_private_cookie(filename, 8192, directory=parent)
+                raw, _ = read_cookie_snapshot(filename, 8192, directory=parent)
             except FileNotFoundError:
                 # Only native publication subdomains may use the shared session.
                 if not native_host(host):
                     raise
                 filename = SHARED_COOKIE
-                raw = read_private_cookie(filename, 8192, directory=parent)
+                raw, _ = read_cookie_snapshot(filename, 8192, directory=parent)
     except CookieMissingError as exc:
         help_location = ("Check the override in the Docsrc service environment."
                          if configured is not None else

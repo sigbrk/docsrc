@@ -177,7 +177,7 @@ Substack does not document an RSS paid/free field. For newly discovered revision
 
 ### Provider credentials
 
-Installation owners can add, replace or remove keys and site cookies under **Settings → Credentials**. Use localhost or HTTPS when submitting secrets. The dashboard shows saved status across collections and never returns stored values. Changes apply to subsequent requests.
+Installation owners can add, replace or remove keys and site cookies under **Settings → Credentials**. Use localhost or HTTPS when submitting secrets. The dashboard never returns stored values. **Readable** means the connector can open and parse the local cookie file. Only a request to the site can confirm the session is still valid. The optional OpenAI and OpenRouter keys are for direct API calls. Codex uses its CLI sign-in. Changes apply to subsequent requests.
 
 Docsrc stores keys under `api-keys/` in the installation state as `twexapi.key`, `openai.key` and `openrouter.key`. Existing cookies stay under `cookies/` and appear automatically. Keep both directories private (0700) and files service-owned (0600). Host overrides take precedence and disable dashboard edits for that provider. Unset the override and restart the service to manage it here. The overrides are `DOCSRC_TWEXAPI_KEY_FILE`, `OPENAI_API_KEY`, `OPENROUTER_API_KEY`, `DOCSRC_SUBSTACK_COOKIES_DIR` and `DOCSRC_YOUTUBE_COOKIES_FILE`.
 

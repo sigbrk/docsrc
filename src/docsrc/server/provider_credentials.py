@@ -12,7 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field, SecretStr
 
 from docsrc.acquisition import substack, transcripts, twex
 from docsrc.acquisition.api_keys import KEY_ENV, KEY_LIMIT, parse_key
-from docsrc.acquisition.cookies import CookieAccessError, private_directory
+from docsrc.acquisition.cookies import CookieAccessError, private_directory, read_cookie_snapshot
 from docsrc.core.commands import ActionConflict
 
 
@@ -48,16 +48,51 @@ def _revision(directory: int, name: str) -> str:
     if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
             or info.st_mode & 0o077 or info.st_nlink != 1):
         raise CookieAccessError("Use a service-owned regular file with mode 0600 and no links.")
+    return _version(info)
+
+
+def _version(info: os.stat_result) -> str:
     # Fence concurrent browser edits without exposing a hash of the credential.
     metadata = (info.st_dev, info.st_ino, info.st_ctime_ns, info.st_mtime_ns)
     return hashlib.sha256(str(metadata).encode()).hexdigest()
+
+
+def _cookie_status(state: Path, provider: str, host: str) -> str:
+    """Check the exact local session, without falling back to another host or making requests."""
+    if provider == "youtube":
+        _, info = transcripts.youtube_cookie_snapshot(state)
+    else:
+        name = substack.SHARED_COOKIE if host == "substack.com" else host + ".cookie"
+        with substack.session_directory(state) as directory:
+            raw, info = read_cookie_snapshot(name, 8192, directory=directory)
+        substack.parse_session_cookie(raw, name, "Settings → Credentials")
+    return _version(info) if info.st_nlink == 1 else ""
 
 
 def _describe(state: Path, provider: str, host: str = "") -> dict:
     parts, name, env = _target(provider, host)
     item = {"provider": provider, "host": host}
     if env and env in os.environ:
-        return {**item, "blocked": f"Managed by {env}. Unset it and restart the service to edit here."}
+        item["blocked"] = f"Managed by {env}. Unset it and restart the service to edit here."
+    if provider in ("youtube", "substack"):
+        if "blocked" not in item:
+            item["location"] = "/".join((*parts, name))
+        elif os.environ[env] == "":
+            return {**item, "status": "disabled"}
+        try:
+            version = _cookie_status(state, provider, host)
+        except FileNotFoundError:
+            return {**item, "status": "file missing", "revision": "missing"}
+        except (OSError, ValueError):
+            item["status"] = "unreadable"
+        else:
+            if "blocked" in item:
+                return {**item, "status": "readable"}
+            if not version:
+                return {**item, "status": "readable", "blocked": "Multiple hard links. Editing is disabled."}
+            return {**item, "status": "readable", "revision": version}
+    if "blocked" in item:
+        return item
     try:
         with private_directory(state, *parts) as directory:
             revision = _revision(directory, name)
@@ -71,15 +106,15 @@ def _describe(state: Path, provider: str, host: str = "") -> dict:
 def inventory(state: Path) -> dict:
     items = [_describe(state, provider) for provider in (*KEY_ENV, "youtube")]
     items.append(_describe(state, "substack", "substack.com"))
-    if substack.COOKIES_ENV not in os.environ:
+    if os.environ.get(substack.COOKIES_ENV) != "":
         try:
-            with private_directory(state, "cookies", "substack.com") as directory:
+            with substack.session_directory(state) as directory:
                 for name in sorted(os.listdir(directory)):
                     if name.endswith(".cookie") and substack.publication_host(name[:-7]):
                         items.append(_describe(state, "substack", name[:-7]))
         except (OSError, CookieAccessError):
             pass  # The shared row also reports inaccessible parent directories.
-    return {"items": items, "youtube_limit": transcripts.MAX_YOUTUBE_COOKIE_BYTES}
+    return {"items": items, "youtube_limit": transcripts.MAX_YOUTUBE_COOKIE_BYTES, "state_directory": str(state)}
 
 
 def _validated(change: CredentialChange) -> bytes:
