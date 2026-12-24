@@ -49,7 +49,7 @@
 </div>
 </div>
 <div class="desk-wide side-tools desk-tools">
-<button type="button" class="quiet" id="commands" title="Commands and search (c)" aria-keyshortcuts="c">Commands <kbd>c</kbd></button>
+<button type="button" class="quiet" id="site-navigator" title="Navigate (c)" aria-keyshortcuts="c" aria-haspopup="dialog" aria-controls="site-navigation">Navigate <kbd>c</kbd></button>
 <button type="button" class="quiet" id="activity" aria-haspopup="dialog">Activity</button>
 </div>
 <div class="workspace-controls desk-wide" id="workspace-controls"><button type="button" id="current-collection" class="quiet collection-chip"></button></div>
@@ -607,8 +607,14 @@
 </section>
 </section>
 <section id="operations-page" class="dashboard-page" hidden><h2>Operations</h2><p class="muted">Inspect durable work and recover interrupted operations without acquiring new documents.</p><div id="ops"></div></section>
-</div></div></section><dialog id="command-dialog" class="dashboard-dialog desk-command" aria-labelledby="command-heading">
-<div class="panel-heading"><h3 id="command-heading">Commands</h3></div>
-<input type="search" role="combobox" aria-autocomplete="list" aria-label="Search commands" aria-controls="command-list" aria-expanded="true" autocomplete="off" placeholder="Go to a page, search or run an action…" id="command-input">
-<div role="listbox" id="command-list" aria-label="Commands"></div><p id="command-empty" class="muted" role="status" hidden></p></dialog>
+</div></div></section><dialog id="site-navigation" class="dashboard-dialog directory-browser" aria-labelledby="site-navigation-title">
+<h3 id="site-navigation-title">Navigate</h3>
+<nav class="directory-path" aria-label="Directory path"></nav>
+<div id="site-navigation-list" role="listbox" tabindex="0" aria-describedby="site-navigation-keys"></div>
+<p class="muted" role="status" hidden></p>
+<button type="button" class="directory-retry" hidden>Retry</button>
+<footer class="directory-footer">
+<div class="directory-keys" id="site-navigation-keys"><span><kbd>j</kbd> <kbd>k</kbd> Move</span><span><kbd>h</kbd> Parent</span><span><kbd>l</kbd> Browse</span><span><kbd>Enter</kbd> Open</span><span><kbd>Esc</kbd> Close</span></div>
+<button type="button" class="directory-open" hidden></button>
+</footer></dialog>
 <dialog id="desk-dialog" class="dashboard-dialog" aria-labelledby="desk-heading"><div class="panel-heading"><h3 id="desk-heading"></h3></div><div id="desk-content"></div></dialog></main><script src="/dashboard.js" defer></script><script src="/workbench.js" defer></script><script src="/capture.js" defer></script></html>

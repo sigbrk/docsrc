@@ -20,7 +20,7 @@ const desk=(()=>{
   }
   const shortcutStorage="docsrc-shortcuts";
   const shortcutActions={
-    commands:["Commands and search","c"],collections:["Switch collection","Shift+c"],search:["Search this page","/"],
+    commands:["Navigate the site","c"],collections:["Switch collection","Shift+c"],search:["Search this page","/"],
     next:["Next item","ArrowDown"],previous:["Previous item","ArrowUp"],
     fullscreen:["Toggle fullscreen reader","Space","Enter"],exit:["Exit fullscreen or close navigation","Escape"],
     original:["Open original in a new tab","o"],select:["Select item","x"],save:["Save to Library","s"],
@@ -746,7 +746,7 @@ const desk=(()=>{
     librarySearch.sort=sort;
     stageSort=restoreRouteOption("stage-sort",preference("stage-sort"));
     renderPins();activity();
-    document.querySelector(".side-tools").hidden=!selectedCollection;
+    field("activity").hidden=!selectedCollection;
     if(!selectedCollection){
       field("settings-tabs").hidden=true;
       field("find-setting").hidden=true;
@@ -888,95 +888,111 @@ const desk=(()=>{
     quietText(body,"Shortcuts pause in form fields and dialogs. New actions can be undone for "+undoSeconds()+" seconds. Select the count beside Undo to choose an action.");
     button(body,"Edit shortcuts",()=>{field("desk-dialog").close();return showPage("settings-page",{tab:"Shortcuts"});},"quiet");
   }
-  function commandList(input=""){
-    const commands=[];
-    const add=(label,run,key="")=>commands.push({label,run,key});
-    for(const nav of document.querySelectorAll("#dashboard-nav [data-panel]"))add(nav.title,()=>nav.click(),"Go to");
-    for(const pin of savedViews())add(pin.name,()=>visit(pin),"View");
-    for(const pin of [...recent.values()].reverse())add(pin.name,()=>visit(pin),"Recent");
-    for(const {id,label} of collectionChoices())if(id!==selectedCollection)
-      add(label,()=>switchCollection(id),"Collection");
-    for(const name of settingGroups.keys())add(name,()=>showPage("settings-page",{tab:name}),"Settings");
-    add("Keyboard shortcuts",shortcuts,"?");add("Activity",activityView);
-    if(latestUndo())add("Undo latest action",()=>latestUndo()?.click(),"u");
-    const q=currentQueue();
-    if(q?.loaded&&active(q)&&readable(q,active(q).card)){
-      const source=originalLink(active(q).card);
-      if(source)add("Open original in a new tab",()=>source.click(),"o");
-      for(const action of active(q).card.querySelectorAll("footer button:enabled,.library-bookmark:enabled")){
-        if(visible(action)&&!action.closest("[inert]"))add(action.getAttribute("aria-label")||action.textContent||action.title,()=>action.click(),"Current item");
-      }
-      add("Pin this view",pinView);
-    }
-    const term=input.trim().toLowerCase();
-    const rank=c=>c.label.toLowerCase()===term?0:c.label.toLowerCase().startsWith(term)?1:2;
-    const matches=commands.filter(c=>(c.key+" "+c.label).toLowerCase().includes(term)).sort((a,b)=>rank(a)-rank(b));
-    if(term){
-      for(const [name,prefix] of [["Library","library"],["Staging","stage"]]){
-        matches.push({label:"Search "+name+" for “"+input+"”",key:"Search",run:()=>restoreDashboardRoute(new URLSearchParams({
-          page:queuePage(prefix),collection:selectedCollection,[prefix+"-query"]:input.slice(0,200)
-        }))});
-      }
-      matches.push({label:"Find source “"+input+"”",key:"Search",run:async()=>{
-        await showPage("sources-page");
-        if(activePage==="sources-page"){
-          if(!field("source-library-view").hidden)setDirectory("table");
-          field("source-directory-query").value=input;
-          field("source-directory-query").dispatchEvent(new Event("input"));
-        }
-      }});
-    }
-    return matches;
+  function navigationEntry(label,run){
+    return {label,open:()=>void report(run,"Open "+label)(new Event("navigate"))};
   }
-  function setupCommands(){
-    const modal=field("command-dialog"),input=field("command-input"),list=field("command-list");
-    const empty=field("command-empty");
-    let commands=[],selected=0,collectionsOnly=false;
-    function select(index){
-      if(!commands.length){input.removeAttribute("aria-activedescendant");return;}
-      selected=(index+commands.length)%commands.length;
-      for(const [i,row] of [...list.children].entries())row.setAttribute("aria-selected",String(i===selected));
-      const current=list.children[selected];
-      input.setAttribute("aria-activedescendant",current.id);current.scrollIntoView({block:"nearest"});
-    }
-    function render(){
-      const term=input.value.trim().toLowerCase();
-      if(collectionsOnly){
-        const matching=collectionChoices().filter(({id,label})=>label.toLowerCase().includes(term)||id.includes(term));
-        commands=matching.filter(({id})=>id!==selectedCollection).concat(matching.filter(({id})=>id===selectedCollection))
-          .map(({id,label})=>({label,key:id===selectedCollection?"Active":"",run:()=>switchCollection(id)}));
-      }else commands=commandList(input.value);
-      list.replaceChildren();
-      empty.hidden=!!commands.length;
-      commands.forEach(({label,run,key},i)=>{
-        const row=append(list,"div",label);row.setAttribute("role","option");row.id="command-"+i;
-        if(key)quietText(row,key);
-        row.onclick=report(()=>{modal.close();return run();});
-      });
-      select(0);
-    }
-    input.oninput=render;
-    input.onkeydown=event=>{
-      if(event.isComposing)return;
-      if(event.key==="Enter"){event.preventDefault();list.children[selected]?.click();}
-      else if(["ArrowUp","ArrowDown"].includes(event.key)){event.preventDefault();select(selected+(event.key==="ArrowDown"?1:-1));}
+  function collectionDirectory(collection){
+    const local=collection===selectedCollection;
+    const target=(label,page,params={})=>navigationEntry(label,()=>{
+      const route=new URLSearchParams({collection,page,...params});
+      if(!browserSession?.collections.includes(collection)||sessionSuspended)throw Error("This collection is no longer available.");
+      if(collection!==selectedCollection)return switchCollection(collection,{destination:route});
+      return showPage(page,{route,captureInput:page==="capture-page"&&!params.anchor});
+    });
+    const read=path=>call("/api/v2/collections/"+encodeURIComponent(collection)+path);
+    const tabs=(page,selector,param,data)=>[...field(page).querySelectorAll(selector)].map(control=>
+      target(control.title||control.firstChild.textContent.trim(),page,{[param]:control.dataset[data]}));
+    const sections=(page,entries,params={})=>entries.map(([label,anchor])=>target(label,page,{...params,anchor}));
+    const connectors="connectors-page",sources="sources-page",index="index-page";
+    const connectorOverview=target("Overview",connectors,{connector:"overview"});
+    connectorOverview.children=sections(connectors,[
+      ["Collection activity","connector-collection-status"],["Connector health","connector-health-summary"],
+      ["Scheduler","connector-scheduler-status"],["Admission classifier","connector-classifier"],
+    ],{connector:"overview"});
+    const pages={
+      "overview-page":sections("overview-page",[
+        ["Operational status","overview-health"],["Collection reliability","overview-intake"],["Connector health","overview-connectors"],
+        ["Consumer delivery","overview-consumers"],["Semantic indexing","overview-index"],
+        ["Private staging","overview-staging"],["Library totals","overview-library"],["Installation and recovery details","overview-recovery"],
+      ]),
+      "capture-page":sections("capture-page",[["Recent captures","capture-results"]]),
+      "staging-page":tabs("staging-page","[data-stage-view]","stage","stageView"),
+      "library-page":tabs("library-page","[data-library-tab]","library","libraryTab"),
+      [sources]:[
+        ...tabs(sources,"[data-directory]","source-view","directory"),
+        {label:"Source records",children:async()=>{
+          const {items}=await read("/sources");
+          return items.filter(item=>!local||!undoPending("directory:"+item.id))
+            .map(item=>({...target(local?sourceDisplayName(item):item.name,sources,{"source-view":"table","source-record":item.id}),
+              detail:[...new Set(item.endpoints.map(ep=>sourcePlatforms[ep.platform]))].filter(Boolean).join(" · ")}))
+            .sort((a,b)=>a.label.localeCompare(b.label));
+        }},
+      ],
+      [index]:tabs(index,"[data-index-tab]","index","indexTab").map((entry,i)=>{
+        if(i===0)entry.children=sections(index,[
+          ["Indexing activity","index-activity"],["Run indexing","index-run-card"],["Recurring indexing","index-schedule-card"],
+          ["Recent indexing activity","index-recent"],["Author coverage","index-author-coverage"],
+        ],{index:"index-build-view"});
+        return entry;
+      }),
+      [connectors]:async()=>{
+        const data=local&&connectorViewScope===undoScope()&&connectorKinds.length?
+          {items:connectorItems,source_choices:connectorSourceChoices}:local?await loadConnectorCatalogue(undoScope()):await read("/connectors");
+        const entries=connectorFinderEntries({items:data.items,choices:data.source_choices||[],local});
+        return [connectorOverview,...configuredConnectorTabs(data.items,local).slice(1).map(kind=>{
+          const route={connector:kind},provider=target(connectorProviderName(kind),connectors,route);
+          const modes=[target("Sources",connectors,{...route,section:"sources"}),target("Telemetry",connectors,{...route,section:"telemetry"})];
+          if(isWatchKind(kind))modes.push(target("Source details",connectors,{...route,section:"details"}));
+          provider.children=[...modes,...entries.filter(entry=>entry.kind===kind).sort((a,b)=>a.name.localeCompare(b.name))
+            .map(entry=>({...target(entry.name,connectors,{...route,"connector-entry":entry.generation,
+              ...(entry.author_key?{"connector-locator":entry.author_key}:{})}),detail:entry.secondary}))];
+          return provider;
+        })];
+      },
+      "consumers-page":[
+        ...sections("consumers-page",[["Add subscription","consumer-create"],["Waiting for consumer","consumer-waiting"],
+          ["Consumer audit","consumer-audit"],["Retention settings","delivery-retention"]]),
+        {label:"Subscriptions",children:async()=>{
+          const {items}=await read("/consumers");
+          return sections("consumers-page",items.map(item=>[item.name,"consumer:"+item.id]));
+        }},
+      ],
+      "settings-page":[...settingGroups.keys()].map(label=>target(label,"settings-page",{settings:label})),
+      "operations-page":sections("operations-page",[["Recovery status","operations-recovery"],
+        ["Connector errors","http-response-errors"],...Object.entries(operationGroupNames).map(([key,label])=>[label,"operations:"+key])]),
     };
-    function open(collections){
-      collectionsOnly=collections;
-      const title=collections?"Switch collection":"Commands";
-      const label=collections?"Find a collection":"Search commands";
-      field("command-heading").textContent=title;
-      input.setAttribute("aria-label",label);
-      list.setAttribute("aria-label",collections?"Collections":"Commands");
-      input.placeholder=collections?"Search collections…":"Go to a page, search or run an action…";
-      empty.textContent=collections?"No matching collections.":"No matching commands.";
-      input.value="";DardaUI.openDialog(modal);render();input.focus();
+    const entries=[...field("dashboard-nav").querySelectorAll("[data-panel]")].map(control=>{
+      const page=control.dataset.panel;
+      return {...target(control.title,page),children:pages[page]};
+    });
+    if(local){
+      const view=pin=>navigationEntry(pin.name,()=>visit(pin));
+      const pinned=savedViews(),history=[...recent.values()].reverse();
+      if(pinned.length)entries.push({label:"Saved views",children:pinned.map(view)});
+      if(history.length)entries.push({label:"Recent views",children:history.map(view)});
+      entries.push(navigationEntry("Activity",activityView),navigationEntry("Keyboard shortcuts",shortcuts));
     }
-    field("commands").onclick=()=>open(false);
+    return entries;
+  }
+  function setupSiteNavigation(){
+    const open=DardaUI.bindDirectoryBrowser(field("site-navigation"));
+    function browse(collections=false){
+      const choices=collectionChoices();
+      const branch=choices.findIndex(({id})=>id===selectedCollection);
+      const children=choices.map(({id,label})=>({
+        ...navigationEntry(label,()=>switchCollection(id)),
+        detail:id===selectedCollection?"Current collection":"",
+        children:()=>collectionDirectory(id),
+      }));
+      const selected=[...field("dashboard-nav").querySelectorAll("[data-panel]")].findIndex(control=>control.dataset.panel===activePage);
+      const other=choices.findIndex(({id})=>id!==selectedCollection);
+      open({label:"Collections",children},{branch:collections?-1:branch,selected,rootSelected:collections?Math.max(0,other):Math.max(0,branch)});
+    }
+    field("site-navigator").onclick=()=>browse();
     shortcutControl(field("current-collection"),"collections","Switch collection").onclick=report(()=>{
       const alternatives=collectionChoices().filter(({id})=>id!==selectedCollection);
       if(alternatives.length===1)return switchCollection(alternatives[0].id);
-      if(alternatives.length>1)open(true);
+      if(alternatives.length>1)browse(true);
     });
   }
   function keydown(event){
@@ -989,7 +1005,7 @@ const desk=(()=>{
     const key=DardaUI.shortcutFromEvent(event);
     if(!key)return;
     const action=Object.keys(shortcutsByAction).find(name=>shortcutsByAction[name].includes(key));
-    if(!action||(!selectedCollection&&action!=="collections"))return;
+    if(!action||(!selectedCollection&&!["commands","collections"].includes(action)))return;
     const step=action==="next"?1:action==="previous"?-1:0;
     if(event.repeat&&!step)return;
     const q=currentQueue(),item=active(q);
@@ -998,14 +1014,14 @@ const desk=(()=>{
       return;
     }
     let run;
-    if(action==="commands")run=()=>field("commands").click();
+    if(action==="commands")run=()=>field("site-navigator").click();
     if(action==="collections"&&!field("current-collection").disabled)run=()=>field("current-collection").click();
     if(action==="help")run=shortcuts;
     if(action==="exit"&&field("section-picker").getAttribute("aria-expanded")==="true")run=()=>field("section-picker").click();
     if(action==="undo"&&latestUndo())run=()=>latestUndo().click();
     if(action==="search"){
       const target=[...field(activePage).querySelectorAll('input[type=search]')].find(visible);
-      run=()=>target?target.focus():field("commands").click();
+      run=()=>target?target.focus():field("site-navigator").click();
     }
     if(q?.loaded&&item&&!q.panel.closest("[inert]")){
       if(action==="exit"&&q.full)run=()=>toggleReader(q);
@@ -1346,7 +1362,7 @@ const desk=(()=>{
     field("server-host").textContent=location.host;
     rail(read("docsrc-rail",false));
     field("rail").onclick=()=>{const value=field("dashboard").dataset.rail!=="true";rail(value);write("docsrc-rail",value);};
-    shortcutControl(field("commands"),"commands","Commands and search");
+    shortcutControl(field("site-navigator"),"commands","Navigate the site");
     shortcutControl(field("undo-latest"),"undo");
     field("activity").onclick=activityView;
 
@@ -1356,7 +1372,7 @@ const desk=(()=>{
       setDirectory(key);
       if(key==="library")return loadSourceLibrary();
     }).dataset.directory=key;
-    setupSettings();setupCommands();document.addEventListener("keydown",keydown);
+    setupSettings();setupSiteNavigation();document.addEventListener("keydown",keydown);
     window.addEventListener("resize",()=>{const q=currentQueue();if(q?.loaded)layout(q);else placeUndo();});
   }
   function currentProvider(){

@@ -58,6 +58,24 @@ async function assertDashboardHistory(page) {
   await page.goForward();
   await view("staging");
   await choose("Overview");
+
+  await page.keyboard.press("c");
+  const directory=page.locator("#site-navigation-list");
+  const selected=directory.getByRole("option",{selected:true});
+  await selected.getByText("Overview",{exact:true}).waitFor();
+  await page.keyboard.press("h");
+  await selected.getByText("reference",{exact:true}).waitFor();
+  await page.keyboard.press("l");
+  await selected.getByText("Overview",{exact:true}).waitFor();
+  for(let i=0;i<3;i++)await page.keyboard.press("j");
+  await selected.getByText("Library",{exact:true}).waitFor();
+  await page.keyboard.press("l");
+  await selected.getByText("Documents",{exact:true}).waitFor();
+  await page.keyboard.press("j");
+  await page.keyboard.press("Enter");
+  await view("library");
+  assert.equal(new URLSearchParams(new URL(page.url()).hash.slice(1)).get("library"),"bookmarks");
+  await choose("Overview");
 }
 
 async function assertDashboardPosition(page,{source=false}={}){
@@ -1385,7 +1403,7 @@ async function assertArchiveHttpInspector(page,publication){
     assert.equal(await mobileControls.isHidden(),true);
     assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth+1));
     await page.getByRole("button",{name:"Menu",exact:true}).click();
-    assert.equal(await page.locator("#commands").isVisible(),true);
+    assert.equal(await page.locator("#site-navigator").isVisible(),true);
     assert.equal(await mobileControls.locator("#current-collection").isVisible(),true);
     assert.equal(await page.locator("#theme-select").isVisible(),false);
     await page.locator('#dashboard-nav [data-panel="connectors-page"]').click();

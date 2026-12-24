@@ -137,7 +137,7 @@ A failed export leaves the source frozen. Use `status` to find the transfer ID; 
 
 **Settings → Collections → Create collection** assigns a permanent UUID and uses the entered name as the display name. Docsrc derives the vault folder from that name when available.
 
-In **Settings → Collections**, use the actions beside any collection to open it, rename it, preview a split, or delete it when empty. The server rechecks that a collection has no retained records, settings, credentials, transfer state or vault content before removing it. Press **Shift+C** or click the current collection name to switch directly when there is just one alternative. With more choices, search the switcher and press **Enter** to open the highlighted result. The most recently used other collection in the tab is highlighted by default.
+In **Settings → Collections**, use the actions beside any collection to open it, rename it, preview a split, or delete it when empty. The server rechecks that a collection has no retained records, settings, credentials, transfer state or vault content before removing it. Press **Shift+C** or click the current collection name to switch directly when there is just one alternative. With more choices, the navigator opens at **Collections** with the most recently used alternative highlighted. Press **Enter** to switch or **l** to browse its pages before choosing a destination.
 
 Use **Rename** or run `doc --collection reference collections rename "Research Library"` to edit the display name. `doc collections list` reports IDs and any assigned display names. A single collection can be renamed without supplying `--collection`.
 
@@ -214,6 +214,8 @@ The CLI works without a persistent process. Starting the service makes the same 
 ### Working in the dashboard
 
 Hackerman is the default on a new browser. **Settings → Appearance** keeps your existing theme choice, including Light and Dark. Controls and numbers use IBM Plex Mono. Headings and reading text use IBM Plex Sans.
+
+Press **c** or choose **Navigate** to browse the current collection from its root. Use **j** and **k** to move, **l** to enter a directory, **h** to go up, and **Enter** to open the highlighted destination. The arrow keys also work. From the collection root, **h** shows your collections. You can browse into another collection and open a destination such as **Connectors → X / Twitter → @author** in one step. Use **Esc** to close the navigator.
 
 **Staging** and **Library** open in Split. Drag the divider or focus it and use the arrow keys. Double-click to reset its width. List gives the whole screen to the queue, and Feed shows consecutive documents. Unread titles are bold. When a document appears in the reader or feed, its list title switches to regular weight. This browser remembers up to 10,000 recent IDs per queue, installation and collection. A new Library version starts unread. On a phone, tap a row to read it and use **Back** to return to the list.
 

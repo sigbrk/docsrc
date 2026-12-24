@@ -969,11 +969,9 @@ select option:disabled{color:var(--muted)}
 #desk-content .shortcut-line :last-child{margin-left:auto}
 .activity-line{display:block;margin-bottom:12px}
 .activity-line p{margin:4px 0}
-#desk-dialog .panel-heading,#command-dialog .panel-heading{align-items:center;margin-bottom:12px}
-#desk-dialog h3,#command-dialog h3{margin:0}
-#desk-dialog .panel-heading button,#command-dialog .panel-heading button{font-size:18px}
-#command-list p{margin:0}
-#command-list [role=option] .muted{flex:none}
+#desk-dialog .panel-heading{align-items:center;margin-bottom:12px}
+#desk-dialog h3{margin:0}
+#desk-dialog .panel-heading button{font-size:18px}
 #dashboard :is(.card,.settings-group,.page-heading,.stage-card-body)>p.muted,
 #dashboard :is(.source-summary,.monitoring-reason,.audit-excerpt,.staged-tweet-text,.source-reading-text,.failure-cause){font-family:var(--desk-prose)}
 #dashboard .page-heading>div>p.muted:not([id]){font-size:13px;margin-top:4px}
