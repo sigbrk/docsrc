@@ -48,6 +48,11 @@ class StagingCapacityExceeded(CoreError):
     """Local capacity prevented intake, with an operator-safe explanation."""
 
 
+class StagedAcquisitionFailed(CoreError):
+    def __init__(self):
+        super().__init__("Docsrc could not acquire the content needed for this action. Refresh the item in Staging before trying again.")
+
+
 class AlreadySavedForStaging(Conflict):
     def __init__(self):
         super().__init__("This item is already saved in the Library. You can still forward it.")
@@ -1844,11 +1849,11 @@ class Staging:
                         AND revision=? AND state='inbox' AND retrieval='acquiring'""",
                         ("ready" if retry_article else "failed",_now(),row["id"],row["revision"]+1))
                     self.db.execute("UPDATE review_requests SET status='failed' WHERE actor=? AND collection=? AND id=?",args)
-                # The article error contains a fixed, operator-facing message.
+                # Preserve the operator-facing reason without exposing provider errors.
                 from docsrc.acquisition.x_article import ArticleBodyUnavailable
-                if isinstance(exc,ArticleBodyUnavailable):
+                if isinstance(exc,(ArticleBodyUnavailable,StagingCapacityExceeded)):
                     raise
-                raise CoreError("staged acquisition failed; inspect and retry explicitly") from exc
+                raise StagedAcquisitionFailed() from exc
             with self.db:
                 self.db.execute("UPDATE stage_payloads SET status='owned' WHERE id=? AND status='writing'",(payload_id,))
                 if row["prepared_payload"] and row["prepared_payload"]!=row["input_payload"]:

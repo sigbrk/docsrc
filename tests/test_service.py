@@ -2283,6 +2283,75 @@ serve(Path(sys.argv[1]),port=0,authentication="required")
         self.assertEqual(self.owner_call("GET","/api/v2/library")["items"],[])
         self.assertEqual(self.owner_call("GET","/api/v2/operations")["pending_independent_reviews"],0)
 
+    def test_staging_forward_reports_capacity_and_preserves_item(self):
+        from docsrc.core.staging import Staging
+        from test_staging import packet
+
+        with open_installation(self.state) as (installation,db):
+            stage=Staging(Library(installation,db))
+            item=stage.stage(LOCAL_OWNER,IntakeRequest("forward-capacity","reference",AdmissionPolicy.STAGE,
+                packet("forward-capacity","Synthetic forward.")))
+            stage.configure_limits(LOCAL_OWNER,"reference",max_items=1,max_bytes=1024*1024)
+        self.start()
+        auth=self.login()
+        url="/api/v2/collections/reference/staging/"+item.candidate_id
+        action={"request_id":str(uuid4()),"revision":item.revision,"action":"deliver"}
+        code,headers,raw=self.http("POST",url+"/actions",action,auth)
+        self.assertEqual((code,headers.get("X-Docsrc-Error")),(422,"staging_capacity_exceeded"),raw)
+        self.assertIn("Forwarding would exceed the shared staging limit (1 of 1 items)",json.loads(raw)["detail"])
+        current=self.owner_call("GET",url)
+        self.assertEqual((current["state"],current["revision"],current["retrieval"]),("inbox",item.revision,"ready"))
+        self.assertFalse(current.get("forwarding_approved"))
+
+        code,_,raw=self.http("POST",url+"/actions",{**action,"revision":"private fixture content"},auth)
+        self.assertEqual(code,422)
+        self.assertRegex(json.loads(raw)["detail"],r"Staging action rejected \(error [a-f0-9]{12}\)")
+        self.assertNotIn(b"private fixture content",raw)
+
+        self.owner_call("POST","/api/v2/settings/staging-limits",{"max_items":2,"max_bytes":1024*1024})
+        result=self.owner_call("POST",url+"/actions",action)
+        self.assertEqual((result["status"],result["waiting_for_consumer"]),("delivery_approved",1))
+        self.assertEqual(self.owner_call("POST",url+"/actions",action),result)
+
+    def test_staging_forward_reports_acquisition_failure_without_provider_details(self):
+        from docsrc.acquisition.tweet_timeline import fetch_page
+        from docsrc.core.staging import Staging
+        from test_twitter_timeline import ARTICLE, BEGIN, NOW, node, page
+
+        with open_installation(self.state) as (installation,db):
+            stage=Staging(Library(installation,db))
+            items=[]
+            for post in (node(42,article=ARTICLE),node(43)):
+                request=fetch_page("https://x.com/fixture",begin=BEGIN,end=NOW,include_thread=False,
+                    media="none",get=lambda *_:page(post)).items[0].request
+                items.append(stage.stage(LOCAL_OWNER,IntakeRequest("forward-"+str(post["id"]),
+                    "reference",AdmissionPolicy.STAGE,request)))
+        self.start(launcher="""import sys
+from pathlib import Path
+from docsrc.acquisition.x_article import ArticleBodyUnavailable
+from docsrc.core import staging
+from docsrc.server.runtime import serve
+def fail(request, **kwargs):
+    if request.locator.endswith("/42"):
+        raise ArticleBodyUnavailable()
+    raise ValueError("private fixture provider response")
+staging.produce=fail
+serve(Path(sys.argv[1]),0,authentication="required")
+""")
+        auth=self.login()
+        for item,error,detail in zip(items,("article_body_unavailable","staged_acquisition_failed"),
+                ("X Article body unavailable","Docsrc could not acquire the content needed for this action")):
+            with self.subTest(error=error):
+                url="/api/v2/staging/"+item.candidate_id
+                code,headers,raw=self.http("POST",url+"/actions",
+                    {"request_id":str(uuid4()),"revision":item.revision,"action":"deliver"},auth)
+                self.assertEqual((code,headers.get("X-Docsrc-Error")),(422,error),raw)
+                self.assertIn(detail,json.loads(raw)["detail"])
+                self.assertNotIn(b"private fixture provider response",raw)
+                current=self.owner_call("GET",url)
+                self.assertEqual((current["state"],current["retrieval"]),("inbox","failed"))
+                self.assertFalse(current.get("forwarding_approved"))
+
     def test_capture_lookup_pins_destination_and_finds_saved_page(self):
         locator="https://example.org/story?id=1"
         value=envelope()

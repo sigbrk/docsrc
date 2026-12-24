@@ -18,6 +18,8 @@ from typing import Annotated, Literal
 from urllib.parse import parse_qs,urlsplit
 
 from pydantic import BaseModel,ConfigDict,Field,UUID4,ValidationError
+
+from docsrc.acquisition.x_article import ArticleBodyUnavailable
 from docsrc.core.catalog import Catalog,Selection
 from docsrc.core import admission_classifier
 from docsrc.core.admission_policy import ClassifierSettings
@@ -30,7 +32,7 @@ from docsrc.core.collections import (
     create_named_collection, delete_empty_collection, rename_collection, select_collection,
 )
 from docsrc.core.deletion import plan_delete,delete,withdraw,withdrawn,plan_batch_delete,delete_batch,MAX_BATCH_SOURCES
-from docsrc.core.staging import AlreadySavedForStaging, Staging
+from docsrc.core.staging import AlreadySavedForStaging, StagedAcquisitionFailed, Staging, StagingCapacityExceeded
 from docsrc.core.status import status,operations,recover_operations,navigation_counts,library_sequence,staging_snapshot,connector_http_failure
 from docsrc.core import delivery,server_transfer
 from docsrc.core.metadata_edit import MetadataEdit,correct_metadata
@@ -1673,6 +1675,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(200,result)
                 return
             if post and match[2]=="actions":
+                self._staging_action=True
                 m=self._model(ReviewInput)
                 if m.user_context is not None and m.action not in ("deliver","save_and_forward"):
                     raise ValueError("User context requires Forward or Save & forward")
@@ -1707,7 +1710,7 @@ class Handler(BaseHTTPRequestHandler):
         ]
         location=" -> ".join(frames[-8:]) or "unknown"
         logging.getLogger(__name__).log(
-            logging.WARNING if code==503 else logging.ERROR,
+            logging.WARNING if code in (422,503) else logging.ERROR,
             "HTTP operation failed (status=%d reference=%s exception=%s location=%s)",
             code,reference,type(exc).__name__,location,
         )
@@ -1751,6 +1754,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _handle(self) -> None:
         self._request_started=time.perf_counter()
+        self._staging_action=False
         try:
             dispatch=self.server.dispatch
             if dispatch is None:
@@ -1784,8 +1788,17 @@ class Handler(BaseHTTPRequestHandler):
                        {"X-Docsrc-Error":"workspace_conflict"})
         except (IntegrityError,sqlite3.Error,OSError) as exc:
             self._service_failure(503,exc,"Operation unavailable or interrupted")
-        except (ValueError,CoreError):
-            self._json(422,{"detail":"request rejected; check input, scope and current state"})
+        except StagingCapacityExceeded as exc:
+            self._json(422,{"detail":str(exc)},{"X-Docsrc-Error":"staging_capacity_exceeded"})
+        except ArticleBodyUnavailable as exc:
+            self._json(422,{"detail":str(exc)},{"X-Docsrc-Error":"article_body_unavailable"})
+        except StagedAcquisitionFailed as exc:
+            self._json(422,{"detail":str(exc)},{"X-Docsrc-Error":"staged_acquisition_failed"})
+        except (ValueError,CoreError) as exc:
+            if self._staging_action:
+                self._service_failure(422,exc,"Staging action rejected")
+            else:
+                self._json(422,{"detail":"request rejected; check input, scope and current state"})
         except Exception as exc:
             self._service_failure(500,exc,"Internal service error")
 
