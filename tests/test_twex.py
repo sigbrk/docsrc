@@ -149,6 +149,78 @@ class TwexTest(unittest.TestCase):
             self.deny.body_json='{"detail":"Insufficient credits"}'
             self.assertTrue(self.poll()["twexapi"]["exhausted"])
 
+    def start_history(self):
+        item=self.configure(enabled=False)
+        item=self.s.control(LOCAL_OWNER,item["id"],item["revision"],enabled=True)
+        self.s.archives.control(LOCAL_OWNER,item["id"],"https://x.com/Fixture","archive_start",
+                                item["revision"],item["generation"],None,None)
+        return item
+
+    def step(self, seconds):
+        self.now=NOW+timedelta(seconds=seconds)
+        self.s.run_due(LOCAL_OWNER)
+        return self.s.list(LOCAL_OWNER)[0]["authors"][0]["archive"]
+
+    def test_single_author_ignores_stale_fx_wait_and_respects_twex_spacing(self):
+        item=self.start_history()
+        self.assertTrue(archive.reserve(self.db,"twitter",self.now,item["id"]))
+        with self.db:
+            self.db.execute("""UPDATE connector_archives SET state=json_set(state,
+                '$.waiting_for_quota',1,'$.quota_provider','twitter'),due_at=?""",
+                (archive.stamp(NOW+timedelta(seconds=36)),))
+        self.step(0)
+        self.assertEqual(self.calls,[twex.BALANCE])
+        job=self.step(1)
+        self.assertEqual(job["wait"]["backend"],"twexapi")
+        self.assertEqual(job["due_at"],archive.stamp(NOW+timedelta(seconds=5)))
+        self.step(4)
+        self.assertEqual(self.calls,[twex.BALANCE])
+        self.step(5)
+        self.assertEqual(self.calls,[twex.BALANCE,twex.PAGE])
+
+    def test_single_author_fx_fallback_explains_18_second_wait(self):
+        item=self.start_history()
+        self.deny=HTTPError(twex.PAGE,403,"private detail",{},None)
+        for t in (0,5,6,7,11,18):
+            job=self.step(t)
+        self.assertEqual(job["last_backend"],"twexapi")
+        self.assertEqual(job["wait"],{"backend":"fxtwitter","reason":"archive_pacing",
+                                      "until":archive.stamp(self.now+timedelta(seconds=18))})
+        run=self.s.live_polls.view("reference",item["generation"])[0]
+        self.assertEqual(run["quota_provider"],"twitter")
+        self.assertEqual(run["wait_reason"],"archive_pacing")
+        self.assertEqual(run["fallback_reason"],"TwexAPI HTTP 403")
+        self.assertEqual(run["request_limit"],120)
+        self.assertNotIn("private detail",str(run))
+        self.step(35)
+        self.assertEqual(len(self.calls),4)
+        self.step(36)
+        self.assertIn(twex.FX,self.calls[-1])
+
+    def test_top_up_releases_fallback_wait_without_ignoring_fx_quota(self):
+        item=self.start_history()
+        self.assertTrue(archive.reserve(self.db,"twitter",self.now,item["id"]))
+        with self.db:
+            self.db.execute("""UPDATE connector_archives SET state=json_set(state,
+                '$.cursor','twexapi:keep-me','$.pages',1,'$.seen',json_array('old'))""")
+        self.deny=HTTPError(twex.PAGE,402,"",{},None)
+        for t in (0,5,6):
+            job=self.step(t)
+        self.assertEqual(job["wait"]["backend"],"fxtwitter")
+        self.deny=None
+        twex._update(self.state,exhausted=False,credits=100)
+        with patch.object(twex.network,"fetch",return_value=json.dumps(
+                {"code":200,"data":[tweet()],"has_next_page":False}).encode()) as http:
+            self.step(10)
+            self.assertEqual(http.call_args.kwargs["json_body"],{"screen_name":"Fixture","next_cursor":"keep-me"})
+        self.assertEqual(self.calls,[twex.BALANCE,twex.PAGE])
+        self.assertEqual(archive.quota(self.db,"twitter",self.now)["archive_attempts"],1)
+
+    def test_twex_live_poll_does_not_reserve_fx_slot(self):
+        item=self.configure()
+        self.s.control(LOCAL_OWNER,item["id"],item["revision"],enabled=True)
+        self.assertIsNone(archive.quota_view(self.db,"twitter",self.now)["wait_reason"])
+
     def test_archive(self):
         item=self.configure(enabled=False)
         item=self.s.control(LOCAL_OWNER,item["id"],item["revision"],enabled=True)

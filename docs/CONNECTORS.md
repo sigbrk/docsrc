@@ -231,7 +231,16 @@ TwexAPI reads use Bearer authentication over HTTPS. Timeline pages include up to
 20 posts and replies. Reply discovery settings still filter live intake. Thread
 and status lookups use the thread and batch lookup endpoints. Article bodies
 still require FxTwitter. **Historical archival → Last request** shows the backend
-used for the most recent archive request. On a backend change, history processes
+used for the most recent archive request. A waiting step names the backend for
+the **next** request and shows why it is delayed. These can differ when a
+TwexAPI error triggers an FxTwitter retry. A single source can encounter spacing
+between its own requests. At the default settings, a TwexAPI request can follow
+another after five seconds, while FxTwitter archive requests are spaced by at
+least 30 seconds (120 per hour). This delay alone says nothing about remaining
+credits. The scheduler rechecks saved waits when the backend or observed credit
+availability changes, preserving each provider's usage and cooldown.
+
+On a backend change, history processes
 retained evidence and restarts pagination from the head under the original time
 cutoff. Saved identities and the page count are preserved, so a long archive may
 need a higher page limit. A failed TwexAPI page can continue on FxTwitter for

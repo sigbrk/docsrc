@@ -3208,6 +3208,7 @@ function archiveStatus(parent,item,source){
   const next=job.wait?job.wait.until:job.last_error?job.due_at:null;
   connectorFacts(section,[["Status",status],
     ...(job.last_backend?[["Last request",job.last_backend==="twexapi"?"TwexAPI":"FxTwitter"]]:[]),
+    ...(job.fallback_reason?[["FxTwitter fallback",job.fallback_reason]]:[]),
     ["Archived",formatNumber(job.counts.saved)+" saved · "+formatNumber(job.counts.existing)+" already saved · "+formatNumber(job.counts.skipped)+" skipped"],
     ...(job.oldest_at?[["Oldest processed",dateStamp(job.oldest_at)]]:[]),
     ...(job.status==="running"&&item.enabled&&Date.parse(next)>Date.now()?[["Next check",dateStamp(next)]]:[])]);
@@ -3221,7 +3222,13 @@ function archiveStatus(parent,item,source){
 function archiveProgressStatus(item,job){
   if(job.status!=="running")return humanLabel(job.status);
   if(!item.enabled)return "Waiting for connector resume";
-  if(job.wait)return ({
+  if(job.wait)return archiveWaitLabel(job.wait.reason,job.wait.backend);
+  return job.last_error?"Waiting to retry":"Running";
+}
+function archiveWaitLabel(reason,backend,limit){
+  const provider=backend==="twexapi"?"TwexAPI":backend==="fxtwitter"||backend==="twitter"?"FxTwitter":backend==="substack"?"Substack":"";
+  const spacing=limit&&["twitter","fxtwitter","twexapi"].includes(backend)?" ("+formatNumber(limit)+"/h)":"";
+  const message=({
     allocation_disabled:"Archive allocation is off",
     allocation_too_small:"Archive allocation is below one request per hour",
     hourly_cutoff:"Hourly request cutoff reached",
@@ -3231,13 +3238,13 @@ function archiveProgressStatus(item,job){
     provider_backoff:"Waiting after a provider error",
     archive_retry:"Waiting to retry",
     provider_pacing:"Waiting for provider request spacing",
-    archive_pacing:"Waiting for archive request spacing",
+    archive_pacing:"Archive request spacing"+spacing,
     live_poll:"Waiting for live polling",
     live_poll_due:"Waiting for live polling",
     live_poll_active:"Live poll in progress",
     live_batch:"Waiting for live intake to finish"
-  })[job.wait.reason]||"Waiting to continue";
-  return job.last_error?"Waiting to retry":"Running";
+  })[reason]||"Waiting to continue";
+  return [provider,message].filter(Boolean).join(" · ");
 }
 function connectorFailureLine(parent,message,error,record=null){
   const control=button(parent,message,()=>inspectConnectorFailure(error,record),"connector-author-error connector-error-control");
@@ -4728,9 +4735,13 @@ function livePollView(item,run,history=false){
   }else if(run.outcome==="deferred"){
     const waiting=connectorBusy.has(item.generation)&&!history&&!archive;
     state=waiting?"Waiting":archive?"Archive waiting":"Deferred";tone="warn";
-    row("end",ended,run.code==="archive_quota"?"Archive quota":run.code==="provider_pacing"?"Provider pacing":"No source due",
-        [waiting?"Manual poll waiting":archive?"Waiting for quota":"No request sent",
-         Date.parse(run.due_at)>now?"Eligible "+pollDue(run.due_at,now):""].filter(Boolean).join(" · "),"warn");
+    const reason=archive?archiveWaitLabel(run.wait_reason,run.quota_provider,run.request_limit):"";
+    const timed=!["allocation_disabled","allocation_too_small","live_poll_due"].includes(run.wait_reason);
+    const spacing=archive&&["archive_pacing","provider_pacing"].includes(run.wait_reason);
+    if(spacing)tone="neutral";
+    row("end",ended,archive?"Archive waiting":run.code==="provider_pacing"?"Provider pacing":"No source due",
+        [waiting?"Manual poll waiting":reason||"No request sent",run.fallback_reason,
+         timed&&Date.parse(run.due_at)>now?"Eligible "+pollDue(run.due_at,now):""].filter(Boolean).join(" · "),tone);
   }else if(run.outcome==="interrupted"){
     state="Interrupted";tone="warn";
     const checkpoint=({discovery:"During discovery",archive_prepare:"Preparing archive",archive_process:"Updating archive",

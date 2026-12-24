@@ -13,7 +13,7 @@ import json
 from math import ceil
 
 from docsrc.acquisition.tweet_timeline import canonical_author
-from docsrc.acquisition.twex import STARTER_GAP
+from docsrc.acquisition.twex import STARTER_GAP, PREFIX as TWEX_PREFIX
 from docsrc.core.models import fingerprint
 from .base import ScheduleDefinition
 from .twitter import (TwitterAccount,TwitterSettings,DEFAULT_PAGE_GAP_SECONDS,
@@ -44,6 +44,13 @@ class ProviderPacing:
     def regular_budget(self) -> float:
         # Reserve one fifth of the local capacity for continuation/backfill.
         return self.page_budget*0.8
+
+
+def live_provider(config,account,state):
+    cursor=(json.loads(state["cursor"]) or {}).get("cursor") if state.get("cursor") else None
+    if config.uses_twex(account) and (not cursor or cursor.startswith(TWEX_PREFIX)):
+        return "twexapi"
+    return "twitter"
 
 
 def provider_pacing(db) -> ProviderPacing:

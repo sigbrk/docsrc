@@ -790,7 +790,7 @@ class Scheduler:
                 timings={}
                 key_ready=any(config.uses_twex(a) for a in config.accounts) and twex.configured(self.library.installation.state)
                 for source,account in zip(authors,config.accounts):
-                    provider=self._x_provider(config,account,schedules[ws.member_key(account)]) if key_ready else "twitter"
+                    provider=ts.live_provider(config,account,schedules[ws.member_key(account)]) if key_ready else "twitter"
                     if provider not in timings:
                         timings[provider]=ts.provider_timing(self.db,now,provider)
                     source["backend"]="twexapi" if provider=="twexapi" else "fxtwitter"
@@ -1345,13 +1345,6 @@ class Scheduler:
             results.append((due,id))
         return [id for _,id in sorted(results)[:limit]]
 
-    @staticmethod
-    def _x_provider(config,account,state):
-        cursor=(json.loads(state["cursor"]) or {}).get("cursor") if state.get("cursor") else None
-        if config.uses_twex(account) and (not cursor or cursor.startswith(twex.PREFIX)):
-            return "twexapi"
-        return "twitter"
-
     def _x_choice(self,config,accounts,instant,pending,*,manual=False,requested=None,timings=None):
         timings={} if timings is None else timings
         current=_stamp(instant)
@@ -1362,7 +1355,7 @@ class Scheduler:
             key=ws.member_key(account)
             if requested and key!=requested:
                 continue
-            provider=self._x_provider(config,account,accounts[key]) if ready else "twitter"
+            provider=ts.live_provider(config,account,accounts[key]) if ready else "twitter"
             if provider not in timings:
                 timings[provider]=ts.provider_timing(self.db,instant,provider)
             gate,pause=timings[provider]
@@ -1403,7 +1396,7 @@ class Scheduler:
                 # Reserve before yielding so a concurrent manual poll in
                 # another collection cannot race the first transport call.
                 selected=next(a for a in config.accounts if ws.member_key(a)==author_key)
-                provider=self._x_provider(config,selected,accounts[author_key])
+                provider=ts.live_provider(config,selected,accounts[author_key])
                 is_twex=provider=="twexapi" and twex.configured(self.library.installation.state)
                 accounting["twex_request_at" if is_twex else "provider_request_at"]=_stamp(now)
             state=accounts[author_key]

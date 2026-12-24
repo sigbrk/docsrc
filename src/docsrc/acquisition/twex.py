@@ -274,6 +274,14 @@ def route(state: Path, enabled: bool, get, *, history: bool = False, check_balan
                 if isinstance(error, HTTPError) and error.code == 429:
                     raise
                 if history:
-                    raise RetryFx from None
+                    if status(state).get("exhausted"):
+                        reason = "TwexAPI credits exhausted"
+                    elif isinstance(error, HTTPError):
+                        reason = f"TwexAPI HTTP {error.code}"
+                    elif isinstance(error, OSError):
+                        reason = "TwexAPI network error"
+                    else:
+                        reason = "TwexAPI response could not be used"
+                    raise RetryFx(reason) from None
         return get(url, size, host)
     return request

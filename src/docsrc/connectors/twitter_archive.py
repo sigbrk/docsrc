@@ -75,12 +75,31 @@ class TwitterHistory:
         check_api_retryable_status(url,raw)
         return raw
 
-    def _provider(self, state):
-        if (not self.config.uses_twex(self.account) or state.get("retry_fx")
-                or twex.status(self.lib.installation.state).get("exhausted")
-                or not twex.configured(self.lib.installation.state)):
+    @staticmethod
+    def quota_route(config, account, installation):
+        """Changes that can invalidate a saved quota deadline between slices."""
+        if not config.uses_twex(account):
             return "twitter"
+        if not twex.configured(installation):
+            return "key_missing"
+        if twex.status(installation).get("exhausted"):
+            return "exhausted"
         return "twexapi"
+
+    def _provider(self, state):
+        route=self.quota_route(self.config,self.account,self.lib.installation.state)
+        if route=="twitter":
+            state.pop("fallback_reason",None)
+        elif route=="exhausted":
+            state["fallback_reason"]="TwexAPI credits exhausted"
+        elif route=="key_missing":
+            state["fallback_reason"]="TwexAPI key unavailable"
+        elif not state.get("retry_fx") or state.get("quota_route")=="exhausted":
+            # The previous wait was for a fallback which is no longer needed.
+            state.pop("retry_fx",None)
+            state.pop("fallback_reason",None)
+            return "twexapi"
+        return "twitter"
 
     def _route(self,provider):
         # Use the exact backend reserved on the writer, even if a concurrent
@@ -96,11 +115,13 @@ class TwitterHistory:
         # pages forever when the providers issue different cursors.
         if state.get("fallback_scan") and current and not current.startswith(twex.PREFIX):
             provider="twitter"
+            state["fallback_reason"]=state["fallback_scan"] if isinstance(state["fallback_scan"],str) else "FxTwitter continuation"
         if current and current.startswith(twex.PREFIX)!=(provider=="twexapi"):
             # Provider cursors are opaque. Replay under the same anchor and
             # page cap. The existing identity ledger skips previously saved posts.
+            # Don't discard the original cursor while merely waiting for
+            # the other provider. Credits may return before the retry runs.
             current=None
-            state.update(cursor=None,seen=[])
         def get():
             try:
                 page=fetch_page(self.account.author_url,begin=datetime(1970,1,1,tzinfo=timezone.utc),
@@ -110,15 +131,15 @@ class TwitterHistory:
                     video_max_bytes=self.account.video_max_bytes,caption_language=self.account.caption_language,
                     get=self._route(provider),max_page_bytes=min(MAX_PAGE_BYTES,self.definition.budget.bytes),
                     max_results=self.definition.budget.items,retry_not_found=False)
-            except twex.RetryFx:
-                return ("retry_fx",None)
+            except twex.RetryFx as error:
+                return ("retry_fx",str(error))
             except HTTPError as error:
                 # The live adapter retries this provider's transient timeline
                 # 404 once. History retries on a separate charged slice.
                 if error.code==404 and not state.get("retry_page"):
                     return ("retry_page",None)
                 raise
-            return ("page",page)
+            return ("page",(page,current))
         return HistoricalStep(get,quota_provider=provider)
 
     def _identity(self, entry):
@@ -175,6 +196,7 @@ class TwitterHistory:
             if (self.config.uses_twex(self.account) and not state.get("balance_checked")
                     and twex.configured(self.lib.installation.state)
                     and self.definition.budget.bytes>=twex.BALANCE_BYTES):
+                state.pop("fallback_reason",None)
                 def balance():
                     twex.refresh(self._get)
                     return ("balance",None)
@@ -203,12 +225,15 @@ class TwitterHistory:
             url=need["url"]
             live_check_http_url(url)
             host=urlsplit(url).hostname
-            provider=self._provider(state) if twex.supports_lookup(url) else "twitter"
+            provider=self._provider(state)
+            if provider=="twexapi" and not twex.supports_lookup(url):
+                provider="twitter"
+                state["fallback_reason"]="Lookup requires FxTwitter"
             def get():
                 try:
                     return ("response",(url,self._route(provider)(url,cap,host)))
-                except twex.RetryFx:
-                    return ("retry_fx",None)
+                except twex.RetryFx as error:
+                    return ("retry_fx",str(error))
                 except HTTPError as error:
                     # Terminal responses are replayed through the same Fx
                     # fallback logic; transient errors keep the request pending.
@@ -285,7 +310,8 @@ class TwitterHistory:
             return
         if phase=="retry_fx":
             if not state["pending"] and not twex.status(self.lib.installation.state).get("exhausted"):
-                state["fallback_scan"]=True
+                state["fallback_scan"]=value
+            state["fallback_reason"]=value
             state["retry_fx"]=True
             return
         state.pop("retry_fx",None)
@@ -293,8 +319,8 @@ class TwitterHistory:
             state["retry_page"]=True
             return
         if phase=="page":
-            page=value
-            seen=[*state["seen"],fingerprint(state["cursor"])]
+            page,current=value
+            seen=[*state["seen"],fingerprint(current)] if current else [fingerprint(None)]
             if page.next_cursor is not None and fingerprint(page.next_cursor) in seen:
                 page=page.finish_at_repeated_cursor()
             pending=[]

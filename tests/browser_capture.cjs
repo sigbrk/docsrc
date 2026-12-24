@@ -1335,6 +1335,14 @@ async function assertArchiveHttpInspector(page,publication){
       await page.getByRole("tab",{name:"X / Twitter",exact:true}).click();
       const card=page.locator('#connector-list > [data-connector-kind="twitter"]');
       await card.getByRole("button",{name:"Connector settings",exact:true}).click();
+      const wait=await page.evaluate(()=>{
+        const item={enabled:true,definition:{kind:"twitter"},status_at:"2026-01-01T07:00:18Z"};
+        const run={origin:"archive",steps:[],outcome:"deferred",code:"archive_quota",quota_provider:"twitter",
+          wait_reason:"archive_pacing",request_limit:120,fallback_reason:"TwexAPI HTTP 403",
+          started_at:item.status_at,finished_at:item.status_at,due_at:"2026-01-01T07:00:36Z"};
+        return livePollView(item,run).rows.at(-1).detail;
+      });
+      assert.match(wait,/FxTwitter.*Archive request spacing.*120\/h.*TwexAPI HTTP 403.*Eligible in 18 s/);
       const backend=card.getByLabel("Default X backend",{exact:true});
       const option=backend.locator('option[value="twexapi"]');
       assert.equal(await option.evaluate(el=>el.disabled),true);
