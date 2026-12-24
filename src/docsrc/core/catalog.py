@@ -118,6 +118,19 @@ def date_bounds(value: str | None) -> tuple[str, str | None, str | None]:
     return key, key[:10], key[:10]
 
 
+def publication_order(db: sqlite3.Connection, expression: str, sort: str, fallback: str) -> str:
+    """Order source timestamps by instant, preserving precision and undated rows."""
+    from docsrc.export.corpus import publication_stamp
+
+    def stamp(value: str | None) -> str | None:
+        key = date_bounds(value)[0]
+        return publication_stamp(value,key)[0] if key else None
+
+    db.create_function("docsrc_published",1,stamp,deterministic=True)
+    direction = "ASC" if sort=="oldest" else "DESC"
+    return f"docsrc_published({expression}) {direction} NULLS LAST,{fallback}"
+
+
 @dataclass(frozen=True)
 class Selection:
     author: tuple[str, ...] = ()
@@ -565,7 +578,11 @@ class Catalog:
         if bookmarked:
             joins+=" JOIN library_bookmarks b ON (b.collection,b.document_id)=(s.collection,s.id)"
             order="b.marked_at DESC,s.id"
-        orders={"default":order,"newest":"v.accepted_at DESC,s.id","oldest":"v.accepted_at,s.id",
+        if sort in ("newest","oldest") or (sort=="default" and fields is not None and query is None and not bookmarked):
+            fallback = "v.accepted_at,s.id" if sort=="oldest" else "v.accepted_at DESC,s.id"
+            order = publication_order(self.db,"json_extract(v.metadata,'$.published_at')",sort,fallback)
+        orders={"default":order,"newest":order,"oldest":order,
+                "captured-newest":"v.accepted_at DESC,s.id","captured-oldest":"v.accepted_at,s.id",
                 "title":"json_extract(v.metadata,'$.title') COLLATE NOCASE,s.id"}
         if sort not in orders:
             raise ValueError("invalid library sort")

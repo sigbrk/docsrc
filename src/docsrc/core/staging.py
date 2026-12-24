@@ -71,6 +71,19 @@ class StagedImage:
         return verify(self.directory/self.entry["sha256"],self.entry["sha256"],self.entry["size"])
 
 
+def _status_date(locator: str | None) -> str | None:
+    from docsrc.acquisition.tweet_identity import live_status_id
+    try:
+        ident = int(live_status_id(locator))
+        # X Snowflake IDs use the upper 41 bits for milliseconds since
+        # 2010-11-04. Older sequential IDs have no timestamp.
+        if 10**12 <= ident < 2**63:
+            return datetime.fromtimestamp(((ident >> 22)+1288834974657)/1000,timezone.utc).isoformat()
+    except (ValueError, OverflowError):
+        pass
+    return None
+
+
 def _tweet_post_preview(value: object,limit: int,expected_id: str|None=None) -> dict:
     from docsrc.acquisition.tweet_identity import normalize_twitter_author_key
     from docsrc.acquisition.tweet_fetch import LiveTweetFetcher
@@ -1121,9 +1134,23 @@ class Staging:
                 WHERE p.id=c.prepared_payload AND ("""+packet_clause+"))")
             clauses.append("("+" OR ".join(matches)+")")
         from .admission_classifier import assessment_order,CANDIDATE_ASSESSMENT_ORDER
-        order=assessment_order(sort,"assessment","c.updated_at DESC,c.id")
         source="stage_candidates c"
-        if sort not in ("newest","oldest"):
+        if sort in ("newest","oldest"):
+            from .catalog import publication_order
+            # Sort registered metadata before pagination. Unacquired X requests
+            # have a timestamp in the status ID, even before packet preparation.
+            self.db.create_function("docsrc_status_date",1,_status_date,deterministic=True)
+            published = """coalesce(
+                (SELECT json_extract(p.plan,'$.packets[0].metadata.published_at')
+                 FROM stage_payloads p WHERE p.id=c.prepared_payload),
+                (SELECT docsrc_status_date(json_extract(p.plan,'$.request.locator'))
+                 FROM stage_payloads p WHERE p.id=c.input_payload AND json_extract(p.plan,'$.request.profile')='tweet'))"""
+            fallback = "c.created_at,c.id" if sort=="oldest" else "c.created_at DESC,c.id"
+            order=publication_order(self.db,published,sort,fallback)
+        elif sort in ("captured-newest","captured-oldest"):
+            order=assessment_order(sort.removeprefix("captured-"),"assessment","c.created_at DESC,c.id")
+        else:
+            order=assessment_order(sort,"assessment","c.updated_at DESC,c.id")
             # Rank the retained decision metadata once, rather than scan all
             # linked assessments per candidate or read staged payloads to sort.
             scope=""
@@ -1181,7 +1208,9 @@ class Staging:
                     stmt,params=self._matching_rows(collection,state,value if key=="text" else "",
                         value if key=="from" else "",tag=value if key=="tag" else "",
                         selectable=selection,source_filter=scope)
-                    ids = {r[0] for r in self.db.execute(stmt.replace("SELECT c.*","SELECT c.id",1),params)}
+                    # Membership checks do not need publication order.
+                    stmt = stmt.rsplit(" ORDER BY ",1)[0].replace("SELECT c.*","SELECT c.id",1)
+                    ids = {r[0] for r in self.db.execute(stmt,params)}
                 matches.append((value,ids))
             groups.append((key,field.startswith("-"),matches))
 

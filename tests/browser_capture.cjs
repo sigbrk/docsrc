@@ -274,8 +274,9 @@ async function assertLibraryWebsiteFilters(page) {
   try{
     await page.getByRole("button",{name:"Library",exact:true}).click();
     await page.getByRole("button",{name:"Documents",exact:true}).click();
-    await search.fill("Fixture Writer");
-    await options.getByRole("option",{name:"Fixture Writer Author",exact:true}).click();
+    await search.fill("from:Fixt");
+    await options.getByRole("option",{name:"Fixture Writer Author",exact:true}).waitFor();
+    await search.press("Tab");
     await page.getByRole("button",{name:"Remove author filter: Fixture Writer",exact:true}).waitFor();
     await search.fill("credit");
     await options.getByRole("option",{name:"economics/credit Tag",exact:true}).click();
@@ -294,8 +295,7 @@ async function assertLibraryWebsiteFilters(page) {
     await advanced.fill("letters.example.net");
     await page.getByRole("listbox",{name:"Website suggestions"}).getByRole("option",{name:/Substack/}).waitFor();
     request=requestFor("substack.com");
-    await advanced.press("ArrowDown");
-    await advanced.press("Enter");
+    await advanced.press("Tab");
     await request;
     await chip("Substack").waitFor();
     await advanced.waitFor({state:"hidden"});
@@ -322,6 +322,13 @@ async function assertLibraryWebsiteFilters(page) {
     assert.equal((await matches).status(),200);
     await page.getByRole("button",{name:"Clear filters",exact:true}).click();
     assert.equal(await reposts.inputValue(),"");
+    const captureSort=page.waitForResponse(r=>r.url().endsWith("/library/search")&&
+      r.request().postDataJSON().query==="sort:captured-newest");
+    await search.fill("sort:captured-new");
+    await search.press("Tab");
+    assert.equal((await captureSort).status(),200);
+    assert.equal(await page.locator("#library-sort").inputValue(),"captured-newest");
+    await page.getByRole("button",{name:"Clear filters",exact:true}).click();
     const incremental=[];
     const track=request=>{if(request.url().endsWith("/library/search"))incremental.push(request.postDataJSON().query);};
     page.on("request",track);
@@ -362,6 +369,16 @@ async function assertLibraryWebsiteFilters(page) {
     await page.getByRole("button",{name:"Edit tag:news",exact:true}).click();
     await page.locator("#stage-keyword").press("Escape");
     await page.getByRole("button",{name:"Edit tag:news",exact:true}).waitFor();
+    await page.locator("#stage-clear-filters").click();
+    const stageInput=page.locator("#stage-keyword");
+    await stageInput.fill("sort:");
+    await stageInput.press("Tab");
+    await stageInput.press("Tab");
+    await stageInput.press("Shift+Tab");
+    assert.equal(await stageInput.getAttribute("aria-activedescendant"),"stage-suggestions-0");
+    await stageInput.press("Tab");
+    await stageInput.press("Enter");
+    await page.getByRole("button",{name:"Edit sort:oldest",exact:true}).waitFor();
     await page.locator("#stage-clear-filters").click();
     await page.locator("#pins").getByRole("button",{name:"Manage Stacked filters",exact:true}).click();
     await dialog.getByRole("button",{name:"Delete search",exact:true}).click();

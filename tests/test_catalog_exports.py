@@ -112,6 +112,20 @@ class CatalogExportTest(unittest.TestCase):
             self.assertEqual([r["document_id"] for r in catalog.search(LOCAL_OWNER,Selection(kind=("book",)))["items"]],[second.document_id])
             self.assertEqual(len(catalog.search(LOCAL_OWNER,Selection(kind=("file:.txt","tweet")))["items"]),4)
 
+    def test_post_order_is_independent_of_capture_order(self):
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            # A backfill captures the latest post first. Wall times have different offsets.
+            for name,stamp in [("latest","2026-01-01T09:00:00Z"),("early","2026-01-01T10:00:00+02:00"),("unknown",None)]:
+                self.save(lib,name,packet(name,name,"fixture",published=stamp))
+            def titles(sort):
+                return [Catalog(lib).search(LOCAL_OWNER,query="sort:"+sort,limit=1,offset=n)["items"][0]["metadata"]["title"]
+                        for n in range(3)]
+            self.assertEqual(titles("newest"),["latest","early","unknown"])
+            self.assertEqual(titles("oldest"),["early","latest","unknown"])
+            self.assertEqual(titles("captured-newest"),["unknown","early","latest"])
+            self.assertEqual(titles("captured-oldest"),["latest","early","unknown"])
+
     def test_combined_query_terms_exclusions_and_paging(self):
         from dataclasses import replace
         with open_installation(self.state) as (i,db):

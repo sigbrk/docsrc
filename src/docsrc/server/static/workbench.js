@@ -285,7 +285,7 @@ const desk=(()=>{
     const summary=field(prefix+"-match-count").parentElement;
     form.querySelector(".queue-search").append(summary);
     const search=field(prefix+"-keyword");
-    search.title="Stack filters with Space. Click to edit. Select all to edit the full query. Use from:, -from:, tag:, type:, source:, sort:"+(stage?"":" site:, indexed:, origin:, has:, is:, since:, until:, added:");
+    search.title="Tab cycles suggestions or accepts a single match. Enter picks the highlight. Escape closes suggestions. Stack filters with Space. Click to edit. Select all to edit the full query. Use from:, -from:, tag:, type:, source:, sort:"+(stage?"":" site:, indexed:, origin:, has:, is:, since:, until:, added:");
     const container=el(panel.parentElement,"div","desk-split reading-queue");
     panel.before(container);
     const list=el(container,"div","desk-list");list.setAttribute("role","region");list.setAttribute("aria-label",stage?"Staging items":"Documents");
@@ -441,10 +441,15 @@ const desk=(()=>{
       if(website)authorLine.append(website+" · ");
       documentFacet(authorLine,q.prefix,"author",author);
     }else authorLine.textContent=byline.join(" · ")||humanLabel(item.state||item.action||"Document");
-    const publishedDate=q.prefix==="library"&&(item.date_key||meta.published_at);
+    const captured=field(q.prefix+"-sort").value.startsWith("captured-");
+    const publishedDate=!captured&&(item.date_key||meta.published_at||tweet?.published_at||item.published_at);
     const date=publishedDate||item.received_at||item.accepted_at||item.created_at||item.acted_at||meta.published_at;
-    if(date)documentFacet(append(metaRow,"small",""),q.prefix,"date",documentDate(publishedDate||null),
-      publishedDate||dateStamp(date));
+    if(date){
+      const dateLabel=append(metaRow,"small","");
+      dateLabel.title=publishedDate?"Published":item.acted_at?"Action date":"Captured";
+      documentFacet(dateLabel,q.prefix,"date",q.stage||captured?"":documentDate(publishedDate||null),
+        publishedDate||dateStamp(date));
+    }
     const heading=card.querySelector(".stage-card-heading");
     if(heading&&byline.length){
       const source=el(heading,"div","muted");

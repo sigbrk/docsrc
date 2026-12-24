@@ -221,7 +221,13 @@ def audit(library,actor: Actor,collection: str,*,days: int|None=None,
         raise CoreError("classifier audit requires owner access")
     from .catalog import FILTER_KINDS
     from .delivery import OFFER_DISPOSITION_SQL,OFFER_COUNTS_SQL
-    order=assessment_order(sort,"a","a.acted_at DESC,a.actor,a.request_id")
+    if sort in ("newest","oldest"):
+        from .catalog import publication_order
+        order=publication_order(library.db,"json_extract(a.evidence,'$.published_at')",sort,"a.acted_at DESC,a.actor,a.request_id")
+    elif sort in ("captured-newest","captured-oldest"):
+        order=assessment_order(sort.removeprefix("captured-"),"a","a.acted_at DESC,a.actor,a.request_id")
+    else:
+        order=assessment_order(sort,"a","a.acted_at DESC,a.actor,a.request_id")
     if (kind and kind not in FILTER_KINDS) or (days is not None and not 1<=days<=365) or not 1<=limit<=100 or offset<0 or outcome not in AUDIT_OUTCOMES or len(query)>200 or len(author)>200:
         raise ValueError("invalid classifier audit window, outcome or pagination")
     retained=settings(library.db,collection)[1].audit_retention_days

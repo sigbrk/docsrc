@@ -103,8 +103,10 @@
 <div id="stage-facets" class="search-facets" role="group" aria-label="Staging search filters" hidden></div>
 <div class="toolbar filter-form queue-filter-options" id="stage-filter-options" hidden>
 <label>Sort by <select id="stage-sort" title="Relevance uses the percentage shown on the card. Confidence uses the lowest confidence across relevance, archival value and time sensitivity. Unclassified items come last when sorting by either.">
-<option value="newest">Newest first</option>
-<option value="oldest">Oldest first</option>
+<option value="newest">Newest post</option>
+<option value="oldest">Oldest post</option>
+<option value="captured-newest">Newest capture</option>
+<option value="captured-oldest">Oldest capture</option>
 <option value="relevance_desc">Relevance ↓</option>
 <option value="relevance_asc">Relevance ↑</option>
 <option value="confidence_asc">Confidence ↑ (lowest first)</option>
@@ -180,7 +182,7 @@
 <label>Tag origin <select id="library-source-tag-origin"><option value="all">All documents</option><option value="manual">Manually tagged</option><option value="automated">Automatically tagged</option><option value="semantic">Semantically tagged</option></select></label>
 <label>X reposts <select id="library-reposts"><option value="">All documents</option><option value="only">Only RT @handle: posts</option></select></label>
 <label>Indexing <select id="library-indexed"><option value="">All documents</option><option value="true">Indexed</option><option value="false">Not indexed</option></select></label>
-<label>Sort by <select id="library-sort"><option value="">Default order</option><option value="newest">Newest saved</option><option value="oldest">Oldest saved</option><option value="title">Title A–Z</option></select></label>
+<label>Sort by <select id="library-sort"><option value="">Default order</option><option value="newest">Newest post</option><option value="oldest">Oldest post</option><option value="captured-newest">Newest capture</option><option value="captured-oldest">Oldest capture</option><option value="title">Title A–Z</option></select></label>
 <label>Since <input id="library-since" placeholder="YYYY-MM-DD" maxlength="10"></label>
 <label>Until <input id="library-until" placeholder="YYYY-MM-DD" maxlength="10"></label>
 <button class="quiet" type="submit">Apply filters</button>

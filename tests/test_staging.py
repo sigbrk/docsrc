@@ -182,6 +182,23 @@ class StagingTest(unittest.TestCase):
             finally:
                 dispatch.close()
 
+    def test_staging_orders_post_and_capture_dates_independently(self):
+        with open_installation(self.state) as (i,db):
+            stage=Staging(Library(i,db))
+            ids=[]
+            for name,stamp in [("latest","2026-02-02"),("early","2026-02-01"),("unknown",None)]:
+                item=packet(name)
+                receipt=stage.stage(LOCAL_OWNER,command(name,replace(item,metadata=replace(item.metadata,published_at=stamp))))
+                ids.append(receipt.candidate_id)
+            with db:
+                db.execute("UPDATE stage_candidates SET updated_at='2099-01-01' WHERE id=?",(ids[0],))
+            def ordered(sort):
+                return [r["candidate_id"] for r in stage.list(LOCAL_OWNER,query="sort:"+sort)["items"]]
+            self.assertEqual(ordered("newest"),ids)
+            self.assertEqual(ordered("oldest"),[ids[1],ids[0],ids[2]])
+            self.assertEqual(ordered("captured-newest"),ids[::-1])
+            self.assertEqual(ordered("captured-oldest"),ids)
+
     def test_staging_search_and_all_matching_selection(self):
         from docsrc.connectors.base import ScheduleDefinition
         from docsrc.connectors.scheduler import Scheduler

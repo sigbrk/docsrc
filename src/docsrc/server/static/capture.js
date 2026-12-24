@@ -7448,6 +7448,10 @@ function setStageView(view,{navigate=true}={}){
   if(!["inbox","filtered","all","audit"].includes(view))return;
   const changed=stageView!==view;
   stageView=view;
+  for(const option of field("stage-sort").options){
+    if(option.value.startsWith("captured-"))
+      option.textContent=(option.value.endsWith("newest")?"Newest ":"Oldest ")+(view==="audit"?"action":"capture");
+  }
   for(const tab of document.querySelectorAll("[data-stage-view]"))
     tab.setAttribute("aria-pressed",String(tab.dataset.stageView===view));
   field("stage-view-description").textContent={
@@ -9949,6 +9953,7 @@ for(const prefix of ["stage","library"]){
   const input=field(prefix+"-keyword"),state={choices:[],chips:[]};
   queueSearches[prefix]=state;
   state.suggestions=DardaUI.bindSearchSuggestions(input,field(prefix+"-suggestions"),{
+    tabComplete:true,
     suggest:term=>querySuggestions(prefix,term),
     choose:choice=>{
       if(choice.start!=null){
@@ -9978,6 +9983,7 @@ for(const prefix of ["stage","library"]){
 }
 const libraryWebsiteInput=field("library-website");
 const libraryWebsiteSuggestions=DardaUI.bindSearchSuggestions(libraryWebsiteInput,field("library-website-suggestions"),{
+  tabComplete:true,
   suggest:term=>queueSearchMatches("library",term,"website"),
   choose:choice=>{
     libraryWebsiteInput.value=choice.value;

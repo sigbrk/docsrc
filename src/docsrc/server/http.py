@@ -320,7 +320,7 @@ class ArchiveQuotaInput(Strict):
 class SearchInput(Strict):
     indexed: bool | None = None
     reposts: bool = False
-    sort: Literal["default","newest","oldest","title"] = "default"
+    sort: Literal["default","newest","oldest","captured-newest","captured-oldest","title"] = "default"
     bookmarked: bool = False
     monitored_source: str = Field(default="",pattern=r"^(?:[0-9a-f]{32})?$")
     query: str | None=Field(default=None,max_length=4096)
