@@ -2283,7 +2283,7 @@ serve(Path(sys.argv[1]),port=0,authentication="required")
         self.assertEqual(self.owner_call("GET","/api/v2/library")["items"],[])
         self.assertEqual(self.owner_call("GET","/api/v2/operations")["pending_independent_reviews"],0)
 
-    def test_staging_forward_reports_capacity_and_preserves_item(self):
+    def test_staging_forward_reuses_the_slot_and_bytes_at_capacity(self):
         from docsrc.core.staging import Staging
         from test_staging import packet
 
@@ -2291,27 +2291,25 @@ serve(Path(sys.argv[1]),port=0,authentication="required")
             stage=Staging(Library(installation,db))
             item=stage.stage(LOCAL_OWNER,IntakeRequest("forward-capacity","reference",AdmissionPolicy.STAGE,
                 packet("forward-capacity","Synthetic forward.")))
-            stage.configure_limits(LOCAL_OWNER,"reference",max_items=1,max_bytes=1024*1024)
+            capacity=stage.capacity(LOCAL_OWNER)
+            stage.configure_limits(LOCAL_OWNER,"reference",max_items=1,max_bytes=capacity["bytes"])
         self.start()
         auth=self.login()
         url="/api/v2/collections/reference/staging/"+item.candidate_id
         action={"request_id":str(uuid4()),"revision":item.revision,"action":"deliver"}
-        code,headers,raw=self.http("POST",url+"/actions",action,auth)
-        self.assertEqual((code,headers.get("X-Docsrc-Error")),(422,"staging_capacity_exceeded"),raw)
-        self.assertIn("Forwarding would exceed the shared staging limit (1 of 1 items)",json.loads(raw)["detail"])
-        current=self.owner_call("GET",url)
-        self.assertEqual((current["state"],current["revision"],current["retrieval"]),("inbox",item.revision,"ready"))
-        self.assertFalse(current.get("forwarding_approved"))
-
         code,_,raw=self.http("POST",url+"/actions",{**action,"revision":"private fixture content"},auth)
         self.assertEqual(code,422)
         self.assertRegex(json.loads(raw)["detail"],r"Staging action rejected \(error [a-f0-9]{12}\)")
         self.assertNotIn(b"private fixture content",raw)
 
-        self.owner_call("POST","/api/v2/settings/staging-limits",{"max_items":2,"max_bytes":1024*1024})
         result=self.owner_call("POST",url+"/actions",action)
         self.assertEqual((result["status"],result["waiting_for_consumer"]),("delivery_approved",1))
         self.assertEqual(self.owner_call("POST",url+"/actions",action),result)
+        current=self.owner_call("GET",url)
+        self.assertEqual((current["state"],current["revision"],current["retrieval"]),("forwarded",item.revision+1,"none"))
+        usage=self.owner_call("GET","/api/v2/staging")["capacity"]
+        self.assertEqual((usage["items"],usage["inbox_items"],usage["transient_items"],usage["bytes"]),
+                         (1,0,1,capacity["bytes"]))
 
     def test_staging_forward_reports_acquisition_failure_without_provider_details(self):
         from docsrc.acquisition.tweet_timeline import fetch_page

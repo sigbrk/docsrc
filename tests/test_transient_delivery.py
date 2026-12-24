@@ -13,11 +13,11 @@ from uuid import uuid4
 
 from docsrc.core import delivery, transient
 from docsrc.core.collections import local_collection_actor
-from docsrc.core.commands import Conflict
+from docsrc.core.commands import Conflict, IntakeRequest, ReviewCommand
 from docsrc.core.installation import initialize, open_installation
 from docsrc.core.library import Library
-from docsrc.core.models import AdmissionPolicy, Artifact
-from docsrc.core.staging import Staging
+from docsrc.core.models import AcquisitionRequest, AdmissionPolicy, Artifact
+from docsrc.core.staging import FREE_RESERVE, Staging, StagingCapacityExceeded
 from docsrc.core.collection_transfer import (
     activate_transfer, commit_transfer, export_transfer, import_transfer, plan_transfer,
 )
@@ -47,6 +47,86 @@ class TransientTest(unittest.TestCase):
 
     def snapshot(self):
         return {str(p.relative_to(self.vault)): p.read_bytes() for p in self.vault.rglob("*") if p.is_file()}
+
+    def test_multi_document_forward_uses_one_staged_slot_and_publishes_atomically(self):
+        collection="finance"
+        packets=tuple(command(collection,key,key).input for key in ("first","second"))
+        with open_installation(self.state) as (installation,db):
+            library=Library(installation,db)
+            actor=local_collection_actor(db,collection)
+            stage=Staging(library)
+            candidate=stage.stage(actor,IntakeRequest("stage-feed",collection,AdmissionPolicy.STAGE,
+                AcquisitionRequest("https://example.org/feed")))
+            with patch("docsrc.core.staging.produce",return_value=packets):
+                ready=stage.review(actor,ReviewCommand("acquire-feed",candidate.candidate_id,candidate.revision,"acquire"),collection)
+            usage=stage.capacity(actor,collection)
+            stage.configure_limits(actor,collection,max_items=1,max_bytes=usage["bytes"])
+            args=(actor,collection,ready.candidate_id,ready.revision,"forward-feed")
+            with self.assertRaisesRegex(StagingCapacityExceeded,"shared staging limit"):
+                transient.review(library,*args)
+            self.assertEqual(db.execute("SELECT count(*) FROM delivery_events").fetchone()[0],0)
+            stage.configure_limits(actor,collection,max_items=2,max_bytes=usage["bytes"])
+            delivery.configure_waiting(library,actor,collection,0,1)
+            with self.assertRaises(delivery.WaitingCapacity):
+                transient.review(library,*args)
+            self.assertEqual(db.execute("SELECT count(*) FROM delivery_events").fetchone()[0],0)
+            subscription=subscribe(library,actor,"forward","all_admitted")["id"]
+
+            usage_for=Staging._usage
+            def low_space(stage,collection):
+                return {**usage_for(stage,collection),"free_bytes":FREE_RESERVE}
+            with patch.object(Staging,"_usage",low_space):
+                with self.assertRaisesRegex(StagingCapacityExceeded,"free disk space"):
+                    transient.review(library,*args)
+            self.assertEqual(db.execute("SELECT count(*) FROM delivery_ext_transients").fetchone()[0],0)
+
+            complete=transient._complete_forward_review
+            def interrupt(*args,**kwargs):
+                complete(*args,**kwargs)
+                raise OSError("fixture interruption before commit")
+            with patch.object(transient,"_complete_forward_review",interrupt):
+                with self.assertRaisesRegex(OSError,"before commit"):
+                    transient.review(library,*args)
+            self.assertEqual(db.execute("SELECT count(*) FROM delivery_events").fetchone()[0],0)
+            self.assertEqual(stage.show(actor,ready.candidate_id,collection)["state"],"inbox")
+            self.assertEqual(stage._packets(stage._row(collection,ready.candidate_id)),packets)
+
+        with open_installation(self.state) as (installation,db):
+            library=Library(installation,db)
+            actor=local_collection_actor(db,collection)
+            stage=Staging(library)
+            args=(actor,collection,ready.candidate_id,ready.revision,"forward-feed")
+            with patch.object(Staging,"_cleanup",side_effect=OSError("fixture interruption after commit")):
+                with self.assertRaisesRegex(OSError,"after commit"):
+                    transient.review(library,*args)
+            self.assertEqual(db.execute("SELECT count(*) FROM delivery_events").fetchone()[0],2)
+            self.assertEqual(stage.show(actor,ready.candidate_id,collection)["state"],"forwarded")
+
+        with open_installation(self.state) as (installation,db):
+            library=Library(installation,db)
+            actor=local_collection_actor(db,collection)
+            stage=Staging(library)
+            stage.recover()
+            result=transient.review(library,actor,collection,ready.candidate_id,ready.revision,"forward-feed")
+            self.assertEqual((result["status"],len(result["items"])),("delivery_approved",2))
+            usage=stage.capacity(actor,collection)
+            self.assertEqual((usage["items"],usage["inbox_items"],usage["transient_items"]),(2,0,2))
+            self.assertEqual(len(library.list(actor,collection=collection)),0)
+            later=datetime.now(timezone.utc)+timedelta(days=30)
+            transient.maintain(library,collection,now=later)
+            self.assertEqual(stage.capacity(actor,collection)["transient_items"],2)
+            for packet,item in zip(packets,result["items"],strict=True):
+                lease=delivery.pull(library,subscription,now=later)
+                self.assertEqual(lease["event"]["id"],item["event_id"])
+                index=next(i for i,entry in enumerate(lease["artifacts"]) if entry["role"]=="markdown")
+                data=delivery.read_artifact(library,subscription,item["event_id"],lease["lease_id"],index,now=later)
+                self.assertEqual(data,packet.markdown)
+                ack(library,subscription,lease,now=later)
+            transient.maintain(library,collection,now=later)
+            self.assertEqual(stage.capacity(actor,collection)["items"],2)
+            transient.maintain(library,collection,now=later+timedelta(hours=24))
+            self.assertEqual(stage.capacity(actor,collection)["items"],0)
+            self.assertEqual(db.execute("SELECT count(*) FROM consumer_deliveries WHERE state='acked'").fetchone()[0],2)
 
     def test_large_video_stays_private_in_forward_only_custody(self):
         packet = command("finance", "video", "Transcript").input
@@ -491,13 +571,12 @@ class TransientTest(unittest.TestCase):
                 dispatch.close()
 
     def test_incomplete_independent_review_visible_in_operations(self):
-        from unittest.mock import patch
         from docsrc.core.commands import CoreError
         from docsrc.core.status import operations
         with open_installation(self.state) as (i,db):
             lib=Library(i,db);actor=local_collection_actor(db,"finance")
             staged=Staging(lib).stage(actor,command("finance","review","manual",admission=AdmissionPolicy.STAGE))
-            with patch.object(transient,"admit",side_effect=CoreError("synthetic interrupted delivery")):
+            with patch.object(transient,"write_new",side_effect=CoreError("synthetic interrupted delivery")):
                 with self.assertRaises(CoreError):
                     transient.review(lib,actor,"finance",staged.candidate_id,staged.revision,"forward")
             state=operations(lib,actor,"finance")

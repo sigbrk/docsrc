@@ -263,12 +263,12 @@ def waiting_limit(db,collection):
     return dict(row) if row else {"revision":0,"max_items":100}
 
 
-def require_waiting_capacity(db,collection,assessment,candidate_id=None):
+def require_waiting_capacity(db,collection,assessment,candidate_id=None,*,documents=1):
     if any(_matches_filter(s["filter"],assessment,archived=False) for s in _subscriptions(db,collection)):
         return
     count=db.execute("SELECT count(*) FROM delivery_waiting WHERE collection=? AND variant='transient'",
                      (collection,)).fetchone()[0]
-    if count>=waiting_limit(db,collection)["max_items"]:
+    if count+documents>waiting_limit(db,collection)["max_items"]:
         if candidate_id:
             protect_waiting_candidate(db,collection,candidate_id)
         raise WaitingCapacity("Waiting for consumer is full. Route or dismiss waiting forwards, or raise the limit in Consumers.")

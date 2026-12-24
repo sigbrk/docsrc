@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
-from dataclasses import replace
+from dataclasses import dataclass, replace
 import json
 import os
 import shutil
+from sqlite3 import Row
+from typing import Callable
 from uuid import uuid4
 
 from .collections import require_collection_writable
@@ -133,29 +135,34 @@ def admit(library, actor: Actor, collection: str, packet: DocumentPacket, assess
     Persist intent before creating files; publish immutable event and queue
     entries in the same transaction as marking verified custody owned.
     """
-    from . import delivery
-    from .source_directory import delivery_source_profile
-    from .staging import Staging, StagingCapacityExceeded, FREE_RESERVE
-    actor.require(collection,save=True)
-    require_collection_writable(library.db,collection)
-    require_identity(library.db,collection,packet.identity)
-    library.recover()
-    require_no_deletion(library.db,collection)
-    require_identity(library.db,collection,packet.identity)
-    recover(library,collection)
-    db=library.db
-    def require_forward_context(event_id):
-        context=delivery.context_for(db,collection,event_id)
-        if delivery.normalize_context(assessment.get("_user_context"))!=(context or {}).get("text"):
-            raise IntakeBlocked("This version already has a delivery event with different user context. Existing events keep their original context.")
+    return _admit_packets(library,actor,collection,((packet,assessment),),now=now,
+        candidate_id=candidate_id,request_id=request_id,record_forward=record_forward,transfer_request=transfer_request)
 
+
+@dataclass(frozen=True)
+class _TransientCopy:
+    packet: DocumentPacket
+    assessment: dict
+    fingerprint: str
+    plan: str
+    blobs: dict[str, bytes]
+    size: int
+    document_id: str
+    version_id: str
+    archived_version: str | None
+
+
+@dataclass(frozen=True)
+class _ReviewHandoff:
+    row: Row
+    complete: Callable[[list[dict]], dict]
+
+
+def _plan_admission(library,collection,packet: DocumentPacket,assessment: dict) -> dict | _TransientCopy:
+    db=library.db
     key=packet_fingerprint(packet)
     prior=find(db,collection,packet)
     if prior:
-        if record_forward is not None:
-            require_forward_context(prior["event_id"])
-            with db:
-                record_forward(prior["event_id"])
         return {"document_id":prior["document_id"],"version_id":prior["version_id"],
                 "event_id":prior["event_id"],"status":prior["state"]}
     source=library._document(collection,packet.identity)
@@ -163,110 +170,166 @@ def admit(library, actor: Actor, collection: str, packet: DocumentPacket, assess
         require_active(db,source["id"],collection)
         existing=db.execute("SELECT id FROM versions WHERE document_id=? AND fingerprint=?",(source["id"],key)).fetchone()
         if existing:
-            # Already admitted as permanent content: do not read or copy
-            # its vault representation into the transient store.
-            if record_forward is not None:
-                event=db.execute("""SELECT id FROM delivery_events
-                    WHERE collection=? AND version_id=? AND kind='accepted'""",(collection,existing["id"])).fetchone()
-                if event is None:
-                    raise IntegrityError("saved version has no delivery event")
-                require_forward_context(event["id"])
-                with db:
-                    delivery.offer_matching(db,collection,event["id"],_stamp(now or _now()),archived=True,wait=True)
-                    record_forward(event["id"])
             return {"document_id":source["id"],"version_id":existing["id"],"status":"duplicate"}
-    delivery.require_waiting_capacity(db,collection,assessment,candidate_id)
     if BOOKMARK_ON_SAVE in packet.observation_assets:
-        packet=replace(packet, observation_assets=tuple(asset for asset in packet.observation_assets
-                                                        if asset != BOOKMARK_ON_SAVE))
+        packet=replace(packet,observation_assets=tuple(asset for asset in packet.observation_assets if asset!=BOOKMARK_ON_SAVE))
     reserved=reserved_source(db,collection,packet.identity)
     document_id=source["id"] if source else reserved[0] if reserved else uuid4().hex
-    version=uuid4().hex
-    instant=now or _now()
-    stamp=_stamp(instant)
     packets,blobs=encode_packets((packet,))
     plan=json.dumps({"kind":"packets","packets":packets},sort_keys=True,separators=(",",":"))
-    size=sum(len(b) for b in blobs.values())
+    return _TransientCopy(packet,assessment,key,plan,blobs,
+                          sum(map(len,blobs.values())),document_id,uuid4().hex,source["current_version_id"] if source else None)
+
+
+def _publish_copy(library,actor,collection,copy: _TransientCopy,*,candidate_id,request_id):
+    from . import delivery
+    from .source_directory import delivery_source_profile
+
+    db=library.db
+    packet=copy.packet
+    row=db.execute("SELECT * FROM delivery_ext_transients WHERE version_id=?",(copy.version_id,)).fetchone()
+    stamp=row["created_at"]
+    prior_version=db.execute("""SELECT version_id FROM delivery_ext_transients
+        WHERE collection=? AND document_id=? AND state<>'writing' ORDER BY created_at DESC,version_id DESC LIMIT 1""",
+        (collection,copy.document_id)).fetchone()
+    entries=manifest(row)
+    event=delivery._event(library,collection,copy.document_id,copy.version_id,
+        prior_version[0] if prior_version else copy.archived_version,"accepted",fingerprint(entries),None,stamp)
+    # Include the admitted document attribution, not private classifier context.
+    assessment={**copy.assessment,"document":{"title":packet.metadata.title,"authors":list(packet.metadata.authors),
+                "source_url":packet.metadata.source_url,"coverage":packet.coverage}}
+    profile=delivery_source_profile(db,collection,actor.id,request_id,candidate_id=candidate_id)
+    if profile:
+        assessment["extensions"]={**assessment.get("extensions",{}),"source_profile/v1":profile}
+    delivery.store_assessment(db,collection,event["id"],assessment,manifest=entries,variant="transient")
+    db.execute("UPDATE delivery_ext_transients SET state='owned',event_id=? WHERE version_id=?",(event["id"],copy.version_id))
+    delivery.offer_matching(db,collection,event["id"],stamp,archived=False,wait=True)
+    return {"document_id":copy.document_id,"version_id":copy.version_id,"event_id":event["id"],"status":"admitted"}
+
+
+def _record_existing_forward(db,collection,result,assessment,stamp,record_forward):
+    from . import delivery
+
+    archived=result["status"]=="duplicate"
+    if archived:
+        event=db.execute("SELECT id FROM delivery_events WHERE collection=? AND version_id=? AND kind='accepted'",
+                         (collection,result["version_id"])).fetchone()
+        if event is None:
+            raise IntegrityError("saved version has no delivery event")
+        event_id=event[0]
+    else:
+        event_id=result["event_id"]
+    context=delivery.context_for(db,collection,event_id)
+    if delivery.normalize_context(assessment.get("_user_context"))!=(context or {}).get("text"):
+        raise IntakeBlocked("This version already has a delivery event with different user context. Existing events keep their original context.")
+    if archived:
+        delivery.offer_matching(db,collection,event_id,stamp,archived=True,wait=True)
+    record_forward(event_id)
+
+
+def _admit_packets(library,actor,collection,items,*,now=None,candidate_id=None,request_id=None,
+                   record_forward=None,transfer_request=None,handoff: _ReviewHandoff|None=None):
+    from . import delivery
+    from .staging import Staging, StagingCapacityExceeded, FREE_RESERVE
+
+    actor.require(collection,save=True)
+    require_collection_writable(library.db,collection)
+    for packet,_ in items:
+        require_identity(library.db,collection,packet.identity)
+    library.recover()
+    require_no_deletion(library.db,collection)
+    for packet,_ in items:
+        require_identity(library.db,collection,packet.identity)
+    recover(library,collection)
+    db=library.db
+    entries=[_plan_admission(library,collection,packet,assessment) for packet,assessment in items]
+    copies=[entry for entry in entries if isinstance(entry,_TransientCopy)]
     staging=Staging(library)
-    usage=staging._usage(collection)
-    staged=None
-    if transfer_request is not None:
-        # A single forward-only packet replaces its connector-owned Inbox
-        # copy. Never claim space from a review, an unrelated or a partial batch.
-        staged=db.execute("""SELECT c.*,p.plan,p.byte_size FROM stage_candidates c
+    connector_stage=None
+    if copies and transfer_request is not None:
+        # Automatic forwarding can claim space only from its exact connector-owned packet.
+        connector_stage=db.execute("""SELECT c.*,p.plan,p.byte_size FROM stage_candidates c
             JOIN stage_requests r ON (r.collection,r.candidate_id)=(c.collection,c.id)
             JOIN admission_decisions d ON (d.collection,d.actor,d.request_id)=(r.collection,r.actor,r.id)
             JOIN stage_payloads p ON (p.collection,p.candidate_id,p.id)=(c.collection,c.id,c.prepared_payload)
             WHERE c.collection=? AND c.id=? AND r.actor=? AND r.id=? AND d.outcome='delivery_pending'
             AND c.retrieval='ready' AND p.status='owned'""",(collection,candidate_id,actor.id,transfer_request)).fetchone()
-        if (not actor.id.startswith("connector-") or staged is None or not staging.connector_owned(staged)
+        if (len(copies)!=1 or not actor.id.startswith("connector-") or connector_stage is None or
+                not staging.connector_owned(connector_stage)
                 or candidate_id in library.active_review_acquisitions
-                or staged["byte_size"]!=size or json.loads(staged["plan"])!=json.loads(plan)):
+                or connector_stage["byte_size"]!=copies[0].size or json.loads(connector_stage["plan"])!=json.loads(copies[0].plan)):
             raise Conflict("forwarding requires the exact staged connector packet")
-    # Enforce the final logical limits and the physical space for *both*
-    # copies until the forwarding event and release have committed together.
-    added=size if staged is None else 0
-    if usage["free_bytes"]<size+FREE_RESERVE:
-        raise StagingCapacityExceeded("Forwarding needs more free disk space on the installation volume.")
-    count_needed=max(0,usage["items"]+int(staged is None)-usage["max_items"])
-    bytes_needed=max(0,usage["bytes"]+added-usage["max_bytes"],
-                     usage["installation_bytes"]+added-usage["installation_max_bytes"])
+    bytes_released=connector_stage["byte_size"] if connector_stage is not None else 0
+    if handoff is not None:
+        # The owner explicitly closes this ready review. Credit only payloads
+        # whose custody is released by the very same commit as the offers.
+        if (handoff.row["collection"],handoff.row["id"])!=(collection,candidate_id):
+            raise IntegrityError("staged forwarding handoff does not match this admission")
+        bytes_released=db.execute("""SELECT coalesce(sum(byte_size),0) FROM stage_payloads
+            WHERE collection=? AND candidate_id=? AND status='owned'""",(collection,candidate_id)).fetchone()[0]
+    slot_released=int(connector_stage is not None or handoff is not None)
     victims=[]
-    if count_needed or bytes_needed:
-        # A separate connector delivery copy shares the quota, but can never
-        # displace Inbox evidence (including its own pending review).
-        if staged is None and actor.id.startswith("connector-") and usage["overflow_policy"]=="oldest-first":
-            victims=staging._eviction_plan(collection,candidate_id or "",count_needed,bytes_needed,allow_inbox=False)
-        if not victims:
-            if count_needed:
-                raise StagingCapacityExceeded(f"Forwarding would exceed the shared staging limit ({usage['items']} of {usage['max_items']} items). "
-                                              "Review staged items or increase Private staging limits in Settings.")
-            if usage["bytes"]+added>usage["max_bytes"]:
-                raise StagingCapacityExceeded("Forwarding would exceed the collection's storage limit. "
-                                              "Review staged items or increase Private staging limits in Settings.")
-            raise StagingCapacityExceeded("Forwarding would exceed the installation's private storage limit. Review staged items and retained forwards across collections.")
-    directory=_directory(library,version,create=True)
-    if os.path.lexists(directory):
-        raise IntegrityError("transient path already occupied")
+    if copies:
+        # Multi-document owner reviews share the same effective routing labels.
+        delivery.require_waiting_capacity(db,collection,copies[0].assessment,candidate_id,documents=len(copies))
+        usage=staging._usage(collection)
+        size=sum(copy.size for copy in copies)
+        added=size-bytes_released
+        if usage["free_bytes"]<size+FREE_RESERVE:
+            raise StagingCapacityExceeded("Forwarding needs more free disk space on the installation volume.")
+        count_needed=max(0,usage["items"]+len(copies)-slot_released-usage["max_items"])
+        bytes_needed=max(0,usage["bytes"]+added-usage["max_bytes"],
+                         usage["installation_bytes"]+added-usage["installation_max_bytes"])
+        if count_needed or bytes_needed:
+            # Separate connector copies can reclaim eligible Set aside items.
+            if not slot_released and actor.id.startswith("connector-") and usage["overflow_policy"]=="oldest-first":
+                victims=staging._eviction_plan(collection,candidate_id or "",count_needed,bytes_needed,allow_inbox=False)
+            if not victims:
+                if count_needed:
+                    raise StagingCapacityExceeded(f"Forwarding would exceed the shared staging limit ({usage['items']} of {usage['max_items']} items). "
+                                                  "Review staged items or increase Private staging limits in Settings.")
+                if usage["bytes"]+added>usage["max_bytes"]:
+                    raise StagingCapacityExceeded("Forwarding would exceed the collection's storage limit. "
+                                                  "Review staged items or increase Private staging limits in Settings.")
+                raise StagingCapacityExceeded("Forwarding would exceed the installation's private storage limit. Review staged items and retained forwards across collections.")
+        for copy in copies:
+            directory=_directory(library,copy.version_id,create=True)
+            if os.path.lexists(directory):
+                raise IntegrityError("transient path already occupied")
+            with db:
+                db.execute("""INSERT INTO delivery_ext_transients
+                    (collection,version_id,document_id,identity_digest,fingerprint,state,plan,byte_size,created_at,candidate_id)
+                    VALUES (?,?,?,?,?,'writing',?,?,?,?)""",
+                    (collection,copy.version_id,copy.document_id,identity_digest(copy.packet.identity),copy.fingerprint,
+                     copy.plan,copy.size,_stamp(now or _now()),candidate_id))
+            directory.mkdir(mode=0o700)
+            fsync_dir(directory.parent)
+            for digest,content in copy.blobs.items():
+                write_new(directory/digest,content)
+                verify(directory/digest,digest,len(content))
     with db:
-        db.execute("""INSERT INTO delivery_ext_transients
-            (collection,version_id,document_id,identity_digest,fingerprint,state,plan,byte_size,created_at,candidate_id)
-            VALUES (?,?,?,?,?,'writing',?,?,?,?)""",
-            (collection,version,document_id,identity_digest(packet.identity),key,plan,size,stamp,candidate_id))
-    directory.mkdir(mode=0o700)
-    fsync_dir(directory.parent)
-    for digest,content in blobs.items():
-        write_new(directory/digest,content)
-        verify(directory/digest,digest,len(content))
-    row=db.execute("SELECT * FROM delivery_ext_transients WHERE version_id=?",(version,)).fetchone()
-    prior_version=db.execute("""SELECT version_id FROM delivery_ext_transients
-        WHERE collection=? AND document_id=? AND state<>'writing' ORDER BY created_at DESC,version_id DESC LIMIT 1""",
-        (collection,document_id)).fetchone()
-    with db:
-        event=delivery._event(library,collection,document_id,version,
-            prior_version[0] if prior_version else source["current_version_id"] if source else None,
-            "accepted",fingerprint(manifest(row)),None,stamp)
-        # Include the admitted document attribution, not private classifier context.
-        assessment={**assessment,"document":{"title":packet.metadata.title,"authors":list(packet.metadata.authors),
-                    "source_url":packet.metadata.source_url,"coverage":packet.coverage}}
-        profile=delivery_source_profile(db,collection,actor.id,request_id,candidate_id=candidate_id)
-        if profile:
-            assessment["extensions"]={**assessment.get("extensions",{}),"source_profile/v1":profile}
-        delivery.store_assessment(db,collection,event["id"],assessment,manifest=manifest(row),variant="transient")
-        db.execute("UPDATE delivery_ext_transients SET state='owned',event_id=? WHERE version_id=?",(event["id"],version))
-        delivery.offer_matching(db,collection,event["id"],stamp,archived=False,wait=True)
-        if staged is not None:
+        results=[]
+        for entry,(_,assessment) in zip(entries,items,strict=True):
+            if isinstance(entry,_TransientCopy):
+                admitted=_publish_copy(library,actor,collection,entry,candidate_id=candidate_id,request_id=request_id)
+                if record_forward is not None:
+                    record_forward(admitted["event_id"])
+            else:
+                admitted=entry
+                if record_forward is not None:
+                    _record_existing_forward(db,collection,entry,assessment,_stamp(now or _now()),record_forward)
+            results.append(admitted)
+        if connector_stage is not None:
             from .admission_classifier import record_automatic_delivery
-            record_automatic_delivery(db,actor,collection,transfer_request,[version],candidate_id,False)
-            staging._release_forwarded(staged,actor,transfer_request)
-        if record_forward is not None:
-            record_forward(event["id"])
+            record_automatic_delivery(db,actor,collection,transfer_request,[results[0]["version_id"]],candidate_id,False)
+            staging._release_forwarded(connector_stage,actor,transfer_request)
+            results[0]["transferred"]=True
+        result=handoff.complete(results) if handoff is not None else results[0]
         if victims:
             staging._evict(collection,victims)
-    if staged is not None or victims:
+    if slot_released or victims:
         staging._cleanup()
-    return {"document_id":document_id,"version_id":version,"event_id":event["id"],"status":"admitted",
-            **({"transferred":True} if staged is not None else {})}
+    return result
 
 
 def list_transients(library,actor,collection,*,limit=100,offset=0):
@@ -453,6 +516,32 @@ def _forward_result(db,collection,candidate_id,revision,items):
         AND event_id IN (SELECT value FROM json_each(?))""", (collection,json.dumps(events))).fetchone()[0]
     return {"status":"delivery_approved","candidate_id":candidate_id,"revision":revision,
             "items":items,"matched_subscriptions":subscriptions,**({"waiting_for_consumer":waiting} if waiting else {})}
+
+
+def _complete_forward_review(staging,actor,row,request_id,effective,items,*,record_feedback,already_approved=False):
+    from .admission_classifier import record_manual_feedback
+    from .commands import wire_document_fields
+
+    db=staging.db
+    collection,candidate_id,revision=row["collection"],row["id"],row["revision"]
+    changed=db.execute("""UPDATE stage_candidates SET revision=revision+1
+        WHERE collection=? AND id=? AND revision=? AND state='inbox' AND retrieval='ready'""",
+        (collection,candidate_id,revision)).rowcount
+    if changed!=1:
+        raise ActionConflict("This item changed before forwarding approval. Refresh the item in Staging and review it before trying again.")
+    result=_forward_result(db,collection,candidate_id,revision+1,items)
+    result["resolved"]=True
+    if already_approved:
+        result["already_approved"]=True
+    if record_feedback:
+        record_manual_feedback(staging.library,actor,row,"dont_archive" if already_approved else "forward",
+            versions=None if already_approved else [item["version_id"] for item in items])
+    staging._release(row,"discarding")
+    db.execute("""UPDATE delivery_ext_reviews SET completed_at=?,result=?,assessment=?
+        WHERE collection=? AND actor=? AND request_id=?""",
+        (_stamp(_now()),json.dumps(wire_document_fields(result),sort_keys=True),json.dumps(effective,sort_keys=True),
+         collection,actor.id,request_id))
+    return result
 
 
 def _review_ready(library,actor,collection,candidate_id,revision,request_id,*,disposition,labels,media=None,record_feedback=True,user_context=None):
@@ -648,41 +737,37 @@ def _review_ready(library,actor,collection,candidate_id,revision,request_id,*,di
                     if existing:
                         results.append({"document_id":source["id"],"version_id":existing["id"],"status":"duplicate"})
         else:
-            results=[]
+            items=[]
             for packet in staging._packets(row):
                 assessment={"effective":effective,"published_at":packet.metadata.published_at,
                             "observed_at":packet.provenance.observed_at.isoformat(),"assessed_at":_stamp(_now()),
                             "owner_review":True}
                 if user_context:
                     assessment["_user_context"]=user_context
-                admitted=admit(library,actor,collection,packet,assessment,candidate_id=candidate_id)
+                items.append((packet,assessment))
+
+            def complete(results):
                 if user_context:
                     from .delivery import context_for
-                    context=context_for(db,collection,admitted.get("event_id"))
+                    context=context_for(db,collection,results[0].get("event_id"))
                     if not context or context.get("text")!=user_context:
                         raise Conflict("Admitted version cannot receive the requested user context")
-                results.append(admitted)
-        result=_forward_result(db,collection,candidate_id,revision+1,results)
-        result["resolved"]=True
-        if previous or automatic_approval:result["already_approved"]=True
+                return _complete_forward_review(staging,actor,row,request_id,effective,results,
+                                                record_feedback=record_feedback)
+
+            return _admit_packets(library,actor,collection,items,candidate_id=candidate_id,
+                                  handoff=_ReviewHandoff(row,complete))
+        with db:
+            result=_complete_forward_review(staging,actor,row,request_id,effective,results,
+                                            record_feedback=record_feedback,already_approved=True)
+        staging._cleanup()
+        return result
     with db:
-        if disposition=="delivery":
-            db.execute("UPDATE stage_candidates SET revision=revision+1 WHERE collection=? AND id=? AND revision=?",
-                       (collection,candidate_id,revision))
-            # Release staging only after delivery custody and offers are durable.
-            # No rejection example: forwarding is a positive disposition.
-            if record_feedback:
-                closing=previous or automatic_approval
-                record_manual_feedback(library,actor,row,"dont_archive" if closing else "forward",
-                    versions=None if closing else [item["version_id"] for item in results])
-            staging._release(row,"discarding")
         if record_feedback and disposition=="save_and_forward":
             record_manual_feedback(library,actor,row,"save_and_forward",versions=[item["version_id"] for item in result["items"]])
         db.execute("""UPDATE delivery_ext_reviews SET completed_at=?,result=?,assessment=?
             WHERE collection=? AND actor=? AND request_id=?""",
             (_stamp(_now()),json.dumps(wire_document_fields(result),sort_keys=True),json.dumps(effective,sort_keys=True),collection,actor.id,request_id))
-    if disposition=="delivery":
-        staging._cleanup()
     return result
 
 

@@ -597,7 +597,7 @@ class AdmissionIntegrationTest(unittest.TestCase):
             self.assertIsNone(blocked["last_completed_end"])
             error=blocked["last_poll_error"]
             self.assertEqual((error["intake_action"],error["item_index"],error["item_total"]),("delivery",2,2))
-            self.assertIn("docsrc.core.transient.admit",error["failure_site"])
+            self.assertRegex(error["failure_site"],r"^docsrc\.core\.transient\.\w+:\d+$")
             self.assertNotIn("secret input",scheduler._row(item["id"])["counts"])
             self.assertEqual(db.execute("SELECT count(*) FROM delivery_events").fetchone()[0],0)
             self.assertEqual(db.execute("SELECT count(*) FROM delivery_ext_intakes").fetchone()[0],0)
@@ -1512,7 +1512,7 @@ class AdmissionIntegrationTest(unittest.TestCase):
             with self.assertRaisesRegex(Conflict,"previously forwarded"):
                 transient.review(lib,LOCAL_OWNER,"reference",candidate["candidate_id"],candidate["revision"],
                     "invalid-label-change",labels={"relevance":"irrelevant"})
-            with patch.object(transient,"admit",side_effect=AssertionError("must not readmit already approved post")):
+            with patch.object(transient,"_admit_packets",side_effect=AssertionError("must not readmit already approved post")):
                 receipt=transient.review(lib,LOCAL_OWNER,"reference",candidate["candidate_id"],candidate["revision"],"close-archive-review")
                 self.assertTrue(receipt["already_approved"])
                 self.assertTrue(receipt["resolved"])
