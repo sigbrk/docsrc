@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "docsrc Capture",
-  "version": "0.1.13",
+  "version": "0.1.14",
   "description": "Save references to your configured private collection server.",
   "browser_specific_settings": {"gecko": {"id": "capture@docsrc.local", "strict_min_version": "140.0", "data_collection_permissions": {"required": ["authenticationInfo", "browsingActivity", "websiteContent", "personallyIdentifyingInfo", "personalCommunications", "financialAndPaymentInfo", "healthInfo", "locationInfo", "searchTerms"]}}},
   "permissions": ["activeTab", "scripting", "storage", "menus"],
@@ -9,6 +9,10 @@
   "incognito": "not_allowed",
   "background": {"page": "background.html"},
   "action": {"default_title": "Capture reference", "default_popup": "popup.html", "default_icon": "icon.svg"},
+  "commands": {
+    "save-article": {"suggested_key": {"default": "Alt+Shift+S"}, "description": "Save article to Docsrc"},
+    "forward-article": {"suggested_key": {"default": "Alt+Shift+F"}, "description": "Forward article through Docsrc"}
+  },
   "icons": {"48": "icon.svg", "96": "icon.svg"},
   "options_ui": {"page": "options.html", "open_in_tab": true},
   "content_security_policy": {"extension_pages": "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; connect-src https: http:; base-uri 'none'; object-src 'none'; form-action 'none'; frame-ancestors 'none'"}

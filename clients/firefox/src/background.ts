@@ -31,6 +31,7 @@ let serial: Promise<unknown> = Promise.resolve();
 function locked<T>(f: () => Promise<T>): Promise<T> { const next=serial.then(f,f); serial=next.catch(()=>{}); return next; }
 const init=Promise.all([session.setAccessLevel?.({accessLevel:'TRUSTED_CONTEXTS'}),loadOutbox()]);
 let connectionRevision=0, popupDiscovery=0;
+let popupShortcut: {tabId: number; url?: string; action: NonNullable<Target['shortcut']>; expires: number} | undefined;
 async function get<T>(area: StorageArea,key: string): Promise<T|undefined> { return (await area.get(key))[key] as T|undefined; }
 async function servers(): Promise<Server[]> { return await get<Server[]>(local,'servers')??[]; }
 async function activeId(): Promise<string|undefined> { return get<string>(local,'activeServer'); }
@@ -501,7 +502,25 @@ async function submit(input:unknown,profileId:unknown,binding:unknown) {
     catch{fail('Firefox could not store this capture. Check browser storage or resolve entries under Pending submissions.');}
     return undefined;
 }
-async function targetForPopup() { const tabs = await browser.tabs.query({ active: true, currentWindow: true }); return tabs[0] ? inspectTab(tabs[0], 'auto') : { mode: 'auto', error: 'No active page.' }; }
+async function targetForPopup(): Promise<Target> {
+    const [tab] = await browser.tabs.query({active:true,currentWindow:true});
+    const shortcut = popupShortcut;
+    popupShortcut = undefined;
+    if (!tab) return {mode:'auto',error:'No active page.'};
+    const target = await inspectTab(tab,'auto');
+    if (shortcut && shortcut.tabId === tab.id && shortcut.url === tab.url && Date.now() <= shortcut.expires && target.url && !target.error)
+        target.shortcut = shortcut.action;
+    return target;
+}
+function openShortcut(command: string, tab?: Tab) {
+    const action = command === 'save-article' ? 'retain' : command === 'forward-article' ? 'forward' : undefined;
+    if (!action || tab?.id === undefined || tab.incognito || !browser.action) return;
+    const shortcut = {tabId:tab.id,url:tab.url,action,expires:Date.now()+10_000} as const;
+    popupShortcut = shortcut;
+    void browser.action.openPopup({windowId:tab.windowId}).catch(() => {
+        if (popupShortcut === shortcut) popupShortcut = undefined;
+    });
+}
 async function contextAction(info: MenuInfo, tab?: Tab) {
     if (!tab || tab.incognito)
         return;
@@ -700,6 +719,7 @@ browser.runtime.onMessage.addListener((m, sender) => {
 });
 browser.runtime.onInstalled.addListener(() => { void browser.menus.removeAll().then(() => { browser.menus.create({ id: 'capture-page', title: 'Capture page', contexts: ['page'] }); browser.menus.create({ id: 'capture-selection', title: 'Capture selected text', contexts: ['selection'] }); browser.menus.create({ id: 'capture-link', title: 'Capture this link', contexts: ['link'] }); }); });
 browser.menus.onClicked.addListener((i, t) => { void locked(async () => { await init; await contextAction(i, t); }).catch(() => { }); });
+browser.commands?.onCommand.addListener(openShortcut);
 browser.tabs.onRemoved?.addListener(id=>{
     void session.get(null).then(entries=>session.remove(Object.keys(entries).filter(key=>key.startsWith(`capture-draft:${id}:`)))).catch(()=>{});
 });

@@ -90,3 +90,7 @@ for(const id of ['disconnect','clear']) action(id,async()=>{
     show(await call<ViewState>('disconnect',{discard:true,clear:id==='clear'}));
 });
 void call<ViewState>('state').then(show).catch(e=>notice(failure('Load server settings',e,undefined,'Reopen Docsrc Settings.'),true));
+void browser.commands?.getAll().then(commands=>{
+    for(const id of ['save-article','forward-article'])
+        text(id+'-shortcut',commands.find(command=>command.name===id)?.shortcut||'Unassigned');
+}).catch(()=>{});

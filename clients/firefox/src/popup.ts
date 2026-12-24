@@ -9,6 +9,10 @@ import { $, val, notice, action, call, choose, choiceValue, setChoices, text, hi
 let state: ViewState = {connected:false};
 let target: Target = { mode: 'auto' };
 let targetReady = false;
+let shortcutFocusPending = true;
+function keepUserFocus() { shortcutFocusPending = false; }
+document.addEventListener('keydown',keepUserFocus,{once:true});
+document.addEventListener('pointerdown',keepUserFocus,{once:true});
 let checkingConnection = true;
 let connectionCheck = 0;
 let clientKey = crypto.randomUUID();
@@ -452,6 +456,14 @@ function updateConstraints() {
         automaticProfile==='tweet'?'X post and available thread':automaticProfile==='youtube'?'YouTube transcript':
         automaticProfile==='pdf'?'Retrieve PDF':'Visible page text');
     syncCaptureLookup(mode);
+    const shortcut = target.shortcut;
+    if (shortcut && shortcutFocusPending && !$('captureActions').hidden) {
+        const button = $<HTMLButtonElement>(captureActions[shortcut]);
+        if (!button.disabled) {
+            shortcutFocusPending = false;
+            button.focus({preventScroll:true});
+        }
+    }
 }
 field('url').addEventListener('input',()=>{
     const language=field('tweetCaptionLanguage');

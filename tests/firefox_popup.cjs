@@ -11,7 +11,8 @@ const assert=require("node:assert/strict");
 const {once}=require("node:events");
 const root=fs.mkdtempSync(path.join(os.tmpdir(),"docsrc-popup-"));
 const dist=path.resolve(__dirname,"../clients/firefox/dist");
-const addonVersion=JSON.parse(fs.readFileSync(path.join(dist,"manifest.json"))).version;
+const addonManifest=JSON.parse(fs.readFileSync(path.join(dist,"manifest.json")));
+const addonVersion=addonManifest.version;
 const children=[];
 let browser;
 const python=process.env.PYTHON||"python";
@@ -130,12 +131,16 @@ serve(state, 0)
   const home=await service("home",["biology","finance"]),office=await service("office",["history","physics"]);
   const {DATA_TYPES}=await import(pathToFileURL(path.join(dist,"js/contracts.js")).href);
   const local=area(),session=area();
-  let listener;
+  let listener,commandListener,popupWindow;
   let tabUrl="https://example.org/article";
+  const activeTab=()=>({id:1,windowId:7,url:tabUrl,title:"Synthetic reference"});
   const ext="moz-extension://fixture/",noop={addListener(){}};
+  global.matchMedia=()=>({matches:false});
   global.browser={storage:{local,session},runtime:{id:"fixture",getManifest:()=>({version:addonVersion}),getURL:p=>ext+p,sendMessage:async()=>{},onMessage:{addListener:f=>listener=f},onInstalled:noop},
    permissions:{getAll:async()=>({data_collection:DATA_TYPES}),contains:async()=>true,remove:async()=>true,onRemoved:noop},
-   menus:{onClicked:noop},tabs:{query:async()=>[{id:1,url:tabUrl,title:"Synthetic reference"}]}};
+   action:{openPopup:async ({windowId})=>{popupWindow=windowId;},setIcon:async()=>{}},
+   commands:{onCommand:{addListener:f=>commandListener=f}},
+   menus:{onClicked:noop},tabs:{query:async()=>[activeTab()]}};
   await import(pathToFileURL(path.join(dist,"js/background.js")).href);
   const sender={id:"fixture",url:ext+"popup.html"};
   const call=async(type,args={})=>{
@@ -187,10 +192,10 @@ serve(state, 0)
   browser=await chromium.launch({headless:true,executablePath:process.env.CAPTURE_TEST_CHROMIUM||undefined,args:["--no-proxy-server"]});
   const settings=await browser.newPage({viewport:{width:800,height:760}});
   await settings.exposeFunction("fixtureMessage",message=>listener(message,{...sender,url:ext+"options.html"}));
-  await settings.addInitScript(version=>{
+  await settings.addInitScript(({version,commands})=>{
    globalThis.browser={runtime:{getManifest:()=>({version}),sendMessage:message=>globalThis.fixtureMessage(message)},
-    permissions:{request:async()=>true,remove:async()=>true}};
-  },addonVersion);
+    commands:{getAll:async()=>commands},permissions:{request:async()=>true,remove:async()=>true}};
+  },{version:addonVersion,commands:Object.entries(addonManifest.commands).map(([name,entry])=>({name,shortcut:entry.suggested_key.default}))});
   await settings.route("https://extension.fixture/**",route=>{
    const name=new URL(route.request().url()).pathname.slice(1);
    if(!/^(options\.html|style\.css|ui\.css|icon\.svg|js\/[a-z-]+\.js)$/.test(name))return route.abort();
@@ -198,6 +203,8 @@ serve(state, 0)
    return route.fulfill({status:200,contentType,body:fs.readFileSync(path.join(dist,name))});
   });
   await settings.goto("https://extension.fixture/options.html");
+  await settings.locator("#save-article-shortcut").filter({hasText:"Alt+Shift+S"}).waitFor();
+  await settings.locator("#forward-article-shortcut").filter({hasText:"Alt+Shift+F"}).waitFor();
   await settings.locator('#profiles input[value="'+homeId+'"]').check();
   const serverName=settings.getByRole("textbox",{name:"Server name",exact:true});
   await settings.waitForFunction(()=>document.getElementById("profile-name").value==="Home");
@@ -325,7 +332,13 @@ serve(state, 0)
   await page.locator("#content").fill("Synthetic browser content routed to biology.");
   await page.locator("#note").fill("Private note from Save");
   dropReceipt=true;
-  await page.getByRole("button",{name:"Save to library",exact:true}).click();
+  commandListener("save-article",activeTab());
+  assert.equal(popupWindow,7);
+  await page.reload();
+  await page.locator("#submit:focus").waitFor();
+  assert.equal(biologyCaptures.length,0);
+  assert.equal(await page.locator("#note").inputValue(),"Private note from Save");
+  await page.keyboard.press("Enter");
   await page.locator("#notice").filter({hasText:"Check this capture under Pending submissions."}).waitFor();
   await page.reload();
   await page.locator("#pendingPanel").waitFor();
@@ -339,7 +352,12 @@ serve(state, 0)
   await page.locator("#content").fill("Forward only from the browser popup.");
   await page.locator("#note").fill("Please analyze this company.");
   await bookmarkOnSave.check();
-  await page.getByRole("button",{name:"Forward",exact:true}).click();
+  commandListener("forward-article",activeTab());
+  await page.reload();
+  await page.locator("#forwardSubmit:focus").waitFor();
+  assert.equal(biologyCaptures.length,1);
+  assert.equal(await page.locator("#note").inputValue(),"Please analyze this company.");
+  await page.keyboard.press("Enter");
   await page.locator(".receipt-label").filter({hasText:/^Forward queued$/}).waitFor();
   assert.deepEqual(biologyCaptures.map(capture=>capture.items[0].bookmark_on_save),[true,undefined]);
   assert.deepEqual(biologyCaptures.map(capture=>capture.context),[

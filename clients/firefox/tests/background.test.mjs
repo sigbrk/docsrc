@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
+import {readFileSync} from 'node:fs';
 import {setTimeout as delay} from 'node:timers/promises';
 import {makeMock,TOKEN,SECOND_TOKEN} from './mock-server.mjs';
 import {DATA_TYPES} from '../dist/js/contracts.js';
@@ -13,15 +14,20 @@ function area(){
   remove:async k=>{for(const key of Array.isArray(k)?k:[k])delete data[key];},
   clear:async()=>{for(const key of Object.keys(data))delete data[key];}};
 }
-const local=area(),session=area();let listener,tabRemoved,revoked=false;
+const local=area(),session=area();let listener,tabRemoved,commandListener,activeTab,revoked=false;
 const noop={addListener(){}},ext='moz-extension://test/';
+const version=JSON.parse(readFileSync(new URL('../dist/manifest.json',import.meta.url),'utf8')).version;
+const openedWindows=[];
 const olderId=crypto.randomUUID();
 const olderCapture={id:olderId,profileId:crypto.randomUUID(),base:'http://127.0.0.1:8765',binding:'fixture-binding',
  destination:'biology',body:'{"items":[{"locator":"https://example.org/older","bookmark_on_save":true}]}',requestDigest:'fixture-digest',
  attempts:1,nextAt:0,blocked:true,message:'Earlier version pending'};
 local.data.pending=structuredClone(olderCapture);
-globalThis.browser={storage:{local,session},runtime:{id:'test',getManifest:()=>({version:'0.1.13'}),getURL:p=>ext+p,sendMessage:async()=>{},onMessage:{addListener:f=>listener=f},onInstalled:noop},
- tabs:{onRemoved:{addListener:f=>tabRemoved=f}},
+globalThis.matchMedia=()=>({matches:false});
+globalThis.browser={storage:{local,session},runtime:{id:'test',getManifest:()=>({version}),getURL:p=>ext+p,sendMessage:async()=>{},onMessage:{addListener:f=>listener=f},onInstalled:noop},
+ action:{openPopup:async ({windowId})=>{openedWindows.push(windowId);},setIcon:async()=>{}},
+ commands:{onCommand:{addListener:f=>commandListener=f}},
+ tabs:{query:async()=>activeTab?[activeTab]:[],onRemoved:{addListener:f=>tabRemoved=f}},
  permissions:{getAll:async()=>({data_collection:DATA_TYPES}),contains:async()=>!revoked,remove:async()=>true,onRemoved:noop},menus:{onClicked:noop}};
 await import('../dist/js/background.js');
 const sender={id:'test',url:ext+'popup.html'};
@@ -58,6 +64,32 @@ test('Updating preserves the previous pending request byte for byte',async()=>{
  await clean();
 });
 
+test('Shortcut opens Capture in the originating window and offers an action only to the same tab and URL',async()=>{
+ const article={id:9,windowId:2,url:'https://example.org/article'};
+ activeTab=article;
+ commandListener('save-article',article);
+ assert.deepEqual(openedWindows,[2]);
+ const save=await msg('target');
+ assert.equal(save.shortcut,'retain');
+ assert.equal(save.url,article.url);
+ assert.equal((await msg('target')).shortcut,undefined);
+
+ commandListener('forward-article',article);
+ assert.equal((await msg('target')).shortcut,'forward');
+ commandListener('forward-article',article);
+ activeTab={...article,id:10};
+ assert.equal((await msg('target')).shortcut,undefined);
+ commandListener('forward-article',activeTab);
+ activeTab={...activeTab,url:'https://example.org/next'};
+ assert.equal((await msg('target')).shortcut,undefined);
+
+ commandListener('forward-article',{...article,incognito:true});
+ commandListener('unknown-command',article);
+ assert.deepEqual(openedWindows,[2,2,2,2]);
+ assert.deepEqual((await msg('popupState')).pendingCaptures,[]);
+ activeTab=undefined;
+});
+
 test('Compatibility checks block both directions and keep exact pending bytes if the server changes after discovery',async t=>{
  await clean();
  const m=await fixture(t,{trusted:true,collections:['reference']});
@@ -81,7 +113,8 @@ test('Compatibility checks block both directions and keep exact pending bytes if
  const entry=draft(view);
  const result=await send(view,entry);
  assert.equal(result.compatibility.update,'extension');
- assert.match(result.statusMessage,/Update the Docsrc Firefox add-on.*Firefox add-on 0\.1\.13.*Server docsrc 0\.1\.0.*Replay blocked/);
+ assert.match(result.statusMessage,/Update the Docsrc Firefox add-on.*Server docsrc 0\.1\.0.*Replay blocked/);
+ assert.ok(result.statusMessage.includes('Firefox add-on '+version));
  assert.equal(result.pendingCaptures[0].blocked,true);
  assert.equal(savedPending(entry.clientKey).body,m.requests[0].body);
  assert.equal(m.requests[0].headers['x-docsrc-capture-contract'],'2');

@@ -1,5 +1,6 @@
 interface Tab {
     id?: number;
+    windowId?: number;
     url?: string;
     title?: string;
     incognito?: boolean;
@@ -29,7 +30,12 @@ interface ExtensionPermissions {
 }
 declare const browser: {
     action?: {
+        openPopup(options?: {windowId?: number}): Promise<void>;
         setIcon(details: {path: string} | {imageData: Record<number, ImageData>}): Promise<void>;
+    };
+    commands: {
+        getAll(): Promise<Array<{name: string; shortcut: string}>>;
+        onCommand: { addListener(fn: (command: string, tab?: Tab) => void): void };
     };
     runtime: {
         id: string;
