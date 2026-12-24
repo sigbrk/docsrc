@@ -18,7 +18,7 @@ from urllib.parse import urlsplit
 from docsrc.acquisition.dispatch import produce
 from docsrc.acquisition import twex
 from docsrc.acquisition.tweet_fetch import TweetRequestNeeded, check_api_retryable_status, live_check_http_url, live_http
-from docsrc.acquisition.tweet_identity import twitter_key_from_url
+from docsrc.acquisition.tweet_identity import twitter_key_from_url, repost_text
 from docsrc.acquisition.x_article import ArticleBodyUnavailable
 from docsrc.acquisition.tweet_timeline import HOST, MAX_PAGE_BYTES, fetch_page, canonical_author, cursor_value
 from docsrc.core.commands import IntakeRequest
@@ -105,10 +105,10 @@ class TwitterHistory:
             return "twexapi"
         return "twitter"
 
-    def _route(self,provider):
+    def _route(self,provider,search_until=None):
         # Use the exact backend reserved on the writer, even if a concurrent
         # poll changes the observed balance before the worker runs.
-        return twex.route(self.lib.installation.state,provider=="twexapi",self._get,history=True)
+        return twex.route(self.lib.installation.state,provider=="twexapi",self._get,history=True,search_until=search_until)
 
     def _page(self, state):
         if state["pages"]>=self.config.archive_max_pages:
@@ -126,14 +126,16 @@ class TwitterHistory:
             # Don't discard the original cursor while merely waiting for
             # the other provider. Credits may return before the retry runs.
             current=None
+        until=state.get("search_until")
+        end=datetime.fromtimestamp(until,timezone.utc) if until else datetime.fromisoformat(state["anchor"])
         def get():
             try:
                 page=fetch_page(self.account.author_url,begin=datetime(1970,1,1,tzinfo=timezone.utc),
-                    end=datetime.fromisoformat(state["anchor"]),count=min(self.config.page_size,self.definition.budget.items),
+                    end=end,count=min(self.config.page_size,self.definition.budget.items),
                     cursor=current,include_replies=True,include_thread=self.account.include_thread,
                     media=self.account.media or self.config.default_media,image_max_bytes=self.account.image_max_bytes,
                     video_max_bytes=self.account.video_max_bytes,caption_language=self.account.caption_language,
-                    get=self._route(provider),max_page_bytes=min(MAX_PAGE_BYTES,self.definition.budget.bytes),
+                    get=self._route(provider,until),max_page_bytes=min(MAX_PAGE_BYTES,self.definition.budget.bytes),
                     max_results=self.definition.budget.items,retry_not_found=False)
             except twex.RetryFx as error:
                 return ("retry_fx",str(error))
@@ -210,6 +212,14 @@ class TwitterHistory:
         if self._existing(state):
             return None
         entry=state["pending"][0]
+        # Old checkpoints may still contain reposts selected before filtering.
+        if not entry.get("checked_repost"):
+            request=decode_request_bytes(entry["request"],{k:_decode_blob(v) for k,v in entry["blobs"].items()})
+            if any(repost_text(json.loads(asset.data).get("text")) for asset in request.evidence
+                   if asset.role=="tweet_record"):
+                self._settle(state,"skipped")
+                return None
+            entry["checked_repost"]=True
         # Source settings are prospective, even for a retained page. The
         # exact timeline evidence remains immutable, but a user can disable
         # threads or change media preferences and resume this same job.
@@ -340,7 +350,7 @@ class TwitterHistory:
                 retained+=sum(map(len,blobs.values()))
                 if retained>self.definition.budget.bytes:
                     raise PollBudgetExceeded("Verified timeline evidence exceeds the connector response-size budget.")
-                entry={"id":item.identity.external_id,"date":item.published_at.isoformat(),
+                entry={"id":item.identity.external_id,"checked_repost":True,"date":item.published_at.isoformat(),
                     "post_type":"reply" if item.is_reply else "post",
                     "identity_digest":identity_digest(item.identity),"request":plan,
                     "blobs":{k:_encode_blob(v) for k,v in blobs.items()}}

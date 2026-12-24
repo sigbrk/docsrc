@@ -79,7 +79,7 @@ def http_failure(error, provider, source_key, lane, at, *, request_url=None, aut
         if note := getattr(response,"twex_note",None):
             result["body_note"]=note
         # A credentialed API may echo request fields. Keep only safe metadata.
-        if request.path in {"/balance","/twitter/tweets-replies/page","/twitter/tweets/thread_by_id","/twitter/tweets/lookup"}:
+        if request.path in {"/balance","/twitter/tweets-replies/page","/twitter/advanced_search/page","/twitter/tweets/thread_by_id","/twitter/tweets/lookup"}:
             result["endpoint"]=request.path
     else:
         if body_json := getattr(response, "body_json", None):

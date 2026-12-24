@@ -2487,6 +2487,7 @@ function restoreDashboardParameters(page,route){
       const origin=route.get("library-origin");
       librarySearch={...readSearchRoute(route,"library"),origin:dashboardTagOrigins.includes(origin)?origin:"all",
         sort:restoreRouteOption("library-sort",route.get("library-sort")??desk.preference("library-sort")),
+        reposts:restoreRouteOption("library-reposts",route.get("library-reposts")),
         indexed:restoreRouteOption("library-indexed",route.get("library-indexed")),
         website:(route.get("library-website")||"").slice(0,253),
         since:(route.get("library-since")||"").slice(0,10),until:(route.get("library-until")||"").slice(0,10)};
@@ -3203,9 +3204,23 @@ function confirmArchive(item,source,desired){
   append(dialog,"p",twitter?"Save available historical posts and replies locally, without classification or delivery.":"Save available historical articles locally, without classification or delivery.");
   if(twitter)quietText(dialog,"Uses the author's thread and media settings. Includes the author's own replies regardless of live reply policy.");
   else quietText(dialog,desired.acquisition==="subscriber"?"Uses the configured subscriber session for gated articles.":"Subscriber-only articles will be skipped. Enable subscriber retrieval in publication settings to include them.");
+  let action="archive_start";
+  if(twitter&&(source.archive_resume_at||source.archive_search_before)){
+    const resume=source.archive_resume_at;
+    const label=append(dialog,"label","");label.className="check";
+    const choice=append(label,"input","");choice.type="checkbox";choice.checked=!!resume;
+    append(label,"span",resume?"Continue from saved backfill · "+dateStamp(resume):
+      "Search before the oldest saved post · "+dateStamp(source.archive_search_before));
+    quietText(dialog,resume?(source.archive_exhausted?
+      "The provider reported no further pages during backfill. Clear this option to scan again.":
+      "Reuses the saved timeline position. A page that crosses the cutoff may be read again. Clear this option to scan from the newest post."):
+      "This backfill has no saved cursor. TwexAPI dated search excludes reposts and costs 15 credits per result. Search may miss posts. Leave unchecked to scan from the newest post at 5 credits per timeline result.");
+    choice.onchange=()=>{action=resume?(choice.checked?"archive_start":"archive_start_full"):
+      (choice.checked?"archive_start_older":"archive_start");};
+  }
   if(!item.enabled)quietText(dialog,"The job will wait until the connector is resumed.");
   const footer=panelActions(dialog);
-  button(footer,"Start archive",async()=>{dialog.close();await archiveAction(item,source,"archive_start");},"primary");
+  button(footer,"Start archive",async()=>{dialog.close();await archiveAction(item,source,action);},"primary");
   button(footer,"Cancel",()=>dialog.close());
   dialog.addEventListener("close",()=>dialog.remove(),{once:true});showDashboardDialog(dialog);
 }
@@ -3224,6 +3239,7 @@ function archiveStatus(parent,item,source){
       {kind:item.definition.kind,scope:"archive",state:job.status,author_url:source.author_url,
        detail:job.fallback_reason,warning:true,...job.fallback_error})]]:[]),
     ["Archived",formatNumber(job.counts.saved)+" saved · "+formatNumber(job.counts.existing)+" already saved · "+formatNumber(job.counts.skipped)+" skipped"],
+    ...(job.resumed_from?[["Backfill boundary",dateStamp(job.resumed_from)]]:[]),
     ...(job.oldest_at?[["Oldest processed",dateStamp(job.oldest_at)]]:[]),
     ...(job.status==="running"&&item.enabled&&Date.parse(next)>Date.now()?[["Next check",dateStamp(next)]]:[])]);
   if(status==="Running")meter(section,"Archiving history",0,null,job.pending?formatNumber(job.pending)+" awaiting processing":null);
@@ -9920,6 +9936,7 @@ async function library(offset=0,keepSelection=false,refreshTags=true) {
     author:librarySearch.author?[librarySearch.author]:[],
     kind:librarySearch.kind?[librarySearch.kind]:[],
     website:librarySearch.website,sort:librarySearch.sort||"default",
+    ...(librarySearch.reposts?{reposts:true}:{}),
     indexed:librarySearch.indexed?librarySearch.indexed==="true":null,
     tags:librarySearch.tag?[librarySearch.tag]:[],
     since:librarySearch.since||null,until:librarySearch.until||null,tag_origin:origin};
@@ -9952,6 +9969,7 @@ async function library(offset=0,keepSelection=false,refreshTags=true) {
       filters.tags[0]&&"Tag: "+filters.tags[0],
       filters.kind[0]&&"Type: "+searchTypeLabel(filters.kind[0]),
       origin!=="all"&&selectedOption("library-source-tag-origin"),
+      filters.reposts&&selectedOption("library-reposts","only"),
       filters.indexed!=null&&selectedOption("library-indexed",String(filters.indexed)),
       filters.sort&&filters.sort!=="default"&&selectedOption("library-sort",filters.sort),
       filters.since&&"Since "+filters.since,filters.until&&"Until "+filters.until
@@ -10082,7 +10100,7 @@ function submitLibrarySearch(){
   const website=readLibraryWebsite();
   queueSearches.library.facets.website=website;
   syncLibraryWebsite();renderQueueFacets("library");
-  librarySearch={...readQueueSearch("library"),website,sort:field("library-sort").value,indexed:field("library-indexed").value,
+  librarySearch={...readQueueSearch("library"),website,sort:field("library-sort").value,indexed:field("library-indexed").value,reposts:field("library-reposts").value,
     since:field("library-since").value.trim(),
     until:field("library-until").value.trim(),origin:field("library-source-tag-origin").value};
   rememberNavigation();
@@ -12152,7 +12170,7 @@ function setMonitoredScope(prefix,scope){
 }
 function restoreLibrarySearch(){
   restoreQueueSearch("library",librarySearch);
-  for(const name of ["sort","indexed"])field("library-"+name).value=librarySearch[name]||"";
+  for(const name of ["sort","indexed","reposts"])field("library-"+name).value=librarySearch[name]||"";
   field("library-since").value=librarySearch.since;
   field("library-until").value=librarySearch.until;
   field("library-source-tag-origin").value=librarySearch.origin;

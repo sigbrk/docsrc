@@ -34,6 +34,7 @@ POLL_TIERS = ("high", "standard", "low")
 class TwitterPage(PollResult):
     usable: int
     capacity_sample: int | None
+    has_older: bool = False
 
 
 class TwitterAccount(SourceMetadata):
@@ -214,5 +215,5 @@ class TwitterConnector:
             page.next_cursor is not None or page.scanned>=requested) else None
         if page.next_cursor is not None and older<OLDER_PAGE_BOUNDARY:
             next_cursor={**state,"pages":pages,"cursor":page.next_cursor,"seen":history,"older_pages":older}
-            return TwitterPage(discoveries,next_cursor,"continuation",page.usable,sample)
-        return TwitterPage(discoveries,reset,"provider_window",page.usable,sample)
+            return TwitterPage(discoveries,next_cursor,"continuation",page.usable,sample,page.has_older)
+        return TwitterPage(discoveries,reset,"provider_window",page.usable,sample,page.has_older)

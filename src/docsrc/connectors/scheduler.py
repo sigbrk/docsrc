@@ -800,9 +800,20 @@ class Scheduler:
             if definition["kind"]=="twitter":
                 providers=set()
                 timings={}
+                legacy=None
                 key_ready=any(config.uses_twex(a) for a in config.accounts) and twex.configured(self.library.installation.state)
                 for source,account in zip(authors,config.accounts):
-                    provider=ts.live_provider(config,account,schedules[ws.member_key(account)]) if key_ready else "twitter"
+                    member=schedules[ws.member_key(account)]
+                    resume=archive.history_resume(config,account,member)
+                    if resume:
+                        source["archive_resume_at"]=resume["oldest"]
+                        source["archive_exhausted"]=resume["exhausted"]
+                    elif (key_ready and config.uses_twex(account) and source["initial_mode"]=="backfill"
+                          and member["last_completed_end"] and "history_boundary" not in member):
+                        if legacy is None:
+                            legacy=archive.legacy_backfills(self.db,row)
+                        source["archive_search_before"]=legacy.get(ws.member_key(account))
+                    provider=ts.live_provider(config,account,member) if key_ready else "twitter"
                     if provider not in timings:
                         timings[provider]=ts.provider_timing(self.db,now,provider)
                     source["effective_backend"]=provider
@@ -1803,6 +1814,9 @@ class Scheduler:
         if lease.author_key is not None:
             plan.update(author=lease.author_key,activity=activity)
         if isinstance(result,TwitterPage):
+            if lease.definition.initial_mode=="backfill":
+                plan["backfill_page"]={"has_older":result.has_older,
+                    "oldest":min((_stamp(_parse(d.metadata.published_at)) for d in result.items),default=None)}
             plan["twitter_sample"]={"capacity":result.capacity_sample,"hours":dict(hours),
                                     "recent":recent,"new":len(fresh)}
         encoded=_json(plan)
@@ -2083,6 +2097,9 @@ class Scheduler:
                 window["activity_count"]=window.get("activity_count",0)+plan.get("activity",0)
             if "twitter_sample" in plan:
                 twitter_activity.settle_page(window,plan["twitter_sample"])
+                if window.get("initial_backfill"):
+                    state=accounting["author_schedule"][lease.author_key]
+                    archive.record_backfill(state,lease,plan,counts)
             accumulated=Counter(window["counts"])
             accumulated.update(counts)
             window["counts"]=dict(accumulated)

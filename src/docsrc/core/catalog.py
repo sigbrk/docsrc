@@ -411,11 +411,17 @@ class Catalog:
              *, query: str | None = None, limit: int = 100, offset: int = 0,
              semantic_unindexed: bool = False,
              version_ids: tuple[str, ...] | None = None, tag_origin: str = "all", source_filter: SourceFilter | None = None,
-             bookmarked: bool = False, website: str = "", indexed: bool | None = None, sort: str = "default"):
+             bookmarked: bool = False, website: str = "", indexed: bool | None = None, sort: str = "default", reposts: bool = False):
         actor.require(collection)
         if not 1 <= limit <= 10001 or not 0 <= offset <= 1_000_000:
             raise ValueError("invalid library page")
         conditions,args=self._scope(selection,collection,tag_origin=tag_origin,source_filter=source_filter,website=website)
+        if reposts:
+            from docsrc.acquisition.tweet_identity import repost_text
+            self.db.create_function("docsrc_repost",1,repost_text,deterministic=True)
+            conditions.append("""s.namespace='tweet_status' AND EXISTS (
+                SELECT 1 FROM tweet_match_index rt WHERE rt.document_id=s.id
+                AND rt.status_id=s.external_id AND docsrc_repost(rt.text))""")
         if indexed is not None:
             conditions.append("sc.document_id IS NOT NULL" if indexed else "sc.document_id IS NULL")
         if semantic_unindexed:
@@ -527,14 +533,14 @@ class Catalog:
                dashboard_preview: Callable[[bytes,str,list[dict[str,str]]],dict] | None = None,
                tag_origin: str = "all", monitored_source: str = "",
                bookmarked: bool = False, website: str = "", include_source_priority: bool = False,
-               indexed: bool | None = None, sort: str = "default") -> dict:
+               indexed: bool | None = None, sort: str = "default", reposts: bool = False) -> dict:
         if not 1<=limit<=100:
             raise ValueError("search limit must be 1–100")
         from .source_filter import load_source_filter
         source_filter=load_source_filter(self.db,actor,collection,monitored_source) if monitored_source else None
         sql,args,count_sql,count_args=self._rows_sql(actor,selection,collection,query=query,
             limit=limit+1,offset=offset,tag_origin=tag_origin,source_filter=source_filter,bookmarked=bookmarked,website=website,
-            indexed=indexed,sort=sort)
+            indexed=indexed,sort=sort,reposts=reposts)
         rows=self._page_rows(sql,args)
         total=len(rows) if not offset and len(rows)<=limit else self.db.execute(count_sql,count_args).fetchone()[0]
         images={}

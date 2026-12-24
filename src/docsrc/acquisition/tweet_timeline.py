@@ -19,6 +19,7 @@ from docsrc.core.models import AcquisitionRequest, Artifact, DocumentMetadata, D
 from .tweet_fetch import live_http,LiveTweetFetcher,TweetResponse
 from .author_urls import TWITTER_HOSTS, TWITTER_TABS, profile_route
 from .network import MAX_TIMELINE_CURSOR_BYTES, ProviderResponseError
+from .tweet_identity import repost_text
 from .tweet_identity import live_status_id, live_node_id, live_date_fields, normalize_twitter_author_key
 
 HOST = "api.fxtwitter.com"
@@ -326,6 +327,7 @@ class TimelinePage:
     all_before_window: bool = False
     # Distinct eligible focal statuses, including those outside the time window.
     usable: int = 0
+    has_older: bool = False
     # Provider order is not guaranteed (e.g. pinned posts), so do not claim
     # complete history or stop solely because an old date appeared.
 
@@ -416,6 +418,7 @@ def fetch_page(author_url: str, *, begin: datetime, end: datetime,
     entries=[]
     entry_nodes=[]
     other=outside=0
+    has_older=False
     dates=[]
     page_nodes={}
     page_revisions={}
@@ -423,6 +426,8 @@ def fetch_page(author_url: str, *, begin: datetime, end: datetime,
     for raw_node in results:
         if not isinstance(raw_node,dict):
             raise ProviderResponseError("invalid timeline result")
+        if raw_node.get("retweeted_tweet") or repost_text(raw_node.get("text")):
+            continue
         if raw_node.get("type")=="tombstone":
             # Unavailable/deleted posts are not new content. A missing status
             # is never a deletion command.
@@ -460,6 +465,8 @@ def fetch_page(author_url: str, *, begin: datetime, end: datetime,
             continue
         if include_replies or not any(LiveTweetFetcher.parent(node)):
             usable.add(sid)
+        if published<begin:
+            has_older=True
         if not begin<=published<end:
             outside+=1
             continue
@@ -504,7 +511,7 @@ def fetch_page(author_url: str, *, begin: datetime, end: datetime,
         request=replace(item.request,observation_assets=(*item.request.observation_assets,asset))
         entries[index]=replace(item,request=request)
     page=TimelinePage(tuple(entries),bottom,len(results),other,outside,page_digest,
-                      bool(dates) and all(date<begin for date in dates),len(usable))
+                      bool(dates) and all(date<begin for date in dates),len(usable),has_older)
     if bottom is not None and bottom==cursor:
         return page.finish_at_repeated_cursor()
     return page

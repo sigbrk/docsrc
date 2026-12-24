@@ -240,6 +240,109 @@ class TwexTest(unittest.TestCase):
         self.assertEqual(job["last_backend"],"twexapi")
         self.assertEqual(archive.quota(self.db,"twexapi",self.now)["archive_attempts"],3)
 
+    def test_archive_reuses_first_uncovered_page(self):
+        item=self.configure(enabled=False)
+        cursors=[]
+        def read(url,*args,**kw):
+            if url!=twex.PAGE:
+                return self.read(url,*args,**kw)
+            cursor=kw["json_body"].get("next_cursor")
+            cursors.append(cursor)
+            posts=[tweet()] if not cursor else [dict(tweet("40"),created_at=(NOW-timedelta(days=3)).isoformat())]
+            return json.dumps({"data":posts,"has_next_page":not cursor,"next_cursor":"private-boundary" if not cursor else None}).encode()
+        with patch.object(twex.network,"fetch",read):
+            for _ in range(2):
+                self.now+=timedelta(minutes=1)
+                result=self.s.poll(LOCAL_OWNER,item["id"],author_url="https://x.com/Fixture")
+                self.assertIsNone(result["error_code"],result.get("last_poll_error"))
+            self.assertEqual(cursors,[None,"private-boundary"])
+            self.assertTrue(result["authors"][0]["archive_resume_at"])
+            self.assertNotIn("private-boundary",str(result["authors"]))
+            self.s=Scheduler(self.s.library,get=self.fx,clock=lambda:self.now)
+            item=self.s.control(LOCAL_OWNER,item["id"],item["revision"],enabled=True)
+            self.s.archives.control(LOCAL_OWNER,item["id"],"https://x.com/Fixture","archive_start",
+                                    item["revision"],item["generation"],None,None)
+            self.step(130)
+            job=self.step(140)
+            self.assertEqual(cursors,[None,"private-boundary","private-boundary"])
+            self.assertEqual(job["pending"],1,job)
+
+    def test_fx_mixed_page_is_revisited_and_cursor_is_provider_specific(self):
+        from urllib.parse import parse_qs,urlsplit
+        pages=[]
+        def fx(url,*args):
+            cursor=parse_qs(urlsplit(url).query).get("cursor",[None])[0]
+            pages.append(cursor)
+            if cursor:
+                return page(node(10,date=NOW-timedelta(days=3)),node(30))
+            return page(node(42),bottom="fx-boundary")
+        self.s.get=fx
+        item=self.s.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="backfill",
+            backfill_days=1,admission_default="auto_save",settings={"accounts":[
+                {"author_url":"https://x.com/Fixture","enabled":False,"media":"none","include_thread":False}]}))
+        for _ in range(2):
+            self.now+=timedelta(minutes=1)
+            result=self.s.poll(LOCAL_OWNER,item["id"],author_url="https://x.com/Fixture")
+            self.assertIsNone(result["error_code"])
+        item=self.s.control(LOCAL_OWNER,item["id"],item["revision"],enabled=True)
+        self.s.archives.control(LOCAL_OWNER,item["id"],"https://x.com/Fixture","archive_start",
+                                item["revision"],item["generation"],None,None)
+        job=self.step(180)
+        self.assertEqual(pages,[None,"fx-boundary","fx-boundary"])
+        self.assertEqual(job["pending"],2)
+        self.assertEqual(job["counts"]["saved"],0)
+
+    def test_legacy_dated_history_is_opt_in(self):
+        item=self.configure(enabled=False)
+        self.now+=timedelta(minutes=1)
+        self.s.poll(LOCAL_OWNER,item["id"],author_url="https://x.com/Fixture")
+        with self.db:
+            self.db.execute("""UPDATE connector_runtime SET counts=json_remove(counts,
+                '$.author_schedule."https://x.com/fixture".history_boundary')""")
+        item=self.s.control(LOCAL_OWNER,item["id"],item["revision"],enabled=True)
+        self.assertTrue(item["authors"][0]["archive_search_before"])
+        self.s.archives.control(LOCAL_OWNER,item["id"],"https://x.com/Fixture","archive_start_older",
+                                item["revision"],item["generation"],None,None)
+        self.step(70)
+        def read(url,*args,**kw):
+            self.assertEqual(url,twex.SEARCH)
+            bound=int((NOW-timedelta(hours=1)).timestamp())+1
+            self.assertEqual(kw["json_body"],{"searchTerms":[f"from:Fixture until_time:{bound} -filter:retweets"],"sortBy":"Latest"})
+            return b'{"data":[],"has_next_page":false}'
+        with patch.object(twex.network,"fetch",read):
+            self.assertEqual(self.step(80)["status"],"completed")
+
+    def test_repost_only_page_still_continues(self):
+        item=self.start_history()
+        self.step(0)
+        def read(url,*args,**kw):
+            self.assertEqual(url,twex.PAGE)
+            cursor=kw["json_body"].get("next_cursor")
+            posts=[dict(tweet(),full_text="RT @other: forwarded"),dict(tweet("44"),retweeted_tweet={"id":"1"})]
+            if cursor:
+                self.assertEqual(cursor,"next")
+                posts=[dict(tweet("45"),full_text="RT is a useful abbreviation",quote=tweet("46"))]
+            return json.dumps({"data":posts,"has_next_page":not cursor,"next_cursor":"next" if not cursor else None}).encode()
+        with patch.object(twex.network,"fetch",read):
+            job=self.step(5)
+            self.assertEqual(job["pending"],0)
+            self.assertEqual(job["status"],"running")
+            self.assertEqual(self.step(10)["pending"],1)
+        self.assertEqual(self.calls,[twex.BALANCE])
+
+    def test_library_reposts_use_focal_text(self):
+        from docsrc.core.catalog import Catalog
+        from docsrc.core.commands import IntakeRequest
+        from docsrc.core.models import AdmissionPolicy
+        from docsrc.acquisition.tweet import tweet as packet
+        for sid,text in [("91","RT @other: text"),("92","RT news"),("93","Discussing RT @other: text")]:
+            data=packet("https://x.com/fixture/status/"+sid,include_thread=False,media_mode="none",
+                        request_transport=lambda *a,**kw:json.dumps({"code":200,"tweet":node(sid,text=text)}).encode())
+            self.s.library.save(LOCAL_OWNER,IntakeRequest("save-"+sid,"reference",AdmissionPolicy.AUTO_SAVE,data))
+        result=Catalog(self.s.library).search(LOCAL_OWNER,reposts=True)
+        self.assertEqual(result["total"],1)
+        self.assertEqual(result["items"][0]["external_id"],"91")
+
     def test_archive_override_restarts_old_fx_cursor_under_twex_quota(self):
         item=self.configure("fxtwitter","twexapi",enabled=False)
         item=self.s.control(LOCAL_OWNER,item["id"],item["revision"],enabled=True)

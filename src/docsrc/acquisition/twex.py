@@ -12,6 +12,7 @@ from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 from . import network, pacing
+from .tweet_identity import repost_text
 from .provider_read import request_observer
 from .cookies import CookieAccessError
 from .api_keys import api_key
@@ -21,6 +22,7 @@ from .tweet_fetch import TweetResponse
 HOST = "api.twexapi.io"
 BASE = "https://" + HOST
 PAGE = BASE + "/twitter/tweets-replies/page"
+SEARCH = BASE + "/twitter/advanced_search/page"
 THREAD = BASE + "/twitter/tweets/thread_by_id"
 LOOKUP = BASE + "/twitter/tweets/lookup"
 BALANCE = BASE + "/balance"
@@ -103,7 +105,7 @@ def _error(state: Path, code: int, detail: str) -> str:
 
 
 def fetch(state: Path, url: str, size: int, host: str, *, payload=None) -> bytes:
-    if host != HOST or url not in (PAGE, THREAD, LOOKUP, BALANCE):
+    if host != HOST or url not in (PAGE, SEARCH, THREAD, LOOKUP, BALANCE):
         raise ValueError("unexpected TwexAPI endpoint")
     try:
         token = key(state)
@@ -236,8 +238,9 @@ def normalize(url: str, obj: dict, payload: dict | list) -> dict:
     rows = obj["data"]
     if not isinstance(rows, list):
         raise ValueError
-    nodes = [post(row) for row in rows if row is not None and not row.get("retweeted_tweet")]
-    if url == PAGE:
+    nodes = [post(row) for row in rows if row is not None and not row.get("retweeted_tweet")
+             and not (url in (PAGE, SEARCH) and repost_text(row.get("full_text") or row.get("text")))]
+    if url in (PAGE, SEARCH):
         more = obj["has_next_page"]
         cursor = cursor_value(obj.get("next_cursor"))
         if type(more) is not bool or (more and not cursor):
@@ -290,7 +293,8 @@ def supports_lookup(url: str) -> bool:
     return parts.hostname == FX and bool(re.fullmatch(r"/(2/thread|i/status)/(\d+)", parts.path))
 
 
-def route(state: Path, enabled: bool, get, *, history: bool = False, check_balance: bool = False):
+def route(state: Path, enabled: bool, get, *, history: bool = False, check_balance: bool = False,
+          search_until: int | None = None):
     """Route shared fetcher requests. A continuation always belongs to one provider."""
     def request(url: str, size: int, host: str) -> bytes:
         parts = urlsplit(url)
@@ -307,6 +311,10 @@ def route(state: Path, enabled: bool, get, *, history: bool = False, check_balan
                 refresh(get)
             endpoint = PAGE
             payload = {"screen_name": timeline[1]}
+            if history and search_until is not None:
+                endpoint = SEARCH
+                payload = {"searchTerms": [f"from:{timeline[1]} until_time:{search_until} -filter:retweets"],
+                           "sortBy": "Latest"}
             if cursor:
                 payload["next_cursor"] = cursor[len(PREFIX):]
                 # On failover replay from the head, never leak a foreign cursor.

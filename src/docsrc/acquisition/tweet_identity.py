@@ -12,6 +12,11 @@ from urllib.parse import urlparse
 TWITTER_AUTHOR_KEY_RE = re.compile(r"^[A-Za-z0-9_]{1,15}$")
 
 
+def repost_text(value: object) -> bool:
+    """Canonical X repost attribution on the focal status only."""
+    return isinstance(value, str) and bool(re.match(r"^\s*RT\s+@[A-Za-z0-9_]{1,15}:", value))
+
+
 def normalize_twitter_author_key(value: str | None) -> str:
     value = (value or "").strip().lstrip("@")
     if TWITTER_AUTHOR_KEY_RE.fullmatch(value):

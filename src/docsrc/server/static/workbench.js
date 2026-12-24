@@ -328,7 +328,7 @@ const desk=(()=>{
     const sort=field(prefix+"-sort");
     sort.addEventListener("change",()=>rememberOrder(prefix));
     if(!stage){
-      sort.onchange=field("library-indexed").onchange=report(submitLibrarySearch);
+      sort.onchange=field("library-reposts").onchange=field("library-indexed").onchange=report(submitLibrarySearch);
     }else{
       const toolbar=form.querySelector(".queue-search");
       toolbar.append(field("stage-classify"),field("stage-reclassify"));

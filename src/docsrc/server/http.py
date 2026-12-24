@@ -294,7 +294,7 @@ class ConnectorConfigInput(Strict):
 
 class ConnectorControlInput(Strict):
     revision: int=Field(ge=1)
-    action: str=Field(pattern=r"^(pause|resume|poll|discard_pending|delete|remove_source|archive_start|archive_pause|archive_resume|archive_skip|archive_cancel)$")
+    action: str=Field(pattern=r"^(pause|resume|poll|discard_pending|delete|remove_source|archive_start|archive_start_full|archive_start_older|archive_pause|archive_resume|archive_skip|archive_cancel)$")
     digest: str | None=Field(default=None,pattern=r"^[0-9a-f]{64}$")
     generation: str | None=Field(default=None,pattern=r"^[0-9a-f]{32}$")
     author_url: str | None=Field(default=None,max_length=2048)
@@ -318,6 +318,7 @@ class ArchiveQuotaInput(Strict):
 
 class SearchInput(Strict):
     indexed: bool | None = None
+    reposts: bool = False
     sort: Literal["default","newest","oldest","title"] = "default"
     bookmarked: bool = False
     monitored_source: str = Field(default="",pattern=r"^(?:[0-9a-f]{32})?$")
@@ -1471,7 +1472,7 @@ class Handler(BaseHTTPRequestHandler):
             result=Catalog(lib).search(actor,Selection(tuple(m.author),tuple(m.tags),tuple(m.kind),m.since,m.until,tuple(m.topics)),collection,
                                                query=m.query,limit=m.limit,offset=m.offset,dashboard_preview=preview,tag_origin=m.tag_origin,
                                                monitored_source=m.monitored_source,bookmarked=m.bookmarked,website=m.website,
-                                               indexed=m.indexed,sort=m.sort)
+                                               indexed=m.indexed,sort=m.sort,reposts=m.reposts)
             if m.dashboard_previews:
                 result["library_sequence"]=library_sequence(lib,collection)
             self._json(200,result)

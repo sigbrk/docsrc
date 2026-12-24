@@ -67,6 +67,50 @@ def prune_checkpoint(state, kind, source_key, excluded):
     return True, focal_removed
 
 
+def record_backfill(state, lease, plan, counts):
+    """Advance only over a contiguous prefix of fully settled X pages."""
+    page=plan.get("backfill_page")
+    previous=state.get("history_boundary",{})
+    current=(lease.cursor or {}).get("cursor")
+    account=ws.settings(lease.definition).accounts[0]
+    if (not page or page["has_older"] or not account.include_replies
+            or previous.get("cursor")!=current or previous.get("closed")
+            or any(n and key not in {"saved","duplicate","suppressed","replayed"} for key,n in counts.items())):
+        # Re-read the first mixed page. It may also contain unprocessed posts.
+        state.setdefault("history_boundary",{})["closed"]=True
+        return
+    oldest=min(filter(None,(page["oldest"],previous.get("oldest"))),default=None)
+    state["history_boundary"]={"cursor":plan["cursor"]["cursor"],"oldest":oldest,
+                               "backend":state.get("last_timeline_backend"),
+                               "exhausted":plan["coverage"]!="continuation"}
+
+
+def history_resume(config,account,member):
+    boundary=member.get("history_boundary")
+    if not boundary or not boundary.get("oldest"):
+        return None
+    if boundary.get("backend")!=("twexapi" if config.uses_twex(account) else "twitter"):
+        return None
+    return boundary
+
+
+def legacy_backfills(db,connector):
+    """Dated search is opt-in. Only use this connector's own accepted posts."""
+    rows=db.execute("""WITH members AS MATERIALIZED (
+        SELECT key, json_extract(value,'$.created_at') AS started
+        FROM json_each((SELECT counts FROM connector_runtime WHERE instance_id=?),'$.author_schedule')
+    ) SELECT t.author_key, min(json_extract(v.metadata,'$.published_at')) AS oldest
+        FROM connector_items ci JOIN requests r ON r.id=ci.request_id
+        JOIN versions v ON v.id=r.version_id JOIN tweet_match_index t ON t.document_id=v.document_id
+        JOIN documents d ON d.id=t.document_id
+        JOIN members m ON m.key='https://x.com/'||t.author_key
+        WHERE ci.instance_id=? AND r.collection=? AND r.actor=? AND d.visibility='active'
+        AND ci.observed_at>=m.started
+        AND ci.disposition IN ('saved','duplicate') GROUP BY t.author_key""",
+        (connector["id"],connector["id"],connector["collection"],"connector-"+connector["generation"]))
+    return {"https://x.com/"+row["author_key"]:row["oldest"] for row in rows if row["oldest"]}
+
+
 def _next_live_poll(db, before, provider):
     """Reserve headroom only for live authors using this backend."""
     earliest=None
@@ -276,6 +320,7 @@ class ArchiveManager:
             json_extract(state,'$.quota_provider') AS quota_provider,
             json_extract(state,'$.anchor') AS started_at,
             json_extract(state,'$.oldest_at') AS oldest_at,
+            json_extract(state,'$.resumed_from') AS resumed_from,
             json_extract(state,'$.counts') AS counts,
             json_extract(state,'$.last_error') AS last_error,
             json_array_length(state,'$.pending') AS pending,
@@ -332,7 +377,7 @@ class ArchiveManager:
             raise Conflict("Connector changed; refresh before changing archival.")
         if json.loads(connector["definition"])["kind"] not in PROVIDERS:
             raise ValueError("Historical archival is not supported for this source.")
-        definition, config, _, _ = self.scheduler._watch_state(connector)
+        definition, config, members, _ = self.scheduler._watch_state(connector)
         source_key = ws.watch_key(source_key, definition.kind)
         if definition.kind not in PROVIDERS or source_key not in {ws.member_key(a) for a in config.accounts}:
             raise ValueError("Historical archival is not supported for this source.")
@@ -342,7 +387,7 @@ class ArchiveManager:
             raise Conflict("Archive changed; refresh before changing archival.")
         now = stamp(self.clock())
         with self.db:
-            if action == "archive_start":
+            if action == "archive_start" or (action in ("archive_start_full","archive_start_older") and definition.kind=="twitter"):
                 if row and row["status"] in {"running", "paused"}:
                     raise Conflict("An archive already exists; resume or cancel it first.")
                 state = {"anchor": now, "last_step_at": now, "pending": [], **HISTORY_ADAPTERS[definition.kind].initial_checkpoint(),
@@ -350,6 +395,20 @@ class ArchiveManager:
                 if definition.kind=="twitter":
                     account=next(a for a in config.accounts if ws.member_key(a)==source_key)
                     state["quota_provider"]="twexapi" if config.uses_twex(account) else "twitter"
+                    resume=history_resume(config,account,members[source_key])
+                    if action=="archive_start_older":
+                        member=members[source_key]
+                        oldest=legacy_backfills(self.db,connector).get(source_key)
+                        if (not oldest or not config.uses_twex(account) or "history_boundary" in member
+                                or not member["last_completed_end"]
+                                or ws.effective_initial(definition,account)[0]!="backfill"):
+                            raise Conflict("No saved X backfill is available for dated search.")
+                        # Include the boundary second to cover timestamps shared by multiple statuses.
+                        state.update(search_until=int(datetime.fromisoformat(oldest).timestamp())+1,
+                                     resumed_from=oldest)
+                    if resume and action=="archive_start":
+                        state.update(cursor=resume["cursor"],exhausted=resume["exhausted"],
+                                     resumed_from=resume["oldest"])
                 self.db.execute("INSERT OR REPLACE INTO connector_archives VALUES (?,?,?,1,'running',?,?)",
                                 (instance_id, source_key, uuid4().hex, now, encoded(state)))
             else:

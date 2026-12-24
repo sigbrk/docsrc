@@ -316,6 +316,13 @@ async function assertLibraryWebsiteFilters(page) {
     await request;
     await chip("Substack").waitFor({state:"hidden"});
     await page.getByRole("button",{name:"Clear filters",exact:true}).click();
+    await openQueueFilters(page,"library");
+    const reposts=page.locator("#library-reposts");
+    const matches=page.waitForResponse(r=>r.url().endsWith("/library/search")&&r.request().postDataJSON()?.reposts);
+    await reposts.selectOption("only");
+    assert.equal((await matches).status(),200);
+    await page.getByRole("button",{name:"Clear filters",exact:true}).click();
+    assert.equal(await reposts.inputValue(),"");
   }finally{
     await page.unroute(suggestions);
     await page.getByRole("button",{name:"Overview",exact:true}).click();
@@ -1357,6 +1364,14 @@ async function assertArchiveHttpInspector(page,publication){
       await card.getByLabel("Default X backend",{exact:true}).waitFor({state:"detached"});
       await providerView(card,"telemetry");
       await card.getByText(/TwexAPI · Balance unavailable/).waitFor();
+      for(const [key,checked] of [["archive_resume_at",true],["archive_search_before",false]]){
+        await page.evaluate(key=>confirmArchive({definition:{kind:"twitter"},enabled:true},
+          {[key]:new Date().toISOString()},{}),key);
+        const dialog=page.getByRole("dialog",{name:"Archive history",exact:true});
+        assert.equal(await dialog.getByRole("checkbox").isChecked(),checked);
+        if(!checked)await dialog.getByText(/15 credits per result/).waitFor();
+        await dialog.getByRole("button",{name:"Cancel"}).click();
+      }
       const backendTabs=card.getByRole("navigation",{name:"Backend telemetry"});
       for(const label of ["TwexAPI","FxTwitter","Overview"]){
         await backendTabs.getByRole("button",{name:label,exact:true}).click();
