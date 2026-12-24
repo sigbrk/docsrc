@@ -7,6 +7,7 @@ export type RecentReceipt = {
     destination: string;
     checkedAt?: number;
     stale: boolean;
+    rejected?: boolean;
     outcome: Outcome;
     items: Array<Omit<Receipt['items'][number], 'user_assessment'> & { confidence?: string }>;
 };

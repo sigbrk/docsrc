@@ -172,7 +172,7 @@ serve(state, 0)
   s=await connect("Office",office.origin);const officeId=s.activeProfile;
   await call("remember",{profileId:officeId,destination:"history"});
   const originalFetch=globalThis.fetch;
-  let pausedDiscovery,pausedLookup,officeCaptureRevision,dropReceipt=false,recordTweetDrafts=false;
+  let pausedDiscovery,pausedLookup,pausedVideo,officeCaptureRevision,dropReceipt=false,recordTweetDrafts=false;
   const tweetDrafts=[],biologyCaptures=[];
   const pauseDiscovery=()=>{
    const waiting=Promise.withResolvers(),release=Promise.withResolvers();
@@ -188,6 +188,10 @@ serve(state, 0)
    if(pausedLookup&&String(input)===home.origin+"/api/v2/collections/biology/capture-lookup")await pausedLookup.promise;
    if(init?.method==="POST"&&String(input)===home.origin+"/api/v2/collections/biology/captures")
     biologyCaptures.push(JSON.parse(init.body));
+   if(pausedVideo&&init?.method==="POST"&&String(input).endsWith("/captures")){
+    pausedVideo.waiting.resolve();
+    await pausedVideo.release.promise;
+   }
    const response=await originalFetch(input,init);
    if(officeCaptureRevision!==undefined&&String(input)===office.origin+"/api/v2/capabilities"&&response.ok){
     const caps=await response.json();
@@ -604,7 +608,25 @@ serve(state, 0)
   assert.match(await page.locator("#captureSteps").innerText(),/Video 1 was not downloaded/);
   assert.doesNotMatch(await page.locator("#notice").innerText(),/Pending submissions/);
   await page.getByRole("button",{name:"Save to library",exact:true}).waitFor();
-  assert.equal(await page.locator("#recentReceipts .receipt-detail").filter({hasText:"HTTP 403"}).count(),0);
+  assert.equal(await page.locator("#recentReceipts .receipt-detail").filter({hasText:"HTTP 403"}).count(),1);
+  // Close the popup while the background owns a second video submission.
+  pausedVideo={waiting:Promise.withResolvers(),release:Promise.withResolvers()};
+  await page.locator("#submit").click();
+  await pausedVideo.waiting.promise;
+  const popupUrl=page.url();
+  await page.goto("about:blank");
+  const pendingVideo=biologyCaptures.at(-1).capture_id;
+  assert.ok((await call("pendingCaptures")).some(p=>p.id===pendingVideo&&p.working));
+  pausedVideo.release.resolve();
+  pausedVideo=undefined;
+  for(let i=0;i<100&&(await call("pendingCaptures")).some(p=>p.id===pendingVideo);i++)
+   await new Promise(resolve=>setTimeout(resolve,50));
+  await page.goto(popupUrl);
+  await page.locator("#recentReceipts .receipt-label").first().filter({hasText:"Failed"}).waitFor();
+  const failedRow=page.locator("#recentReceipts li").first();
+  assert.equal(await failedRow.locator("[title]").getAttribute("title"),pendingVideo);
+  assert.match(await failedRow.innerText(),/HTTP 403/);
+  assert.equal(await page.locator("#receiptDetails").isVisible(),false);
   const visiblePost=await captureAutomatic("https://x.com/example/status/46",`<article data-testid="tweet">
    <a href="/example/status/46"><time>Dec 1</time></a><div data-testid="tweetText">The post from Firefox.</div></article>`,
    {notice:"Visible X post saved. Native retrieval was unavailable."});

@@ -498,12 +498,26 @@ test('A confirmed save rejection explains the blocker and leaves the popup usabl
  const m=await fixture(t,{trusted:true,collections:['biology']});
  const s=await connect(m,'Save failure');
  m.controls.captureRejection='The Library version history location is occupied.';
- const rejected=await send(s,draft(s,crypto.randomUUID(),{handling:'retain',sensitivity:'public'}));
+ const request=draft(s,crypto.randomUUID(),{handling:'retain',sensitivity:'public'});
+ const rejected=await send(s,request);
  assert.equal(rejected.submissionError,m.controls.captureRejection);
  assert.deepEqual(rejected.pendingCaptures,[]);
+ const reopened=await refresh(await msg('popupState'));
+ assert.equal(reopened.last.id,request.clientKey);
+ assert.equal(reopened.last.outcome.label,'Failed');
+ assert.equal(reopened.last.outcome.detail,'Save · '+m.controls.captureRejection);
+ assert.equal(reopened.last.stale,false);
+ assert.equal(savedPending(request.clientKey),undefined);
+ assert.doesNotMatch(JSON.stringify(session.data),/Private retry reason|synthetic assessment|example.org\/article/);
+ assert.equal((await send(s,request)).submissionError,m.controls.captureRejection);
+ assert.equal(m.statusRequests.length,0);
+ assert.equal(m.requests.length,1);
  m.controls.captureRejection=undefined;
  const next=await send(s,draft(s,crypto.randomUUID(),{handling:'retain',sensitivity:'public'}));
  assert.equal(next.last.outcome.label,'Submitted');
+ const mixed=await refresh(next);
+ assert.deepEqual(mixed.recent.map(e=>e.outcome.label),['Submitted','Failed']);
+ assert.equal(m.statusRequests.length,1);
  await clean();
 });
 

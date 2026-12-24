@@ -110,6 +110,7 @@ browser.runtime.onMessage?.addListener((message,sender)=>{
         void call<ViewState>('popupState').then(s=>{
             if(s.activeProfile!==state.activeProfile||s.viewBinding!==state.viewBinding)return;
             completedId=s.last?.id;
+            rejectedCapture=undefined;
             state={...state,recent:s.recent,last:s.last};
             renderProgress();
             renderReceipts(state);
@@ -266,11 +267,12 @@ function renderProgress(entries=state.pendingCaptures??[]) {
     const aggregate=count>1&&!foreground;
     const receipt=!current&&completedId&&state.last?.id===completedId&&!state.last.stale?state.last:undefined;
     const results=videoSteps(receipt?.items[0]?.video_results);
-    if(!current&&!receipt&&rejectedCapture){
+    const rejection=receipt?.rejected?receipt.outcome.detail:rejectedCapture;
+    if(!current&&rejection){
         text('capturePhase','Capture failed');
-        results.push({text:rejectedCapture,tone:'warn'});
+        results.push({text:rejection,tone:'warn'});
     }
-    if(receipt&&results.length)text('capturePhase',receipt.outcome.label+' · Video and captions');
+    if(receipt&&!receipt.rejected&&results.length)text('capturePhase',receipt.outcome.label+' · Video and captions');
     const inLadder=renderCaptureSteps(aggregate?[]:current?.progress?.phases??[],
         aggregate?undefined:current?.progress?.phase,results);
     if (current) {
@@ -316,19 +318,19 @@ function renderReceipts(s: ViewState) {
         detail.className = 'receipt-detail';
         detail.textContent = (entry.stale ? 'Last known: ' + entry.outcome.label + '. ' : '') + entry.outcome.detail;
         row.append(heading, meta);
-        if (index === 0) row.append(detail);
+        if (index === 0 || entry.rejected) row.append(detail);
         else row.title = detail.textContent;
         rows.append(row);
     }
-    hide('receiptDetails',!s.last);
-    if (s.last) {
+    hide('receiptDetails',!s.last||!!s.last.rejected);
+    if (s.last&&!s.last.rejected) {
         const i = s.last.items[0]!;
         text('receiptText', `ID: ${s.last.id}\nDestination: ${s.last.destination}\nLast known server state: ${i.state}${i.reason ? ' (' + i.reason + ')' : ''}${i.version_id ? '\nVersion: ' + i.version_id : ''}${i.reference_state ? '\nReference: ' + i.reference_state : ''}${i.disposition ? '\nDisposition: ' + i.disposition : ''}${i.retention ? '\nRetention: ' + i.retention : ''}${i.accepted_scope ? '\nAccepted scope: ' + i.accepted_scope : ''}${i.coverage ? '\nCoverage: ' + i.coverage : ''}${i.retrieval_state ? '\nRetrieval: ' + i.retrieval_state : ''}${i.handling_intent ? '\nHandling: ' + i.handling_intent : ''}${i.confidence && i.confidence !== 'unassessed' ? '\nHuman confidence: ' + i.confidence : ''}${i.delivery_state ? '\nDelivery: ' + i.delivery_state : ''}`);
     } else text('receiptText', '');
     const staleCount=entries.filter(entry=>entry.stale).length;
     text('receiptFeedback',refreshing?'Checking server status…':staleCount?
         'Refresh receipts · '+staleCount+' '+(staleCount===1?'receipt':'receipts')+' unavailable. Showing last confirmed statuses. Check the connection and use Refresh.':'');
-    $<HTMLButtonElement>('refresh').disabled = refreshing || !s.connected;
+    $<HTMLButtonElement>('refresh').disabled = refreshing || !s.connected || !entries.some(entry=>!entry.rejected);
 }
 function show(s: ViewState) {
     state = s;
@@ -658,7 +660,7 @@ async function refreshRecent(reportFailure=false) {
         }
     } catch(error) {
         if(mark===connectionCheck&&state.activeProfile===profileId&&state.viewBinding===binding){
-            const recent=state.recent?.map(entry=>({...entry,stale:true}));
+            const recent=state.recent?.map(entry=>entry.rejected?entry:{...entry,stale:true});
             state={...state,recent,last:recent?.[0]};
             if(reportFailure)notice(failure('Refresh capture receipts',error,serverLabel(profileId),'Check the server connection and try Refresh again.'),true);
         }

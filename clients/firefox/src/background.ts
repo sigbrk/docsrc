@@ -213,7 +213,14 @@ async function requireConnection() {
     await checkPermissions(a.opts.base);
     return {server,opts:a.opts,a};
 }
-function publicReceipt(entry:ReceiptEntry) {
+// A confirmed rejection has no receipt to refresh. Keep only its bounded
+// diagnostic and operation in the same destination-scoped session history.
+type Rejection = Pick<ReceiptEntry,'base'|'binding'|'historyBinding'|'clientKey'|'submittedAt'|'requestDigest'|'checkedAt'> &
+    {destination:string; rejection:string; operation:string};
+type HistoryEntry = ReceiptEntry | Rejection;
+function publicReceipt(entry:HistoryEntry) {
+    if('rejection' in entry)return {id:entry.clientKey,destination:entry.destination,checkedAt:entry.checkedAt,
+        stale:false,rejected:true,outcome:{label:'Failed' as const,detail:entry.operation+' · '+entry.rejection},items:[]};
     const r=entry.receipt;
     return {id:r.id,destination:r.destination,checkedAt:entry.checkedAt,stale:entry.stale===true||!entry.checkedAt,
         outcome:outcome(r.items[0]!,entry.requestedRetrieval),
@@ -223,16 +230,17 @@ function publicReceipt(entry:ReceiptEntry) {
             disposition:i.disposition,retention:i.retention,accepted_scope:i.accepted_scope,native_commit_verified:i.native_commit_verified,
             retryable:i.retryable,payload_available:i.payload_available}))};
 }
-async function recentFor(server:Server,a:Connection):Promise<ReceiptEntry[]> {
-    const recent=await get<ReceiptEntry[]>(session,historyKey(server.id,a.opts.destination))??[];
+async function recentFor(server:Server,a:Connection):Promise<HistoryEntry[]> {
+    const recent=await get<HistoryEntry[]>(session,historyKey(server.id,a.opts.destination))??[];
     const historyBinding=recent.some(e=>e.historyBinding)
         ?await receiptHistoryBinding(server,a.capabilities.principalId,a.opts.destination):null;
     return recent.filter(e=>((e.base===a.opts.base&&e.binding===a.binding)||(historyBinding&&e.historyBinding===historyBinding))
-        &&e.receipt.request_key===e.clientKey&&e.receipt.destination===a.opts.destination)
+        &&('rejection' in e?e.destination===a.opts.destination:
+            e.receipt.request_key===e.clientKey&&e.receipt.destination===a.opts.destination))
         .slice(0,RECENT_LIMIT);
 }
-async function saveRecent(server:Server,a:Connection,entries:ReceiptEntry[]) {
-    await session.set({[historyKey(server.id,a.opts.destination)]:entries.slice(0,RECENT_LIMIT).map(e=>({...e,receipt:redactReceipt(e.receipt)}))});
+async function saveRecent(server:Server,a:Connection,entries:HistoryEntry[]) {
+    await session.set({[historyKey(server.id,a.opts.destination)]:entries.slice(0,RECENT_LIMIT).map(e=>'rejection' in e?e:{...e,receipt:redactReceipt(e.receipt)})});
 }
 async function state(connectionError?:string) {
     const all=await servers(),server=await active();
@@ -251,7 +259,7 @@ async function state(connectionError?:string) {
         dashboard:dashboard&&opts?.destination?dashboard+'#collection='+encodeURIComponent(opts.destination):dashboard};
 }
 async function preserveHistoryForAddressChange(server:Server) {
-    const stored=await session.get(null), updates:Record<string,ReceiptEntry[]>={};
+    const stored=await session.get(null), updates:Record<string,HistoryEntry[]>={};
     const prefix='recent:'+server.id+':';
     for(const [key,value] of Object.entries(stored)){
         if(!key.startsWith(prefix))continue;
@@ -260,7 +268,7 @@ async function preserveHistoryForAddressChange(server:Server) {
         if(!principalId)continue;
         const binding=await destinationBinding(server,principalId,collection);
         const historyBinding=await receiptHistoryBinding(server,principalId,collection);
-        updates[key]=(value as ReceiptEntry[]).map(entry=>entry.base===server.options.base&&entry.binding===binding
+        updates[key]=(value as HistoryEntry[]).map(entry=>entry.base===server.options.base&&entry.binding===binding
             ?{...entry,historyBinding}:entry);
     }
     return updates;
@@ -362,7 +370,7 @@ async function acceptReceipt(server:Server,a:Connection,p:Pending,r:Receipt) {
         requestDigest:p.requestDigest,receipt:r,checkedAt:Date.now(),
         requestedRetrieval:submitted.acquisition_policy==='server_if_allowed'&&submitted.snapshot?.extractor!=='x_article_dom'};
     const history=await recentFor(server,a);
-    await saveRecent(server,a,[last,...history.filter(e=>e.receipt.id!==r.id)]);
+    await saveRecent(server,a,[last,...history.filter(e=>e.clientKey!==p.id)]);
     await removePending(p.id,true);
     return outcome(r.items[0]!,last.requestedRetrieval);
 }
@@ -448,7 +456,20 @@ async function attempt(id:string) {
         }
         const e=error instanceof ApiError?error:new ApiError('Receipt not confirmed. Check this attempt before discarding.');
         if(e.code==='already_saved_for_staging'||e.code==='capture_rejected'){
-            await removePending(id);
+            const summary=outbox.get(id)!;
+            const failed:Rejection={base:p.base,binding:p.binding,clientKey:id,requestDigest:p.requestDigest,
+                destination:p.destination,submittedAt:summary.submittedAt,checkedAt:Date.now(),
+                operation:summary.operation,rejection:e.message};
+            try{
+                const bound=await pendingConnection(p);
+                const history=await recentFor(bound.server,bound.a);
+                await saveRecent(bound.server,bound.a,[failed,...history.filter(entry=>entry.clientKey!==id)]);
+                await removePending(id,true);
+            }catch{
+                // A lock or storage failure must not erase the only evidence of rejection.
+                await savePending({...p,blocked:true,message:e.message});
+                outboxChanged();
+            }
             return {...await state(),submissionError:e.message};
         }
         p.blocked=![0,401,403,429,500,502,503,504].includes(e.status)||p.attempts>=5;
@@ -526,6 +547,7 @@ async function submit(input:unknown,profileId:unknown,binding:unknown) {
     const requestDigest=await sha(body);
     if(previous) {
         if(previous.requestDigest!==requestDigest) fail('Request key conflict. Start a new capture to submit a different input.');
+        if('rejection' in previous)return {...await state(),submissionError:previous.rejection};
         return {...await state(),completedCapture:key};
     }
     const p:Pending={profileId:server.id,base:opts.base,binding:a.binding,destination:opts.destination,
@@ -769,7 +791,8 @@ async function dispatch(message:unknown,sender:Sender) {
             if(!server) return state();
             const a=(await connections(server)).find(c=>c.opts.destination===server.lastCollection);
             if(!a||m.profileId!==server.id||m.viewBinding!==a.binding) return state();
-            const history=await recentFor(server,a);
+            const history=(await recentFor(server,a)).filter(e=>'receipt' in e);
+            if(!history.length)return state();
             const refreshed=await Promise.allSettled(history.map(async e=>{
                 const r=await status(a.opts,a.token,e.receipt.id,e.receipt.destination,e.clientKey);
                 const old=e.receipt.items[0]!,item=r.items[0]!;
@@ -788,9 +811,10 @@ async function dispatch(message:unknown,sender:Sender) {
                 }
                 // Keep captures added by a submit while the status reads were in flight.
                 const recent=await recentFor(server,connection);
-                const byId=new Map(history.map((entry,i)=>[entry.receipt.id,i]));
+                const byId=new Map(history.map((entry,i)=>[entry.clientKey,i]));
                 await saveRecent(server,connection,recent.map(entry=>{
-                    const i=byId.get(entry.receipt.id);
+                    if('rejection' in entry)return entry;
+                    const i=byId.get(entry.clientKey);
                     if(i===undefined||entry.checkedAt!==history[i]!.checkedAt) return entry;
                     const reply=refreshed[i]!;
                     return reply.status==='fulfilled'?reply.value:{...entry,stale:true};
