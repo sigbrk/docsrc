@@ -189,6 +189,7 @@ const desk=(()=>{
       control.setAttribute("aria-pressed",String(label===group));
       for(const card of cards)card.hidden=label!==group;
     }
+    if(group==="Acquisition"&&activePage==="settings-page")void refreshVideoInventory(new Event("refresh"));
     if(group==="Storage")void loadServerTransferStorage();
     if(group==="Credentials")void loadProviderCredentials();
     if(group==="Collections")void loadCollectionSettings();
@@ -233,7 +234,7 @@ const desk=(()=>{
     const collections=card("settings-collections-title");
     add("Collections",collections);
     grid.after(collections);
-    add("Acquisition",card("manual-media"),card("tag-form"));
+    add("Acquisition",card("manual-media"),card("video-retention-form"),card("video-inventory"),card("tag-form"));
     add("Staging",card("staging-limits"));
     add("Classification",jump("Collection defaults and examples","Open admission classifier","connectors-page","overview"));
     add("Indexing",card("semantic-review-mode-form"));
@@ -982,7 +983,7 @@ const desk=(()=>{
       ],
       "settings-page":[...settingGroups.keys()].map(label=>target(label,"settings-page",{settings:label})),
       "operations-page":sections("operations-page",[["Recovery status","operations-recovery"],
-        ["Connector errors","http-response-errors"],...Object.entries(operationGroupNames).map(([key,label])=>[label,"operations:"+key])]),
+        ["Capture diagnostics","operations:capture-diagnostics"],["Connector errors","http-response-errors"],...Object.entries(operationGroupNames).map(([key,label])=>[label,"operations:"+key])]),
     };
     const entries=[...field("dashboard-nav").querySelectorAll("[data-panel]")].map(control=>{
       const page=control.dataset.panel;

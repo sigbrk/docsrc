@@ -125,11 +125,15 @@ _MEDIA_SUFFIX = {
 }
 
 
+TEMPORARY_VIDEO_ROLE = "temporary_video"
+PURGING_VIDEO_ROLE = "purging_video"
+
+
 def artifact_storage_name(asset: Artifact) -> str:
     suffix = ""
     if asset.role == "section" and asset.media_type == "text/markdown":
         suffix = ".md"
-    elif asset.role in {"media", "caption"} or (asset.role == "original" and asset.media_type.startswith(("image/", "audio/", "video/"))):
+    elif asset.role in {"media", "caption", TEMPORARY_VIDEO_ROLE} or (asset.role == "original" and asset.media_type.startswith(("image/", "audio/", "video/"))):
         suffix = _MEDIA_SUFFIX.get(asset.media_type, ".tiff" if asset.media_type == "image/tiff" else "")
     return asset.digest + suffix
 

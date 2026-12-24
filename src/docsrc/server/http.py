@@ -35,7 +35,8 @@ from docsrc.core.collections import (
 from docsrc.core.deletion import plan_delete,delete,withdraw,withdrawn,plan_batch_delete,delete_batch,MAX_BATCH_SOURCES
 from docsrc.core.staging import AlreadySavedForStaging, StagedAcquisitionFailed, Staging, StagingCapacityExceeded
 from docsrc.core.status import status,operations,recover_operations,navigation_counts,library_sequence,staging_snapshot,connector_http_failure
-from docsrc.core import delivery,server_transfer,manual_media
+from docsrc.core import delivery,server_transfer,manual_media,video_retention
+from docsrc.core.models import TEMPORARY_VIDEO_ROLE
 from docsrc.core.metadata_edit import MetadataEdit,correct_metadata
 from docsrc.connectors.scheduler import Scheduler,MAX_CONFIG_BYTES,PollTierConflict
 from docsrc.connectors.base import ScheduleDefinition
@@ -145,6 +146,15 @@ class LimitsInput(Strict):
     max_items: int=Field(ge=1,le=10000)
     max_bytes: int=Field(ge=1,le=2*1024**3)
     overflow_policy: str | None=None
+
+
+class VideoRetentionInput(Strict):
+    days: int | None=Field(ge=1,le=video_retention.MAX_DAYS)
+    revision: int=Field(ge=0)
+
+
+class VideoPurgeInput(Strict):
+    digest: str=Field(pattern=r"^[0-9a-f]{64}$")
 
 
 class VocabularyInput(Strict):
@@ -347,7 +357,7 @@ class BookmarkInput(Strict):
 # (including downloads and destructive-operation planning) are not included.
 _METADATA_GET={"/api/v2/saved-searches","/api/v2/capture-tags","/api/v2/access","/api/v2/session","/api/v2/capabilities",
                "/api/v2/collections","/api/v2/name","/api/v2/overview","/api/v2/tool-health","/api/v2/navigation-counts","/api/v2/operations","/api/v2/models/codex",
-               "/api/v2/settings","/api/v2/settings/credentials","/api/v2/settings/server-transfers","/api/v2/sources","/api/v2/sources/profiles","/api/v2/sources/library-authors","/api/v2/connectors","/api/v2/connectors/status","/api/v2/connectors/activity","/api/v2/connectors/classifier","/api/v2/consumers",
+               "/api/v2/settings","/api/v2/settings/videos","/api/v2/settings/credentials","/api/v2/settings/server-transfers","/api/v2/sources","/api/v2/sources/profiles","/api/v2/sources/library-authors","/api/v2/connectors","/api/v2/connectors/status","/api/v2/connectors/activity","/api/v2/connectors/classifier","/api/v2/consumers",
                "/api/v2/connectors/substack/session-check","/api/v2/consumers/audit","/api/v2/consumers/waiting","/api/v2/library","/api/v2/library/tags","/api/v2/library/suggestions","/api/v2/library/withdrawn","/api/v2/staging","/api/v2/staging/suggestions","/api/v2/staging/examples","/api/v2/staging/classifier-audit",
                "/api/v2/index/status","/api/v2/index/activity","/api/v2/index/topics","/api/v2/index/authors","/api/v2/index/author-review",
                "/api/v2/index/proposals","/api/v2/index/dossiers","/api/v2/index/reviews"}
@@ -369,6 +379,8 @@ def snapshot_route(method,path):
         return (route in STATIC_ASSETS or route=="/api/v2/research/capabilities" or route in _METADATA_GET
             or (urlsplit(path).query=="progress=1" and bool(re.fullmatch(r"/api/v2/captures/by-request/[0-9a-fA-F-]{36}",route)))
             or bool(re.fullmatch(r"/api/v2/library/"+HEX+r"/versions(?:/"+HEX+r"/(?:preview|body-preview|image))?",route))
+            or (bool(re.fullmatch(r"/api/v2/library/"+HEX+r"/versions/"+HEX+r"/artifact",route))
+                and urlsplit(path).query.startswith("role="+TEMPORARY_VIDEO_ROLE+"&"))
             or bool(re.fullmatch(r"/api/v2/staging/"+HEX+r"(?:/preview|/image)?",route))
             or bool(re.fullmatch(r"/api/v2/connectors/errors/"+HEX,route))
             or bool(re.fullmatch(r"/api/v2/index/(?:reindex-history|dossiers)/"+HEX,route)))
@@ -680,6 +692,12 @@ class Handler(BaseHTTPRequestHandler):
 
     def _network_lane(self) -> str:
         route=unscoped_route(self.path) or ""
+        if route=="/api/v2/captures":
+            try:
+                if json.loads(self._buffered_body)["items"][0].get("large_media_override") is True:
+                    return "manual-media"
+            except (KeyError,IndexError,TypeError,ValueError,AttributeError):
+                pass
         if route.startswith("/api/v2/staging/") and route.endswith("/reply-context"):
             return "reply"
         if route.startswith("/api/v2/connectors/") and route.endswith("/actions"):
@@ -1428,8 +1446,32 @@ class Handler(BaseHTTPRequestHandler):
                             "state_directory":str(lib.installation.state),
                             "origin":self.request_origin,"lan_http":self.server.bind!="127.0.0.1","authentication":app.authentication,
                             "manual_media":manual_media.configured().settings(),
+                            "video_retention":video_retention.settings(lib.installation.state),
                             "staging":Staging(lib).capacity(actor,collection),"tag_vocabulary":Catalog(lib).vocabulary(actor,collection),
                             "credentials":app.credentials.list()})
+            return
+        if path=="/api/v2/settings/video-retention" and post:
+            m=self._model(VideoRetentionInput)
+            policy=video_retention.configure(lib.installation.state,m.days,m.revision)
+            app.next_video_cleanup=0
+            self._json(200,policy)
+            return
+        if path=="/api/v2/settings/videos" and not post:
+            query=parse_qs(parsed.query,max_num_fields=1)
+            if set(query)-{"offset"}:
+                raise HttpError(400,"invalid video inventory selector")
+            inventory=video_retention.inventory(lib.db,offset=int(query.get("offset",["0"])[0]))
+            self._json(200,{**inventory,"cleanup_error":app.video_cleanup_error})
+            return
+        if path=="/api/v2/settings/video-purge/plan" and post:
+            self._model(EmptyInput)
+            self._json(200,video_retention.purge(lib))
+            return
+        if path=="/api/v2/settings/video-purge" and post:
+            m=self._model(VideoPurgeInput)
+            plan=video_retention.purge(lib,confirm=m.digest)
+            app.next_video_cleanup=0
+            self._json(200,plan)
             return
         if path=="/api/v2/settings/staging-limits" and post:
             m=self._model(LimitsInput)
@@ -1585,7 +1627,9 @@ class Handler(BaseHTTPRequestHandler):
                 return
             data=lib.read_artifact(actor,match[1],match[2],q["role"][0],q["name"][0],collection)
             # Never execute an original HTML, SVG or document in the app origin.
-            self._send(200,data,"application/octet-stream",{"Content-Disposition":'attachment; filename="artifact.bin"'})
+            name=q["name"][0]
+            filename=name if q["role"][0]==TEMPORARY_VIDEO_ROLE and re.fullmatch(r"[a-f0-9]{64}\.(mp4|mov|webm)",name) else "artifact.bin"
+            self._send(200,data,"application/octet-stream",{"Content-Disposition":f'attachment; filename="{filename}"'})
             return
         match=re.fullmatch(r"/api/v2/library/("+HEX+r")/(withdraw|delete-plan|delete)",path)
         if match:

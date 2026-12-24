@@ -22,7 +22,8 @@ from .filesystem import (
     fsync_dir, managed_path, verify, write_new, check_storage_budget, artifact_limit,
 )
 from .installation import Installation
-from .models import AdmissionPolicy, Artifact, DocumentPacket, DocumentIdentity, artifact_storage_name, fingerprint, sha256
+from .models import (AdmissionPolicy, Artifact, DocumentPacket, DocumentIdentity, TEMPORARY_VIDEO_ROLE, PURGING_VIDEO_ROLE,
+                     artifact_storage_name, fingerprint, sha256)
 from .tweet_reconciliation import choose_source, combine
 from .catalog import classify_packet, make_projection, write_projection
 from .storage_layout import asset_directory, asset_name, native_asset_path, note_directory, note_stem
@@ -71,8 +72,10 @@ def packet_fingerprint(packet: DocumentPacket) -> str:
     legacy=packet.provenance.producer.startswith("legacy-ingest-") or any(a.role=="legacy_representation" for a in packet.assets)
     if len(packet.markdown) > MAX_ARTIFACT_BYTES or len(all_assets) > (4096 if legacy else 64):
         raise CoreError("packet exceeds size or artifact count limit")
-    sizes = [len(a.data) for a in packet.observation_assets]
-    media = []
+    media, sizes = [], []
+    for asset in packet.observation_assets:
+        eligible = asset.role==TEMPORARY_VIDEO_ROLE and asset.media_type.startswith("video/")
+        (media if packet.large_media_override and eligible else sizes).append(len(asset.data))
     for asset in packet.assets:
         eligible = (asset.role == "media" and asset.media_type.startswith(("image/", "video/"))
                     or asset.role == "original" and asset.media_type.startswith("audio/"))
@@ -211,8 +214,8 @@ class Library:
         require_active(self.db,row["document_id"],collection)
         self._verify_version(row["version_id"])
         for entry in self.db.execute(
-            "SELECT path,sha256,size FROM observation_artifacts WHERE actor=? AND collection=? AND request_id=?",
-            (actor.id, collection, request_id),
+            "SELECT path,sha256,size FROM observation_artifacts WHERE actor=? AND collection=? AND request_id=? AND role NOT IN (?,?)",
+            (actor.id, collection, request_id,TEMPORARY_VIDEO_ROLE,PURGING_VIDEO_ROLE),
         ):
             verify(self._path(entry["path"]), entry["sha256"], entry["size"])
         # IDs, status and digest remain stable; the exact revision may now reside
@@ -451,6 +454,13 @@ class Library:
             if prior["binding"] != binding:
                 raise Conflict("request ID already binds different content or policy")
             return self._receipt(actor, request.collection, request.request_id)
+        if packet.large_media_override and packet.provenance.producer=="native-tweet-fetch":
+            from docsrc.acquisition.tweet import temporary_transcribed_videos
+            retained = temporary_transcribed_videos(packet)
+            if retained is not packet:
+                packet = retained
+                content_key = packet_fingerprint(packet)
+                provenance["observed_at"] = packet.provenance.observed_at.isoformat()
         if not self.db.execute("SELECT 1 FROM collections WHERE id=?", (request.collection,)).fetchone():
             raise CoreError("unknown collection")
         resave_of=require_identity(self.db,request.collection,packet.identity,resave_of=request.resave_of,capture_at=capture_at)
@@ -899,8 +909,31 @@ class Library:
 
     def read_artifact(self, actor: Actor, document_id: str, version_id: str | None,
                       role: str, name: str, collection: str = "reference") -> bytes:
-        row=self._artifact(actor,document_id,version_id,role,name,collection)
+        if role==TEMPORARY_VIDEO_ROLE:
+            actor.require(collection)
+            row=self.db.execute("""SELECT a.path,a.sha256,a.size FROM documents s JOIN versions v ON v.document_id=s.id
+                JOIN observations o ON o.collection=s.collection AND o.version_id=v.id
+                JOIN observation_artifacts a ON (a.actor,a.collection,a.request_id)=(o.actor,o.collection,o.request_id)
+                WHERE s.collection=? AND s.id=? AND s.visibility='active' AND v.id=COALESCE(?,s.current_version_id)
+                AND a.role=? AND a.name=? LIMIT 1""",(collection,document_id,version_id,role,name)).fetchone()
+            if row is None:
+                raise CoreError("Temporary video is no longer available. Open the original X post.")
+        else:
+            row=self._artifact(actor,document_id,version_id,role,name,collection)
         return verify(self._path(row["path"]), row["sha256"], row["size"])
+
+    def temporary_videos(self, actor: Actor, collection: str, version_ids: tuple[str,...]) -> dict[str,list[str]]:
+        actor.require(collection)
+        if not version_ids:
+            return {}
+        placeholders=",".join("?" for _ in version_ids)
+        videos={}
+        for row in self.db.execute(f"""SELECT DISTINCT o.version_id,a.name FROM observations o
+            JOIN observation_artifacts a USING (actor,collection,request_id)
+            WHERE o.collection=? AND a.role=? AND o.version_id IN ({placeholders}) ORDER BY a.name""",
+            (collection,TEMPORARY_VIDEO_ROLE,*version_ids)):
+            videos.setdefault(row["version_id"],[]).append(row["name"])
+        return videos
 
     def saved_images(self, actor: Actor, collection: str,
                      version_ids: tuple[str, ...]) -> dict[str, list[dict[str, str]]]:

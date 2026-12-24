@@ -1712,9 +1712,36 @@ serve(Path(sys.argv[1]),0,authentication="required")
             self.login()
             self.assertEqual(self.owner_call("GET","/api/v2/settings")["manual_media"],saved)
 
+    def test_video_purge_runs_without_connectors_and_keeps_the_transcript(self):
+        from test_video_retention import save_video
+        with open_installation(self.state) as (inst,db):
+            library=Library(inst,db)
+            receipt=save_video(library,"12345")
+            save_video(library,"12346",transcribed=False,media=b"keep")
+            path=inst.library/db.execute("SELECT path FROM observation_artifacts WHERE role='temporary_video'").fetchone()[0]
+        self.start()
+        self.login()
+        base="/api/v2/settings/videos"
+        inventory=self.owner_call("GET",base)
+        self.assertEqual((inventory["retained"],inventory["archived"],inventory["bytes"]),(1,1,17))
+        plan=self.owner_call("POST","/api/v2/settings/video-purge/plan",{})
+        self.assertTrue(path.exists())
+        self.assertEqual(plan["files"],1)
+        self.assertTrue(self.owner_call("POST","/api/v2/settings/video-purge",{"digest":plan["digest"]})["queued"])
+        deadline=time.monotonic()+10
+        while time.monotonic()<deadline and path.exists():
+            time.sleep(.1)
+        self.assertFalse(path.exists())
+        self.assertEqual(self.owner_call("GET",base)["bytes"],4)
+        self.stop()
+        with open_installation(self.state) as (inst,db):
+            lib=Library(inst,db)
+            self.assertIn(b"Verified transcript",lib.read_markdown(LOCAL_OWNER,receipt.document_id))
+            self.assertEqual(lib.receipt(LOCAL_OWNER,"reference","video-12345"),receipt)
+
     def test_owner_settings_metadata_and_recovery_controls(self):
         self.start()
-        for path in ("/api/v2/settings","/api/v2/operations"):
+        for path in ("/api/v2/settings","/api/v2/settings/videos","/api/v2/operations"):
             self.assertEqual(self.http("GET",path,headers=self.bearer())[0],403)
         self.login()
         settings=self.owner_call("GET","/api/v2/settings")
@@ -1722,6 +1749,14 @@ serve(Path(sys.argv[1]),0,authentication="required")
         self.assertNotIn("token_digest",json.dumps(settings))
         self.assertNotIn(self.capture["token"],json.dumps(settings))
         self.assertFalse(settings["lan_http"])
+        video=settings["video_retention"]
+        self.assertIsNone(video["days"])
+        changed=self.owner_call("POST","/api/v2/settings/video-retention",{"days":7,"revision":video["revision"]})
+        self.assertEqual(changed["days"],7)
+        self.assertEqual(self.owner_call("GET","/api/v2/settings")["video_retention"]["days"],7)
+        self.assertEqual(self.owner_call("GET","/api/v2/settings/videos")["files"],0)
+        purge=self.owner_call("POST","/api/v2/settings/video-purge/plan",{})
+        self.assertFalse(self.owner_call("POST","/api/v2/settings/video-purge",{"digest":purge["digest"]})["queued"])
         self.owner_call("POST","/api/v2/settings/staging-limits",{"max_items":7,"max_bytes":1048576})
         self.owner_call("POST","/api/v2/settings/tag-vocabulary",{"tags":["History/WW1"]})
         self.assertEqual(self.owner_call("GET","/api/v2/settings")["tag_vocabulary"],["history/ww1"])

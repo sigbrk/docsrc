@@ -56,7 +56,7 @@ class WriterDispatch:
     def __init__(self,db=None):
         self.queue=Queue()
         services=backend_lanes()
-        self.network_queues={lane:Queue() for lane in ("interactive","poll","classification","recurring","capture","reply")}
+        self.network_queues={lane:Queue() for lane in ("interactive","manual-media","poll","classification","recurring","capture","reply")}
         self.network_queues.update({"backend:"+b:Queue() for b in services})
         # Manual sweeps submit one request per service. Let the next free
         # slot take the next poll, with the same bounded input queue.
@@ -277,6 +277,8 @@ class Application:
     source_profiles: SourceProfileCache=field(default_factory=SourceProfileCache)
     live_polls: LivePolls=field(default_factory=LivePolls)
     inbox_classifications: InboxClassifications | None = None
+    next_video_cleanup: float = 0.0
+    video_cleanup_error: str | None = None
     tool_health: ToolHealth = field(default_factory=ToolHealth)
 
 
@@ -381,6 +383,19 @@ def serve(state: Path,port: int=8765, *, lan: str | None=None, authentication: s
                         except (CoreError,OSError,ValueError,sqlite3.Error):
                             pass
                     next_maintenance=time.monotonic()+60
+                if time.monotonic()>=app.next_video_cleanup:
+                    from docsrc.core.video_retention import maintain as maintain_videos
+                    app.next_video_cleanup=time.monotonic()+60
+                    try:
+                        # At most one copy per scheduler turn, yielding to user requests.
+                        if maintain_videos(lib,now=scheduler.clock()):
+                            app.next_video_cleanup=0
+                        app.video_cleanup_error=None
+                        report_lane("video retention",None)
+                    except (CoreError,OSError,ValueError,sqlite3.Error) as exc:
+                        app.video_cleanup_error=(f"Video cleanup paused ({type(exc).__name__}). Check Library integrity "
+                            "and write permissions. Review Operations for unfinished saves. Retrying in one minute.")
+                        report_lane("video retention",exc)
                 if not db.execute("SELECT 1 FROM connector_instances LIMIT 1").fetchone():
                     app.connector_heartbeat.pause()
                     return

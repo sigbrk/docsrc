@@ -243,6 +243,8 @@ event digest independently. Store exact verified artifacts and the immutable
 header under consumer-owned private custody before ACK. Never treat an ACK
 as scientific review, public release, clinical intake, or analysis success.
 
+Manual X saves with a successful local transcription keep the input video as a private observation. The accepted version, including the transcript and source link, can be delivered independently of that copy. Purging observation videos leaves the delivered manifest intact. Direct forwards keep their own delivery custody.
+
 Docsrc excludes video files larger than 100 MiB from consumer offers. The post,
 available transcript, and other admitted artifacts keep their original bytes.
 The video stays under its existing private retention policy. Set

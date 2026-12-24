@@ -1220,7 +1220,7 @@ function showToolRemedy(issue,checked){
 function overviewIssues(data,now){
   const pulse=data.activity,index=data.index,issues=[];
   const add=(title,detail,action,run,tone="warn",provider=null)=>issues.push({title,detail,action,run,tone,provider});
-  const ops=()=>showPage("operations-page"),openIndex=()=>showPage("index-page");
+  const ops=()=>showPage("operations-page",{tab:"Recovery"}),openIndex=()=>showPage("index-page");
   if(data.uncertain_vision_attempts)add("Uncertain vision requests",formatNumber(data.uncertain_vision_attempts)+" requests require explicit resolution.","Inspect operations",ops,"danger");
   if(index.catalog_missing)add("Library reconciliation needed",index.catalog_missing===1?"One document lacks a verified catalog projection.":
     formatNumber(index.catalog_missing)+" documents lack a verified catalog projection.","Inspect operations",ops,"danger");
@@ -1817,8 +1817,33 @@ async function inspectConnectorFailure(error,record){
 const operationGroupNames={semantic_notes:"Semantic note publication",deliveries:"Pending consumer deliveries",connectors:"Connector runtime",
   saves:"Pending saves",acquisitions:"Pending acquisitions",deletions:"Pending deletions",reviews:"Review operations",
   independent_reviews:"Pending forwarding and archive approvals"};
+const operationTabs={
+  Recovery:["operations-recovery"],
+  Captures:["operations:capture-diagnostics"],
+  Connectors:["http-response-errors","operations:connectors"],
+  Library:["operations:saves","operations:acquisitions","operations:deletions","operations:semantic_notes"],
+  Reviews:["operations:reviews","operations:independent_reviews"],
+  Deliveries:["operations:deliveries"],
+};
+let operationTab="Recovery",operationGeneration=0;
+function selectOperationTab(name,anchor){
+  operationTab=Object.keys(operationTabs).find(key=>operationTabs[key].includes(anchor))||
+    (Object.hasOwn(operationTabs,name)?name:"Recovery");
+  for(const control of field("operations-tabs").children)
+    control.setAttribute("aria-pressed",String(control.textContent===operationTab));
+  for(const card of field("ops").children)
+    card.hidden=!operationTabs[operationTab].includes(card.id||card.dataset.scrollKey);
+}
+for(const name of Object.keys(operationTabs)){
+  button(field("operations-tabs"),name,()=>visitDashboardView(()=>{
+    selectOperationTab(name);rememberNavigation();
+  }));
+}
+field("operations-refresh").onclick=report(()=>operations());
 async function operations(data) {
+  const generation=++operationGeneration,scope=undoScope();
   data=data||await call("/api/v2/operations");
+  if(generation!==operationGeneration||scope!==undoScope()||activePage!=="operations-page")return;
   const panel=field("ops");panel.replaceChildren();
   const state=append(panel,"section","");state.className="card";state.dataset.scrollKey="operations-recovery";
   const stateTitle=append(state,"div","");stateTitle.className="status-title";
@@ -1828,7 +1853,6 @@ async function operations(data) {
     staging_cleanup:data.pending_stage_payload_cleanup,semantic_notes:data.pending_semantic_note_intents,
     pending_reviews:data.pending_reviews,independent_reviews:data.pending_independent_reviews,transient_cleanup:data.pending_transient_cleanup,frozen_batches:data.pending_connector_batches,uncertain_vision:data.uncertain_vision_attempts});
   const actions=append(state,"div","");actions.className="toolbar";
-  button(actions,"Refresh operations",()=>operations(),"quiet");
   button(actions,"Recover committed file operations (installation-wide)",async()=>{
     if(!await confirmDashboardAction("Recover interrupted file operations",
       "Run recovery across this installation without starting new retrieval.","Recover"))return;
@@ -1837,7 +1861,7 @@ async function operations(data) {
   },"primary");
   button(actions,"Reconcile library index",async()=>{
     const result=await call("/api/v2/library/reconcile",{});
-    const report=append(panel,"section","");report.className="card";
+    const report=append(state,"section","");report.className="card";
     append(report,"h3","Reconciliation result");
     countsRow(report,{indexed:result.indexed,issues:result.issues.length});
     if(result.issues.length)tableRows(report,"Reconciliation issues",["Document","Version","Issue"],result.issues.map(r=>[r.source_id,r.version_id,r.error]));
@@ -1876,6 +1900,7 @@ async function operations(data) {
       });
     }
   }
+  selectOperationTab(operationTab);
 }
 // Vault identity is client-local, never inferred from server paths or the
 // last active vault. An explicitly selected ID is required for every link.
@@ -1997,6 +2022,98 @@ field("scheduled-poll-notifications").onchange=report(async()=>{
   if(control.checked)await refreshConnectors();
   else removeProgressNotice("scheduled-poll");
 });
+let videoRetention;
+function renderVideoRetention(value) {
+  const toggle=field("auto-delete-videos"),days=field("video-retention-days");
+  days.replaceChildren();
+  const slider=choiceSlider(days,"Delete after",[...powersOfTwo(1,365),3,7,14,30,60,90,180],value.days??7,
+    count=>count===1?"1 day":count+" days");
+  toggle.disabled=false;toggle.checked=value.days!==null;
+  const display=()=>{days.hidden=!toggle.checked;slider.input.disabled=!toggle.checked;};
+  toggle.onchange=display;display();
+  field("save-video-retention").disabled=false;
+  field("plan-video-purge").disabled=false;
+  videoRetention={revision:value.revision,read:()=>toggle.checked?slider.read():null};
+}
+field("video-retention-form").onsubmit=report(async()=>{
+  const work=videoRetention,submit=field("save-video-retention");
+  if(!work||submit.disabled)return;
+  submit.disabled=true;
+  try {
+    renderVideoRetention(await call("/api/v2/settings/video-retention",{revision:work.revision,days:work.read()}));
+    announce("Video retention saved.");
+  } finally {submit.disabled=false;}
+});
+let videoPurgePlan;
+let videoInventoryNext,videoInventoryPrevious,videoInventoryCheck=0;
+async function loadVideoInventory(offset=0){
+  const check=++videoInventoryCheck;
+  const summary=field("video-inventory-summary");
+  summary.textContent="Checking video storage…";
+  let value;
+  try{
+    value=await call("/api/v2/settings/videos?offset="+offset);
+  }catch(error){
+    if(check===videoInventoryCheck)summary.textContent="Video storage unavailable. Refresh videos to retry.";
+    throw error;
+  }
+  if(check!==videoInventoryCheck||activePage!=="settings-page")return;
+  if(offset&&!value.items.length)return loadVideoInventory(0);
+  videoInventoryNext=value.next_offset;videoInventoryPrevious=value.previous_offset;
+  summary.textContent=formatNumber(value.files)+(value.files===1?" video · ":" videos · ")+
+    formatBytes(value.bytes)+" total · "+formatNumber(value.retained)+(value.retained===1?" transcription copy · ":" transcription copies · ")+
+    formatNumber(value.archived)+" archived"+(value.queued?" · "+formatNumber(value.queued)+" queued for purge":"");
+  if(value.cleanup_error)summary.textContent+=" · "+value.cleanup_error;
+  const panel=field("video-inventory");panel.replaceChildren();
+  if(value.items.length){
+    const table=append(panel,"table","");
+    const columns=append(append(table,"thead",""),"tr","");
+    for(const name of ["Video","Collection","Size","Saved","Storage"])append(columns,"th",name).scope="col";
+    const rows=append(table,"tbody","");
+    const statuses={retained:"Transcription copy",archived:"Library version",queued:"Purge queued"};
+    for(const item of value.items){
+      const row=append(rows,"tr","");
+      const title=append(row,"td","");
+      if(/^\d{1,24}$/.test(item.status_id))link(title,item.title||"X post","https://x.com/i/status/"+item.status_id);
+      else title.textContent=item.title||"Video";
+      append(row,"td",collectionLabel(item.collection));
+      append(row,"td",formatBytes(item.size)).title=formatNumber(item.size)+" bytes";
+      append(row,"td",dateStamp(item.saved_at));
+      append(row,"td",statuses[item.custody]);
+    }
+  }
+  field("video-inventory-previous").hidden=!offset;
+  field("video-inventory-next").hidden=videoInventoryNext===null;
+  if(value.queued&&!value.cleanup_error)setTimeout(()=>{
+    if(check===videoInventoryCheck&&activePage==="settings-page"&&!panel.closest("[hidden]"))
+      void report(()=>loadVideoInventory(offset),"Refresh videos")(new Event("refresh"));
+  },2000);
+}
+const refreshVideoInventory=report(()=>loadVideoInventory(),"Refresh videos");
+field("video-inventory-refresh").onclick=refreshVideoInventory;
+field("video-inventory-previous").onclick=report(()=>videoInventoryPrevious===null?undefined:loadVideoInventory(videoInventoryPrevious));
+field("video-inventory-next").onclick=report(()=>videoInventoryNext===null?undefined:loadVideoInventory(videoInventoryNext));
+field("plan-video-purge").onclick=report(async()=>{
+  const dialog=field("video-purge-dialog");
+  const plan=await call("/api/v2/settings/video-purge/plan",{});
+  if(activePage!=="settings-page"||dialog.open)return;
+  if(!plan.files){announce("No eligible transcription copies to purge.");return;}
+  videoPurgePlan=plan;
+  field("video-purge-summary").textContent="Queue "+formatNumber(plan.files)+(plan.files===1?" video copy":" video copies")+
+    " ("+formatBytes(plan.bytes)+" total) for permanent removal across collections. Transcripts and videos attached to Library versions are kept. Shared files may free less space.";
+  dialog.showModal();field("cancel-video-purge").focus();
+});
+field("cancel-video-purge").onclick=()=>field("video-purge-dialog").close();
+field("confirm-video-purge").onclick=report(async()=>{
+  const button=field("confirm-video-purge"),dialog=field("video-purge-dialog");
+  if(!dialog.open||!videoPurgePlan||button.disabled)return;
+  button.disabled=true;
+  try{
+    await call("/api/v2/settings/video-purge",{digest:videoPurgePlan.digest});
+    dialog.close();announce("Retained videos queued for removal.");
+    await loadVideoInventory();
+  } catch(error){dialog.close();throw error;} finally {button.disabled=false;}
+});
 async function settings() {
   const scope=undoScope(), vocabularyEpoch=pathTagEpoch;
   field("settings-source-grouping").value=defaultSourceGrouping();
@@ -2021,6 +2138,7 @@ async function settings() {
   field("max-bytes").value=String(data.staging.max_bytes);
   field("staging-overflow").value=data.staging.overflow_policy||"oldest-first";
   for(const control of controls)control.disabled=false;
+  if(data.video_retention)renderVideoRetention(data.video_retention);
   if(scope===undoScope()&&vocabularyEpoch===pathTagEpoch){renderPathTags(data.tag_vocabulary);syncPathTagControls();}
   const panel=field("credentials");panel.replaceChildren();
   for(const credential of data.credentials) {
@@ -2654,6 +2772,7 @@ function rememberNavigation(mode="push") {
   if(!selectedCollection)return;
   field("brand-home").href="#"+new URLSearchParams({collection:selectedCollection,page:"overview-page"});
   const route=new URLSearchParams({collection:selectedCollection,page:activePage});
+  if(activePage==="operations-page")route.set("operations",operationTab);
   if(activePage==="index-page")route.set("index",activeIndexTab);
   if(activePage==="connectors-page")route.set("connector",activeConnectorTab);
   if(activePage==="library-page"){
@@ -2713,6 +2832,7 @@ async function displayDashboardPage(page,{focus=true,captureInput=false,navigate
     else if(page==="settings-page")tab=route.get("settings")||"General";
     else if(page==="sources-page"&&["table","details","library"].includes(route.get("source-view")))desk.setDirectory(route.get("source-view"));
   }
+  if(page==="operations-page")selectOperationTab(route?.get("operations")||tab||operationTab,anchor);
   if(page==="index-page"&&tab)activeIndexTab=tab;
   if(page==="settings-page"&&tab)desk.settingsView(tab,false);
   if(page==="connectors-page"&&tab){
@@ -10396,6 +10516,10 @@ function renderLibraryCard(row,origin,historical=false){
     button(footer,"Reindex",()=>openReindex([{source_id:row.source_id,version_id:row.version_id,title:row.metadata.title}]),"library-card-action");
   }
   link(footer,"Download Markdown",version+"/markdown",true);
+  for(const [i,name] of (row.temporary_videos||[]).entries()){
+    const label=row.temporary_videos.length===1?"Download transcription video":"Download transcription video "+(i+1);
+    link(footer,label,version+"/artifact?"+new URLSearchParams({role:"temporary_video",name}),true);
+  }
   obsidianLink(footer,row);
   return section;
 }

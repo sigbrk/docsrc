@@ -602,7 +602,32 @@
 <p id="manual-media-effective" class="muted form-wide"></p>
 <button class="primary" disabled>Save media limits</button>
 </form></section>
-<section class="card"><h4>Approved path tags</h4>
+<section class="card"><h4>Manual X videos</h4>
+<form id="video-retention-form" class="form-grid">
+<label class="settings-wide"><input type="checkbox" id="auto-delete-videos" disabled> Auto-delete transcribed video files</label>
+<div id="video-retention-days" class="settings-wide"></div>
+<p class="muted settings-wide">Applies across collections to transcription copies from X attachments saved with Allow larger media after Whisper succeeds. Enabling auto-delete also expires existing copies older than the selected age. Transcripts and archived videos stay in the Library. Broadcast replays are discarded immediately after transcription.</p>
+<button type="submit" id="save-video-retention" class="primary" disabled>Save video retention</button>
+</form>
+<div class="toolbar"><button type="button" id="plan-video-purge" disabled>Purge retained videos</button></div>
+<dialog id="video-purge-dialog" class="dashboard-dialog" aria-labelledby="video-purge-title">
+<h3 id="video-purge-title">Purge retained videos?</h3>
+<p id="video-purge-summary"></p>
+<div class="panel-actions">
+<button type="button" id="cancel-video-purge">Cancel</button>
+<button type="button" id="confirm-video-purge" class="danger">Purge videos</button>
+</div>
+</dialog>
+</section>
+<section class="card settings-wide"><h4>Saved video storage</h4>
+<p id="video-inventory-summary" class="muted" role="status"></p>
+<div id="video-inventory" class="table-scroll" tabindex="0" role="region" aria-label="Saved videos"></div>
+<div class="toolbar">
+<button type="button" id="video-inventory-refresh">Refresh videos</button>
+<button type="button" id="video-inventory-previous" hidden>Previous</button>
+<button type="button" id="video-inventory-next" hidden>Next</button>
+</div></section>
+<section class="card settings-wide"><h4>Approved path tags</h4>
 <p class="muted">Folder imports with <code>--tags-from-path</code> can apply these tags when folder names match. Capture-only Firefox connections also use this list for tag suggestions.</p>
 <div id="tag-vocabulary" class="tag-list"></div>
 <form id="tag-form"><label>Tags (one per line) <textarea id="tag-input" class="fit-textarea" rows="3" placeholder=" " required></textarea></label>
@@ -634,7 +659,9 @@
 <h4>Docsrc access tokens</h4><p class="muted">Issue tokens with the trusted local CLI.</p><div id="credentials" class="rows"></div>
 </section>
 </section>
-<section id="operations-page" class="dashboard-page" hidden><h2>Operations</h2><p class="muted">Inspect durable work and recover interrupted operations without acquiring new documents.</p><div id="ops"></div></section>
+<section id="operations-page" class="dashboard-page" hidden><h2>Operations</h2><p class="muted">Inspect durable work and recover interrupted operations without acquiring new documents.</p><nav id="operations-tabs" class="desk-tabs" aria-label="Operations groups"></nav>
+<div class="toolbar"><button type="button" class="quiet" id="operations-refresh">Refresh operations</button></div>
+<div id="ops"></div></section>
 </div></div></section><dialog id="site-navigation" class="dashboard-dialog directory-browser" aria-labelledby="site-navigation-title">
 <h3 id="site-navigation-title">Navigate</h3>
 <div class="directory-toolbar">

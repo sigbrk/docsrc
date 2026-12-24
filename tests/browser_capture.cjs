@@ -1238,6 +1238,7 @@ async function assertArchiveHttpInspector(page,publication){
     assert.equal(await page.getByRole("tab",{name:"Substack",exact:true}).getAttribute("aria-selected"),"true");
     assert.equal(await slots.last().getAttribute("aria-pressed"),"true");
     await page.getByRole("button",{name:"Operations",exact:true}).click();
+    await page.locator("#operations-tabs").getByRole("button",{name:"Connectors",exact:true}).click();
     const errorButton=page.locator("#http-response-errors").getByRole("button",{name:"HTTP 400",exact:true});
     await errorButton.click();
     await dialog.waitFor();
