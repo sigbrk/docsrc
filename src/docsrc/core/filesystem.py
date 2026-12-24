@@ -11,7 +11,6 @@ from .commands import CoreError, IntegrityError
 
 MAX_ARTIFACT_BYTES = 25 * 1024 * 1024
 MAX_PACKET_BYTES = 100 * 1024 * 1024
-DEFAULT_MANUAL_MEDIA_BYTES = 256 * 1024 * 1024
 # Managed Markdown includes a bounded metadata header in addition to the body.
 MAX_MANAGED_BYTES = MAX_ARTIFACT_BYTES + 1024 * 1024
 
@@ -45,12 +44,9 @@ def forward_video_limit() -> int:
 
 
 def manual_media_limits() -> tuple[int,int]:
-    """Honor explicit installation caps while lifting the ordinary defaults."""
-    budget = _configured_limit("DOCSRC_MAX_MANUAL_MEDIA_MIB", DEFAULT_MANUAL_MEDIA_BYTES, allow_unlimited=False)
-    assert budget is not None
-    packet = min(budget, _configured_limit("DOCSRC_MAX_PACKET_MIB", None) or budget)
-    artifact = min(packet, _configured_limit("DOCSRC_MAX_ARTIFACT_MIB", None) or budget)
-    return artifact, packet
+    from .manual_media import configured
+    limits = configured().effective()
+    return limits["artifact_bytes"], limits["packet_bytes"]
 
 
 def exceeds(size: int, limit: int | None) -> bool:
@@ -63,7 +59,7 @@ def check_storage_budget(sizes: list[int], *, extra: int = 0, manual_media: tupl
     if manual_media:
         artifact, packet = manual_media_limits()
         if max(manual_media) > artifact or sum(sizes) + sum(manual_media) + extra > packet:
-            raise CoreError("capture exceeds the manual media budget (DOCSRC_MAX_MANUAL_MEDIA_MIB or installation storage limits)")
+            raise CoreError("capture exceeds the manual media budget (Settings → Acquisition or installation storage limits)")
     elif exceeds(sum(sizes) + extra, packet_limit()):
         raise CoreError("packet exceeds configured storage limit (DOCSRC_MAX_PACKET_MIB)")
 

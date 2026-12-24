@@ -42,6 +42,7 @@ from docsrc.core.io_steps import IO, run_inline
 from docsrc.core.library import Library
 from docsrc.core.models import AcquisitionRequest, AdmissionPolicy, Artifact, DocumentMetadata, DocumentPacket, Provenance, DocumentIdentity, sha256
 from docsrc.core.filesystem import verify
+from docsrc.core.manual_media import configured as manual_media
 from docsrc.core.prepared import decode_packet,decode_request
 from docsrc.core.retention import identity_digest
 from docsrc.core.staging import AlreadySavedForStaging, Staging, evicted
@@ -339,6 +340,7 @@ def capabilities(actor: Actor, *, capture_only: bool, names: dict[str, str] | No
             "stage":True,"forward":actor.can_save,"save_and_forward":actor.can_save,"capture_user_context":actor.can_save,
             "capture_bookmark_on_save":True,"capture_progress":True,
             "capture_large_media":actor.can_save,
+            **({"manual_media_limits":manual_media().effective()} if actor.can_save else {}),
             "capture_lookup":True,"tweet_preview":True,"tweet_captions":True,
             "x_article_capture":True,"x_article_images":True,
             "youtube_audio_fallback":True,"tweet_snapshot_fallback":True,

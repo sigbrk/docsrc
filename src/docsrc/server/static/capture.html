@@ -594,6 +594,14 @@
 <label class="form-wide">When staging is full <select id="staging-overflow" disabled><option value="oldest-first">Set aside first, then Inbox</option><option value="reject">Reject new candidates</option></select></label>
 <p class="muted capture-wide">Eviction permanently removes automatically filtered items first, then eligible Inbox items, oldest first in each group. New filtered items never replace Inbox items. Items you set aside manually, retained delivery copies, unfinished operations and saved documents stay protected.</p>
 <button class="primary" disabled>Save limits</button></form></section>
+<section class="card"><h4>Manual media limits</h4>
+<p class="muted">Used across all collections when you choose Allow larger media for this capture. Regular captures and scheduled connectors keep their own limits.</p>
+<form id="manual-media" class="form-grid">
+<label>Capture budget (MiB) <input id="manual-media-mib" type="number" min="1" max="9999999999" required disabled></label>
+<label>Transcription per track (minutes) <input id="manual-audio-minutes" type="number" min="1" max="999999" required disabled></label>
+<p id="manual-media-effective" class="muted form-wide"></p>
+<button class="primary" disabled>Save media limits</button>
+</form></section>
 <section class="card"><h4>Approved path tags</h4>
 <p class="muted">Folder imports with <code>--tags-from-path</code> can apply these tags when folder names match. Capture-only Firefox connections also use this list for tag suggestions.</p>
 <div id="tag-vocabulary" class="tag-list"></div>

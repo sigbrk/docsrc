@@ -15,7 +15,8 @@ import tempfile
 import wave
 
 from docsrc.core.commands import CoreError
-from docsrc.core.filesystem import MAX_ARTIFACT_BYTES, manual_media_limits, read_regular
+from docsrc.core.filesystem import MAX_ARTIFACT_BYTES, read_regular
+from docsrc.core.manual_media import configured as manual_media, manual_audio_seconds
 from docsrc.core.models import AcquisitionRequest, Artifact, DocumentMetadata, DocumentPacket, Provenance, DocumentIdentity, fingerprint
 from .cookies import CookieAccessError, CookieMissingError, cookie_directory, read_cookie_snapshot
 from .documents import subtitles, _timestamp
@@ -52,13 +53,6 @@ MAX_YOUTUBE_COOKIE_BYTES = 1024 * 1024
 YOUTUBE_COOKIES_ENV = "DOCSRC_YOUTUBE_COOKIES_FILE"
 MAX_AUDIO_SECONDS = 3600
 SAMPLE_RATE = 16000
-
-
-def manual_audio_seconds() -> int:
-    value = os.environ.get("DOCSRC_MAX_MANUAL_AUDIO_MINUTES", "120")
-    if not value.isascii() or not value.isdecimal() or len(value)>6 or int(value)<1:
-        raise CoreError("DOCSRC_MAX_MANUAL_AUDIO_MINUTES must be a positive whole number of minutes")
-    return int(value)*60
 
 
 def caption_language(request: AcquisitionRequest) -> str:
@@ -352,8 +346,7 @@ def _youtube_audio(request: AcquisitionRequest, metadata: dict) -> DocumentPacke
     local_model(request.transcription_model)
     max_bytes = MAX_ARTIFACT_BYTES
     if request.large_media_override:
-        artifact_cap, packet_cap = manual_media_limits()
-        max_bytes = min(artifact_cap, packet_cap-min(MAX_CAPTION_BYTES,packet_cap//4))
+        max_bytes = manual_media().effective()["download_bytes"]
     with tempfile.TemporaryDirectory(prefix="docsrc-youtube-audio-") as folder, conversion_budget(900):
         scratch = Path(folder)
         def runner(argv: list[str], *, capture: bool = False):
@@ -369,7 +362,7 @@ def _youtube_audio(request: AcquisitionRequest, metadata: dict) -> DocumentPacke
                 raise
             raise YouTubeAcquisitionError(
                 f"YouTube audio exceeded the {max_bytes // 1024**2} MiB download budget. "
-                "Check DOCSRC_MAX_MANUAL_MEDIA_MIB and the server storage limits."
+                "Check Settings → Acquisition and the server storage limits."
             ) from exc
         media = "audio/mp4" if path.suffix == ".m4a" else "audio/webm"
         audio = Artifact("original", path.name, media, read_regular(path, max_bytes))

@@ -1663,6 +1663,36 @@ serve(Path(sys.argv[1]),0,authentication="required")
         self.login()
         self.assertIsNone(self.owner_call("GET",path)["retention_days"])
 
+    def test_manual_media_settings_persist_and_report_effective_capture_limits(self):
+        from docsrc.core.filesystem import manual_media_limits
+        from docsrc.core.manual_media import manual_audio_seconds
+        mib=1024**2
+        path="/api/v2/settings/manual-media"
+        with patch.dict(os.environ,{"DOCSRC_MAX_MANUAL_MEDIA_MIB":"300","DOCSRC_MAX_MANUAL_AUDIO_MINUTES":"121",
+                                   "DOCSRC_MAX_PACKET_MIB":"350","DOCSRC_MAX_ARTIFACT_MIB":"320"}):
+            self.start()
+            headers=self.login()
+            initial=self.owner_call("GET","/api/v2/settings")["manual_media"]
+            self.assertEqual(initial["effective"]["download_bytes"],292*mib)
+            self.assertEqual(initial["audio_minutes"],121)
+            update={"media_mib":500,"audio_minutes":180}
+            self.assertEqual(self.http("POST",path,update,self.bearer())[0],403)
+            for invalid in ({"media_mib":0},{"audio_minutes":1.5},{"audio_minutes":False}):
+                self.assertEqual(self.http("POST",path,update|invalid,headers)[0],422)
+            saved=self.owner_call("POST",path,update)
+            self.assertEqual(saved["effective"],{"artifact_bytes":320*mib,"packet_bytes":350*mib,
+                                                 "download_bytes":320*mib,"audio_minutes":180})
+            code,_,raw=self.http("GET","/api/v2/capabilities",headers=self.bearer())
+            self.assertEqual(code,200)
+            self.assertEqual(json.loads(raw)["manual_media_limits"],saved["effective"])
+            self.stop()
+            with open_installation(self.state):
+                self.assertEqual(manual_media_limits(),(320*mib,350*mib))
+                self.assertEqual(manual_audio_seconds(),180*60)
+            self.start()
+            self.login()
+            self.assertEqual(self.owner_call("GET","/api/v2/settings")["manual_media"],saved)
+
     def test_owner_settings_metadata_and_recovery_controls(self):
         self.start()
         for path in ("/api/v2/settings","/api/v2/operations"):

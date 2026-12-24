@@ -472,6 +472,14 @@ function updateConstraints() {
     if(!canOverride) largeMedia.checked=false;
     hide('largeMediaOption',!canOverride);
     hide('largeMediaHint',!largeMedia.checked);
+    if(largeMedia.checked){
+        const limits=state.capabilities?.manualMedia;
+        const budget=limits?limits.packetMiB+' MiB per capture · '+limits.minutes+' min per track. '+
+            (canRetrieveYoutube?'YouTube audio up to '+limits.downloadMiB+' MiB.':
+                'Up to '+limits.downloadMiB+' MiB per X attachment. Broadcast replays up to '+limits.fileMiB+' MiB.'):
+            'This server does not report its limits. Update Docsrc to see them here.';
+        text('largeMediaHint',budget+' Tries captions first, then local Whisper if no track matches.');
+    }
     text('tweetCaptionHint',largeMedia.checked?'Leave blank to look for English captions.':'Leave blank to skip captions.');
     const canRequestCaptions=canRetrieveTweet&&field('tweetMedia').checked&&!!state.capabilities?.tweetCaptions;
     hide('tweetCaptions', !canRequestCaptions);
@@ -492,6 +500,9 @@ field('url').addEventListener('input',()=>{
     const language=field('tweetCaptionLanguage');
     language.value=language.defaultValue;
     field('largeMediaOverride').checked=false;
+});
+field('largeMediaOverride').addEventListener('change',()=>{
+    if(field('largeMediaOverride').checked&&!checkingConnection)void refreshConnection();
 });
 for (const id of ['mode', 'url', 'sensitivity', 'tweetMedia', 'largeMediaOverride'])
     $(id).addEventListener('input', updateConstraints);

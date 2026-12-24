@@ -15,6 +15,7 @@ from urllib.error import HTTPError
 from urllib.parse import urljoin, urlsplit
 
 from docsrc.core.commands import CoreError
+from docsrc.core.manual_media import manual_audio_seconds
 from docsrc.core.filesystem import read_regular
 from docsrc.core.models import AcquisitionRequest, Artifact
 from .media_native import YTDLP, CAPTION_LANGUAGE, choose_caption
@@ -22,7 +23,7 @@ from .native_io import NativeOutputLimit, bounded_stdout, conversion_budget, req
 from .network import fetch
 from .progress import report
 from .render import markdown_text
-from .transcripts import MAX_CAPTION_BYTES, _caption_text, manual_audio_seconds, transcribe
+from .transcripts import MAX_CAPTION_BYTES, _caption_text, transcribe
 from .tweet_broadcast import focal_broadcast, replay_host, replay_metadata, replay_for_transcription
 from .tweet_identity import live_status_id
 

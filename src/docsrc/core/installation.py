@@ -17,6 +17,7 @@ from .commands import Conflict, CoreError, IntegrityError, WriterActive
 from .collections import validate_collection_id
 from .filesystem import checked_dir, fsync_dir, read_regular, write_new
 from .schema import SCHEMA, SCHEMA_VERSION
+from .manual_media import installation_media
 
 
 class RegistryVersionMismatch(CoreError):
@@ -233,7 +234,8 @@ def open_installation(state: Path) -> Iterator[tuple[Installation, sqlite3.Conne
                 raise CoreError("installation is not initialized; run doc init")
             installation = Installation(row["id"], state, Path(row["library"]))
             installation.verify_binding()
-            yield installation, db
+            with installation_media(state):
+                yield installation, db
         finally:
             db.close()
 
@@ -270,6 +272,7 @@ def open_read_snapshot(state: Path) -> Iterator[tuple[Installation, sqlite3.Conn
             raise CoreError("installation is not initialized; run doc init")
         installation=Installation(row["id"],state,Path(row["library"]))
         installation.verify_binding()
-        yield installation,db
+        with installation_media(state):
+            yield installation,db
     finally:
         db.close()

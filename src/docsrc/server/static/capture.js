@@ -49,7 +49,7 @@ field("lan-warning").hidden=location.protocol!=="http:"||["127.0.0.1","localhost
 function scopedPath(path) {
   if(selectedCollection && path.startsWith("/api/v2/") &&
      !path.startsWith("/api/v2/session") && path!=="/api/v2/access" && path!=="/api/v2/models/codex" && path.split("?")[0]!=="/api/v2/collections" &&
-     path!=="/api/v2/settings/server-transfers" && path!=="/api/v2/settings/credentials" &&
+     path!=="/api/v2/settings/server-transfers" && path!=="/api/v2/settings/credentials" && path!=="/api/v2/settings/manual-media" &&
      !path.startsWith("/api/v2/collections/")) {
     return "/api/v2/collections/"+selectedCollection+path.slice("/api/v2".length);
   }
@@ -1930,7 +1930,7 @@ async function settings() {
     field("tag-input").value="";
   }
   syncPathTagControls();
-  const controls=field("staging-limits").querySelectorAll("input,select,button");
+  const controls=document.querySelectorAll("#staging-limits :is(input,select,button),#manual-media :is(input,button)");
   for(const control of controls)control.disabled=true;
   const [data,index]=await Promise.all([call("/api/v2/settings"),call(indexEndpoint("status"))]);
   preserveViewport(()=>{
@@ -1939,6 +1939,7 @@ async function settings() {
   access.replaceChildren();paths.replaceChildren();
   detailList(access,[["Service origin",data.origin],["Authentication",humanLabel(data.authentication)],["Private LAN HTTP",data.lan_http]]);
   detailList(paths,[["Library",data.library],["State directory",data.state_directory],["Installation ID",data.installation_id]]);
+  if(data.manual_media)renderManualMedia(data.manual_media);
   field("max-items").value=String(data.staging.max_items);
   field("max-bytes").value=String(data.staging.max_bytes);
   field("staging-overflow").value=data.staging.overflow_policy||"oldest-first";
@@ -1962,6 +1963,22 @@ async function settings() {
   if(!data.credentials.length)quietText(panel,"No credentials configured.");syncUndoRows();
   });
 }
+function renderManualMedia({media_mib,audio_minutes,effective}){
+  field("manual-media-mib").value=media_mib;
+  field("manual-audio-minutes").value=audio_minutes;
+  const mib=bytes=>bytes/1048576+" MiB";
+  const capped=effective.artifact_bytes<media_mib*1048576;
+  field("manual-media-effective").textContent="Current limits · "+mib(effective.packet_bytes)+" per capture, "+
+    mib(effective.artifact_bytes)+" per file. Up to "+mib(effective.download_bytes)+
+    " per X attachment or YouTube audio file after reserving space for text and metadata."+
+    (capped?" Server storage caps apply. Check DOCSRC_MAX_PACKET_MIB and DOCSRC_MAX_ARTIFACT_MIB on the server.":"");
+}
+field("manual-media").onsubmit=report(async()=>{
+  const data=await call("/api/v2/settings/manual-media",{media_mib:field("manual-media-mib").valueAsNumber,
+    audio_minutes:field("manual-audio-minutes").valueAsNumber});
+  renderManualMedia(data);
+  announce("Media limits saved for all collections.");
+});
 field("staging-limits").onsubmit=report(async()=>{
   await call("/api/v2/settings/staging-limits",{max_items:Number(field("max-items").value),
     max_bytes:Number(field("max-bytes").value),overflow_policy:field("staging-overflow").value});

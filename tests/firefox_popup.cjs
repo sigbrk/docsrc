@@ -434,6 +434,9 @@ serve(state, 0)
   await media.check();
   await language.fill("");
   await largeMedia.check();
+  const hint=page.locator("#largeMediaHint");
+  await hint.filter({hasText:"256 MiB per capture · 120 min per track"}).waitFor();
+  assert.match(await hint.innerText(),/Up to 248 MiB per X attachment.*Broadcast replays up to 256 MiB/);
   await saveTweet.click();
   await page.locator("#notice").filter({hasText:"Fixture recorded the tweet draft"}).waitFor();
   assert.equal(tweetDrafts.length,2);
@@ -441,6 +444,7 @@ serve(state, 0)
   assert.equal(tweetDrafts[1].largeMediaOverride,true);
   recordTweetDrafts=false;
   await media.uncheck();
+  assert.equal(await hint.isVisible(),false);
   assert.equal(await largeMedia.isVisible(),false);
   assert.equal(await largeMedia.isChecked(),false);
   await pick(collection,"biology");
@@ -565,6 +569,7 @@ serve(state, 0)
    if(overrideMedia){
     await pick(mode,"url");
     await override.check();
+    await page.locator("#largeMediaHint").filter({hasText:"YouTube audio up to 248 MiB"}).waitFor();
    }
    const count=biologyCaptures.length;
    await page.locator("#submit").click();

@@ -233,7 +233,7 @@ const desk=(()=>{
     const collections=card("settings-collections-title");
     add("Collections",collections);
     grid.after(collections);
-    add("Acquisition",card("tag-form"));
+    add("Acquisition",card("manual-media"),card("tag-form"));
     add("Staging",card("staging-limits"));
     add("Classification",jump("Collection defaults and examples","Open admission classifier","connectors-page","overview"));
     add("Indexing",card("semantic-review-mode-form"));

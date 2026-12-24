@@ -9,12 +9,13 @@ import re
 from typing import Callable
 from urllib.parse import urlsplit
 
+from docsrc.core.manual_media import manual_audio_seconds
 from docsrc.core.filesystem import manual_media_limits, read_regular
 from docsrc.core.models import Artifact
 from .media_native import YTDLP
 from .native_io import require
 from .progress import report
-from .transcripts import MAX_CAPTION_BYTES, manual_audio_seconds
+from .transcripts import MAX_CAPTION_BYTES
 from .tweet_fetch import live_media_extension
 
 _LINK = re.compile(r"(?<![\w/=?&])https://(?:www\.)?(?:x|twitter)\.com/i/broadcasts/([A-Za-z0-9_]{1,64})/?(?=$|[\s?#),.!])")

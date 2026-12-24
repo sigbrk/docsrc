@@ -5,6 +5,15 @@ const rich=richCapabilities(JSON.parse(readFileSync(new URL('./fixtures/capabili
 const id='12345678-1234-4123-8123-123456789abc',now='2026-12-06T06:30:00Z';
 function draft(overrides={}){return {destination:'fixture.reference',mode:'url',sensitivity:'unknown',acquisition:'server_if_allowed',note:'',tags:[],confidence:'unassessed',rationale:'',handling:'retain',observation:locatorObservation('https://example.org/article'),confirmed:true,...overrides};}
 const build=(d,c=rich)=>envelope(d,c,id,now);
+test('Larger media uses server limits and never guesses values for older servers',()=>{
+    const caps=JSON.parse(readFileSync(new URL('./fixtures/capabilities-v2.json',import.meta.url)));
+    assert.equal(richCapabilities(caps).manualMedia,undefined);
+    const mib=1024**2;
+    caps.manual_media_limits={packet_bytes:512*mib,artifact_bytes:450*mib,download_bytes:450*mib,audio_minutes:210};
+    assert.deepEqual(richCapabilities(caps).manualMedia,{packetMiB:512,fileMiB:450,downloadMiB:450,minutes:210});
+    caps.manual_media_limits.audio_minutes=-1;
+    assert.throws(()=>richCapabilities(caps),/manual media limit/);
+});
 test('Bookmark when saved applies to Save and Stage',()=>{
     const caps={...rich,captureBookmarkOnSave:true,destinations:rich.destinations.map(d=>({
         ...d,handling:['retain','stage','forward'],

@@ -1217,6 +1217,20 @@ def check_undo_settings(page, origin):
     page.locator("#undo-latest").click()
     expect(history).to_have_count(0)
 
+    nav("settings")
+    page.locator("#settings-tabs").get_by_role("button",name="Acquisition",exact=True).click()
+    budget=page.locator("#manual-media-mib")
+    minutes=page.locator("#manual-audio-minutes")
+    expect(budget).to_be_enabled()
+    budget.fill("512")
+    minutes.fill("210")
+    page.get_by_role("button",name="Save media limits",exact=True).click()
+    expect(page.locator("#routine-status")).to_have_text("Media limits saved for all collections.")
+    page.reload()
+    expect(budget).to_have_value("512")
+    expect(minutes).to_have_value("210")
+    expect(page.locator("#manual-media-effective")).to_contain_text("504 MiB")
+
 
 def check_overview_cache(page, origin):
     requests = []

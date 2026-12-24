@@ -11,6 +11,7 @@ from urllib.error import HTTPError
 from urllib.parse import urlsplit
 
 from docsrc.core.commands import CoreError
+from docsrc.core.manual_media import attachment_budget
 from docsrc.core.filesystem import MAX_ARTIFACT_BYTES, MAX_PACKET_BYTES, manual_media_limits
 from docsrc.core.models import Artifact, DocumentMetadata, DocumentPacket, Provenance, DocumentIdentity, sha256
 from .network import clean_url
@@ -128,7 +129,7 @@ def tweet(locator: str, *, record: Artifact | None = None, include_thread: bool 
     if large_media_override:
         image_max_bytes, packet_cap = manual_media_limits()
         video_max_bytes = image_max_bytes
-        transport = _bounded_transport(packet_cap-min(8*1024**2,packet_cap//4), media_limit=video_max_bytes,
+        transport = _bounded_transport(attachment_budget(packet_cap), media_limit=video_max_bytes,
                                        request_transport=request_transport,media_cache=media_cache)
     else:
         transport = _bounded_transport(request_transport=request_transport,media_cache=media_cache)
@@ -335,7 +336,7 @@ def complete_tweet_media(packet: DocumentPacket, *, image_max_bytes: int, video_
         transport_cap = video_max_bytes
     else:
         packet_cap, transport_cap = MAX_PACKET_BYTES, MAX_ARTIFACT_BYTES
-    remaining=packet_cap-min(8*1024**2,packet_cap//4)-len(packet.markdown)-sum(
+    remaining=attachment_budget(packet_cap)-len(packet.markdown)-sum(
         len(a.data) for a in (*packet.assets,*packet.observation_assets))
     fetcher=LiveTweetFetcher(dict(LIVE_TWEET_SETTINGS,downloadMediaKinds=("image","video"),
         imageMaxBytes=image_max_bytes,videoMaxBytes=video_max_bytes),

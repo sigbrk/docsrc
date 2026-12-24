@@ -288,7 +288,7 @@ class TranscriptIntakeTest(unittest.TestCase):
                                    "duration": 90*60}).encode()
             self.assertNotIn("--skip-download", argv)
             self.assertIn("bestaudio", argv[argv.index("--format")+1])
-            self.assertGreater(int(argv[argv.index("--max-filesize")+1]), 25*1024**2)
+            self.assertEqual(int(argv[argv.index("--max-filesize")+1]), 72*1024**2)
             self.assertEqual(argv[-1], URL)
             directory = Path(argv[argv.index("--output")+1]).parent
             (directory / (VIDEO + ".m4a")).write_bytes(raw)
@@ -299,6 +299,8 @@ class TranscriptIntakeTest(unittest.TestCase):
             os.environ.pop("DOCSRC_MAX_ARTIFACT_MIB",None)
             os.environ.pop("DOCSRC_MAX_PACKET_MIB",None)
             lib = Library(i, db)
+            from docsrc.core.manual_media import ManualMedia
+            ManualMedia(media_mib=80,audio_minutes=95).save()
             request = self.command("audio-fallback", locator=URL, youtube_audio_fallback=True, large_media_override=True)
             result = acquire(lib, LOCAL_OWNER, request)
             self.assertEqual(acquire(lib, LOCAL_OWNER, request), result)

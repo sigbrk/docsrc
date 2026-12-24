@@ -106,6 +106,7 @@ export type Capabilities = {
     captureBookmarkOnSave?: boolean;
     captureProgress?: boolean;
     captureLargeMedia?: boolean;
+    manualMedia?: {packetMiB:number; fileMiB:number; downloadMiB:number; minutes:number};
     youtubeAudioFallback?: boolean;
 };
 export type CaptureMatch = { saved: boolean; forwarding: 'none' | 'waiting' | 'queued' | 'forwarded' };
@@ -328,6 +329,19 @@ function referenceId(v: unknown): string { const id = safeId(v); if (/(?:^|[.:-]
     fail('Clinical intake is disabled.'); return id; }
 const MECHANISMS = ['explicit_bookmark', 'browser_snapshot', 'https_plain_text', 'https_html', 'https_pdf', 'public_focal_post', 'public_caption_track'] as const;
 const INPUTS = ['text', 'utf8_text_file', 'explicit_bookmark', 'browser_snapshot'] as const;
+function manualMediaLimits(value:unknown):Capabilities['manualMedia'] {
+    if(value===undefined)return undefined;
+    const limits=obj(value);
+    function positive(key:string){
+        const n=limits[key];
+        if(typeof n!=='number'||!Number.isSafeInteger(n)||n<1)fail('Invalid manual media limit.');
+        return n;
+    }
+    const packetMiB=positive('packet_bytes')/1048576,fileMiB=positive('artifact_bytes')/1048576;
+    const downloadMiB=positive('download_bytes')/1048576,minutes=positive('audio_minutes');
+    if(downloadMiB>fileMiB||fileMiB>packetMiB)fail('Inconsistent manual media limits.');
+    return {packetMiB,fileMiB,downloadMiB,minutes};
+}
 export function richCapabilities(v: unknown): Capabilities {
     const o = obj(v);
     if (o.schema !== 'CaptureCapabilities/v2' || o.status !== 'CaptureStatus/v2' || !Array.isArray(o.protocol_versions) || o.protocol_versions.length !== 1 || o.protocol_versions[0] !== 2 || !Array.isArray(o.destinations) || o.destinations.length > 100 || !Array.isArray(o.destination_profiles))
@@ -383,6 +397,7 @@ export function richCapabilities(v: unknown): Capabilities {
         captureProgress: o.capture_progress === true,
         youtubeAudioFallback: o.youtube_audio_fallback === true,
         captureLargeMedia: o.capture_large_media === true,
+        manualMedia: manualMediaLimits(o.manual_media_limits),
         tweetSnapshotFallback: o.tweet_snapshot_fallback === true };
 }
 export function retrievalAvailable(target: Destination, raw?: string): boolean {

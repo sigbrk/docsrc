@@ -35,7 +35,7 @@ from docsrc.core.collections import (
 from docsrc.core.deletion import plan_delete,delete,withdraw,withdrawn,plan_batch_delete,delete_batch,MAX_BATCH_SOURCES
 from docsrc.core.staging import AlreadySavedForStaging, StagedAcquisitionFailed, Staging, StagingCapacityExceeded
 from docsrc.core.status import status,operations,recover_operations,navigation_counts,library_sequence,staging_snapshot,connector_http_failure
-from docsrc.core import delivery,server_transfer
+from docsrc.core import delivery,server_transfer,manual_media
 from docsrc.core.metadata_edit import MetadataEdit,correct_metadata
 from docsrc.connectors.scheduler import Scheduler,MAX_CONFIG_BYTES,PollTierConflict
 from docsrc.connectors.base import ScheduleDefinition
@@ -902,6 +902,11 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 self._json(200,provider_credentials.inventory(state))
             return
+        if path=="/api/v2/settings/manual-media" and post and not scoped and not parsed.query:
+            limits=self._model(manual_media.ManualMedia)
+            limits.save()
+            self._json(200,limits.settings())
+            return
         if path=="/api/v2/settings/server-transfers" and not scoped and not parsed.query:
             state=lib.installation.state
             if post:
@@ -1417,6 +1422,7 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200,{"installation_id":lib.installation.id,"library":str(lib.installation.library),
                             "state_directory":str(lib.installation.state),
                             "origin":self.request_origin,"lan_http":self.server.bind!="127.0.0.1","authentication":app.authentication,
+                            "manual_media":manual_media.configured().settings(),
                             "staging":Staging(lib).capacity(actor,collection),"tag_vocabulary":Catalog(lib).vocabulary(actor,collection),
                             "credentials":app.credentials.list()})
             return
