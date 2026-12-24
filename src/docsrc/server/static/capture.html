@@ -589,7 +589,7 @@
 <button type="submit">Save review mode</button>
 </form></section>
 <section class="card"><h4>Private staging limits</h4><form id="staging-limits" class="form-grid">
-<label title="Includes Inbox, Set aside, in-progress candidates and retained delivery copies (not classifier audit entries).">Maximum retained items <input id="max-items" type="number" min="1" max="10000" required disabled></label>
+<label title="Includes Inbox, Set aside, in-progress candidates and delivery copies from staging and connector intake.">Maximum retained items <input id="max-items" type="number" min="1" max="10000" required disabled></label>
 <label>Maximum bytes <input id="max-bytes" type="number" min="1" max="2147483648" required disabled></label>
 <label class="form-wide">When staging is full <select id="staging-overflow" disabled><option value="oldest-first">Set aside first, then Inbox</option><option value="reject">Reject new candidates</option></select></label>
 <p class="muted capture-wide">Eviction permanently removes automatically filtered items first, then eligible Inbox items, oldest first in each group. New filtered items never replace Inbox items. Items you set aside manually, retained delivery copies, unfinished operations and saved documents stay protected.</p>

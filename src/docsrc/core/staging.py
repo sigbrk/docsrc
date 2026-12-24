@@ -373,11 +373,20 @@ class Staging:
         size = self.db.execute("SELECT coalesce(sum(byte_size),0) FROM stage_payloads WHERE collection=?",
                                (collection,)).fetchone()[0]
         total = self.db.execute("SELECT coalesce(sum(byte_size),0) FROM stage_payloads").fetchone()[0]
-        transient_count,transient_bytes=self.db.execute("""SELECT count(*),coalesce(sum(byte_size),0)
-            FROM delivery_ext_transients WHERE collection=? AND state<>'purged'""",(collection,)).fetchone()
+        # A direct capture binds its delivery event in the same transaction as
+        # publication. Charge stage-backed copies and automatic intake to the
+        # shared quota. An unpublished copy without a candidate has no staging claim.
+        transient_count,transient_bytes,installation_transient_bytes=self.db.execute("""SELECT
+                count(*) FILTER (WHERE collection=:collection),
+                coalesce(sum(byte_size) FILTER (WHERE collection=:collection),0),
+                coalesce(sum(byte_size),0)
+            FROM delivery_ext_transients WHERE state<>'purged' AND
+                (candidate_id IS NOT NULL OR event_id IS NOT NULL AND event_id NOT IN (
+                    SELECT delivery_event_id FROM capture_requests WHERE delivery_event_id IS NOT NULL
+                ))""",{"collection":collection}).fetchone()
         count+=transient_count
         size+=transient_bytes
-        total+=self.db.execute("SELECT coalesce(sum(byte_size),0) FROM delivery_ext_transients WHERE state<>'purged'").fetchone()[0]
+        total+=installation_transient_bytes
         free = shutil.disk_usage(self.root).free
         evictions=self.db.execute("""SELECT count(*) FROM review_requests
             WHERE collection=? AND actor=? AND action='discard'""",(collection,EVICTION_ACTOR)).fetchone()[0]

@@ -133,7 +133,9 @@ def admit(library, actor: Actor, collection: str, packet: DocumentPacket, assess
     """Admission is invoked only by authorized automatic policy or owner review.
 
     Persist intent before creating files; publish immutable event and queue
-    entries in the same transaction as marking verified custody owned.
+    entries in the same transaction as marking verified custody owned. A
+    direct Capture records its exact receipt through `record_forward` in
+    that transaction.
     """
     return _admit_packets(library,actor,collection,((packet,assessment),),now=now,
         candidate_id=candidate_id,request_id=request_id,record_forward=record_forward,transfer_request=transfer_request)
@@ -272,26 +274,35 @@ def _admit_packets(library,actor,collection,items,*,now=None,candidate_id=None,r
     if copies:
         # Multi-document owner reviews share the same effective routing labels.
         delivery.require_waiting_capacity(db,collection,copies[0].assessment,candidate_id,documents=len(copies))
-        usage=staging._usage(collection)
         size=sum(copy.size for copy in copies)
-        added=size-bytes_released
-        if usage["free_bytes"]<size+FREE_RESERVE:
+        direct_capture=record_forward is not None and candidate_id is None
+        usage=None if direct_capture else staging._usage(collection)
+        if usage is None:
+            # Direct Capture owns its copy in delivery custody. It requires
+            # physical space for the payload and a durable capture receipt.
+            root=_root(library)
+            free=shutil.disk_usage(root if root.exists() else root.parent).free
+        else:
+            free=usage["free_bytes"]
+        if free<size+FREE_RESERVE:
             raise StagingCapacityExceeded("Forwarding needs more free disk space on the installation volume.")
-        count_needed=max(0,usage["items"]+len(copies)-slot_released-usage["max_items"])
-        bytes_needed=max(0,usage["bytes"]+added-usage["max_bytes"],
-                         usage["installation_bytes"]+added-usage["installation_max_bytes"])
-        if count_needed or bytes_needed:
-            # Separate connector copies can reclaim eligible Set aside items.
-            if not slot_released and actor.id.startswith("connector-") and usage["overflow_policy"]=="oldest-first":
-                victims=staging._eviction_plan(collection,candidate_id or "",count_needed,bytes_needed,allow_inbox=False)
-            if not victims:
-                if count_needed:
-                    raise StagingCapacityExceeded(f"Forwarding would exceed the shared staging limit ({usage['items']} of {usage['max_items']} items). "
-                                                  "Review staged items or increase Private staging limits in Settings.")
-                if usage["bytes"]+added>usage["max_bytes"]:
-                    raise StagingCapacityExceeded("Forwarding would exceed the collection's storage limit. "
-                                                  "Review staged items or increase Private staging limits in Settings.")
-                raise StagingCapacityExceeded("Forwarding would exceed the installation's private storage limit. Review staged items and retained forwards across collections.")
+        if usage is not None:
+            added=size-bytes_released
+            count_needed=max(0,usage["items"]+len(copies)-slot_released-usage["max_items"])
+            bytes_needed=max(0,usage["bytes"]+added-usage["max_bytes"],
+                             usage["installation_bytes"]+added-usage["installation_max_bytes"])
+            if count_needed or bytes_needed:
+                # Separate connector copies can reclaim eligible Set aside items.
+                if not slot_released and actor.id.startswith("connector-") and usage["overflow_policy"]=="oldest-first":
+                    victims=staging._eviction_plan(collection,candidate_id or "",count_needed,bytes_needed,allow_inbox=False)
+                if not victims:
+                    if count_needed:
+                        raise StagingCapacityExceeded(f"Forwarding would exceed the shared staging limit ({usage['items']} of {usage['max_items']} items). "
+                                                      "Review staged items or increase Private staging limits in Settings.")
+                    if usage["bytes"]+added>usage["max_bytes"]:
+                        raise StagingCapacityExceeded("Forwarding would exceed the collection's storage limit. "
+                                                      "Review staged items or increase Private staging limits in Settings.")
+                    raise StagingCapacityExceeded("Forwarding would exceed the installation's private storage limit. Review staged items and retained forwards across collections.")
         for copy in copies:
             directory=_directory(library,copy.version_id,create=True)
             if os.path.lexists(directory):

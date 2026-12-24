@@ -63,8 +63,8 @@ automatic offers and consumer backfill. Use **Forward** in Capture or
 
 In the Firefox popup and dashboard Capture, **Forward** uses the selected
 collection's consumer filters and the same retrieval choices as Save. It
-sends the item through private delivery custody, including to matching Git
-consumers. Forwarding a new capture does not create a Library entry. The
+sends the item straight to matching consumer queues. Docsrc stores the
+payload in private delivery custody and checks available disk space. The
 popup reports when delivery is queued, acknowledged, or waiting for a
 consumer. Library cards show forwarding state from retained delivery
 records across versions of each saved document.
@@ -112,8 +112,10 @@ downstream from its Git repository. Docsrc does not rebuild or replay that
 history for the new feed.
 
 The temporary holding limit is per collection and defaults to 100. At
-capacity, an otherwise unroutable temporary forward stays in the Inbox,
-protected from automatic eviction, for the owner to retry. Archive-backed
+capacity, an otherwise unroutable temporary forward from Staging stays in
+the Inbox, protected from automatic eviction, for the owner to retry.
+Firefox keeps an unroutable direct submission in **Pending submissions**
+when the holding queue is full. Archive-backed
 holds reference existing library versions and use no temporary slots.
 Dismiss releases the hold and starts normal grace-period cleanup for
 temporary bytes. An explicit withdrawal or deletion can also cancel a hold.

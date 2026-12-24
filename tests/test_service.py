@@ -2539,11 +2539,73 @@ serve(Path(sys.argv[1]),0,authentication="required")
         feeds=self.owner_call("GET","/api/v2/consumers")["items"]
         self.assertEqual(next(row for row in feeds if row["name"]=="archive-feed")["counts"].get("pending",0),0)
 
-    def test_capture_forward_waiting_and_full_waiting_queue_have_distinct_outcomes(self):
+    def test_direct_capture_forward_queues_with_full_staging(self):
         from docsrc.core import delivery
+        from docsrc.core.staging import Staging
+        from test_staging import packet
 
         with open_installation(self.state) as (i,db):
-            delivery.configure_waiting(Library(i,db),LOCAL_OWNER,"reference",0,1)
+            library=Library(i,db)
+            stage=Staging(library)
+            staged=stage.stage(LOCAL_OWNER,IntakeRequest("staged-item", "reference", AdmissionPolicy.STAGE,
+                packet("staged-item","Protect this staged payload.")))
+            size=stage.capacity(LOCAL_OWNER)["bytes"]
+            stage.configure_limits(LOCAL_OWNER,"reference",max_items=1,max_bytes=size,overflow="reject")
+            delivery.create_subscription(library,LOCAL_OWNER,"reference","fixture-feed","from_now")
+        self.start()
+        self.login()
+        value=envelope(sensitivity="public",items=[{"item_id":"1","locator":"https://x.com/fixture/status/42",
+            "profile_hint":"tweet","capture_intent":"page","acquisition_policy":"none","handling_intent":"forward",
+            "snapshot":{"scope":"visible_post","format":"text","content":"Queue this post directly.",
+                        "extractor":"bounded_semantic_dom","extractor_version":"1"}}])
+        sent=self.capture_call(value)
+        self.assertEqual(sent["items"][0]["delivery_state"],"pending")
+        self.assertEqual(self.capture_call(value),sent)
+        audit,=self.owner_call("GET","/api/v2/consumers/audit")["items"]
+        self.assertEqual(audit["version_id"],sent["items"][0]["source_version_id"].replace("-",""))
+        self.assertEqual(self.owner_call("GET","/api/v2/library")["items"],[])
+
+        self.stop()
+        self.start()
+        self.login()
+        staging=self.owner_call("GET","/api/v2/staging")
+        self.assertEqual([row["candidate_id"] for row in staging["items"]],[staged.candidate_id])
+        usage=staging["capacity"]
+        self.assertEqual((usage["items"],usage["bytes"],usage["installation_bytes"],usage["transient_items"]),
+                         (1,size,size,0))
+        self.assertEqual(self.http("POST","/api/v2/captures",envelope("Another staging candidate",handling="stage"),
+                                   self.bearer())[0],422)
+        self.assertEqual(self.capture_call(value),sent)
+
+    def test_direct_capture_forward_retry_after_low_disk_space(self):
+        from types import SimpleNamespace
+        from docsrc.core import delivery
+        from docsrc.core.staging import FREE_RESERVE, StagingCapacityExceeded
+
+        raw=json.dumps(envelope("Retain these bytes for delivery",handling="forward")).encode()
+        with open_installation(self.state) as (i,db):
+            library=Library(i,db)
+            delivery.create_subscription(library,LOCAL_OWNER,"reference","fixture-feed","from_now")
+            with patch("docsrc.core.transient.shutil.disk_usage",return_value=SimpleNamespace(free=FREE_RESERVE)):
+                with self.assertRaisesRegex(StagingCapacityExceeded,"more free disk space"):
+                    submit(library,LOCAL_OWNER,raw)
+            self.assertFalse(db.execute("SELECT 1 FROM delivery_ext_transients").fetchone())
+            result=submit(library,LOCAL_OWNER,raw)
+            self.assertEqual(result["items"][0]["delivery_state"],"pending")
+            self.assertEqual(submit(library,LOCAL_OWNER,raw),result)
+            self.assertEqual(db.execute("SELECT count(*) FROM consumer_deliveries").fetchone()[0],1)
+
+    def test_capture_forward_waiting_and_full_waiting_queue_have_distinct_outcomes(self):
+        from docsrc.core import delivery
+        from docsrc.core.staging import Staging
+        from test_staging import packet
+
+        with open_installation(self.state) as (i,db):
+            library=Library(i,db)
+            staging=Staging(library)
+            staging.stage(LOCAL_OWNER,IntakeRequest("fill-stage","reference",AdmissionPolicy.STAGE,packet("stage")))
+            staging.configure_limits(LOCAL_OWNER,"reference",max_items=1,max_bytes=staging.capacity(LOCAL_OWNER)["bytes"])
+            delivery.configure_waiting(library,LOCAL_OWNER,"reference",0,1)
         self.start()
         self.login()
         first=self.capture_call(envelope("Waiting for a matching consumer",handling="forward"))
