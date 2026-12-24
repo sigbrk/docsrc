@@ -29,7 +29,8 @@ const captions = {
     no_audio: 'The downloaded video contains no audio track.',
     duration_limit: 'Audio exceeds the transcription limit. Check Settings → Acquisition.',
     no_speech: 'Whisper found no readable speech.',
-    invalid_transcript: 'Whisper returned invalid transcript data or segment timing.',
+    invalid_transcript: 'Whisper output was invalid. See Operations → Capture diagnostics.',
+    timing_warning: 'Whisper timestamps may be inaccurate. See Operations → Capture diagnostics.',
     transcription_timeout: 'Local transcription timed out. Check server load and retry.',
     transcription_disk_full: 'Local transcription ran out of disk space. Free temporary storage on the server.',
     transcription_output_limit: 'Local transcription exceeded the server output budget.',
@@ -61,6 +62,6 @@ export function videoSteps(results:VideoResult[]=[]) {
             (v.timeout?' Request timed out.':'');
         if(v.video==='not_detected')return [{text:detail,tone:v.captions.includes('no_video')?'neutral':'warn'}];
         return [{text:v.video==='broadcast'?video.broadcast:name+' '+video[v.video],tone:v.video==='failed'?'warn':v.video==='downloaded'?'good':'neutral'},
-            {text:detail,tone:v.captions.some(c=>c==='retrieved'||c==='transcribed')?'good':'warn'}];
+            {text:detail,tone:!v.captions.includes('timing_warning')&&v.captions.some(c=>c==='retrieved'||c==='transcribed')?'good':'warn'}];
     });
 }

@@ -19,3 +19,22 @@ def with_progress(work, reporter):
         return work()
     finally:
         _reporter.reset(token)
+
+
+class CaptureReport:
+    """Collect safe acquisition diagnostics alongside ephemeral progress."""
+    def __init__(self, update: Callable[[str], None] | None):
+        self.update = update or _reporter.get()
+        self.phase = "preparing"
+        self.issues: list[str] = []
+
+    def __call__(self, phase: str) -> None:
+        self.phase = phase
+        if self.update:
+            self.update(phase)
+
+
+def report_issue(detail: str) -> None:
+    reporter = _reporter.get()
+    if isinstance(reporter, CaptureReport):
+        reporter.issues.append(detail)

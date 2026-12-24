@@ -1844,9 +1844,23 @@ async function operations(data) {
     else quietText(report,"All selected catalog projections verified.");
     field("status").textContent=result.indexed+" indexed · "+result.issues.length+" issues";
   });
+  const diagnostics=append(panel,"section","");diagnostics.className="card operation-group";
+  diagnostics.dataset.scrollKey="operations:capture-diagnostics";
+  append(diagnostics,"h3","Capture diagnostics");
+  const records=data.operations.capture_diagnostics||[];
+  if(!records.length)quietText(diagnostics,"No recent capture issues.");
+  for(const record of records){
+    const row=append(diagnostics,"article","");
+    const title=append(row,"div","");title.className="status-title";
+    badge(title,record.outcome,record.outcome==="Warning"?"warn":"danger");
+    append(title,"strong",record.action==="retain"?"Save":humanLabel(record.action));
+    if(record.at)quietText(title,new Date(record.at).toLocaleString());
+    append(row,"p",record.detail);
+    if(record.capture_id)quietText(row,"Capture "+record.capture_id);
+  }
   httpFailuresPanel(panel,data.operations.http_failures||[],data.operations.archive_failures||[]);
   for(const [key,items] of Object.entries(data.operations)){
-    if(key==="http_failures"||key==="archive_failures")continue;
+    if(key==="capture_diagnostics"||key==="http_failures"||key==="archive_failures")continue;
     const group=append(panel,"section","");group.className="card operation-group";group.dataset.scrollKey="operations:"+key;
     const title=operationGroupNames[key]||humanLabel(key);
     append(group,"h3",title);

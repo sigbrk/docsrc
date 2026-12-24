@@ -21,9 +21,9 @@ from docsrc.core.models import AcquisitionRequest, Artifact
 from .media_native import YTDLP, CAPTION_LANGUAGE, choose_caption
 from .native_io import NativeOutputLimit, bounded_stdout, conversion_budget, require
 from .network import fetch
-from .progress import report
+from .progress import report, report_issue
 from .render import markdown_text
-from .transcripts import MAX_CAPTION_BYTES, TranscriptionFailure, _caption_text, transcribe
+from .transcripts import MAX_CAPTION_BYTES, TRANSCRIPTION_DETAILS, TranscriptionFailure, _caption_text, transcribe
 from .tweet_broadcast import focal_broadcast, replay_host, replay_metadata, replay_for_transcription
 from .tweet_identity import live_status_id
 
@@ -135,6 +135,7 @@ CAPTION_DETAILS = {
     "broadcast_media_failed": "Could not download the replay for local transcription. Check FFmpeg, Whisper and manual media limits.",
     "retrieved": "Captions downloaded.",
     "transcribed": "Transcribed locally with Whisper.",
+    "timing_warning": "Whisper timestamps may be inaccurate. Check Operations for details.",
     "no_matching_caption": "No public captions matched the requested language.",
     "no_public_track": "The public video playlist listed no subtitles.",
     "language_unavailable": "The public playlist had no matching language.",
@@ -150,24 +151,15 @@ CAPTION_DETAILS = {
     "metadata_failed": "yt-dlp could not read public video metadata. Update yt-dlp and retry.",
     "output_limit": "Caption retrieval exceeded the server output limit.",
     "video_not_downloaded": "No matching captions found. Local transcription needs a downloaded video.",
-    "whisper_failed": "MLX Whisper could not start or produce a transcript. Check server tools on Overview.",
-    "model_failed": "Whisper model unavailable or invalid. Check the model on Overview.",
-    "ffprobe_failed": "FFprobe could not inspect the video. Check FFmpeg on Overview.",
-    "decode_failed": "FFmpeg could not decode the audio. Check the media and server tools on Overview.",
-    "no_audio": "The downloaded video contains no audio track.",
-    "duration_limit": "Audio exceeds the transcription limit. Check Settings → Acquisition.",
-    "no_speech": "Whisper found no readable speech.",
-    "invalid_transcript": "Whisper returned invalid transcript data or segment timing.",
-    "transcription_timeout": "Local transcription timed out. Check server load and retry.",
-    "transcription_disk_full": "Local transcription ran out of disk space. Free temporary storage on the server.",
-    "transcription_output_limit": "Local transcription exceeded the server output budget.",
-    "transcription_failed": "Local transcription failed. Check Whisper and FFmpeg on the server.",
+    **TRANSCRIPTION_DETAILS,
     "caption_retrieval_failed": "Public caption retrieval failed.",
 }
 
 
 def caption_codes(item: dict) -> list[str]:
     status = item.get("status")
+    if status == "transcribed" and item.get("timing_warning"):
+        return ["transcribed", "timing_warning"]
     if status in ("retrieved", "transcribed"):
         return [status]
     reason = item.get("reason", status)
@@ -178,7 +170,8 @@ def caption_codes(item: dict) -> list[str]:
 
 
 def caption_detail(item: dict) -> str:
-    details = [CAPTION_DETAILS[code] for code in caption_codes(item)]
+    details = [item["transcription_detail"] if code == item.get("reason") and item.get("transcription_detail")
+               else CAPTION_DETAILS[code] for code in caption_codes(item)]
     if item.get("http_status"):
         details.append(f"X returned HTTP {item['http_status']}.")
     if item.get("timeout"):
@@ -395,9 +388,17 @@ def retrieve(focal: dict, locator: str, language: str | None,
             packet = transcribe(request, "video", max_seconds=manual_audio_seconds())
         except (CoreError, OSError, ValueError) as exc:
             code = exc.code if isinstance(exc, TranscriptionFailure) else "transcription_failed"
-            outcomes.append({**outcome, "status": "transcription_failed", "reason": code})
-            body.append(f"> Video {index}: No matching captions. " + CAPTION_DETAILS[code])
+            detail = exc.diagnostic() if isinstance(exc, TranscriptionFailure) else CAPTION_DETAILS[code]
+            report_issue(f"Video {index}. {detail}")
+            outcomes.append({**outcome, "status": "transcription_failed", "reason": code,
+                             "transcription_detail": detail})
+            body.append(f"> Video {index}: No matching captions. " + detail)
         else:
+            warning = next((json.loads(a.data).get("timing_warning") for a in packet.assets
+                            if a.role == "provenance" and a.name == "transcript-info.json"), None)
+            if warning:
+                report_issue(f"Video {index}. {warning}")
+                outcome["timing_warning"] = True
             transcript = packet.markdown.decode().strip()
             if broadcast:
                 # The temporary replay is discarded. Only link to retained transcript assets.

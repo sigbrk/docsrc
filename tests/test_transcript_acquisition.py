@@ -484,6 +484,81 @@ class TranscriptIntakeTest(unittest.TestCase):
             self.assertEqual(len(calls), 1)
             self.assertEqual(lib.list(LOCAL_OWNER), [])
 
+    def test_timestamp_warnings_and_structural_failures(self):
+        result = json.loads(TRANSCRIPT)
+        result["segments"].append({"start":0.5,"end":30.0,"text":"speech"})
+        result["segments"].append({"start":0.2,"end":0.7,"text":"speech"})
+        text, _, count, warning = transcripts._transcript_result(json.dumps(result).encode(), 1)
+        self.assertEqual((text,count),("Local fixture speech.",3))
+        self.assertIn("segment 2 of 3 ends at 30.000s", warning)
+        self.assertIn("2 affected", warning)
+        with self.assertRaisesRegex(CoreError, "line 1, column"):
+            transcripts._transcript_result(b'{"text":', 1)
+        for start in (None, True, "private", float("nan")):
+            result["segments"][1]["start"]=start
+            with self.assertRaisesRegex(CoreError, "segment 2.*start") as caught:
+                transcripts._transcript_result(json.dumps(result).encode(),1)
+            self.assertNotIn("private",str(caught.exception))
+
+    @unittest.skipUnless(MEDIA_TOOLS, "FFmpeg not installed")
+    def test_replay_diagnostics_survive_restart(self):
+        from uuid import uuid4
+        from docsrc.server.capture import submit, CaptureConflict
+        from docsrc.acquisition.tweet_captions import retrieve
+        from docsrc.core.status import operations
+        from docsrc.core.capture_diagnostics import recent
+        from test_tweet_broadcast import POST, URL as post_url, INFO, BID
+        from docsrc.acquisition.native_io import require
+
+        def runner(argv, **kwargs):
+            if "--dump-single-json" in argv:
+                return json.dumps(INFO)
+            (kwargs["cwd"] / (BID+".mp4")).write_bytes(video.read_bytes())
+            return b""
+
+        def capture(raw):
+            item={"item_id":"1","locator":post_url,"profile_hint":"tweet","capture_intent":"link_only",
+                  "acquisition_policy":"server_if_allowed","tweet_caption_language":"en",
+                  "large_media_override":True,"metadata":{"tweet_media":"all"}}
+            envelope={"schema_version":2,"capture_id":str(uuid4()),"source_channel":"firefox",
+                      "sensitivity":"public","items":[item]}
+            with patch("docsrc.acquisition.transcripts.bounded_stdout",side_effect=self.mock_whisper([],raw)):
+                return submit(lib,LOCAL_OWNER,json.dumps(envelope).encode())
+
+        video=self.root/"recording.mp4"
+        audio=self.root/"voice.wav"
+        audio.write_bytes(wav_bytes())
+        subprocess.run(["ffmpeg","-nostdin","-v","error","-f","lavfi","-i","color=s=32x32:d=1",
+                        "-i",str(audio),"-t","1","-c:v","mpeg4","-c:a","aac",str(video)],check=True)
+        padded=TRANSCRIPT.replace(b"0.75",b"29.98")
+        with (open_installation(self.state) as (installation,db),
+              patch("docsrc.acquisition.tweet.live_http",return_value=json.dumps({"code":200,"status":POST,"thread":[POST]}).encode()),
+              patch("docsrc.acquisition.tweet_broadcast.require"),
+              patch("docsrc.acquisition.transcripts.require",side_effect=lambda n,h:None if n=="mlx_whisper" else require(n,h)),
+              patch("docsrc.acquisition.tweet_captions.fetch",return_value=b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=100\nstream.m3u8"),
+              patch("docsrc.acquisition.tweet_captions.retrieve",side_effect=lambda *a,**kw:retrieve(*a,runner=runner,**kw))):
+            lib=Library(installation,db)
+            with self.assertRaisesRegex(CaptureConflict,"segment 1.*end time"):
+                capture(TRANSCRIPT.replace(b"0.75",b'"secret"'))
+            self.assertFalse(lib.list(LOCAL_OWNER))
+            receipt=capture(padded)
+            self.assertEqual(receipt["items"][0]["video_results"][0]["captions"],["transcribed","timing_warning"])
+            doc,=lib.list(LOCAL_OWNER)
+            markdown=lib.read_markdown(LOCAL_OWNER,doc["document_id"])
+            self.assertIn(b"Local fixture speech.",markdown)
+            self.assertIn(b"Timing warning",markdown)
+            version=db.execute("SELECT id FROM versions").fetchone()[0]
+            self.assertEqual(lib.read_artifact(LOCAL_OWNER,doc["document_id"],version,"transcript","x-video-1-transcript.json"),padded)
+        with open_installation(self.state) as (installation,db):
+            issues=operations(Library(installation,db),LOCAL_OWNER)["operations"]["capture_diagnostics"]
+            self.assertEqual([i["outcome"] for i in issues],["Warning","Rejected"])
+            self.assertIn("29.980s",issues[0]["detail"])
+            self.assertIn("segment 1",issues[1]["detail"])
+            self.assertNotIn("secret",str(issues))
+            self.assertNotIn("fixture speech",str(issues))
+            self.assertNotIn(str(self.root),str(issues))
+            self.assertEqual(recent(self.state,"elsewhere"),[])
+
     def test_native_scratch_output_budget(self):
         directory = self.root / "scratch"
         directory.mkdir()

@@ -23,3 +23,9 @@ test('broadcast replay outcomes are distinct from missing video attachments',()=
     assert.equal(steps[1].tone,'warn');
     assert.match(steps[1].text,/replay available/);
 });
+
+test('retained speech with suspect timestamps is a visible warning',()=>{
+    const steps=videoSteps(videoResults([{video:'broadcast',captions:['transcribed','timing_warning']}]));
+    assert.equal(steps[1].tone,'warn');
+    assert.match(steps[1].text,/Transcribed.*Operations.*Capture diagnostics/);
+});

@@ -6,6 +6,7 @@ import re
 from datetime import datetime, timezone
 
 from docsrc.connectors.http_diagnostics import current_http_reference, http_failure_cutoff
+from . import capture_diagnostics
 from .commands import Actor
 from .library import Library
 from .models import fingerprint
@@ -153,6 +154,7 @@ def operations(library: Library, actor: Actor, collection: str = "reference") ->
              for name,sql in queries.items()}
     now=datetime.now(timezone.utc)
     cutoff=http_failure_cutoff(now)
+    pending["capture_diagnostics"]=capture_diagnostics.recent(library.installation.state,collection)
     pending["http_failures"]=_http_failures(db,collection,cutoff)
     from docsrc.connectors.substack import SubstackCookieDiagnostics
     cookie_diagnostics=SubstackCookieDiagnostics(library.installation.state)

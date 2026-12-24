@@ -2638,6 +2638,9 @@ serve(Path(sys.argv[1]),0,authentication="required")
             with patch("docsrc.core.transient.shutil.disk_usage",return_value=SimpleNamespace(free=FREE_RESERVE)):
                 with self.assertRaisesRegex(StagingCapacityExceeded,"more free disk space"):
                     submit(library,LOCAL_OWNER,raw)
+            from docsrc.core.capture_diagnostics import recent
+            issue,=recent(self.state,"reference")
+            self.assertIn("more free disk space",issue["detail"])
             self.assertFalse(db.execute("SELECT 1 FROM delivery_ext_transients").fetchone())
             result=submit(library,LOCAL_OWNER,raw)
             self.assertEqual(result["items"][0]["delivery_state"],"pending")
@@ -2730,6 +2733,12 @@ serve(Path(sys.argv[1]),0,authentication="required")
         self.assertEqual((code,headers.get("X-Docsrc-Error")),(422,"capture_source_unavailable"),data)
         self.assertIn(b"could not retrieve this X post",data)
         self.assertNotIn(b"private provider details",data)
+        self.assertEqual(self.http("GET","/api/v2/operations",headers=self.bearer())[0],403)
+        self.login()
+        issue,=self.owner_call("GET","/api/v2/operations")["operations"]["capture_diagnostics"]
+        self.assertEqual((issue["capture_id"],issue["action"]),(value["capture_id"],"forward"))
+        self.assertIn("X post unavailable",issue["detail"])
+        self.assertNotIn("private provider details",str(issue))
         item,=json.loads(self.http("GET",by_request,headers=bound)[2])["items"]
         self.assertEqual((item["reason_code"],item["retryable"]),("not_finalized",True))
         self.assertFalse(json.loads(self.http("GET",by_request,headers=self.bearer())[2])["items"][0]["retryable"])

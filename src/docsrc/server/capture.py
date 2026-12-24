@@ -22,21 +22,24 @@ from uuid import UUID, uuid5, NAMESPACE_URL
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError, field_validator
 
 from docsrc.acquisition.dispatch import produce, resolve_profile, validate_request
-from docsrc.acquisition.progress import with_progress
+from docsrc.acquisition.progress import CaptureReport, with_progress
+from docsrc.core import capture_diagnostics
 from docsrc.acquisition.images import validate_image
 from docsrc.acquisition.identity_hint import reference_identity
 from docsrc.acquisition.network import clean_url, failure_detail
 from docsrc.acquisition.tweet_captions import TweetVideoUnavailable
+from docsrc.acquisition.transcripts import TranscriptionFailure
 from docsrc.acquisition.supplied import TWEET_FALLBACK_PRODUCER, TWEET_FALLBACK_ROLE, snapshot_packet
 from docsrc.acquisition.tweet_identity import live_status_id
-from docsrc.acquisition.x_article import (EXTRACTOR as X_ARTICLE_EXTRACTOR, MAX_BROWSER_IMAGES,
+from docsrc.acquisition.tweet_fetch import TweetUnavailable
+from docsrc.acquisition.x_article import (ArticleBodyUnavailable, EXTRACTOR as X_ARTICLE_EXTRACTOR, MAX_BROWSER_IMAGES,
     article_id as x_article_id, render as render_x_article)
 from docsrc.acquisition.media_native import YouTubeAcquisitionError, video_id
 from docsrc.acquisition.substack import native_host, post_endpoint, SubstackAccessError
-from docsrc.core.commands import Actor, Conflict, CoreError, IntegrityError, IntakeBlocked, IntakeRequest, ReviewCommand
+from docsrc.core.commands import ActionConflict, Actor, Conflict, CoreError, IntegrityError, IntakeBlocked, IntakeRequest, ReviewCommand
 from docsrc.core.bookmarks import BOOKMARK_ON_SAVE
 from docsrc.core.collections import select_collection, require_collection_writable, local_installation_actor
-from docsrc.core.delivery import MAX_USER_CONTEXT, normalize_context, version_delivery_state
+from docsrc.core.delivery import WaitingCapacity, MAX_USER_CONTEXT, normalize_context, version_delivery_state
 from docsrc.core.intake import acquire_steps
 from docsrc.core.io_steps import IO, run_inline
 from docsrc.core.library import Library
@@ -45,7 +48,7 @@ from docsrc.core.filesystem import verify
 from docsrc.core.manual_media import configured as manual_media
 from docsrc.core.prepared import decode_packet,decode_request
 from docsrc.core.retention import identity_digest
-from docsrc.core.staging import AlreadySavedForStaging, Staging, evicted
+from docsrc.core.staging import AlreadySavedForStaging, Staging, StagedAcquisitionFailed, StagingCapacityExceeded, evicted
 from .auth import AuthorizationError
 
 MAX_REQUEST=2*1024**2
@@ -872,8 +875,14 @@ def submit_steps(library: Library,actor: Actor,raw: bytes,*,image: bool=False,pr
             if combined:
                 db.execute("INSERT INTO capture_archive_forwards(actor,collection,capture_id) VALUES (?,?,?)",
                            (actor.id,collection,cid))
+    def diagnose(outcome: str, detail: str):
+        capture_diagnostics.record(library.installation.state, collection, cid, meta["handling"], outcome, detail)
+
+    report = CaptureReport(None)
     try:
-        with (progress.track(actor,collection,cid,binding) if progress else nullcontext()) as report:
+        with (progress.track(actor,collection,cid,binding) if progress else nullcontext()) as update:
+            if update:
+                report.update = update
             if meta.get("archive_article_images") and isinstance(command.input,DocumentPacket):
                 if report:
                     report("media")
@@ -895,14 +904,33 @@ def submit_steps(library: Library,actor: Actor,raw: bytes,*,image: bool=False,pr
         with db:
             db.execute("UPDATE capture_requests SET note=NULL,rationale=NULL WHERE actor=? AND collection=? AND capture_id=?",
                        (actor.id,command.collection,meta["capture_id"]))
-        if isinstance(exc,(IntakeBlocked,YouTubeAcquisitionError,TweetVideoUnavailable)):
+        if isinstance(exc,(IntakeBlocked,YouTubeAcquisitionError,TweetVideoUnavailable,TranscriptionFailure)):
             current=_capture_row(library,actor,cid,collection)
             has_result=current["delivery_event_id"] or any(db.execute(
                 f"SELECT 1 FROM {table} WHERE actor=? AND collection=? AND id=?",args).fetchone()
                 for table in ("requests","stage_requests","acquisition_groups","revoked_requests"))
             code="capture_state_conflict" if has_result else "capture_rejected"
-            raise CaptureConflict(code,str(exc)) from exc
+            detail=exc.diagnostic() if isinstance(exc,TranscriptionFailure) else str(exc)
+            diagnose("Rejected" if not has_result else "Conflict", detail)
+            raise CaptureConflict(code,detail) from exc
+        if isinstance(exc, (ActionConflict, AlreadySavedForStaging, ArticleBodyUnavailable, StagedAcquisitionFailed,
+                            StagingCapacityExceeded, WaitingCapacity)):
+            detail = str(exc)
+        elif isinstance(exc, TweetUnavailable):
+            detail = "X post unavailable. Retry when the post is accessible or capture the visible page."
+        else:
+            # Unknown exceptions can contain submitted content. Keep the code
+            # location and phase, never the exception text or frame locals.
+            tb = exc.__traceback__
+            while tb.tb_next:
+                tb = tb.tb_next
+            detail = (f"Failed during {report.phase.replace('_',' ')} ({type(exc).__name__} "
+                      f"in {tb.tb_frame.f_code.co_name}, line {tb.tb_lineno}). "
+                      "Check the capture status before retrying. Use the capture ID to locate the service log entry.")
+        diagnose("Failed", " ".join([detail, *report.issues]))
         raise
+    if report.issues:
+        diagnose("Warning", " ".join(report.issues))
     status=capture_status(library,actor,meta["capture_id"],collection)
     if status is None or status["items"][0]["processing_state"]=="needs_reconciliation":
         raise IntegrityError("capture outcome requires reconciliation")

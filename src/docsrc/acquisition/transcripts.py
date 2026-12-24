@@ -491,10 +491,34 @@ def transcription_language(request: AcquisitionRequest) -> str:
     raise ValueError("Whisper language must be auto, a language code or a language name")
 
 
+TRANSCRIPTION_DETAILS = {
+    "whisper_failed": "MLX Whisper could not start or produce a transcript. Check server tools on Overview.",
+    "model_failed": "Whisper model unavailable or invalid. Check the model on Overview.",
+    "ffprobe_failed": "FFprobe could not inspect the video. Check FFmpeg on Overview.",
+    "decode_failed": "FFmpeg could not decode the audio. Check the media and server tools on Overview.",
+    "no_audio": "The downloaded video contains no audio track.",
+    "duration_limit": "Audio exceeds the transcription limit. Check Settings → Acquisition.",
+    "no_speech": "Whisper found no readable speech.",
+    "invalid_transcript": "Whisper output was invalid. See Operations → Capture diagnostics.",
+    "transcription_timeout": "Local transcription timed out. Check server load and retry.",
+    "transcription_disk_full": "Local transcription ran out of disk space. Free temporary storage on the server.",
+    "transcription_output_limit": "Local transcription exceeded the server output budget.",
+    "transcription_failed": "Local transcription failed. Check Whisper and FFmpeg on the server.",
+}
+
+
 class TranscriptionFailure(CoreError):
     def __init__(self, code: str, message: str):
         self.code = code
         super().__init__(message)
+
+    def diagnostic(self) -> str:
+        # Validation errors contain only our own schema descriptions and positions.
+        # Native exceptions may contain private paths, tool output or model names.
+        detail = str(self) if self.code == "invalid_transcript" else TRANSCRIPTION_DETAILS[self.code]
+        if isinstance(self.__cause__, NativeProcessError):
+            detail += f" Tool exit status {self.__cause__.exit_status}."
+        return detail
 
 
 @contextmanager
@@ -573,30 +597,66 @@ def _decode_audio(source: Path, target: Path, profile: str, *, max_seconds: int 
     return decoded
 
 
-def _transcript_result(raw: bytes, duration: float) -> tuple[str, str | None, int]:
-    result = json.loads(raw)
+def _transcript_result(raw: bytes, duration: float) -> tuple[str, str | None, int, str | None]:
+    """Validate the text separately from the reliability of model timestamps."""
+    def invalid(problem: str):
+        # Only controlled descriptions, counts and positions may reach a receipt.
+        raise TranscriptionFailure("invalid_transcript", f"Whisper {problem}. Check mlx-whisper JSON output and retry.")
+
+    try:
+        result = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        invalid(f"JSON is malformed at line {exc.lineno}, column {exc.colno}")
+    except UnicodeDecodeError as exc:
+        invalid(f"JSON has invalid encoding at byte {exc.start}")
+    except (ValueError, RecursionError):
+        invalid("JSON exceeds parser limits")
     if not isinstance(result, dict) or not isinstance(result.get("text"), str):
-        raise ValueError("invalid Whisper transcript object")
+        invalid("JSON lacks a string text field")
     text = result["text"].strip()
-    if not text or "\x00" in text:
+    if not text:
         raise TranscriptionFailure("no_speech", "no readable speech recognized; nothing saved")
+    if "\x00" in text or re.search(r"[\ud800-\udfff]", text):
+        invalid("text contains a null character or invalid Unicode")
     segments = result.get("segments")
-    if not isinstance(segments, list) or not segments or len(segments) > 20000:
-        raise ValueError("invalid or excessive Whisper segment inventory")
+    if not isinstance(segments, list) or not segments:
+        invalid("JSON lacks a nonempty segments array")
+    if len(segments) > 20000:
+        invalid(f"returned {len(segments)} segments, exceeding the 20000 segment limit")
     previous_start = -1.0
-    for segment in segments:
+    warnings = 0
+    first = ""
+    for index, segment in enumerate(segments, 1):
         if not isinstance(segment, dict) or not isinstance(segment.get("text"), str):
-            raise ValueError("invalid Whisper segment")
+            invalid(f"segment {index} lacks a string text field")
         start, end = segment.get("start"), segment.get("end")
-        if (type(start) not in (int, float) or type(end) not in (int, float)
-                or not math.isfinite(start) or not math.isfinite(end)
-                or not 0 <= start <= end <= duration + 1 or start < previous_start):
-            raise ValueError("invalid Whisper segment timing")
+        for field, value in (("start", start), ("end", end)):
+            if field not in segment:
+                invalid(f"segment {index} is missing its {field} time")
+            if type(value) not in (int, float):
+                invalid(f"segment {index} has a nonnumeric {field} time")
+            if not -float("inf") < value < float("inf") or (type(value) is int and value.bit_length() > 1023):
+                invalid(f"segment {index} has a nonfinite or unrepresentable {field} time")
+        # MLX timestamps describe model windows, including final-window padding.
+        # Preserve exact evidence. Never silently clip, reorder or discard text.
+        issue = None
+        if start < 0 or end < start:
+            issue = f"invalid interval {start:.3f}–{end:.3f}s"
+        elif end > duration + 1:
+            issue = f"ends at {end:.3f}s beyond decoded audio ({duration:.3f}s)"
+        elif start < previous_start:
+            issue = f"starts at {start:.3f}s before the previous start ({previous_start:.3f}s)"
+        if issue:
+            warnings += 1
+            if not first:
+                first = f"segment {index} of {len(segments)} {issue}"
         previous_start = start
     language = result.get("language")
     if language is not None and (not isinstance(language, str) or not re.fullmatch(r"[a-z]{2,3}", language)):
-        raise ValueError("invalid detected transcription language")
-    return text, language, len(segments)
+        invalid("language is not a two- or three-letter code")
+    warning = (f"Whisper {first}. Check timing against the recording before quoting timestamps "
+               f"({warnings} affected).") if warnings else None
+    return text, language, len(segments), warning
 
 
 def transcribe(request: AcquisitionRequest, profile: str, *, max_seconds: int = MAX_AUDIO_SECONDS) -> DocumentPacket:
@@ -631,13 +691,13 @@ def transcribe(request: AcquisitionRequest, profile: str, *, max_seconds: int = 
         with _transcription_step("model_failed"):
             if local_model(request.transcription_model) != model:
                 raise CoreError("configured model changed during transcription")
-    with _transcription_step("invalid_transcript"):
-        text, detected, count = _transcript_result(raw, duration)
+    text, detected, count, warning = _transcript_result(raw, duration)
     transcript = Artifact("transcript", "transcript.json", "application/json", raw)
     info = _json_artifact("transcript-info.json", "provenance", {
         "model": model.name, "model_revision": model.revision, "source_profile": profile,
         "requested_language": language, "detected_language": detected,
         "continuous_context": request.continuous_context, "audio_track": 0,
+        **({"timing_warning": warning} if warning else {}),
         "decoded_duration_seconds": duration, "segments": count, "transcript_sha256": transcript.digest,
     })
     # Original prose remains readable; exact segment timing is in the JSON artifact.
@@ -645,6 +705,7 @@ def transcribe(request: AcquisitionRequest, profile: str, *, max_seconds: int = 
             f"language: {markdown_text(detected or 'unknown')} (requested {markdown_text(language)}).\n\n"
             f"Decoded first audio track, duration {_timestamp(duration)}. "
             + ("No visual analysis was performed.\n\n" if profile == "video" else "\n\n")
+            + (f"> **Timing warning.** {warning}\n\n" if warning else "")
             + f"[Original media](docsrc-asset:{original.digest}) · [Timed transcript JSON](docsrc-asset:{transcript.digest})\n\n"
             + text + "\n")
     return DocumentPacket(DocumentIdentity("file", original.digest), DocumentMetadata(PurePath(original.name).stem),

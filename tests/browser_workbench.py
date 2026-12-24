@@ -1245,6 +1245,11 @@ def check_tool_health(page, origin):
     expect(dialog.get_by_role("status")).to_have_text("Missing or invalid model files",timeout=30000)
     page.keyboard.press("Escape")
     expect(dialog).to_be_hidden()
+    page.goto(origin+"/#collection=reference&page=operations-page")
+    history=page.locator('[data-scroll-key="operations:capture-diagnostics"]')
+    expect(history).to_contain_text("Whisper segment 7")
+    expect(history).to_contain_text("Capture 11111111-1111-4111-8111-111111111111")
+    expect(history).to_contain_text("Warning")
 
 
 def check_overview_cache(page, origin):
@@ -1288,6 +1293,9 @@ def check_overview_cache(page, origin):
 with tempfile.TemporaryDirectory() as tmp:
     state = Path(tmp)/"state"
     initialize(state,Path(tmp)/"notes")
+    from docsrc.core.capture_diagnostics import record
+    record(state,"reference","11111111-1111-4111-8111-111111111111","retain","Warning",
+           "Whisper segment 7 ends at 12.500s beyond decoded audio (10.000s).")
     with open_installation(state) as (inst,db):
         library = Library(inst,db)
         stage = Staging(library)
