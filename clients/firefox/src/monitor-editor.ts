@@ -374,14 +374,14 @@ async function load(mark:number){
     } catch(e){if(mark===epoch){setStatus(failure('Load author monitoring',e,typeof args.authorUrl==='string'?args.authorUrl:$('sourceLabel').textContent||undefined,
         'Check the selected collection and use Retry monitoring.'));hide('monitorRetry',false);}}
 }
-export function syncMonitoring(s:ViewState,target:Target,receiptOnly:boolean){
+export function syncMonitoring(s:ViewState,target:Target){
     const p=monitorProfile(target.url);
-    const next=p?[s.viewBinding,s.connected,s.capabilities?.authorMonitoring,s.options?.authentication,receiptOnly,
+    const next=p?[s.viewBinding,s.connected,s.capabilities?.authorMonitoring,s.options?.authentication,
         p.url,target.tabId,!!target.linkTarget,location.hash].join('|'):'';
     if(next===key)return;
     key=next;epoch++;form().replaceChildren();form().inert=false;$('monitorPrimary').replaceChildren();
     hide('monitorForm',true);hide('monitorRetry',true);setStatus('');showBadge();
-    if(!p||receiptOnly||!s.connected)return;
+    if(!p||!s.connected)return;
     if(target.linkTarget||location.hash){
         setStatus('Open this author’s profile and click Docsrc in the browser toolbar to monitor it.');return;
     }

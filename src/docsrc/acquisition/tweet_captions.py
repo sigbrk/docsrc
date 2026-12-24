@@ -7,19 +7,25 @@ import os
 from pathlib import Path
 import re
 import tempfile
+from time import monotonic
 from typing import Callable
+from urllib.parse import urljoin, urlsplit
 
 from docsrc.core.commands import CoreError
 from docsrc.core.filesystem import read_regular
 from docsrc.core.models import AcquisitionRequest, Artifact
 from .media_native import YTDLP, CAPTION_LANGUAGE, choose_caption
 from .native_io import bounded_stdout, conversion_budget, require
+from .network import fetch
 from .progress import report
 from .render import markdown_text
 from .transcripts import MAX_CAPTION_BYTES, _caption_text, manual_audio_seconds, transcribe
 from .tweet_identity import live_status_id
 
 MAX_VIDEOS = 4
+MAX_PLAYLIST_BYTES = 256 * 1024
+MAX_SEGMENTS = 8
+CDN = "video.twimg.com"
 
 
 def _media_id(value: object) -> str | None:
@@ -32,21 +38,74 @@ def _media_id(value: object) -> str | None:
     return None
 
 
-def focal_video_targets(focal: dict) -> list[tuple[int, str | None, str | None]]:
+def focal_video_targets(focal: dict) -> list[tuple[int, dict]]:
     media = focal.get("media")
     if not isinstance(media, dict):
         return []
     inventory = media.get("all")
     if isinstance(inventory, list) and inventory:
-        return [(i, _media_id(item.get("id")), item.get("url")) for i, item in enumerate(inventory, 1)
+        return [(i, item) for i, item in enumerate(inventory, 1)
                 if isinstance(item, dict) and item.get("type") == "video"][:MAX_VIDEOS]
     videos = [item for item in media.get("videos", []) or []
               if isinstance(item, dict) and item.get("type", "video") == "video"]
     # Without an ordered inventory, only a single video and no other media
     # establishes the URL index. Never guess mixed-attachment positions.
     if len(videos) == 1 and not media.get("photos"):
-        return [(1, _media_id(videos[0].get("id")), videos[0].get("url"))]
-    return [(i, None, None) for i in range(1, min(len(videos), MAX_VIDEOS)+1)]
+        return [(1, videos[0])]
+    return [(i, {}) for i in range(1, min(len(videos), MAX_VIDEOS)+1)]
+
+
+def _cdn_path(url: str, extension: str) -> bool:
+    parts = urlsplit(url)
+    return (parts.scheme == "https" and parts.netloc in (CDN, CDN + ":443")
+            and not parts.fragment and parts.path.endswith(extension))
+
+
+def _playlist(url: str, get: Callable) -> list[str]:
+    if not _cdn_path(url, ".m3u8"):
+        raise ValueError("invalid X caption playlist URL")
+    lines = get(url, MAX_PLAYLIST_BYTES).decode("utf-8-sig").splitlines()
+    if not lines or lines[0] != "#EXTM3U":
+        raise ValueError("invalid X caption playlist")
+    return lines[1:]
+
+
+def _hls_caption(video: dict, language: str, get: Callable, remaining_bytes: int) -> tuple[str, list[bytes]] | None:
+    # FxTwitter exposes the HLS master on the verified focal attachment.
+    # Read only the master, the selected subtitle playlist and WebVTT segments.
+    urls = [fmt.get("url") for fmt in video.get("formats", []) or [] if isinstance(fmt, dict)]
+    master = next((url for url in (*urls, video.get("url"))
+                   if isinstance(url, str) and _cdn_path(url, ".m3u8")), None)
+    if master is None:
+        return None
+    tracks: dict[str, dict[str, str]] = {"subtitles": {}, "automatic_captions": {}}
+    for line in _playlist(master, get):
+        if not line.startswith("#EXT-X-MEDIA:"):
+            continue
+        fields = {k: quoted or plain for k, quoted, plain in
+                  re.findall(r'([A-Z0-9-]+)=(?:"([^"]*)"|([^,]*))', line.removeprefix("#EXT-X-MEDIA:"))}
+        if fields.get("TYPE") != "SUBTITLES" or not fields.get("LANGUAGE") or not fields.get("URI"):
+            continue
+        kind = "automatic_captions" if "twitter.auto-generated" in fields.get("CHARACTERISTICS", "").split(",") else "subtitles"
+        tracks[kind].setdefault(fields["LANGUAGE"], urljoin(master, fields["URI"]))
+    if (selected := choose_caption(tracks, language)) is None:
+        return None
+    kind, actual = selected
+    track = tracks["subtitles" if kind == "manual" else "automatic_captions"][actual]
+    lines = _playlist(track, get)
+    if any(line.startswith(("#EXT-X-KEY:", "#EXT-X-BYTERANGE:", "#EXT-X-MAP:")) for line in lines):
+        raise ValueError("unsupported X subtitle playlist")
+    segments = [urljoin(track, line) for entry in lines if (line := entry.strip()) and not line.startswith("#")]
+    if not 1 <= len(segments) <= MAX_SEGMENTS or not all(_cdn_path(url, ".vtt") for url in segments):
+        raise ValueError("invalid X subtitle segment list")
+    raws = []
+    for url in segments:
+        if remaining_bytes <= 0:
+            raise ValueError("X captions exceed their byte budget")
+        raw = get(url, remaining_bytes)
+        remaining_bytes -= len(raw)
+        raws.append(raw)
+    return actual, raws
 
 
 def retrieve(focal: dict, locator: str, language: str,
@@ -62,14 +121,48 @@ def retrieve(focal: dict, locator: str, language: str,
     body, assets, outcomes = [], [], []
     total_bytes, processed = 0, set()
     fallbacks = []
+    deadline = monotonic() + 45
+
+    def get(url, limit):
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            raise TimeoutError("X captions exceeded their retrieval budget")
+        return fetch(url, limit, CDN, timeout=min(5, remaining), read_seconds=min(5, remaining))
+
     with tempfile.TemporaryDirectory(prefix="docsrc-x-captions-") as folder, conversion_budget(180):
         scratch = Path(folder)
-        for index, expected_id, media_url in targets:
+        for index, video in targets:
+            expected_id, media_url = _media_id(video.get("id")), video.get("url")
             outcome = {"media_index": index, "media_id": expected_id, "requested_language": language}
-            if expected_id is None or expected_id in processed:
+            if not video or expected_id in processed:
                 outcomes.append({**outcome, "status": "unverified_media_identity"})
                 continue
-            processed.add(expected_id)
+            if expected_id is not None:
+                processed.add(expected_id)
+            report("captions")
+            try:
+                track = _hls_caption(video, language, get, MAX_CAPTION_BYTES - total_bytes)
+                if track is not None:
+                    actual, raws = track
+                    media_key = expected_id or f"attachment-{index}"
+                    entries = [Artifact("caption", f"x-video-{media_key}-{actual}"+
+                               (f"-{n}" if len(raws)>1 else "")+".vtt", "text/vtt", raw)
+                               for n, raw in enumerate(raws, 1)]
+                    prose = [_caption_text(entry, actual)[0] for entry in entries]
+                    body.append(f"### Video {index} — available captions ({markdown_text(actual)})\n\n"+
+                                "\n\n".join(f"[Original WebVTT](docsrc-asset:{entry.digest})\n\n{text}"
+                                            for entry, text in zip(entries, prose, strict=True)))
+                    assets.extend(entries)
+                    total_bytes += sum(len(entry.data) for entry in entries)
+                    outcomes.append({**outcome, "status": "retrieved", "language": actual, "provider": "x_hls",
+                                     "sha256": entries[0].digest, "segments": [entry.digest for entry in entries]})
+                    continue
+            except (CoreError, OSError, ValueError):
+                # Native X extraction can still resolve a missing or unreadable master.
+                pass
+            if expected_id is None:
+                outcomes.append({**outcome, "status": "unverified_media_identity"})
+                continue
             # Explicit numeric video index, plus verified provider media ID;
             # restrict extractors so linked/quoted external videos cannot be
             # mistaken for focal media. No cookies, plugins or ambient config.
@@ -82,7 +175,6 @@ def retrieve(focal: dict, locator: str, language: str,
                               watch_directory=scratch, file_budget=MAX_CAPTION_BYTES)
 
             try:
-                report("captions")
                 require("yt-dlp", "Install current yt-dlp for public X caption retrieval.")
                 info = json.loads(run(["--dump-single-json"]))
                 if (not isinstance(info, dict) or info.get("_type", "video") != "video"

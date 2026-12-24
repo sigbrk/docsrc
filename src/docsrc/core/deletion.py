@@ -52,7 +52,7 @@ def _document(library: Library, collection: str, document_id: str):
     return row
 
 
-def _blockers(library: Library, collection: str) -> list[str]:
+def _blockers(library: Library, collection: str, *, deleting: bool = False) -> list[str]:
     db=library.db
     checks=[
         ("SELECT 1 FROM requests WHERE collection=? AND operation_id IS NOT NULL", "unfinished save or save cleanup"),
@@ -60,10 +60,12 @@ def _blockers(library: Library, collection: str) -> list[str]:
         ("SELECT 1 FROM acquisition_groups WHERE collection=? AND completed_at IS NULL", "unfinished acquisition group"),
         ("SELECT 1 FROM stage_payloads WHERE collection=? AND status<>'owned'", "unfinished private payload cleanup"),
         ("SELECT 1 FROM delivery_ext_transients WHERE collection=? AND state IN ('writing','cleanup')", "unfinished transient payload cleanup"),
-        ("SELECT 1 FROM delivery_ext_reviews WHERE collection=? AND completed_at IS NULL", "unfinished independent review"),
         ("SELECT 1 FROM stage_candidates WHERE collection=? AND state IN ('promoting','promoted_cleanup','discarding')", "unfinished review write or cleanup"),
         ("SELECT 1 FROM deletion_operations WHERE collection=? AND status='pending'", "unfinished source deletion"),
     ]
+    if not deleting:
+        checks.append(("SELECT 1 FROM delivery_ext_reviews WHERE collection=? AND completed_at IS NULL",
+                       "unfinished independent review"))
     return [message for sql,message in checks if db.execute(sql,(collection,)).fetchone()]
 
 
@@ -279,7 +281,7 @@ def plan_delete(library: Library, actor: Actor, document_id: str, collection: st
     _authorize(actor,collection)
     db=library.db
     source=_document(library,collection,document_id)
-    blockers=_blockers(library,collection)
+    blockers=_blockers(library,collection,deleting=True)
     if source["visibility"]=="deleting":
         blockers.append("source already has a deletion intent")
     versions=[{"id":r["id"],"fingerprint":r["fingerprint"]} for r in db.execute(
@@ -379,6 +381,15 @@ def plan_delete(library: Library, actor: Actor, document_id: str, collection: st
         groups.append({"actor":actor_id,"id":parent,"cache_key":parent_row["cache_key"],
                        "plan_digest":fingerprint(json.loads(group["plan"])),"children":siblings})
     candidates,dirs=_linked_staging(library,collection,document_id,identities,files,blockers)
+    # The delete fence owns reviews of the exact staged candidates and
+    # promotion groups it is about to revoke. Other approvals can resume.
+    pending_reviews=[dict(row) for row in db.execute("""SELECT r.actor,r.request_id,r.candidate_id,r.binding
+        FROM delivery_ext_reviews r JOIN stage_candidates c ON (c.collection,c.id)=(r.collection,r.candidate_id)
+        WHERE r.collection=? AND r.completed_at IS NULL AND (
+            c.id IN (SELECT value FROM json_each(?)) OR
+            (c.promotion_actor,c.promotion_id) IN (SELECT value->>0,value->>1 FROM json_each(?)))
+        ORDER BY r.actor,r.request_id""",(collection,json.dumps([c["id"] for c in candidates]),
+                                        json.dumps([[g["actor"],g["id"]] for g in groups])))]
     linked_requests={(r["actor"],r["id"]) for r in requests}
     linked_requests.update((actor_id,request_id) for candidate in candidates
                            for actor_id,request_id,_ in candidate["submissions"])
@@ -439,6 +450,8 @@ def plan_delete(library: Library, actor: Actor, document_id: str, collection: st
           "connector_inputs":connector_inputs,
           "staging_directories":dirs,"transients":transients,"identity_digests":digests,"rejected_examples":rejected_examples,
           "files":files,"generated_views_to_invalidate":generated_views,"blockers":sorted(set(blockers))}
+    if pending_reviews:
+        plan["pending_independent_reviews"]=pending_reviews
     return {**plan,"digest":fingerprint(wire_document_fields(plan)),"can_delete":not blockers}
 
 
@@ -618,6 +631,8 @@ def _within_batch_plan(approved: dict, current: dict, exclusive_files: set[tuple
     for key in ("groups","candidates","staging_directories","rejected_examples","connector_inputs"):
         if any(value not in approved[key] for value in current[key]):
             return False
+    if any(review not in approved.get("pending_independent_reviews",()) for review in current.get("pending_independent_reviews",())):
+        return False
     def request_key(request: dict) -> dict:
         # Revoking a multi-output group detaches its surviving children.
         return {k:v for k,v in request.items() if k!="parent_id"}
@@ -739,6 +754,14 @@ def _purge_registry(library: Library, operation, plan: dict) -> None:
     source=operation["document_id"]
     collection=operation["collection"]
     with db:
+        for review in plan.get("pending_independent_reviews",[]):
+            args=(collection,review["actor"],review["request_id"],review["candidate_id"],review["binding"])
+            removed=db.execute("""DELETE FROM delivery_ext_reviews
+                WHERE (collection,actor,request_id,candidate_id,binding)=(?,?,?,?,?) AND completed_at IS NULL""",args).rowcount
+            if removed!=1:
+                raise IntegrityError("unfinished independent review changed during deletion")
+            db.execute("INSERT OR IGNORE INTO revoked_requests VALUES (?,?,?)",
+                       (review["actor"],collection,review["request_id"]))
         # Promotion groups can span several sources. Revoke only the parent
         # replay envelope and the deleted source's child receipts; independent
         # surviving child receipts and accepted artifacts remain usable.

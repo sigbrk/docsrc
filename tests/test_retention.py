@@ -246,6 +246,56 @@ class RetentionTest(unittest.TestCase):
             self.assertEqual(outside.read_bytes(),original)
             self.assertEqual(len(lib.list(LOCAL_OWNER)),2)
 
+    def test_delete_settles_only_the_independent_reviews_linked_to_the_document(self):
+        from docsrc.core import delivery, transient
+
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            staging=Staging(lib)
+            delivery.create_subscription(lib,LOCAL_OWNER,"reference","forward-review","from_now")
+            target=save(lib,"saved",packet("target","Saved document"))
+            related=staging.stage(LOCAL_OWNER,IntakeRequest("stage-target","reference",AdmissionPolicy.STAGE,
+                packet("target","Related staged revision")))
+            other=staging.stage(LOCAL_OWNER,IntakeRequest("stage-other","reference",AdmissionPolicy.STAGE,
+                packet("other","Independent staged item")))
+            related_args=(lib,LOCAL_OWNER,"reference",related.candidate_id,related.revision,"related-forward")
+            other_args=(lib,LOCAL_OWNER,"reference",other.candidate_id,other.revision,"other-forward")
+            for args in (related_args,other_args):
+                with (patch.object(transient,"_admit_packets",side_effect=OSError("interrupted before approval")),
+                      self.assertRaises(OSError)):
+                    transient.review(*args)
+            plan=plan_delete(lib,LOCAL_OWNER,target.document_id)
+            self.assertTrue(plan["can_delete"],plan["blockers"])
+            self.assertEqual([r["request_id"] for r in plan["pending_independent_reviews"]],["related-forward"])
+            result=delete(lib,LOCAL_OWNER,target.document_id,plan["digest"])
+            self.assertEqual(result["discarded_candidates"],1)
+            self.assertEqual(staging.show(LOCAL_OWNER,related.candidate_id)["state"],"discarded")
+            self.assertEqual(staging.show(LOCAL_OWNER,other.candidate_id)["state"],"inbox")
+            self.assertEqual([r[0] for r in db.execute("SELECT request_id FROM delivery_ext_reviews")],["other-forward"])
+            with self.assertRaisesRegex(Conflict,"revoked by source deletion"):
+                transient.review(*related_args)
+            self.assertEqual(transient.review(*other_args)["status"],"delivery_approved")
+
+    def test_delete_revokes_unfinished_approval_for_a_published_promotion(self):
+        from docsrc.core import transient
+
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            candidate=Staging(lib).stage(LOCAL_OWNER,IntakeRequest("stage-promoted","reference",AdmissionPolicy.STAGE,
+                packet("promoted","Library write can finish before its review receipt.")))
+            args=(lib,LOCAL_OWNER,"reference",candidate.candidate_id,candidate.revision,"promoted-approval")
+            with (patch.object(transient,"_forward_result",side_effect=OSError("interrupted after publication")),
+                  self.assertRaises(OSError)):
+                transient.review(*args,disposition="save_and_forward")
+            document,=lib.list(LOCAL_OWNER)
+            plan=plan_delete(lib,LOCAL_OWNER,document["document_id"])
+            self.assertTrue(plan["can_delete"],plan["blockers"])
+            self.assertEqual([r["request_id"] for r in plan["pending_independent_reviews"]],["promoted-approval"])
+            delete(lib,LOCAL_OWNER,document["document_id"],plan["digest"])
+            self.assertFalse(db.execute("SELECT 1 FROM delivery_ext_reviews").fetchone())
+            with self.assertRaisesRegex(Conflict,"revoked by source deletion"):
+                transient.review(*args,disposition="save_and_forward")
+
     def test_quarantine_restart_and_reappearing_path_protection(self):
         with open_installation(self.state) as (i,db):
             lib=Library(i,db)

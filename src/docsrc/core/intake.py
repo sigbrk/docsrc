@@ -108,7 +108,8 @@ def acquire_steps(library: Library, actor: Actor, command: IntakeRequest, *, bef
                JOIN observations o ON (o.actor,o.collection,o.request_id)=(a.actor,a.collection,a.id)
                JOIN versions v ON v.id=r.version_id
                WHERE a.collection=? AND a.cache_key=? AND r.status IN ('saved','duplicate')
-               ORDER BY v.accepted_at DESC, v.id LIMIT 1""", (command.collection, cache_key),
+               AND (? IS NULL OR EXISTS (SELECT 1 FROM artifacts WHERE version_id=v.id AND role='caption'))
+               ORDER BY v.accepted_at DESC, v.id LIMIT 1""", (command.collection, cache_key,request.tweet_caption_language),
         ).fetchone()
         if cached:
             return library.reuse_acquisition(actor, command.collection, command.request_id, binding,

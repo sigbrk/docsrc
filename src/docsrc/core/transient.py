@@ -452,12 +452,13 @@ def review_steps(library,actor,collection,candidate_id,revision,request_id,*,dis
     Hosted vision and other input acquisition require separate approval.
     """
     from .commands import ReviewCommand
-    from .staging import Staging, _timeline_preview
+    from .staging import Staging, StagingCapacityExceeded, _timeline_preview
     from .retention import require_request
     actor.require(collection,save=True)
     if not actor.can_review:
         raise CoreError("delivery approval requires owner review")
     require_collection_writable(library.db,collection)
+    require_no_deletion(library.db,collection)
     ReviewCommand(request_id,candidate_id,revision,"promote")
     require_request(library.db,actor.id,collection,request_id)
     if disposition not in ("delivery","archive_only","save_and_forward"):
@@ -511,7 +512,7 @@ def review_steps(library,actor,collection,candidate_id,revision,request_id,*,dis
     try:
         return _review_ready(library,actor,collection,candidate_id,revision,request_id,
                              disposition=disposition,labels=labels,media=media,record_feedback=record_feedback,user_context=user_context)
-    except WaitingCapacity:
+    except (WaitingCapacity,StagingCapacityExceeded):
         with db:
             db.execute("""DELETE FROM delivery_ext_reviews WHERE (collection,actor,request_id)=(?,?,?)
                 AND disposition='delivery' AND completed_at IS NULL""", (collection,actor.id,request_id))

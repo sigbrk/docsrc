@@ -338,7 +338,7 @@ def capabilities(actor: Actor, *, capture_only: bool, names: dict[str, str] | No
             "stage":True,"forward":actor.can_save,"save_and_forward":actor.can_save,"capture_user_context":actor.can_save,
             "capture_bookmark_on_save":True,"capture_progress":True,
             "capture_large_media":actor.can_save,
-            "capture_lookup":True,"tweet_preview":True,"tweet_captions":caption_tool_available,
+            "capture_lookup":True,"tweet_preview":True,"tweet_captions":True,
             "x_article_capture":True,"x_article_images":True,
             "youtube_audio_fallback":True,"tweet_snapshot_fallback":True,
             "assessment":"SourceAssessment/v1","dashboard_path":"/",

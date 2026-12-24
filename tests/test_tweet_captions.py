@@ -161,8 +161,6 @@ class XCaptionTest(unittest.TestCase):
             with open_installation(state) as (installation,db):
                 library=Library(installation,db)
                 with patch("docsrc.server.capture.shutil.which",return_value=None):
-                    self.assertFalse(capabilities(LOCAL_OWNER,capture_only=True)["tweet_captions"])
-                with patch("docsrc.server.capture.shutil.which",return_value="/fixture/yt-dlp"):
                     self.assertTrue(capabilities(LOCAL_OWNER,capture_only=True)["tweet_captions"])
                 with self.assertRaisesRegex(ValueError,"individual public X post"):
                     submit(library,LOCAL_OWNER,json.dumps({**body,"sensitivity":"restricted"}).encode())
@@ -179,6 +177,65 @@ class XCaptionTest(unittest.TestCase):
                     self.assertEqual(db.execute("SELECT sha256 FROM artifacts WHERE role='caption'").fetchone()[0],sha256(VTT))
                     self.assertEqual(submit(library,LOCAL_OWNER,json.dumps(body).encode()),receipt)
                     captions.assert_called_once()
+
+    def test_save_again_recovers_public_hls_captions_with_video_download_off(self):
+        master="https://video.twimg.com/amplify_video/123/pl/master.m3u8"
+        track="https://video.twimg.com/amplify_video/123/pl/s0/captions.m3u8"
+        segment="https://video.twimg.com/subtitles/amplify_video/123/0/fixture.vtt"
+        item={"item_id":"1","locator":URL,"profile_hint":"tweet","capture_intent":"link_only",
+              "acquisition_policy":"server_if_allowed","tweet_caption_language":"en",
+              "metadata":{"status_id":STATUS,"tweet_media":"none"}}
+        body={"schema_version":2,"capture_id":str(uuid4()),"source_channel":"firefox",
+              "sensitivity":"public","items":[item]}
+        focal={**self.fixture(),"url":URL,"text":"Fixture post","author":{"screen_name":"fixture"},"lang":"en"}
+        focal.pop("quote")
+
+        def provider(url, *, media, **kwargs):
+            self.assertFalse(media, "capturing captions must not fetch the video")
+            return json.dumps({"code":200,"status":focal,"thread":[focal]}).encode()
+
+        def captions(url, limit, host, **kwargs):
+            self.assertEqual(host,"video.twimg.com")
+            self.assertNotEqual(url,VIDEO_URL)
+            return {
+                master: (b'#EXTM3U\n#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",LANGUAGE="en",NAME="English (auto-generated)",'
+                         b'URI="s0/captions.m3u8",CHARACTERISTICS="twitter.show-text-when-muted,twitter.auto-generated"\n'),
+                track: b'#EXTM3U\n#EXTINF:5,\n/subtitles/amplify_video/123/0/fixture.vtt\n#EXT-X-ENDLIST\n',
+                segment: VTT,
+            }[url]
+
+        with TemporaryDirectory() as folder:
+            state=Path(folder)/"state"
+            initialize(state,Path(folder)/"notes")
+            with (open_installation(state) as (installation,db),
+                  patch("docsrc.acquisition.tweet.live_http",side_effect=provider),
+                  patch("docsrc.acquisition.tweet_captions.fetch",side_effect=captions) as network):
+                library=Library(installation,db)
+                with patch("docsrc.acquisition.tweet_captions.require",side_effect=OSError("yt-dlp unavailable")):
+                    submit(library,LOCAL_OWNER,json.dumps(body).encode())
+                self.assertFalse(db.execute("SELECT 1 FROM artifacts WHERE role='caption'").fetchone())
+                focal["media"]["all"][1]["formats"]=[{"container":"m3u8","url":master}]
+                raw=json.dumps({**body,"capture_id":str(uuid4())}).encode()
+                with patch("docsrc.acquisition.tweet_captions.require",side_effect=AssertionError("unexpected yt-dlp")):
+                    receipt=submit(library,LOCAL_OWNER,raw)
+                    self.assertEqual(submit(library,LOCAL_OWNER,raw),receipt)
+                self.assertEqual([call.args[0] for call in network.call_args_list],[master,track,segment])
+                self.assertEqual(db.execute("SELECT sha256 FROM artifacts WHERE role='caption'").fetchone()[0],sha256(VTT))
+                current,=library.list(LOCAL_OWNER)
+                self.assertIn(b"We will begin",library.read_markdown(LOCAL_OWNER,current["document_id"]))
+                self.assertFalse(db.execute("SELECT 1 FROM artifacts WHERE role='media'").fetchone())
+
+    def test_hls_rejects_untrusted_subtitle_segment_before_fetching_it(self):
+        focal=self.fixture()
+        focal["media"]["all"][1]["formats"]=[{"url":"https://video.twimg.com/amplify_video/123/pl/master.m3u8"}]
+        with (patch("docsrc.acquisition.tweet_captions.fetch",side_effect=[
+                b'#EXTM3U\n#EXT-X-MEDIA:TYPE=SUBTITLES,LANGUAGE="en",URI="subs.m3u8"',
+                b'#EXTM3U\n#EXTINF:5,\nhttps://example.org/fixture.vtt\n']) as network,
+              patch("docsrc.acquisition.tweet_captions.require",side_effect=OSError("yt-dlp unavailable"))):
+            text,assets=retrieve(focal,URL,"en")
+        self.assertEqual(network.call_count,2)
+        self.assertIn("unavailable",text)
+        self.assertFalse(any(asset.role=="caption" for asset in assets))
 
 
 if __name__=="__main__":

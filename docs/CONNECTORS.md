@@ -475,7 +475,7 @@ Alternatively, the optional `DOCSRC_YOUTUBE_COOKIES_FILE` service environment va
 
 ### Optional X video captions
 
-Set a watched X account's `caption_language` (e.g. `"en"`), or leave it unset to disable caption retrieval. This is independent of its video/image download policy; choose media `"none"` for caption-only attachment retrieval. For newly acquired tweets the existing yt-dlp dependency queries only identifiable focal video attachments, validates tweet and media IDs, and preserves matching WebVTT tracks and normalized text in the tweet packet. Quoted/linked videos and GIFs are excluded. No speech-to-text fallback, cookies, video download, or new dependency is introduced by the caption feature. Missing/unverified tracks are reported in retained caption provenance and never prevent the rest of the tweet from being saved. Captions are added during acquisition, after initial discovery classification; enabling captions does not retroactively reacquire saved tweets. Availability depends on public provider metadata and the installed yt-dlp version.
+Set a watched X account's `caption_language` (e.g. `"en"`), or leave it unset to disable caption retrieval. Choose media `"none"` for caption-only attachment retrieval. Docsrc reads WebVTT from the public caption playlist supplied for the focal attachment, with yt-dlp as a fallback for verified tweet and media IDs. Matching tracks and readable text are retained in the tweet packet. Caption retrieval covers the focal post's own videos. Missing or unverified tracks appear in caption provenance, and the post can still be saved. Captions are added during acquisition, after initial discovery classification. Enabling captions applies to future acquisitions.
 
 
 ## Reddit account monitoring

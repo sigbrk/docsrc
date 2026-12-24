@@ -401,13 +401,16 @@ serve(state, 0)
   const largeMedia=page.getByLabel("Allow larger media for this capture",{exact:true});
   assert.equal(await language.inputValue(),"en");
   assert.equal(await largeMedia.isChecked(),false);
+  await media.uncheck();
   recordTweetDrafts=true;
   const saveTweet=page.getByRole("button",{name:"Save to library",exact:true});
   await saveTweet.click();
   await page.locator("#notice").filter({hasText:"Fixture recorded the tweet draft"}).waitFor();
   assert.equal(tweetDrafts[0].tweetCaptionLanguage,"en");
+  assert.equal(tweetDrafts[0].tweetMedia,"none");
   assert.equal(tweetDrafts[0].largeMediaOverride,undefined);
   await language.fill("");
+  await media.check();
   await largeMedia.check();
   await saveTweet.click();
   await page.locator("#notice").filter({hasText:"Fixture recorded the tweet draft"}).waitFor();
@@ -556,6 +559,11 @@ serve(state, 0)
   assert.equal(newsletter.capture_intent,"page");
   assert.equal(newsletter.acquisition_policy,"none");
   assert.equal(newsletter.snapshot.content,"Full newsletter visible to Firefox.");
+  await page.getByRole("button",{name:"Save again",exact:true}).waitFor();
+  assert.equal(await page.getByRole("button",{name:"Send to staging",exact:true}).isDisabled(),true);
+  await page.getByRole("button",{name:"Forward",exact:true}).click();
+  await page.getByRole("button",{name:"Forward again",exact:true}).waitFor();
+  await page.getByRole("button",{name:"Save & forward again",exact:true}).waitFor();
   const selection=await captureAutomatic(newsletterUrl,"<article><p>Explicit selection.</p><div>Outside selection.</div></article>",{select:true});
   assert.equal(selection.capture_intent,"selection");
   assert.equal(selection.acquisition_policy,"none");
