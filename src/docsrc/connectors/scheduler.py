@@ -1813,10 +1813,22 @@ class Scheduler:
               "policies":policies}
         if lease.author_key is not None:
             plan.update(author=lease.author_key,activity=activity)
+        latest=oldest=None
+        for item in result.items:
+            if item.metadata.published_at:
+                try:
+                    date=_parse(item.metadata.published_at)
+                    if date.utcoffset() is not None:
+                        published=_stamp(date)
+                        latest=max(latest or published,published)
+                        oldest=min(oldest or published,published)
+                except ValueError:
+                    pass
+        if lease.definition.initial_mode=="backfill" or lease.definition.kind=="youtube":
+            plan["backfill_reached"]=oldest
         if isinstance(result,TwitterPage):
             if lease.definition.initial_mode=="backfill":
-                plan["backfill_page"]={"has_older":result.has_older,
-                    "oldest":min((_stamp(_parse(d.metadata.published_at)) for d in result.items),default=None)}
+                plan["backfill_page"]={"has_older":result.has_older,"oldest":plan["backfill_reached"]}
             plan["twitter_sample"]={"capacity":result.capacity_sample,"hours":dict(hours),
                                     "recent":recent,"new":len(fresh)}
         encoded=_json(plan)
@@ -1839,15 +1851,6 @@ class Scheduler:
             write_new(work/digest,data)
         # Validated discovery is recorded with the durable ready batch,
         # even if admission subsequently blocks.
-        latest=None
-        for item in result.items:
-            if item.metadata.published_at:
-                try:
-                    date=_parse(item.metadata.published_at)
-                    if date.utcoffset() is not None:
-                        latest=max(latest or _stamp(date),_stamp(date))
-                except ValueError:
-                    pass
         with self.db:
             self._fence(lease)
             accounting=_poll_counts(self._row(lease.instance_id)["counts"])
@@ -2095,6 +2098,8 @@ class Scheduler:
             window["pages"]+=1
             if lease.author_key is not None:
                 window["activity_count"]=window.get("activity_count",0)+plan.get("activity",0)
+            if window.get("initial_backfill") and (reached:=plan.get("backfill_reached")):
+                window["reached_at"]=reached
             if "twitter_sample" in plan:
                 twitter_activity.settle_page(window,plan["twitter_sample"])
                 if window.get("initial_backfill"):
@@ -2281,7 +2286,8 @@ class Scheduler:
             started=time.monotonic()
             try:
                 if host==twex.HOST and lease.definition.kind=="twitter":
-                    result=twex.fetch(self.library.installation.state,url,size,host,payload=payload)
+                    result=twex.fetch(self.library.installation.state,url,size,host,payload=payload,
+                                      include_reposts=ws.settings(lease.definition).accounts[0].include_reposts)
                 else:
                     result=(self.subscriber_get if subscriber else self.get)(url,size,host)
                 if lease.definition.kind=="twitter":

@@ -3202,7 +3202,8 @@ function confirmArchive(item,source,desired){
   append(dialog,"h3","Archive history");
   const twitter=item.definition.kind==="twitter";
   append(dialog,"p",twitter?"Save available historical posts and replies locally, without classification or delivery.":"Save available historical articles locally, without classification or delivery.");
-  if(twitter)quietText(dialog,"Uses the author's thread and media settings. Includes the author's own replies regardless of live reply policy.");
+  if(twitter)quietText(dialog,"Uses the author's thread and media settings. Includes the author's own replies regardless of live reply policy. "+
+    (desired?.include_reposts?"Reposts are included.":"Reposts are excluded."));
   else quietText(dialog,desired.acquisition==="subscriber"?"Uses the configured subscriber session for gated articles.":"Subscriber-only articles will be skipped. Enable subscriber retrieval in publication settings to include them.");
   let action="archive_start";
   if(twitter&&(source.archive_resume_at||source.archive_search_before)){
@@ -3214,7 +3215,7 @@ function confirmArchive(item,source,desired){
     quietText(dialog,resume?(source.archive_exhausted?
       "The provider reported no further pages during backfill. Clear this option to scan again.":
       "Reuses the saved timeline position. A page that crosses the cutoff may be read again. Clear this option to scan from the newest post."):
-      "This backfill has no saved cursor. TwexAPI dated search excludes reposts and costs 15 credits per result. Search may miss posts. Leave unchecked to scan from the newest post at 5 credits per timeline result.");
+      "This backfill has no saved cursor. TwexAPI dated search costs 15 credits per result. Search may miss posts. Leave unchecked to scan from the newest post at 5 credits per timeline result.");
     choice.onchange=()=>{action=resume?(choice.checked?"archive_start":"archive_start_full"):
       (choice.checked?"archive_start_older":"archive_start");};
   }
@@ -4299,7 +4300,8 @@ function connectorWindowStats(parent,source,key){
   if(summary){
     const processed=Object.entries(summary.counts||{}).filter(([key])=>key!=="replayed"&&key!=="deferred").reduce((sum,[,n])=>sum+n,0);
     const windowScope=summary.initial_backfill&&source.backfill_uploads?"Up to "+source.backfill_uploads+" uploads":connectorDateRange(summary.begin,summary.end);
-    append(heading,"span",windowScope+" · "+formatNumber(summary.pages)+
+    const reached=summary.initial_backfill&&summary.reached_at?" · Reached "+absoluteDate(summary.reached_at):"";
+    append(heading,"span",windowScope+reached+" · "+formatNumber(summary.pages)+
       " page"+(summary.pages===1?"":"s")+(summary.pages?" · "+(processed?formatNumber(processed)+" processed":source.channel_id?"0 completed":"0 new"):"")).className="window-overview";
   }
   const content=append(group,"div","");content.className="window-details";
@@ -5978,6 +5980,7 @@ function renderConnectorsContent(items,force=false){
           renderAuthorOrigin(a,source.discovery_context,item.generation+":"+author.author_url);
           const policy=effectiveWatchPolicy(author,item);
           const replyMode=author.reply_mode||(source.include_replies===false?"disabled":source.reply_criteria||"selective");
+          if(source.include_reposts)context.push("Reposts included");
           context.push("Replies: "+(policy.archive==="all"?(replyMode==="disabled"?"No":"Yes"):humanLabel(replyMode)),policyLine(policy,{routing:false}));
         }
         quietText(a,context.join(" · ")).classList.add("connector-author-policy");
@@ -6915,6 +6918,8 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
       const tier=control(checks,"Polling tier",xPollTier(value),{choices:xPollTiers});
       help(tier,"High polls more often and goes first when due. Low polls less often. An explicit interval overrides the automatic cadence.");
       const thread=control(checks,"Include author thread",value.include_thread??true,{type:"checkbox"});
+      const reposts=control(checks,"Include reposts",value.include_reposts??false,{type:"checkbox"});
+      help(reposts,"Collect this author's reposts during polling and historical archival. Previously skipped posts require a new archive scan.");
       const replyChoices=[["selective","Selective"],["normal","Normal"],["disabled","Disabled"]];
       let preferredCriteria=value.reply_criteria||"selective",archiveAll=null;
       const replies=control(checks,"Replies",value.include_replies===false?"disabled":preferredCriteria,{choices:replyChoices});
@@ -6941,7 +6946,7 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
       const readCriteria=()=>archiveAll||replies.value==="disabled"?preferredCriteria:replies.value;
       const policy=classifierPolicyEditor(row,value.policy??legacySourcePolicy(value.admission),policyParent,
         {prefix:"Account",inheritanceScope,exampleSource:()=>({kind:"twitter",author:url.value}),onEffectiveArchive:syncReplies});
-      const entry={row,address:url,authorBackend,media,captionLanguage,image,video,thread,replies,readCriteria,policy,source,readOrigin,initial,days,interval,tier,updateMedia,existing,value};entries.push(entry);
+      const entry={row,address:url,authorBackend,media,captionLanguage,image,video,thread,reposts,replies,readCriteria,policy,source,readOrigin,initial,days,interval,tier,updateMedia,existing,value};entries.push(entry);
       if(existing){
         // FxTwitter lookup can be case-sensitive. Permit spelling-case
         // corrections inline, without a separate unlock button or identity change.
@@ -6975,7 +6980,7 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
         backfill_days:e.existing?(e.value.backfill_days??null):e.initial.value==="backfill"?Number(e.days.value):null,
         poll_interval_seconds:e.interval.value?Math.round(Number(e.interval.value)*60):null,
         backend:e.authorBackend.value||null,media:e.media.value||null,caption_language:e.captionLanguage.value.trim()||null,image_max_bytes:e.image.read(),video_max_bytes:e.video.read(),
-        include_thread:e.thread.checked,include_replies:e.replies.value!=="disabled",
+        include_thread:e.thread.checked,include_reposts:e.reposts.checked,include_replies:e.replies.value!=="disabled",
         reply_criteria:e.readCriteria(),
         admission:null,policy:e.policy()}));
       if(focused)return {...values,accounts:authorMode===null?[...values.accounts,...accounts]:

@@ -104,7 +104,7 @@ def _error(state: Path, code: int, detail: str) -> str:
     return "TwexAPI could not complete this request."
 
 
-def fetch(state: Path, url: str, size: int, host: str, *, payload=None) -> bytes:
+def fetch(state: Path, url: str, size: int, host: str, *, payload=None, include_reposts=False) -> bytes:
     if host != HOST or url not in (PAGE, SEARCH, THREAD, LOOKUP, BALANCE):
         raise ValueError("unexpected TwexAPI endpoint")
     try:
@@ -113,18 +113,18 @@ def fetch(state: Path, url: str, size: int, host: str, *, payload=None) -> bytes
         _update(state, problem="key")
         raise network.ProviderResponseError("Check the TwexAPI key in Settings → Credentials.") from None
     with pacing.request(state, "twexapi", STARTER_GAP):
-        return _observed_fetch(state, url, size, token, payload)
+        return _observed_fetch(state, url, size, token, payload, include_reposts)
 
 
-def _observed_fetch(state, url, size, token, payload):
+def _observed_fetch(state, url, size, token, payload, include_reposts):
     observer = request_observer.get()
     if observer is None:
-        return _fetch(state, url, size, token, payload)
+        return _fetch(state, url, size, token, payload, include_reposts)
     # Include envelope validation in the same attempt as the transport.
     with observer.request(url, HOST, 39):
         reset = request_observer.set(None)
         try:
-            return _fetch(state, url, size, token, payload)
+            return _fetch(state, url, size, token, payload, include_reposts)
         finally:
             request_observer.reset(reset)
 
@@ -154,7 +154,7 @@ def _rate_limit(error, body, token, payload):
         error.retry_seconds = ceil(float(retry))
 
 
-def _fetch(state, url, size, token, payload):
+def _fetch(state, url, size, token, payload, include_reposts):
     try:
         raw = network.fetch(url, size, HOST, bearer=token, json_body=payload,
                             http_errors=True, capture_error_json=True, accept="application/json")
@@ -185,7 +185,7 @@ def _fetch(state, url, size, token, payload):
             _update(state, credits=amount, checked_at=datetime.now(timezone.utc).isoformat(),
                     exhausted=amount == 0, problem=None)
             return raw
-        result = normalize(url, obj, payload)
+        result = normalize(url, obj, payload, include_reposts=include_reposts)
         _update(state, problem=None, exhausted=False)
         return TweetResponse(raw, url, result)
     except (ValueError, KeyError, AttributeError, TypeError, InvalidOperation, OverflowError, RecursionError):
@@ -234,12 +234,26 @@ def post(item: dict, *, quoted: bool = False) -> dict:
     return validate_status(node)
 
 
-def normalize(url: str, obj: dict, payload: dict | list) -> dict:
+def normalize(url: str, obj: dict, payload: dict | list, *, include_reposts=False) -> dict:
     rows = obj["data"]
     if not isinstance(rows, list):
         raise ValueError
-    nodes = [post(row) for row in rows if row is not None and not row.get("retweeted_tweet")
-             and not (url in (PAGE, SEARCH) and repost_text(row.get("full_text") or row.get("text")))]
+    nodes = []
+    for row in rows:
+        if row is None:
+            continue
+        structured = bool(row.get("retweeted_tweet"))
+        if url in (PAGE, SEARCH):
+            if not include_reposts and (structured or repost_text(row.get("full_text") or row.get("text"))):
+                continue
+        elif structured and url == THREAD and str(row.get("tweet_id") or row.get("id")) != payload["tweet_id"]:
+            # An explicitly requested repost can be the focal status. Other
+            # reposts in the conversation are not author-written thread posts.
+            continue
+        node = post(row)
+        if structured:
+            node["retweeted_tweet"] = True
+        nodes.append(node)
     if url in (PAGE, SEARCH):
         more = obj["has_next_page"]
         cursor = cursor_value(obj.get("next_cursor"))
@@ -294,7 +308,7 @@ def supports_lookup(url: str) -> bool:
 
 
 def route(state: Path, enabled: bool, get, *, history: bool = False, check_balance: bool = False,
-          search_until: int | None = None):
+          search_until: int | None = None, include_reposts: bool = False):
     """Route shared fetcher requests. A continuation always belongs to one provider."""
     def request(url: str, size: int, host: str) -> bytes:
         parts = urlsplit(url)
@@ -313,8 +327,10 @@ def route(state: Path, enabled: bool, get, *, history: bool = False, check_balan
             payload = {"screen_name": timeline[1]}
             if history and search_until is not None:
                 endpoint = SEARCH
-                payload = {"searchTerms": [f"from:{timeline[1]} until_time:{search_until} -filter:retweets"],
-                           "sortBy": "Latest"}
+                query_text = f"from:{timeline[1]} until_time:{search_until}"
+                if not include_reposts:
+                    query_text += " -filter:retweets"
+                payload = {"searchTerms": [query_text], "sortBy": "Latest"}
             if cursor:
                 payload["next_cursor"] = cursor[len(PREFIX):]
                 # On failover replay from the head, never leak a foreign cursor.

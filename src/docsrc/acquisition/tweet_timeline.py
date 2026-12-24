@@ -310,6 +310,7 @@ class TimelineItem:
     revision: str
     published_at: datetime
     is_reply: bool = False
+    is_repost: bool = False
 
 
 class TimelinePaginationStalled(ProviderResponseError):
@@ -345,6 +346,7 @@ class TimelinePage:
 
 def fetch_page(author_url: str, *, begin: datetime, end: datetime,
                count: int=20, cursor: str | None=None, include_replies: bool=False, include_thread: bool=True,
+               include_reposts: bool=False,
                media: str="images", image_max_bytes: int=8*1024**2,
                video_max_bytes: int=25*1024**2, caption_language: str | None=None, get: Fetcher | None=None,
                max_page_bytes: int=MAX_PAGE_BYTES, max_results: int=MAX_PAGE_SIZE,
@@ -356,7 +358,7 @@ def fetch_page(author_url: str, *, begin: datetime, end: datetime,
         raise ValueError("invalid timeline media/thread options")
     if begin.utcoffset() is None or end.utcoffset() is None or begin>=end:
         raise ValueError("invalid timeline date interval")
-    if type(count) is not int or not 1<=count<=MAX_PAGE_SIZE or type(include_replies) is not bool:
+    if type(count) is not int or not 1<=count<=MAX_PAGE_SIZE or type(include_replies) is not bool or type(include_reposts) is not bool:
         raise ValueError("invalid timeline page options")
     if type(max_page_bytes) is not int or not 1<=max_page_bytes<=MAX_PAGE_BYTES:
         raise ValueError("invalid timeline page budget")
@@ -426,7 +428,8 @@ def fetch_page(author_url: str, *, begin: datetime, end: datetime,
     for raw_node in results:
         if not isinstance(raw_node,dict):
             raise ProviderResponseError("invalid timeline result")
-        if raw_node.get("retweeted_tweet") or repost_text(raw_node.get("text")):
+        repost=bool(raw_node.get("retweeted_tweet")) or repost_text(raw_node.get("text"))
+        if repost and not include_reposts:
             continue
         if raw_node.get("type")=="tombstone":
             # Unavailable/deleted posts are not new content. A missing status
@@ -485,7 +488,7 @@ def fetch_page(author_url: str, *, begin: datetime, end: datetime,
             tweet_caption_language=caption_language)
         metadata=DocumentMetadata("Tweet by @"+handle,source_url=url,authors=("@"+handle,),
                                   published_at=published.isoformat())
-        entries.append(TimelineItem(DocumentIdentity("tweet_status",sid),metadata,request,record.digest,published,any(LiveTweetFetcher.parent(node))))
+        entries.append(TimelineItem(DocumentIdentity("tweet_status",sid),metadata,request,record.digest,published,any(LiveTweetFetcher.parent(node)),repost))
         entry_nodes.append(node)
     # If the provider already returned the exact immediate parent, retain
     # just that observation. Context outside the window is not a discovery,

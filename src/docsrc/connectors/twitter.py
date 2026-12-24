@@ -46,6 +46,7 @@ class TwitterAccount(SourceMetadata):
     caption_language: str | None = Field(default=None, max_length=32)
     include_thread: bool = True
     include_replies: bool = True
+    include_reposts: bool = False
     reply_criteria: ReplyCriteria = "selective"
     admission: AdmissionPolicy | None = None
     policy: PolicyOverride | None = None
@@ -182,7 +183,7 @@ class TwitterConnector:
         account=config.accounts[0]
         requested=min(config.page_size,context.limits.items)
         page=fetch_page(account.author_url,begin=begin,end=context.end,
-            count=requested,cursor=current,
+            count=requested,cursor=current,include_reposts=account.include_reposts,
             include_replies=account.include_replies,include_thread=account.include_thread,media=account.media or config.default_media,
             image_max_bytes=account.image_max_bytes,video_max_bytes=account.video_max_bytes,caption_language=account.caption_language,
             get=context.fetch,max_page_bytes=min(MAX_PAGE_BYTES,context.limits.bytes),

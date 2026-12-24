@@ -1478,6 +1478,9 @@ async function assertArchiveHttpInspector(page,publication){
       }
       await providerView(card,"details");
       await card.locator(".watched-author").filter({hasText:"Fixture"}).getByRole("button",{name:"Edit",exact:true}).click();
+      const reposts=card.getByLabel("Include reposts",{exact:true});
+      assert.equal(await reposts.isChecked(),false);
+      await reposts.check();
       const authorBackend=card.getByLabel("Author X backend",{exact:true});
       assert.equal(await authorBackend.locator("option").first().textContent(),"Inherit · TwexAPI with FxTwitter fallback");
       fs.unlinkSync(path.join(state,"api-keys","twexapi.key"));
@@ -1489,6 +1492,14 @@ async function assertArchiveHttpInspector(page,publication){
       const saved=cli("connectors","list").items[0].definition.settings;
       assert.equal(saved.backend,"twexapi");
       assert.equal(saved.accounts[0].backend,"fxtwitter");
+      assert.equal(saved.accounts[0].include_reposts,true);
+      assert.equal(saved.accounts[1].include_reposts,false);
+      assert.ok(await page.evaluate(()=>{
+        const root=document.createElement("div"),begin="2026-01-01T00:00:00Z",end="2026-01-20T00:00:00Z";
+        const reached_at="2026-01-09T12:00:00Z";
+        connectorWindowStats(root,{window_begin:begin,window_summary:{initial_backfill:true,begin,end,reached_at,pages:2}},"fixture");
+        return root.textContent.includes("Reached "+absoluteDate(reached_at));
+      }));
       assert.deepEqual(errors,[]);
       console.log("TwexAPI settings, credit notification and recovery passed");
       return;

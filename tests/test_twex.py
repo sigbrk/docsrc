@@ -312,6 +312,52 @@ class TwexTest(unittest.TestCase):
         with patch.object(twex.network,"fetch",read):
             self.assertEqual(self.step(80)["status"],"completed")
 
+    def test_include_reposts_for_one_author_poll_and_history(self):
+        item=self.s.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="backfill",
+            backfill_days=1,admission_default="auto_save",settings={"backend":"twexapi","accounts":[
+                {"author_url":"https://x.com/Fixture","enabled":False,"media":"none",
+                 "include_thread":False,"include_reposts":True}]}))
+        def read(url,*args,**kw):
+            if url!=twex.PAGE:
+                return self.read(url,*args,**kw)
+            self.assertEqual(kw["json_body"],{"screen_name":"Fixture"})
+            return json.dumps({"data":[dict(tweet("51"),full_text="RT @writer: text"),
+                dict(tweet("52"),retweeted_tweet={"id":"50"})],"has_next_page":False}).encode()
+        with patch.object(twex.network,"fetch",read):
+            self.now+=timedelta(minutes=1)
+            result=self.s.poll(LOCAL_OWNER,item["id"],author_url="https://x.com/Fixture")
+            self.assertEqual(result["counts"]["saved"],2)
+            item=self.s.control(LOCAL_OWNER,item["id"],item["revision"],enabled=True)
+            self.s.archives.control(LOCAL_OWNER,item["id"],"https://x.com/Fixture","archive_start_full",
+                                    item["revision"],item["generation"],None,None)
+            self.step(70)
+            self.assertEqual(self.step(80)["pending"],2)
+        def search(url,*args,**kw):
+            self.assertEqual(url,twex.SEARCH)
+            self.assertEqual(kw["payload"]["searchTerms"],["from:Fixture until_time:123"])
+        twex.route(self.state,True,search,history=True,search_until=123,include_reposts=True)(
+            "https://api.fxtwitter.com/2/profile/Fixture/statuses",4096,twex.FX)
+
+    def test_backfill_progress_advances_on_settled_pages_only(self):
+        item=self.s.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="backfill",
+            backfill_days=7,admission_default="stage",settings={"accounts":[
+                {"author_url":"https://x.com/Fixture","media":"none","include_thread":False}]}))
+        def poll():
+            self.now+=timedelta(minutes=2)
+            return self.s.poll(LOCAL_OWNER,item["id"])["authors"][0]["window_summary"]
+        first=NOW-timedelta(days=1)
+        second=NOW-timedelta(days=3)
+        self.s.get=lambda *_:page(node(42,date=first),node(43),bottom="more")
+        self.assertEqual(poll()["reached_at"],archive.stamp(first))
+        def failure(url,*_):
+            raise HTTPError(url,503,"Unavailable",{},None)
+        self.s.get=failure
+        self.assertEqual(poll()["reached_at"],archive.stamp(first))
+        self.s.get=lambda *_:page(node(41,date=second),bottom="older")
+        self.assertEqual(poll()["reached_at"],archive.stamp(second))
+        self.s.get=lambda *_:page()
+        self.assertEqual(poll()["reached_at"],archive.stamp(second))
+
     def test_repost_only_page_still_continues(self):
         item=self.start_history()
         self.step(0)

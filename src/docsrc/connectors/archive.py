@@ -75,19 +75,20 @@ def record_backfill(state, lease, plan, counts):
     account=ws.settings(lease.definition).accounts[0]
     if (not page or page["has_older"] or not account.include_replies
             or previous.get("cursor")!=current or previous.get("closed")
+            or (previous and account.include_reposts and not previous.get("include_reposts"))
             or any(n and key not in {"saved","duplicate","suppressed","replayed"} for key,n in counts.items())):
         # Re-read the first mixed page. It may also contain unprocessed posts.
         state.setdefault("history_boundary",{})["closed"]=True
         return
     oldest=min(filter(None,(page["oldest"],previous.get("oldest"))),default=None)
     state["history_boundary"]={"cursor":plan["cursor"]["cursor"],"oldest":oldest,
-                               "backend":state.get("last_timeline_backend"),
+                               "backend":state.get("last_timeline_backend"),"include_reposts":account.include_reposts,
                                "exhausted":plan["coverage"]!="continuation"}
 
 
 def history_resume(config,account,member):
     boundary=member.get("history_boundary")
-    if not boundary or not boundary.get("oldest"):
+    if not boundary or not boundary.get("oldest") or (account.include_reposts and not boundary.get("include_reposts")):
         return None
     if boundary.get("backend")!=("twexapi" if config.uses_twex(account) else "twitter"):
         return None
@@ -405,6 +406,7 @@ class ArchiveManager:
                             raise Conflict("No saved X backfill is available for dated search.")
                         # Include the boundary second to cover timestamps shared by multiple statuses.
                         state.update(search_until=int(datetime.fromisoformat(oldest).timestamp())+1,
+                                     search_reposts=account.include_reposts,
                                      resumed_from=oldest)
                     if resume and action=="archive_start":
                         state.update(cursor=resume["cursor"],exhausted=resume["exhausted"],

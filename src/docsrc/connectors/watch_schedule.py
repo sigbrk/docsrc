@@ -213,7 +213,7 @@ def update_configuration(old_definition: ScheduleDefinition,old_config: WatchSet
             raise ValueError("finish the Reddit account’s open window before changing which items it polls")
         old_interval=interval(old_definition,old_config,previous,state)
         if isinstance(config,TwitterSettings):
-            if previous.include_replies!=account.include_replies:
+            if previous.include_replies!=account.include_replies or previous.include_reposts!=account.include_reposts:
                 state.pop("posting",None)
                 state["rate_per_day"]=None
                 state.pop("page_capacity",None)
