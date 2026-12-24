@@ -94,9 +94,7 @@ class ConnectorTest(unittest.TestCase):
                 self.assertIn("datetype=mdat", url)
                 return json.dumps({"esearchresult": {"count": "1", "idlist": ["7"]}}).encode()
             return XML
-        with patch("docsrc.connectors.pubmed.time.sleep"):
-            packet = PubMedConnector().poll(PubMedSettings(query="fixture"),
-                context(get)).items[0].input
+        packet = PubMedConnector().poll(PubMedSettings(query="fixture"), context(get)).items[0].input
         self.assertIsInstance(packet, DocumentPacket)
         self.assertEqual(packet.assets[0].data, XML)
         self.assertIn(b"Example paper", packet.markdown)

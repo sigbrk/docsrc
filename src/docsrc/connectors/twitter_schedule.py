@@ -15,6 +15,7 @@ from math import ceil
 from docsrc.acquisition.tweet_timeline import canonical_author
 from docsrc.acquisition.twex import STARTER_GAP, PREFIX as TWEX_PREFIX
 from docsrc.core.models import fingerprint
+from . import rate_limits
 from .base import ScheduleDefinition
 from .twitter import (TwitterAccount,TwitterSettings,DEFAULT_PAGE_GAP_SECONDS,
                       DEFAULT_BACKOFF_INITIAL_SECONDS,DEFAULT_BACKOFF_MAX_SECONDS,POLL_TIERS,PollTier)
@@ -118,14 +119,13 @@ def provider_backoff(db,now: datetime,provider="twitter") -> str|None:
 def provider_timing(db,now: datetime,provider: str="twitter") -> tuple[str,str|None]:
     """Return the next allowed discovery time and any active rate-limit cooldown."""
     current=stamp(now)
-    result=current
-    pause=None
+    rate=rate_limits.limits(db,provider,now)
+    result=rate["next_at"]
+    pause=rate["pause_until"]
     if provider=="twexapi":
-        row=db.execute("SELECT pause_until FROM archive_provider_quota WHERE provider='twexapi'").fetchone()
-        pause=row[0] if row and row[0] and row[0]>current else None
         last=db.execute("""SELECT max(json_extract(counts,'$.twex_request_at')) FROM connector_runtime""").fetchone()[0]
         gate=stamp(datetime.fromisoformat(last)+timedelta(seconds=STARTER_GAP)) if last else current
-        return max(current,gate,pause or current,provider_backoff(db,now,provider) or current),pause
+        return max(result,gate,pause or current,provider_backoff(db,now,provider) or current),pause
     gap=provider_pacing(db).page_gap_seconds
     for row in db.execute("""SELECT r.counts FROM connector_runtime r
         JOIN connector_instances i ON i.id=r.instance_id WHERE json_extract(i.definition,'$.kind')='twitter'"""):
@@ -140,10 +140,6 @@ def provider_timing(db,now: datetime,provider: str="twitter") -> tuple[str,str|N
         # retained page for local admission must not consume another slot.
         if root.get("provider_request_at"):
             result=max(result,stamp(datetime.fromisoformat(root["provider_request_at"])+timedelta(seconds=gap)))
-    shared=db.execute("SELECT pause_until FROM archive_provider_quota WHERE provider='twitter'").fetchone()
-    if shared and shared[0] and shared[0]>current:
-        pause=max(pause or shared[0],shared[0])
-        result=max(result,shared[0])
     backoff=provider_backoff(db,now)
     return max(result,backoff or current),pause
 

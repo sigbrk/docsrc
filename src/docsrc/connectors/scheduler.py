@@ -6,6 +6,7 @@ ordinary Save/Stage lifecycle owns accepted content, not this scheduler.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 from collections import Counter
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, replace
@@ -42,10 +43,11 @@ from docsrc.core.library import Library, packet_fingerprint
 from docsrc.core.models import AcquisitionRequest, AdmissionPolicy, DocumentPacket, DocumentIdentity, fingerprint
 from docsrc.core.prepared import encode_packets, encode_request, decode_packet, decode_request
 from docsrc.core.retention import identity_digest, request_revoked, require_no_deletion, suppressed
-from docsrc.acquisition import twex
+from docsrc.acquisition import pacing, twex
 from .base import Discovery, Fetcher, PollContext, PollLimits, PollResult, PollBudgetExceeded, ScheduleDefinition, SourceConnector, scoped_fetch
 from .http_diagnostics import current_http_reference, http_failure, record_http_failure, MAX_ACTIVITY_ERRORS
-from .reddit import RedditSettings, retry_reset_seconds
+from . import rate_limits
+from .reddit import RedditSettings
 from . import backend_metrics
 from .registry import CONNECTORS, backends, backend_lanes, discovery_scope, validate
 from .live import LivePoll, LivePolls, MAX_INSTANCES
@@ -842,10 +844,10 @@ class Scheduler:
                     view["twexapi"]["problem"]="key"
         adapter=self.registry.get(definition["kind"])
         services=backends(adapter) if adapter else {}
-        if len(services)>1:
+        if services:
             view["backend_telemetry"]=[]
             leases=self._leases(row,_stamp(now))
-            authors=view.get("authors",[])
+            authors=view.get("authors",[]) if len(services)>1 else []
             if authors and "effective_backend" not in authors[0]:
                 choose=adapter.backend_selector(config,self.library.installation.state)
                 for source,account in zip(authors,config.accounts):
@@ -862,11 +864,21 @@ class Scheduler:
                 data=backend_metrics.summary(accounting,service,now)
                 data.update(id=service,label=label,sources=sum(a["configured_backend"]==service for a in authors),
                             active=any(l["backend"]==service for l in leases.values()))
+                if len(services)==1:
+                    data.update(sources=len(view.get("authors",[None])),active=active)
+                rate=rate_limits.limits(self.db,service,now)
+                data.update(next_at=rate.pop("next_at"),pause_until=rate["pause_until"],rate=rate)
+                if len(services)==1:
+                    view.update(provider_next_at=data["next_at"],provider_pause_until=data["pause_until"])
                 if service in archive.QUOTA_PROVIDERS:
                     data["quota"]=archive.quota_view(self.db,service,now)
                 if definition["kind"]=="twitter":
                     data["next_at"],data["pause_until"]=timings.get(service) or ts.provider_timing(self.db,now,service)
                     data["backoff_until"]=ts.provider_backoff(self.db,now,service)
+                    rate["page_gap_seconds"]=ts.provider_pacing(self.db,service).page_gap_seconds
+                    rate["effective_per_hour"]=min(rate["effective_per_hour"],data["quota"]["provider_pacing_limit"])
+                    if data["backoff_until"] or data["pause_until"]:
+                        rate.update(effective_per_hour=0,reason=rate["reason"] or "provider_backoff")
                 view["backend_telemetry"].append(data)
         return view
 
@@ -1358,7 +1370,7 @@ class Scheduler:
             args.extend(sorted(collections))
         results=[]
         twitter_candidates=[]
-        twitter_timing={}
+        backend_timing={}
         for candidate in self.db.execute(sql+" ORDER BY r.due_at,i.id",args).fetchall():
             row=self._row(candidate[0])
             try:
@@ -1367,17 +1379,15 @@ class Scheduler:
                 if active and (backend is None or any(l["backend"]==backend for l in active.values())):
                     continue
                 if kind not in ws.WATCH_KINDS:
+                    if rate_limits.live_gate(self.db,kind,instant)>now and not self._pending_sources(row["id"]):
+                        continue
                     results.append((row["due_at"],row["id"]))
                     continue
                 _,config,accounts,_=self._watch_state(row)
                 pending=self._pending_sources(row["id"])
                 if backend is not None:
                     config,pending=self._for_backend(row["generation"],kind,backend,config,accounts,pending,active)
-                if kind=="twitter":
-                    key,_=self._x_choice(config,accounts,instant,pending,timings=twitter_timing)
-                else:
-                    gate=archive.live_gate(self.db,kind,instant)
-                    key=ws.choose(config,accounts,instant,pending=pending,paced=gate>now)
+                key,_=self._backend_choice(kind,config,accounts,instant,pending,timings=backend_timing)
                 if key is None:
                     continue
                 if kind=="twitter":
@@ -1411,19 +1421,29 @@ class Scheduler:
         return (config.model_copy(update={"accounts":selected}),
                 pending.intersection(ws.member_key(a) for a in selected))
 
-    def _x_choice(self,config,accounts,instant,pending,*,manual=False,requested=None,timings=None):
+    def _backend_choice(self,kind,config,accounts,instant,pending,*,manual=False,requested=None,timings=None):
         timings={} if timings is None else timings
         current=_stamp(instant)
         eligible=[]
         waits=[]
-        choose=self.registry["twitter"].backend_selector(config,self.library.installation.state)
+        adapter=self.registry[kind]
+        services=backends(adapter)
+        if len(services)==1:
+            provider=next(iter(services))
+            if provider not in timings:
+                timings[provider]=(rate_limits.live_gate(self.db,provider,instant),None)
+            gate=timings[provider][0]
+            key=requested or ws.choose(config,accounts,instant,manual=manual,pending=pending,paced=gate>current)
+            return key,current if key in pending else gate
+        choose=adapter.backend_selector(config,self.library.installation.state)
         for account in config.accounts:
             key=ws.member_key(account)
             if requested and key!=requested:
                 continue
             provider=choose(account,accounts[key])
             if provider not in timings:
-                timings[provider]=ts.provider_timing(self.db,instant,provider)
+                timings[provider]=(ts.provider_timing(self.db,instant,provider) if kind=="twitter"
+                                   else (rate_limits.live_gate(self.db,provider,instant),None))
             gate,pause=timings[provider]
             if gate<=current or (key in pending and not pause):
                 eligible.append(account)
@@ -2084,7 +2104,7 @@ class Scheduler:
         self._apply_pending_configuration(lease.instance_id)
         return self._view(self._row(lease.instance_id))
 
-    def _checkpoint_author(self,lease: Lease,*,completed: bool=False,provider_pause: str | None=None,
+    def _checkpoint_author(self,lease: Lease,*,completed: bool=False,
                            failure: dict | None=None) -> str:
         """Commit selected-author state in the same transaction as the page."""
         row=self._row(lease.instance_id)
@@ -2129,8 +2149,6 @@ class Scheduler:
             if state.get("last_timeline_backend")=="twexapi":
                 gap=twex.STARTER_GAP
             state["due_at"]=ws.next_due(config,account,state["interval_seconds"],lease.end,self.clock(),gap)
-        if provider_pause:
-            root["provider_pause_until"]=max(provider_pause,root.get("provider_pause_until") or provider_pause)
         pending=self._pending_sources(lease.instance_id)
         remaining=root.pop("backend_leases",{})
         remaining.pop(lease.author_key,None)
@@ -2156,32 +2174,52 @@ class Scheduler:
                 root["author_schedule"][lease.author_key]["timeline_success"]=_stamp(now)
             self.db.execute("UPDATE connector_runtime SET counts=? WHERE instance_id=?",(_json(root),lease.instance_id))
 
-    def _live_tweet_transport(self,lease: Lease,mutate: Callable):
-        # Count API calls made during scheduled thread acquisition as well as
-        # discovery. Media requests use a different service/budget.
-        from docsrc.acquisition.tweet import live_http
-        def attempt(_url):
-            def commit():
-                self._fence(lease)
-                now=self.clock()
-                provider="twexapi" if urlsplit(_url).hostname==twex.HOST else "twitter"
-                _,pause=ts.provider_timing(self.db,now,provider)
-                if pause:
-                    raise HTTPError(_url,429,"rate limited",None,None)
+    @contextmanager
+    def _request_slot(self,lease,mutate,provider,url):
+        """Fence and charge each attempt on the writer. Only the worker waits."""
+        def check(*, reserve=False):
+            self._fence(lease)
+            now=self.clock()
+            if provider=="twitter" and urlsplit(url).path.endswith("/statuses"):
+                active=self._leases(self._row(lease.instance_id),_stamp(now))
+                if active.get(lease.author_key,{}).get("backend")=="twexapi":
+                    gate,_=ts.provider_timing(self.db,now,provider)
+                    if gate>_stamp(now):
+                        raise FallbackDeferred(gate)
+            rate=rate_limits.limits(self.db,provider,now)
+            if rate["blocked_until"] or datetime.fromisoformat(rate["next_at"])>=lease.deadline:
+                raise rate_limits.Deferred(rate["next_at"])
+            if reserve:
                 archive.live_attempt(self.db,provider,now,lease.instance_id)
-            mutate(commit)
-        def failed(_url,error):
-            def commit():
-                self._fence(lease,deadline=False)
-                archive.cooldown(self.db,"twexapi" if urlsplit(_url).hostname==twex.HOST else "twitter",self.clock(),error)
-            mutate(commit)
+            return rate_limits.worker_gap(rate,now)
+
+        def finish(error):
+            self._fence(lease,deadline=False)
+            rate_limits.observe(self.db,provider,self.clock(),lease.instance_id,error)
+
+        concurrency=rate_limits.policy(provider).concurrency
+        with pacing.request(self.library.installation.state,provider,lambda: mutate(check),concurrency):
+            mutate(lambda: check(reserve=True))
+            try:
+                yield
+            except Exception as error:
+                mutate(lambda: finish(error))
+                raise
+            else:
+                mutate(lambda: finish(None))
+
+    def _live_tweet_transport(self,lease: Lease,mutate: Callable):
+        from docsrc.acquisition.tweet import live_http
+        def scope(url):
+            provider="twexapi" if urlsplit(url).hostname==twex.HOST else "twitter"
+            return self._request_slot(lease,mutate,provider,url)
         config=ws.settings(lease.definition)
         if config.uses_twex(config.accounts[0]) and twex.configured(self.library.installation.state):
             return lease.live.wrap(twex.tweet_transport(self.library.installation.state,live_http,
-                                                        on_attempt=attempt,on_error=failed))
+                                                        request_scope=scope))
         def transport(url,*,media=False,retries=2,limit=None):
             return live_http(url,media=media,retries=retries,limit=limit,
-                             **({} if media else {"on_attempt":attempt,"on_error":failed}))
+                             **({} if media else {"request_scope":scope}))
         return lease.live.wrap(transport)
 
     def _provider_get(self,lease: Lease,url: str,size: int,host: str,mutate: Callable,
@@ -2190,22 +2228,6 @@ class Scheduler:
         # and accounting commits, but never touches the SQLite connection.
         adapter=self.registry[lease.definition.kind]
         provider=getattr(adapter,"backend_hosts",{}).get(host,lease.definition.kind)
-        def reserve():
-            self._fence(lease)
-            if provider in archive.QUOTA_PROVIDERS:
-                now=self.clock()
-                if provider in ("twitter","twexapi"):
-                    gate,pause=ts.provider_timing(self.db,now,provider)
-                    if provider=="twitter" and urlsplit(url).path.endswith("/statuses") and gate>_stamp(now):
-                        active=self._leases(self._row(lease.instance_id),_stamp(now))
-                        if active.get(lease.author_key,{}).get("backend")=="twexapi":
-                            raise FallbackDeferred(gate)
-                    if pause:
-                        raise HTTPError(url,429,"rate limited",None,None)
-                archive.live_attempt(self.db,provider,now,lease.instance_id)
-        mutate(reserve)
-        started=time.monotonic()
-
         def record(error: Exception|None=None) -> None:
             elapsed_ms=max(0,round((time.monotonic()-started)*1000))
             diagnostic=None if error is None else {
@@ -2214,8 +2236,6 @@ class Scheduler:
                 "phase":"credentials" if isinstance(error,SubstackCookieError) else "discovery"}
             def commit():
                 self._fence(lease,deadline=False)
-                if isinstance(error,HTTPError) and error.code==429:
-                    archive.cooldown(self.db,provider,self.clock(),error,self._row(lease.instance_id)["failure_count"]+1)
                 with self.db:
                     root=_poll_counts(self._row(lease.instance_id)["counts"])
                     now=self.clock()
@@ -2227,10 +2247,6 @@ class Scheduler:
                         diagnostic["response_id"]=response["id"]
                     if lease.author_key and host in getattr(adapter,"backend_hosts",{}):
                         root["author_schedule"][lease.author_key]["last_backend"]=provider
-                    if provider=="twitter" and isinstance(error,HTTPError) and error.code==429:
-                        delay=min(ts.MAX_RETRY_AFTER_SECONDS,max(300,archive.retry_after_seconds(error,now)))
-                        pause=_stamp(now+timedelta(seconds=delay))
-                        root["provider_pause_until"]=max(pause,root.get("provider_pause_until") or pause)
                     if lease.definition.kind=="twitter" and (url==twex.PAGE or urlsplit(url).path.endswith("/statuses")):
                         state=root["author_schedule"][lease.author_key]
                         state["last_timeline_backend"]=provider
@@ -2244,18 +2260,20 @@ class Scheduler:
                     self.db.execute("UPDATE connector_runtime SET counts=? WHERE instance_id=?",(_json(root),lease.instance_id))
             mutate(commit)
 
-        try:
-            if host==twex.HOST and lease.definition.kind=="twitter":
-                result=twex.fetch(self.library.installation.state,url,size,host,payload=payload)
-            else:
-                result=(self.subscriber_get if subscriber else self.get)(url,size,host)
-            if lease.definition.kind=="twitter":
-                check_api_retryable_status(url,result)
-        except Exception as error:
-            record(error)
-            raise
-        record()
-        return result
+        with self._request_slot(lease,mutate,provider,url):
+            started=time.monotonic()
+            try:
+                if host==twex.HOST and lease.definition.kind=="twitter":
+                    result=twex.fetch(self.library.installation.state,url,size,host,payload=payload)
+                else:
+                    result=(self.subscriber_get if subscriber else self.get)(url,size,host)
+                if lease.definition.kind=="twitter":
+                    check_api_retryable_status(url,result)
+            except Exception as error:
+                record(error)
+                raise
+            record()
+            return result
 
     def _fail(self,lease: Lease,exc: Exception) -> dict:
         self._fence(lease,deadline=False)
@@ -2271,13 +2289,7 @@ class Scheduler:
                 delay=min(3600,4*delay)
             delay=min(3600,delay+random.randint(0,delay//5))
         if code=="rate_limited":
-            limit=ts.MAX_RETRY_AFTER_SECONDS if lease.author_key else 3600
-            if urlsplit(getattr(exc,"url","") or "").hostname==twex.HOST:
-                delay=archive.twex_delay(exc,self.clock(),failures)
-            else:
-                delay=min(limit,max(delay,300,archive.retry_after_seconds(exc,self.clock())))
-            if lease.definition.kind == "reddit" and isinstance(exc, HTTPError):
-                delay = max(delay, retry_reset_seconds(exc, self.clock()))
+            delay=getattr(exc,"backoff_seconds",None) or rate_limits.retry_delay(lease.definition.kind,exc,self.clock(),failures)
         elif lease.definition.kind=="twitter" and isinstance(exc,HTTPError) and 500<=exc.code<=599:
             # A timeline-specific outage must not quarantine every other author.
             delay=max(delay,min(ts.MAX_RETRY_AFTER_SECONDS,archive.retry_after_seconds(exc,self.clock())))
@@ -2335,9 +2347,7 @@ class Scheduler:
             self.db.execute("""UPDATE connector_runtime SET failure_count=?,error_code=?,due_at=?,lease_until=NULL,counts=?
                             WHERE instance_id=?""",(failures,code,retry_at,_json(accounting),lease.instance_id))
             if lease.author_key is not None:
-                self._checkpoint_author(lease,failure=failure,
-                    provider_pause=retry_at if lease.definition.kind=="twitter" and code=="rate_limited"
-                    and urlsplit(getattr(exc,"url","") or "").hostname!=twex.HOST else None)
+                self._checkpoint_author(lease,failure=failure)
         if lease.live:
             lease.live.finish("failed",code=code,detail=detail,phase=phase,retained=admitting,due_at=retry_at,
                               failure_count=failures,response_id=response_id,**context)
@@ -2389,16 +2399,9 @@ class Scheduler:
             kind=json.loads(row["definition"])["kind"]
             if backend is not None:
                 config,pending=self._for_backend(row["generation"],kind,backend,config,accounts,pending,self._leases(row,_stamp(instant)))
-            if kind=="twitter":
-                author_key,gate=self._x_choice(config,accounts,instant,pending,manual=manual,requested=requested)
-                paced=gate>_stamp(instant)
-                blocked=paced
-            else:
-                gate=archive.live_gate(self.db,kind,instant)
-                paced=gate>_stamp(instant)
-                author_key=requested or ws.choose(config,accounts,instant,manual=manual,pending=pending,paced=paced)
-                blocked=paced and author_key not in pending
-            if blocked or author_key is None:
+            author_key,gate=self._backend_choice(kind,config,accounts,instant,pending,manual=manual,requested=requested)
+            paced=gate>_stamp(instant)
+            if paced or author_key is None:
                 reason="provider_pacing" if paced else "no_author_due"
                 due=gate if paced else ws.schedule_due(config,accounts,instant)
                 if manual:
@@ -2407,6 +2410,12 @@ class Scheduler:
                 return {**self._view(row),"deferred_until":due,"deferred_reason":reason}
         elif author_url is not None:
             raise ValueError("source selection requires a watch-list connector")
+        elif not self._pending_sources(instance_id):
+            instant=self.clock()
+            kind=json.loads(row["definition"])["kind"]
+            gate=rate_limits.live_gate(self.db,kind,instant)
+            if gate>_stamp(instant):
+                return {**self._view(row),"deferred_until":gate,"deferred_reason":"provider_pacing"}
         lease=self._claim(actor,instance_id,expected_revision,expected_generation,author_key=author_key)
         live=self.live_polls.start(lease.definition.collection,lease.generation,lease.definition.kind,
             author_key,"manual" if manual else "scheduled",lease.page,mutate=mutate)
@@ -2478,6 +2487,16 @@ class Scheduler:
                         else item for item in result.items))
                 self._freeze(lease,result,classification=classification)
             return (yield from self._admit_steps(lease,mutate,resumed=resumed))
+        except rate_limits.Deferred as wait:
+            due=wait.args[0]
+            with self.db:
+                self._fence(lease)
+                self.db.execute("UPDATE connector_runtime SET due_at=?,lease_until=NULL WHERE instance_id=?",
+                                (due,instance_id))
+                if author_key:
+                    self._checkpoint_author(lease)
+            live.finish("deferred",code="provider_pacing",due_at=due)
+            return {**self._view(self._row(instance_id)),"deferred_until":due,"deferred_reason":"provider_pacing"}
         except FallbackDeferred as wait:
             due=wait.args[0]
             with self.db:

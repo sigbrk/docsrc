@@ -1361,7 +1361,11 @@ async function assertArchiveHttpInspector(page,publication){
       for(const label of ["TwexAPI","FxTwitter","Overview"]){
         await backendTabs.getByRole("button",{name:label,exact:true}).click();
         assert.equal(await card.locator(".connector-live-polls").isVisible(),label==="Overview");
-        if(label!=="Overview")await card.locator(".connector-backends .connector-activity-plot").waitFor();
+        if(label!=="Overview"){
+          await card.locator(".connector-backends .connector-activity-plot").waitFor();
+          await card.getByText("Configured rate",{exact:true}).waitFor();
+          await card.getByText("Effective rate",{exact:true}).waitFor();
+        }else await card.getByText("Configured / effective per hour",{exact:true}).waitFor();
       }
       const ladder=await page.evaluate(()=>{
         const at=new Date().toISOString(),shared={phase:"timeline",at,ended_at:at,duration_ms:10,status:200};

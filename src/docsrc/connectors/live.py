@@ -114,10 +114,6 @@ class LivePolls:
                             record_http_failure(accounting, response, self.clock())
                         if attempt:
                             backend_metrics.record(accounting, *attempt)
-                            service, request, _ = attempt
-                            if service == "twexapi":
-                                # Persist the response boundary for scheduling and restarts.
-                                accounting["twex_request_at"] = request["at"]
                         accounting["live_polls"] = runs
                         self.db.execute("UPDATE connector_runtime SET counts=?" + where,
                                         (json.dumps(accounting, separators=(",", ":")), *key))
@@ -306,7 +302,7 @@ class LivePoll:
         self.mutate(lambda: self.owner.persist(self.key, response, attempt))
 
     def _attempt(self, entry, correction=False):
-        service = self.services.get(entry["host"])
+        service = self.services.get(entry["host"], self.kind if not self.services else None)
         if not service:
             return None
         status = entry.get("status")

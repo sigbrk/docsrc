@@ -3115,7 +3115,7 @@ function renderConnectorSchedulerContent(status,stale=false){
   if(current?.error_code)quietText(panel,"Scheduler check failed. Inspect recovery status.");
   const quotas=connectorArchiveQuotas.filter(q=>visibleConnectors().some(i=>i.definition.kind===q.provider||(q.provider==="twexapi"&&i.definition.kind==="twitter"&&(twexReady||i.twexapi))));
   if(!quotas.length)return;
-  quietText(panel,"Request counts cover this installation. Live requests have priority. The cutoff pauses archival when live and archive requests together reach it.");
+  quietText(panel,"Request counts cover this installation. Live requests have priority. Live and archive requests share each backend’s hourly limit.");
   const now=Date.now();
   const rows=quotas.map(q=>{
     const twitter=q.provider==="twitter"||q.provider==="twexapi";
@@ -3141,7 +3141,7 @@ function renderConnectorSchedulerContent(status,stale=false){
     return [sortCell(provider,label),tableCount(q.live_attempts),tableCount(q.archive_attempts),
       sortCell(allocation,q.archive_limit),sortCell(capacity+" combined requests per hour",q.effective_requests_per_hour??q.requests_per_hour)];
   });
-  const table=tableRows(panel,"Scheduler request counts",["Connector","Live requests this hour","Archive requests this hour","Archive allocation","Archive cutoff"],rows);
+  const table=tableRows(panel,"Scheduler request counts",["Connector","Live requests this hour","Archive requests this hour","Archive allocation","Hourly limit"],rows);
   table.classList.add("overview-connector-table","scheduler-quota-table");
   table.dataset.overviewFocus="scheduler-quota-table";
   table.scrollLeft=scroll;
@@ -3150,24 +3150,26 @@ function renderConnectorSchedulerContent(status,stale=false){
     target?.focus({preventScroll:true});
   }
 }
-function editArchiveQuota(q,label){
+function editArchiveQuota(q,label,pollOnly=false){
   const scope=undoScope();
   const dialog=append(document.body,"dialog","");dialog.className="dashboard-dialog-wide";
-  dialog.setAttribute("aria-label",label+" archive quota");
-  append(dialog,"h3",label+" archive quota");
+  const title=label+(pollOnly?" request limit":" archive quota");
+  dialog.setAttribute("aria-label",title);
+  append(dialog,"h3",title);
   const twitter=q.provider==="twitter"||q.provider==="twexapi";
-  quietText(dialog,"The cutoff pauses archive requests when live and archive requests together reach it. Live monitoring continues within provider limits."+
+  quietText(dialog,(pollOnly?"The hourly limit applies across all collections.":"Live and archive requests share this hourly limit across all collections. The archive allocation reserves a portion for history.")+
     (twitter?" X history can also use unused live request slots.":""));
   const form=append(dialog,"form","");form.className="form-grid";
-  const capacity=choiceSlider(form,"Hourly archive cutoff",[1,5,10,20,30,60,120,240,480,720,960,1800,3600],q.requests_per_hour,v=>formatNumber(v)+"/h");
-  const share=choiceSlider(form,"Archive allocation",[0,1,2,5,10,15,20,25,30,40,50,75,100],q.share_percent,v=>v+"%");
+  const capacity=choiceSlider(form,"Hourly request limit",[1,5,10,20,30,60,120,240,480,720,960,1800,3600],q.requests_per_hour,v=>formatNumber(v)+"/h");
+  const share=pollOnly?{read:()=>0}:choiceSlider(form,"Archive allocation",[0,1,2,5,10,15,20,25,30,40,50,75,100],q.share_percent,v=>v+"%");
   const summary=quietText(form,"");
   const update=()=>{
+    if(pollOnly)return;
     const effective=Math.min(capacity.read(),q.provider_pacing_limit??3600);
     summary.textContent=Math.floor(effective*share.read()/100)+" allocated archive requests per hour"+
       (effective<capacity.read()?" · Provider pacing limits capacity to "+formatNumber(effective)+"/h":"");
   };
-  capacity.input.addEventListener("input",update);share.input.addEventListener("input",update);update();
+  capacity.input.addEventListener("input",update);share.input?.addEventListener("input",update);update();
   const error=quietText(form,"");error.className="warning-text";
   const footer=panelActions(form);
   const save=append(footer,"button","Save");save.type="submit";save.className="primary";
@@ -4957,14 +4959,35 @@ function syncLivePolls(items){
   }
 }
 
+function backendRates(body,b,item){
+  const r=b.rate;
+  if(!r)return;
+  connectorFacts(body,[["Configured rate",formatNumber(r.configured_per_hour)+"/h"],
+    ["Effective rate",formatNumber(r.effective_per_hour)+"/h"],
+    ...(!b.quota?[["Requests this hour",formatNumber(r.attempts)]]:[]),
+    ...(r.page_gap_seconds?[["Configured page gap",r.page_gap_seconds+" s"]]:[]),
+    ["Minimum request gap",r.interval_seconds?Number(r.interval_seconds.toFixed(2))+" s":"None"],
+    ["Concurrent requests",r.concurrency],
+    ["Rate status",r.reason?humanLabel(r.reason):"Normal"],
+    ...(r.level?[["Recovery",r.successes+" / "+r.recovery_successes+" successes to ease backoff"]]:[]),
+    ...(b.next_at>item.status_at?[["Next request",dateStamp(b.next_at)]]:[])]);
+  if(!b.quota)button(body,"Edit request limit",()=>editArchiveQuota({
+    provider:b.id,requests_per_hour:r.configured_per_hour,share_percent:0},b.label,true),"quiet");
+}
 function backendTelemetry(row,item,before){
   const services=item.backend_telemetry;
-  if(!services||services.length<2){delete row.dataset.backend;return;}
+  if(!services?.length){delete row.dataset.backend;return;}
   const panel=connectorPanel(row,item,"backends",before);
+  if(services.length===1){
+    delete row.dataset.backend;
+    append(panel,"h4","Request limits");
+    backendRates(panel,services[0],item);
+    return;
+  }
   const tabs=append(panel,"nav","");tabs.className="desk-tabs";tabs.setAttribute("aria-label","Backend telemetry");
   const body=append(panel,"div","");
   const rate=c=>c.requests?((1-(c.failed||0)/c.requests)*100).toFixed(1)+"%":"—";
-  const state=b=>b.pause_until?"Rate limited":b.backoff_until?"Backing off":
+  const state=b=>b.rate?.reason==="hourly_cutoff"?"Hourly limit reached":b.pause_until?"Rate limited":b.backoff_until?"Backing off":
     item[b.id]?.exhausted?"Out of credits":item[b.id]?.problem==="key"?"Check key":
     b.active?"Polling":b.next_at>item.status_at?"Pacing":b.counts.requests?"Ready":"Idle";
   function select(id){
@@ -4973,8 +4996,8 @@ function backendTelemetry(row,item,before){
     for(const control of tabs.children)control.setAttribute("aria-pressed",String(control.dataset.service===row.dataset.backend));
     body.replaceChildren();
     if(!b){
-      tableRows(body,"Backend comparison",["Backend","Status","Requests · 24h","Success","Live / archive · this hour","Next live slot","Credits"],
-        services.map(s=>[s.label,state(s),s.counts.requests||0,rate(s.counts),
+      tableRows(body,"Backend comparison",["Backend","Status","Configured / effective per hour","Requests · 24h","Success","Live / archive · this hour","Next live slot","Credits"],
+        services.map(s=>[s.label,state(s),s.rate?s.rate.configured_per_hour+" / "+s.rate.effective_per_hour:"—",s.counts.requests||0,rate(s.counts),
           s.quota?s.quota.live_attempts+" / "+s.quota.archive_attempts:"—",
           s.next_at>item.status_at?dateStamp(s.next_at):"Now",item[s.id]?.credits??"—"]));
       const total=key=>services.reduce((sum,s)=>sum+(s.counts[key]||0),0);
@@ -4982,6 +5005,7 @@ function backendTelemetry(row,item,before){
       quietText(body,"Fallback requests · "+n+" in 24h"+(n?" · "+(n-total("fallback_failed"))+" succeeded":""));
       return;
     }
+    backendRates(body,b,item);
     const c=b.counts,q=b.quota,t=item[b.id];
     connectorFacts(body,[["Status",state(b)],["Configured sources",b.sources],["Success · 24h",rate(c)],
       ["Previous 7 days",rate(b.baseline)],["Mean latency",c.requests?livePollDuration(c.ms/c.requests):"—"],
@@ -5698,7 +5722,7 @@ function renderConnectorsContent(items,force=false){
       if(!targets.length)return;
       const queues=new Map(),outcomes=new Map();
       for(const target of targets){
-        const service=target.effective_backend||"default";
+        const service=target.effective_backend||(item.backend_telemetry?.length===1?item.backend_telemetry[0].id:"default");
         if(!queues.has(service))queues.set(service,[]);
         queues.get(service).push(target);
       }
@@ -5756,7 +5780,7 @@ function renderConnectorsContent(items,force=false){
             const delay=Date.parse(result.deferred_until)-Date.now()+150;
             const waitLimit=(result.provider_schedule?.page_gap_seconds??15)*1000+1000;
             const timing=schedule();
-            if(!(timing?timing.pause_until||timing.backoff_until:result.provider_pause_until||result.provider_backoff_until)&&Number.isFinite(delay)&&delay<=waitLimit&&pacingRetries++<4){
+            if(!(timing?timing.rate?.blocked_until||timing.pause_until||timing.backoff_until:result.provider_pause_until||result.provider_backoff_until)&&Number.isFinite(delay)&&delay<=waitLimit&&pacingRetries++<4){
               progressNotice(operationId,operationTitle,{state:"waiting",value:outcomes.size,total:sweep?targets.length:null,detail:"Waiting for provider pacing"});
               await new Promise(resolve=>setTimeout(resolve,Math.max(150,delay)));
               if(sameWorkspace())progressNotice(operationId,operationTitle,{value:outcomes.size,total:sweep?targets.length:null,detail:"Retrieving provider page…"});
@@ -5781,7 +5805,7 @@ function renderConnectorsContent(items,force=false){
           if(sweep){
             // Only a provider-wide cooldown stops the remaining sources.
             const timing=schedule();
-            const until=timing?timing.pause_until||timing.backoff_until:result.provider_pause_until||result.provider_backoff_until;
+            const until=timing?timing.rate?.blocked_until||timing.pause_until||timing.backoff_until:result.provider_pause_until||result.provider_backoff_until;
             if(until&&queue.length){
               stop=(timing?.label||"Provider")+" cooldown until "+shortDate(until)+".";break;
             }

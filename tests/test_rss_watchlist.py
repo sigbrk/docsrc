@@ -8,6 +8,7 @@ import unittest
 from unittest.mock import patch
 from urllib.error import HTTPError
 
+from docsrc.connectors import archive, rate_limits
 from docsrc.connectors.base import ScheduleDefinition
 from docsrc.connectors.rss import RSSSettings, RSSConnector, receipt_key
 from docsrc.connectors.scheduler import Scheduler
@@ -84,6 +85,48 @@ class RSSWatchlistTest(unittest.TestCase):
             self.assertEqual(ok["authors"][1]["counts"],{"replayed":0,"staged":1})
             self.assertEqual(len(Staging(lib).list(LOCAL_OWNER)["items"]),2)
             self.assertEqual(db.execute("SELECT count(DISTINCT item_key) FROM connector_items").fetchone()[0],2)
+
+    def test_rate_limit_recovery_across_sources_and_restart(self):
+        initialize(self.state,self.notes)
+        with open_installation(self.state) as (i,db):
+            scheduler=self.scheduler(Library(i,db))
+            item=scheduler.configure(LOCAL_OWNER,self.definition({"endpoint":A},{"endpoint":B}))
+            self.responses[A]=HTTPError(A,429,"limited",{"Retry-After":"17"},None)
+            failed=scheduler.poll(LOCAL_OWNER,item["id"],author_url=A)
+            rate=failed["backend_telemetry"][0]["rate"]
+            self.assertEqual((rate["configured_per_hour"],rate["effective_per_hour"]),(3600,0))
+            self.assertEqual(rate["reason"],"cooldown")
+            self.assertEqual(rate_limits.limits(db,"youtube",self.now)["effective_per_hour"],3600)
+        with open_installation(self.state) as (i,db):
+            scheduler=self.scheduler(Library(i,db))
+            def poll():
+                return scheduler.poll(LOCAL_OWNER,item["id"],author_url=B)
+            self.assertEqual(poll()["deferred_until"],archive.stamp(self.now+timedelta(seconds=17)))
+            self.assertEqual(self.calls,[A])
+            self.now+=timedelta(seconds=17)
+            for n in range(4):
+                rate=poll()["backend_telemetry"][0]["rate"]
+                self.assertEqual(rate["effective_per_hour"],1800 if n<3 else 3600)
+                self.now+=timedelta(seconds=2)
+            self.assertEqual(self.calls,[A]+[B]*4)
+            self.assertEqual(archive.quota(db,"rss",self.now)["live_attempts"],5)
+
+    def test_hourly_limit_and_manual_poll(self):
+        initialize(self.state,self.notes)
+        with open_installation(self.state) as (i,db):
+            scheduler=self.scheduler(Library(i,db))
+            item=scheduler.configure(LOCAL_OWNER,self.definition({"endpoint":A}))
+            archive.set_quota(db,"rss",self.now,1,0)
+            first=scheduler.poll(LOCAL_OWNER,item["id"])
+            rate=first["backend_telemetry"][0]["rate"]
+            self.assertEqual((rate["configured_per_hour"],rate["effective_per_hour"]),(1,0))
+            self.assertEqual(rate["reason"],"hourly_cutoff")
+            self.assertEqual(scheduler.poll(LOCAL_OWNER,item["id"])["deferred_until"],
+                             archive.stamp(self.now+timedelta(hours=1)))
+            self.assertEqual(self.calls,[A])
+            self.now+=timedelta(hours=1)
+            scheduler.poll(LOCAL_OWNER,item["id"])
+            self.assertEqual(self.calls,[A,A])
 
     def test_membership_and_exact_source_receipts(self):
         initialize(self.state,self.notes)

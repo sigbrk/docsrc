@@ -135,7 +135,7 @@ def http_failure(error, provider, source_key, lane, at, *, request_url=None, aut
                 result["retry_after_at"] = retry_at.isoformat()
         except (ValueError, OverflowError):
             pass
-    if hint := getattr(response,"twex_retry",None):
+    if hint := getattr(response,"retry_seconds",None):
         result["retry_after_seconds"]=max(result.get("retry_after_seconds",0),hint)
     ray = headers.get("CF-Ray", "")
     if re.fullmatch(r"[A-Fa-f0-9]{16}-[A-Z]{3}", ray):

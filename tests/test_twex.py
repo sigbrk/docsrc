@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import patch
 from urllib.error import HTTPError
 
-from docsrc.acquisition import twex
+from docsrc.acquisition import twex, pacing
 from docsrc.connectors import archive, twitter_schedule
 from docsrc.connectors.base import ScheduleDefinition
 from docsrc.connectors.scheduler import Scheduler
@@ -26,11 +26,11 @@ def tweet(sid="42"):
 class KeyTest(unittest.TestCase):
     def test_starter_spacing_inside_one_poll(self):
         state=Path("synthetic-pacing")
-        with patch.dict(twex._next_request,{},clear=True), patch.object(twex.time,"monotonic",side_effect=[10,15,16,22]), \
-                patch.object(twex.time,"sleep") as wait:
-            with twex._pace(state):
+        with patch.dict(pacing._slots,{},clear=True), patch.object(pacing.time,"monotonic",side_effect=[10,10,15,16,20,22]), \
+                patch.object(pacing,"sleep") as wait:
+            with pacing.request(state,"twexapi",5):
                 pass  # Five seconds spent waiting for the first response.
-            with twex._pace(state):
+            with pacing.request(state,"twexapi",5):
                 pass
             wait.assert_called_once_with(4)
 
@@ -65,7 +65,7 @@ class TwexTest(unittest.TestCase):
         self.calls = []
         self.balance = 500
         self.deny = None
-        self.enterContext(patch.object(twex, "_pace"))
+        self.enterContext(patch.object(pacing, "sleep"))
         self.enterContext(patch.object(twex, "key", return_value="synthetic"))
         self.enterContext(patch.object(twex.network, "fetch", self.read))
         self.s = Scheduler(Library(install,self.db), get=self.fx, clock=lambda:self.now)
@@ -482,6 +482,9 @@ class TwexTest(unittest.TestCase):
         item=self.s.poll(LOCAL_OWNER,"reference-twitter")
         self.assertEqual(item["error_code"],"rate_limited")
         self.assertFalse(item["twexapi"]["exhausted"])
+        rates={b["id"]:b["rate"] for b in item["backend_telemetry"]}
+        self.assertEqual(rates["twexapi"]["effective_per_hour"],0)
+        self.assertEqual(rates["twitter"]["effective_per_hour"],120)
         self.assertEqual(self.calls,[twex.BALANCE,twex.PAGE])
         self.assertIsNone(twitter_schedule.provider_timing(self.db,self.now)[1])
         self.assertIsNotNone(twitter_schedule.provider_timing(self.db,self.now,"twexapi")[1])

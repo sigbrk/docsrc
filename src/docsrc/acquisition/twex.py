@@ -1,19 +1,17 @@
 """TwexAPI reads and FxTwitter fallback for the X connector."""
 from __future__ import annotations
 
-from contextlib import contextmanager
 from math import ceil
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 import json
 from pathlib import Path
 import re
-from threading import Lock
-import time
+from contextlib import nullcontext
 from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlencode, urlsplit
 
-from . import network
+from . import network, pacing
 from .provider_read import request_observer
 from .cookies import CookieAccessError
 from .api_keys import api_key
@@ -36,27 +34,6 @@ _status: dict[Path, dict] = {}
 # Starter allows one request every five seconds, including adjacent calls
 # inside a single poll. The writer owns scheduling, workers wait here.
 STARTER_GAP = 5
-_pacing_lock = Lock()
-_next_request: dict[Path, float] = {}
-
-
-_request_locks = {}
-
-
-@contextmanager
-def _pace(state: Path):
-    # Worker startup, DNS and TLS can consume much of the first interval.
-    # Start the next interval after receiving the previous response.
-    with _pacing_lock:
-        lock = _request_locks.setdefault(state, Lock())
-    with lock:
-        delay = _next_request.get(state, 0) - time.monotonic()
-        if delay > 0:
-            time.sleep(delay)
-        try:
-            yield
-        finally:
-            _next_request[state] = time.monotonic() + STARTER_GAP
 
 
 def configured(state: Path) -> bool:
@@ -133,7 +110,7 @@ def fetch(state: Path, url: str, size: int, host: str, *, payload=None) -> bytes
     except (OSError, CookieAccessError):
         _update(state, problem="key")
         raise network.ProviderResponseError("Check the TwexAPI key in Settings → Credentials.") from None
-    with _pace(state):
+    with pacing.request(state, "twexapi", STARTER_GAP):
         return _observed_fetch(state, url, size, token, payload)
 
 
@@ -172,7 +149,7 @@ def _rate_limit(error, body, token, payload):
         match = re.search(r"retry after\s+([0-9]{1,9}(?:\.[0-9]{1,6})?)\s*(?:seconds?|s)\b", message, re.I)
         retry = match[1] if match else ""
     if retry:
-        error.twex_retry = ceil(float(retry))
+        error.retry_seconds = ceil(float(retry))
 
 
 def _fetch(state, url, size, token, payload):
@@ -279,7 +256,7 @@ def normalize(url: str, obj: dict, payload: dict | list) -> dict:
     return {"code": 200, "tweet": focal}
 
 
-def tweet_transport(state: Path, live_http, *, on_attempt=None, on_error=None):
+def tweet_transport(state: Path, live_http, *, request_scope=None):
     """Use the same thread and status routing in scheduled and reviewed saves."""
     def transport(url, *, media=False, retries=2, limit=None):
         if media:
@@ -288,15 +265,9 @@ def tweet_transport(state: Path, live_http, *, on_attempt=None, on_error=None):
         def read(endpoint, size, host, **options):
             if host != HOST:
                 return live_http(endpoint, retries=retries, limit=size,
-                                 on_attempt=on_attempt, on_error=on_error)
-            if on_attempt:
-                on_attempt(endpoint)
-            try:
+                                 request_scope=request_scope)
+            with request_scope(endpoint) if request_scope else nullcontext():
                 return fetch(state, endpoint, size, host, **options)
-            except (OSError, ValueError) as error:
-                if on_error:
-                    on_error(endpoint, error)
-                raise
 
         return route(state, True, read)(url, limit, urlsplit(url).hostname)
     return transport

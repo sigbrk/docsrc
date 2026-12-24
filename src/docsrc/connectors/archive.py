@@ -7,7 +7,6 @@ Credentials are never persisted there.
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
-from email.utils import parsedate_to_datetime
 import json
 import time
 from math import ceil
@@ -21,12 +20,13 @@ from . import watch_schedule as ws, twitter_schedule as ts
 from .base import PollBudgetExceeded, history_request_id
 from .http_diagnostics import current_http_reference, http_failure
 from .substack_archive import SubstackHistory, entry_identities
-from docsrc.acquisition.twex import STARTER_GAP
+from docsrc.acquisition import pacing as request_slots
+from .registry import backend_lanes
+from . import rate_limits
+from .rate_limits import quota, store_quota, retry_after_seconds, cooldown, live_gate
 from .twitter_archive import TwitterHistory, TwitterArchiveError
 from docsrc.acquisition.tweet_timeline import TimelinePaginationStalled
 
-DEFAULT_REQUESTS_PER_HOUR = 120  # Local safety budget, not a provider quota claim.
-DEFAULT_SHARE_PERCENT = 10
 HISTORY_ADAPTERS = {"substack": SubstackHistory, "twitter": TwitterHistory}
 PROVIDERS = frozenset(HISTORY_ADAPTERS)
 QUOTA_PROVIDERS = PROVIDERS | {"twexapi"}
@@ -65,28 +65,6 @@ def prune_checkpoint(state, kind, source_key, excluded):
     if not state.get("oldest_at") or datetime.fromisoformat(oldest) < datetime.fromisoformat(state["oldest_at"]):
         state["oldest_at"] = oldest
     return True, focal_removed
-
-
-def quota(db, provider, now):
-    row = db.execute("SELECT * FROM archive_provider_quota WHERE provider=?", (provider,)).fetchone()
-    hour = int(now.timestamp() // 3600)
-    # Keep the legacy twitter quota row for FxTwitter.
-    default_capacity = 3600 // STARTER_GAP if provider == "twexapi" else DEFAULT_REQUESTS_PER_HOUR
-    data = dict(row) if row else dict(provider=provider, requests_per_hour=default_capacity,
-        share_percent=DEFAULT_SHARE_PERCENT, window_hour=hour, archive_attempts=0, live_attempts=0,
-        next_archive_at=None, pause_until=None)
-    if data["window_hour"] < hour:
-        data.update(window_hour=hour, archive_attempts=0, live_attempts=0)
-    return data
-
-
-def store_quota(db, value):
-    db.execute("""INSERT INTO archive_provider_quota VALUES
-        (:provider,:requests_per_hour,:share_percent,:window_hour,:archive_attempts,:live_attempts,:next_archive_at,:pause_until)
-        ON CONFLICT(provider) DO UPDATE SET requests_per_hour=excluded.requests_per_hour,
-        share_percent=excluded.share_percent,window_hour=excluded.window_hour,
-        archive_attempts=excluded.archive_attempts,live_attempts=excluded.live_attempts,
-        next_archive_at=excluded.next_archive_at,pause_until=excluded.pause_until""", value)
 
 
 def _next_live_poll(db, before, provider):
@@ -133,6 +111,10 @@ def quota_view(db, provider, now):
         delays.append((next_archive,"archive_pacing"))
     if data["pause_until"] and data["pause_until"]>current:
         delays.append((data["pause_until"],"provider_cooldown"))
+    if not pacing:
+        gate=live_gate(db,provider,now)
+        if gate>current:
+            delays.append((gate,"provider_pacing"))
     if pacing:
         gate,pause=ts.provider_timing(db,now,provider)
         if gate>current:
@@ -151,7 +133,7 @@ def quota_view(db, provider, now):
         start = datetime.fromtimestamp(data["window_hour"] * 3600, timezone.utc)
         retry = start + timedelta(hours=1)
         reason="hourly_cutoff" if used>=capacity else "hourly_allocation"
-        if (pacing or provider=="twexapi") and limit and used < capacity:
+        if pacing and limit and used < capacity:
             # Release elapsed live slots one at a time. Live attempts and
             # earlier borrows both count against them, leaving future slots
             # available for polling. The combined hourly cap still applies.
@@ -159,7 +141,7 @@ def quota_view(db, provider, now):
             retry = start + timedelta(microseconds=ceil(slots_needed * 3_600_000_000 / (capacity - limit)))
             reason="live_slots_reserved"
         delays.append((stamp(retry),reason))
-    available,reason=max(delays,key=lambda delay:delay[0])
+    available,reason=max(delays,key=lambda delay:(delay[0],delay[1]=="hourly_cutoff"))
     if not limit:
         reason="allocation_too_small" if data["share_percent"] else "allocation_disabled"
     return {**data, "archive_limit": limit, "effective_requests_per_hour": capacity,
@@ -202,7 +184,7 @@ def pacing_changed(db, provider, old_limit, now):
 
 
 def set_quota(db, provider, now, requests_per_hour, share_percent):
-    if (provider not in QUOTA_PROVIDERS or type(requests_per_hour) is not int
+    if (provider not in backend_lanes() or (provider not in QUOTA_PROVIDERS and share_percent) or type(requests_per_hour) is not int
             or not 1 <= requests_per_hour <= 3600 or type(share_percent) is not int
             or not 0 <= share_percent <= 100):
         raise ValueError("Invalid archive capacity or share.")
@@ -223,61 +205,12 @@ def set_quota(db, provider, now, requests_per_hour, share_percent):
 
 
 def live_attempt(db, provider, now, instance_id=None):
-    if provider not in QUOTA_PROVIDERS:
-        return
     data = quota(db, provider, now)
     data["live_attempts"] += 1
     with db:
         store_quota(db, data)
         if provider in ("twitter","twexapi") and instance_id is not None:
             ts.note_request(db,instance_id,now,live=True,provider=provider)
-
-
-def retry_after_seconds(error: Exception, now: datetime) -> int:
-    retry = error.headers.get("Retry-After") if isinstance(error, HTTPError) and error.headers else None
-    if not isinstance(retry, str) or not retry or len(retry) > 128:
-        return 0
-    retry = retry.strip()
-    try:
-        if retry.isascii() and retry.isdecimal():
-            return int(retry)
-        return max(0, ceil((parsedate_to_datetime(retry) - now).total_seconds()))
-    except (ValueError, TypeError, OverflowError):
-        return 0
-
-
-def twex_delay(error, now, failures):
-    # Respect both the header and JSON hint. Repeated throttling backs off
-    # even when the provider omits a retry time.
-    delay=min(300,10*2**min(5,max(0,failures-1)))
-    return min(ts.MAX_RETRY_AFTER_SECONDS,max(delay,retry_after_seconds(error,now),getattr(error,"twex_retry",0)))
-
-
-def cooldown(db, provider, now, error, failures=1):
-    if ((provider not in QUOTA_PROVIDERS and provider != "reddit") or
-            not isinstance(error, HTTPError) or error.code != 429):
-        return
-    delay = twex_delay(error,now,failures) if provider=="twexapi" else max(300, retry_after_seconds(error, now))
-    # This quota is also consulted by live discovery after a restart.
-    if provider in ("twitter","twexapi"):
-        delay = min(ts.MAX_RETRY_AFTER_SECONDS, delay)
-    if provider == "reddit":
-        from .reddit import retry_reset_seconds
-        delay = max(delay, retry_reset_seconds(error, now))
-    try:
-        until = stamp(now + timedelta(seconds=delay))
-    except OverflowError:
-        until = stamp(datetime.max.replace(tzinfo=timezone.utc))
-    data = quota(db, provider, now)
-    data["pause_until"] = max(until, data["pause_until"] or until)
-    with db:
-        store_quota(db, data)
-
-
-def live_gate(db, provider, now):
-    if provider not in QUOTA_PROVIDERS and provider != "reddit":
-        return stamp(now)
-    return max(stamp(now), quota(db, provider, now)["pause_until"] or stamp(now))
 
 
 def reserve(db, provider, now, instance_id=None):
@@ -528,6 +461,8 @@ class ArchiveManager:
                     if task is not None:
                         at=self.clock()
                         provider=service
+                        if task.provider_request:
+                            rate=rate_limits.limits(self.db,provider,at)
                         if task.provider_request and not reserve(self.db, provider, at, row["instance_id"]):
                             state["quota_provider"]=provider
                             state["waiting_for_quota"]=True
@@ -552,16 +487,25 @@ class ArchiveManager:
                             phase="request"
                             deadline=time.monotonic()+definition.budget.seconds if task.provider_request else None
                             live.step("archive_request" if task.provider_request else "archive_render")
-                            result = yield IO(live.wrap(task.work),deadline=deadline,connector_generation=row["generation"])
+                            work=task.work
+                            if task.provider_request:
+                                def work():
+                                    with request_slots.request(self.library.installation.state,provider,
+                                                               rate_limits.worker_gap(rate,at),rate["concurrency"]):
+                                        return task.work()
+                            result = yield IO(live.wrap(work),deadline=deadline,connector_generation=row["generation"])
                         except Exception as error:
                             provider_failure=task.provider_request
                             if provider_failure and self.matches(row):
-                                cooldown(self.db, provider, self.clock(), error, state.get("retry_failures",0)+1)
+                                rate_limits.observe(self.db,provider,self.clock(),row["instance_id"],error)
                             raise
                         if not self.matches(row):
                             return None
                         self.scheduler._owner(actor, scope)
                         self.library.require_promotion_fence(scope)
+                        if task.provider_request:
+                            # A handled failure can return a fallback checkpoint.
+                            rate_limits.observe(self.db,provider,self.clock(),row["instance_id"],live.last_failure)
                         phase="processing"
                         live.step("archive_process")
                         adapter.accept(state, result)
@@ -611,8 +555,6 @@ class ArchiveManager:
                     # Other transient errors use bounded backoff, not a possibly
                     # week-long live monitoring interval.
                     if provider_failure and isinstance(error,HTTPError) and error.code==429:
-                        if provider=="twexapi":
-                            state["retry_failures"]=min(16,state.get("retry_failures",0)+1)
                         state["waiting_for_quota"]=True
                         if definition.kind=="twitter":
                             state["quota_route"]=adapter.quota_route(config,publication,self.library.installation.state)

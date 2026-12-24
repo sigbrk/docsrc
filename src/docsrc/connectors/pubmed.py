@@ -4,7 +4,6 @@ from __future__ import annotations
 from datetime import datetime
 import json
 import re
-import time
 from urllib.parse import urlencode, unquote, urlsplit
 import xml.etree.ElementTree as ET
 
@@ -152,7 +151,6 @@ class PubMedConnector:
         baseline = set(context.cursor.get("baseline", [])) if isinstance(context.cursor, dict) else set()
         for pmid in ids:
             checked_pmid(pmid)
-            time.sleep(0.35)
             packet = fetch_record(pmid, context.fetch, context.started_at)
             revision = fingerprint([pmid, packet.assets[0].digest])
             revisions.append(revision)
