@@ -82,6 +82,8 @@ class TwitterHistory:
             return "twitter"
         if not twex.configured(installation):
             return "key_missing"
+        if twex.status(installation).get("problem")=="key":
+            return "auth_failed"
         if twex.status(installation).get("exhausted"):
             return "exhausted"
         return "twexapi"
@@ -92,9 +94,11 @@ class TwitterHistory:
             state.pop("fallback_reason",None)
         elif route=="exhausted":
             state["fallback_reason"]="TwexAPI credits exhausted"
+        elif route=="auth_failed":
+            state.setdefault("fallback_reason","TwexAPI authentication failed")
         elif route=="key_missing":
             state["fallback_reason"]="TwexAPI key unavailable"
-        elif not state.get("retry_fx") or state.get("quota_route")=="exhausted":
+        elif not state.get("retry_fx") or state.get("quota_route") in ("exhausted","auth_failed"):
             # The previous wait was for a fallback which is no longer needed.
             state.pop("retry_fx",None)
             state.pop("fallback_reason",None)
@@ -187,6 +191,7 @@ class TwitterHistory:
         if state.get("selected_backend")!=selected:
             state["selected_backend"]=selected
             state.pop("fallback_scan",None)
+            state.pop("fallback_error",None)
             state.pop("retry_fx",None)
             state.pop("balance_checked",None)
         if not state["pending"]:
@@ -307,6 +312,8 @@ class TwitterHistory:
         phase,value=result
         if phase=="balance":
             state["balance_checked"]=True
+            if twex.status(self.lib.installation.state).get("problem")=="key":
+                state["fallback_reason"]="TwexAPI balance authentication failed"
             return
         if phase=="retry_fx":
             if not state["pending"] and not twex.status(self.lib.installation.state).get("exhausted"):

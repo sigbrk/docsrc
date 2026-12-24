@@ -74,6 +74,10 @@ def http_failure(error, provider, source_key, lane, at, *, request_url=None, aut
             result.update(http_status=200,api_status=response.code)
         elif response.code==200:
             result["body_note"]="Invalid TwexAPI response"
+        if message := getattr(response,"twex_message",None):
+            result["body_text"]=message
+        if note := getattr(response,"twex_note",None):
+            result["body_note"]=note
         # A credentialed API may echo request fields. Keep only safe metadata.
         if request.path in {"/balance","/twitter/tweets-replies/page","/twitter/tweets/thread_by_id","/twitter/tweets/lookup"}:
             result["endpoint"]=request.path
@@ -131,6 +135,8 @@ def http_failure(error, provider, source_key, lane, at, *, request_url=None, aut
                 result["retry_after_at"] = retry_at.isoformat()
         except (ValueError, OverflowError):
             pass
+    if hint := getattr(response,"twex_retry",None):
+        result["retry_after_seconds"]=max(result.get("retry_after_seconds",0),hint)
     ray = headers.get("CF-Ray", "")
     if re.fullmatch(r"[A-Fa-f0-9]{16}-[A-Z]{3}", ray):
         result["cloudflare_ray"] = ray

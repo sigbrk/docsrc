@@ -1,6 +1,8 @@
 """TwexAPI reads and FxTwitter fallback for the X connector."""
 from __future__ import annotations
 
+from contextlib import contextmanager
+from math import ceil
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 import json
@@ -38,13 +40,23 @@ _pacing_lock = Lock()
 _next_request: dict[Path, float] = {}
 
 
-def _pace(state: Path) -> None:
+_request_locks = {}
+
+
+@contextmanager
+def _pace(state: Path):
+    # Worker startup, DNS and TLS can consume much of the first interval.
+    # Start the next interval after receiving the previous response.
     with _pacing_lock:
-        now = time.monotonic()
-        start = max(now, _next_request.get(state, now))
-        _next_request[state] = start + STARTER_GAP
-    if start > now:
-        time.sleep(start - now)
+        lock = _request_locks.setdefault(state, Lock())
+    with lock:
+        delay = _next_request.get(state, 0) - time.monotonic()
+        if delay > 0:
+            time.sleep(delay)
+        try:
+            yield
+        finally:
+            _next_request[state] = time.monotonic() + STARTER_GAP
 
 
 def configured(state: Path) -> bool:
@@ -89,14 +101,28 @@ def credits(data: object) -> int:
     return int(value)
 
 
-def _error(state: Path, code: int, detail: str) -> None:
+def _error(state: Path, code: int, detail: str) -> str:
+    """Return only locally generated explanations, never echoed request fields."""
     # 403 also means protected posts, suspended accounts or missing permission.
     if code == 402 or (code == 403 and re.search(
             r"(insufficient|not enough|no |low |out of|exhausted).{0,30}(credit|balance)"
             r"|(credit|balance).{0,30}(exhausted|insufficient|depleted|too low|run out|not enough)", detail, re.I)):
         _update(state, exhausted=True, credits=None, problem=None)
-    elif code == 401 or (code == 403 and "not authenticated" in detail.lower()):
-        _update(state, problem="key")
+        return "TwexAPI reported insufficient credits. Top up on the TwexAPI dashboard."
+    if code == 401 or (code == 403 and "not authenticated" in detail.lower()):
+        _update(state, problem="key", exhausted=False)
+        if re.search(r"invalid auth_token|could not authenticate you", detail, re.I):
+            return ("TwexAPI reported an X authentication failure on a public read. "
+                    "This endpoint needs no X cookies. If balance checks succeed, contact TwexAPI with the Ray ID.")
+        if re.search(r"api[ _-]?key|bearer", detail, re.I):
+            return "TwexAPI rejected the API key. Replace it in Settings → Credentials using the bare dashboard key."
+        return ("TwexAPI rejected authentication. Check the key in Settings → Credentials. "
+                "If balance checks succeed, report the endpoint and Ray ID to TwexAPI.")
+    if code == 403:
+        return "TwexAPI denied access. Check endpoint permissions and whether the account is protected."
+    if code == 429:
+        return "TwexAPI rate limit reached. Wait for the provider cooldown."
+    return "TwexAPI could not complete this request."
 
 
 def fetch(state: Path, url: str, size: int, host: str, *, payload=None) -> bytes:
@@ -107,12 +133,16 @@ def fetch(state: Path, url: str, size: int, host: str, *, payload=None) -> bytes
     except (OSError, CookieAccessError):
         _update(state, problem="key")
         raise network.ProviderResponseError("Check the TwexAPI key in Settings → Credentials.") from None
-    _pace(state)
+    with _pace(state):
+        return _observed_fetch(state, url, size, token, payload)
+
+
+def _observed_fetch(state, url, size, token, payload):
     observer = request_observer.get()
     if observer is None:
         return _fetch(state, url, size, token, payload)
     # Include envelope validation in the same attempt as the transport.
-    with observer.request(url, host, 39):
+    with observer.request(url, HOST, 39):
         reset = request_observer.set(None)
         try:
             return _fetch(state, url, size, token, payload)
@@ -120,14 +150,42 @@ def fetch(state: Path, url: str, size: int, host: str, *, payload=None) -> bytes
             request_observer.reset(reset)
 
 
+def _rate_limit(error, body, token, payload):
+    """Keep the throttle explanation and retry hint only, never the full body."""
+    if error.code != 429:
+        return
+    if isinstance(body, str):
+        try:
+            body = json.loads(body)
+        except (ValueError, RecursionError):
+            pass
+    data = body if isinstance(body, dict) else {}
+    message = body if isinstance(body, str) else next((data[k] for k in ("msg","message","detail","error")
+                                                     if isinstance(data.get(k), str) and data[k]), "")
+    if message:
+        cursor = payload.get("next_cursor") if isinstance(payload,dict) else None
+        safe = network.error_json_preview(message.replace(token, "[redacted]"), urlencode({"cursor":cursor}) if cursor else "")
+        if safe:
+            error.twex_message = " ".join(json.loads(safe).split())[:512]
+    retry = str(data.get("retry_after", ""))
+    if not re.fullmatch(r"[0-9]{1,9}(?:\.[0-9]{1,6})?", retry):
+        match = re.search(r"retry after\s+([0-9]{1,9}(?:\.[0-9]{1,6})?)\s*(?:seconds?|s)\b", message, re.I)
+        retry = match[1] if match else ""
+    if retry:
+        error.twex_retry = ceil(float(retry))
+
+
 def _fetch(state, url, size, token, payload):
     try:
         raw = network.fetch(url, size, HOST, bearer=token, json_body=payload,
                             http_errors=True, capture_error_json=True, accept="application/json")
     except HTTPError as error:
-        _error(state, error.code, getattr(error, "body_json", None) or getattr(error, "body_text", None) or "")
+        note = _error(state, error.code, getattr(error, "body_json", None) or getattr(error, "body_text", None) or "")
         # Never send a credentialed error body to connector diagnostics.
-        raise HTTPError(url, error.code, "TwexAPI request failed", error.headers, None) from None
+        failure = HTTPError(url, error.code, "TwexAPI request failed", error.headers, None)
+        failure.twex_note = note
+        _rate_limit(failure, getattr(error, "body_json", None) or getattr(error, "body_text", None), token, payload)
+        raise failure from None
     try:
         obj = json.loads(raw)
         if not isinstance(obj, dict):
@@ -137,9 +195,11 @@ def _fetch(state, url, size, token, payload):
             code = int(code)
             if not 1 <= code <= 999999:
                 raise ValueError
-            _error(state, code, str(obj.get("msg") or obj.get("detail") or obj.get("message") or obj.get("error")))
+            note = _error(state, code, str(obj.get("msg") or obj.get("detail") or obj.get("message") or obj.get("error")))
             error = HTTPError(url, code, "TwexAPI request failed", None, None)
             error.api_status = code
+            error.twex_note = note
+            _rate_limit(error, obj, token, payload)
             raise error
         if url == BALANCE:
             amount = credits(obj["data"])
@@ -293,17 +353,17 @@ def route(state: Path, enabled: bool, get, *, history: bool = False, check_balan
             except (OSError, network.ProviderResponseError) as error:
                 if isinstance(error, HTTPError) and error.code == 429:
                     raise
+                if status(state).get("exhausted"):
+                    reason = "TwexAPI credits exhausted"
+                elif isinstance(error, HTTPError):
+                    reason = f"TwexAPI {error.code} inside HTTP 200" if getattr(error,"api_status",None) else f"TwexAPI HTTP {error.code}"
+                elif isinstance(error, OSError):
+                    reason = "TwexAPI network error"
+                else:
+                    reason = "TwexAPI response could not be used"
                 if observe := getattr(request_observer.get(), "fallback", None):
-                    observe("TwexAPI request failed", "twitter")
+                    observe(reason, "twitter")
                 if history:
-                    if status(state).get("exhausted"):
-                        reason = "TwexAPI credits exhausted"
-                    elif isinstance(error, HTTPError):
-                        reason = f"TwexAPI {error.code} inside HTTP 200" if getattr(error,"api_status",None) else f"TwexAPI HTTP {error.code}"
-                    elif isinstance(error, OSError):
-                        reason = "TwexAPI network error"
-                    else:
-                        reason = "TwexAPI response could not be used"
                     raise RetryFx(reason) from None
         elif enabled:
             if observe := getattr(request_observer.get(), "fallback", None):

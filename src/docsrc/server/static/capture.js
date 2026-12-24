@@ -1661,7 +1661,8 @@ function connectorFailureDialog(error,record){
     ...(!record?[["HTTP response",stoppedLocally?"No request was sent":error?.response_id?
       "Details expired or unavailable.":error?.phase==="admission"?"No HTTP error recorded for this item":"Unavailable for this failure"]]:[])]);
   if(record)detailList(dialog,[["Request",(record.host==="api.twexapi.io"&&record.endpoint!=="/balance"?"POST ":"GET ")+(record.host||"")+(record.endpoint||"")],
-    ...(record.api_status?[["HTTP status",String(record.http_status)],[apiLabel(record)+" status",String(record.api_status)]]:[]),
+    ...(record.status!=null?[["HTTP status",String(record.http_status??record.status)]]:[]),
+    ...(record.api_status?[[apiLabel(record)+" status",String(record.api_status)]]:[]),
     ...(record.sort!==undefined?[["Sort",record.sort]]:[]),
     ...(record.continuation!==undefined?[["Page",record.continuation?"Continuation":"First page"]]:[]),
     ...(record.page_size?[["Requested posts",String(record.page_size)]]:[]),
@@ -1687,7 +1688,10 @@ function connectorFailureDialog(error,record){
       const body=append(dialog,"pre","");body.className="connector-response-body";body.tabIndex=0;
       body.setAttribute("aria-label","JSON response body");
       append(body,"code",record.body_json);
-    }else if(!message)quietText(dialog,record.body_note||"No error message was recorded for this response.");
+    }else if(record.host==="api.twexapi.io"&&(record.api_status||record.status)===429){
+      quietText(dialog,"TwexAPI throttled this request. Balance checks and page reads share the account limit. Docsrc will wait before retrying.");
+    }else if(!message)quietText(dialog,record.body_note||(record.host==="api.twexapi.io"&&(record.api_status||record.status)===401?
+      "TwexAPI rejected authentication. Check the API key in Settings → Credentials.":"No error message was recorded for this response."));
   }
   const publication=error?.author_url||error?.author_key;
   if(error?.kind==="substack"&&publication?.startsWith("https://")&&
@@ -3209,9 +3213,14 @@ function archiveStatus(parent,item,source){
   const section=statSection(parent,"Historical archival");
   const status=archiveProgressStatus(item,job);
   const next=job.wait?job.wait.until:job.last_error?job.due_at:null;
-  connectorFacts(section,[["Status",status],
+  const failure=archiveErrorInfo(item.definition.kind,source);
+  const error=failure&&{...failure,retry_at:job.status==="running"?next:null};
+  const statusLink=error?connectorFailureLine(document.createDocumentFragment(),status,error):status;
+  connectorFacts(section,[["Status",statusLink],
     ...(job.last_backend?[["Last request",job.last_backend==="twexapi"?"TwexAPI":"FxTwitter"]]:[]),
-    ...(job.fallback_reason?[["FxTwitter fallback",job.fallback_reason]]:[]),
+    ...(job.fallback_reason?[["FxTwitter fallback",connectorFailureLine(document.createDocumentFragment(),job.fallback_reason,
+      {kind:item.definition.kind,scope:"archive",state:job.status,author_url:source.author_url,
+       detail:job.fallback_reason,warning:true,...job.fallback_error})]]:[]),
     ["Archived",formatNumber(job.counts.saved)+" saved · "+formatNumber(job.counts.existing)+" already saved · "+formatNumber(job.counts.skipped)+" skipped"],
     ...(job.oldest_at?[["Oldest processed",dateStamp(job.oldest_at)]]:[]),
     ...(job.status==="running"&&item.enabled&&Date.parse(next)>Date.now()?[["Next check",dateStamp(next)]]:[])]);
@@ -3219,7 +3228,6 @@ function archiveStatus(parent,item,source){
   if(job.focal_only)quietText(section,formatNumber(job.focal_only)+" "+(job.focal_only===1?"post":"posts")+" saved from verified timeline evidence because thread retrieval was unavailable.");
   if(job.counts.skipped>(job.skipped_failed||0))quietText(section,item.definition.kind==="twitter"?"Skipped: previously removed or withdrawn posts.":"Skipped: gated posts without subscriber acquisition, or previously removed sources.");
   if(job.skipped_failed)quietText(section,formatNumber(job.skipped_failed)+" failed "+(job.skipped_failed===1?"post":"posts")+" skipped manually.");
-  const error=archiveErrorInfo(item.definition.kind,source);
   if(error)connectorFailureLine(section,connectorDiagnostic(error.code,error.detail),error);
 }
 function archiveProgressStatus(item,job){
@@ -4660,13 +4668,13 @@ function livePollView(item,run,history=false){
         const failed=step.error||step.api_status||(!step.redirected&&step.status!==200);
         const reason=step.api_status?apiLabel(step)+" "+step.api_status+" inside HTTP 200":
           step.status?"HTTP "+step.status:step.error||"Request failed";
-        const same=warning&&failed&&(step.response_id?step.response_id===run.response_id:
+        const same=run.outcome==="failed"&&failed&&(step.response_id?step.response_id===run.response_id:
           step.error&&step.error===run.detail);
-        const soft=same||(!archive&&(!run.outcome||run.outcome==="complete")&&
+        const soft=same&&warning||(!archive&&(!run.outcome||run.outcome==="complete")&&
           temporaryProviderError("http_"+(step.api_status||step.status)));
         const quiet=!archive&&step.phase==="timeline"&&
           (routineTimelineFailure(kind,"http_"+(step.api_status||step.status))||same&&routine);
-        if(same)explained=true;
+        if(same&&warning)explained=true;
         row(slot+"-result",step.ended_at,failed?"Request failed":step.redirected?"Redirect":"HTTP 200",
             (failed?reason+" · ":"")+livePollDuration(step.duration_ms),failed?quiet?"neutral":soft?"warn":"danger":"good",null,
             failed?{step:operation+" request",detail:reason,response_id:step.response_id,warning:!!soft,routine:quiet,
@@ -4675,7 +4683,8 @@ function livePollView(item,run,history=false){
       }
     }else if(step.phase==="fallback"){
       const target=item.backend_telemetry?.find(b=>b.id===step.target)?.label||step.target;
-      row("fallback",step.at,"Fallback",step.detail+" · Switching to "+target,"warn");
+      row("fallback",step.at,"Fallback",step.detail+" · Switching to "+target,"warn",null,
+        {step:"Fallback",detail:step.detail,warning:true,...step.failure});
     }else if(step===page){
       row("page",step.at,step.resumed?"Batch resumed":"Page checked",
         step.resumed?plural(step.total,"item")+" in retained batch":
@@ -4748,7 +4757,8 @@ function livePollView(item,run,history=false){
     if(spacing)tone="neutral";
     row("end",ended,archive?"Archive waiting":run.code==="provider_pacing"?"Provider pacing":"No source due",
         [waiting?"Manual poll waiting":reason||(run.fallback_reason?"":"No request sent"),run.fallback_reason,
-         timed&&Date.parse(run.due_at)>now?"Eligible "+pollDue(run.due_at,now):""].filter(Boolean).join(" · "),tone);
+         timed&&Date.parse(run.due_at)>now?"Eligible "+pollDue(run.due_at,now):""].filter(Boolean).join(" · "),tone,null,
+        run.fallback_reason?{step:"Fallback",detail:run.fallback_reason,warning:true,...run.fallback_error}:null);
   }else if(run.outcome==="interrupted"){
     state="Interrupted";tone="warn";
     const checkpoint=({discovery:"During discovery",archive_prepare:"Preparing archive",archive_process:"Updating archive",
@@ -4819,6 +4829,9 @@ function renderPollSteps(list,rows){
     if(time.dateTime!==step.at){time.dateTime=step.at;pollText(time,pollTime(step.at));}
     pollText(label,step.label);
     pollDetail(body.lastElementChild,step.detail,step.error);
+    line.onclick=step.error?event=>{
+      if(!event.target.closest("button"))body.lastElementChild.querySelector("button")?.click();
+    }:null;
     const bar=body.querySelector(".meter");
     if(step.progress){
       const {count,total}=step.progress;

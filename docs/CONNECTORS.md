@@ -239,7 +239,7 @@ used for the most recent archive request. A waiting step names the backend for
 the **next** request and shows why it is delayed. These can differ when a
 TwexAPI error triggers an FxTwitter retry. A single source can encounter spacing
 between its own requests. At the default settings, a TwexAPI request can follow
-another after five seconds, while FxTwitter archive requests are spaced by at
+another five seconds after its response arrives, while FxTwitter archive requests are spaced by at
 least 30 seconds (120 per hour). This delay alone says nothing about remaining
 credits. The scheduler rechecks saved waits when the backend or observed credit
 availability changes, preserving each provider's usage and cooldown.
@@ -269,7 +269,12 @@ explicit insufficient-credit error raises a dismissible dashboard notice and
 routes reads to FxTwitter. Top up in the TwexAPI dashboard. The next fresh poll
 checks again. A [403](https://docs.twexapi.io/guides/error-handling) can also mean
 restricted access, so a generic denial falls back without a credit alert.
-HTTP 429 retains the scheduler's rate-limit cooldown.
+For a TwexAPI 429, the scheduler keeps the cursor and retries the same page.
+The cooldown begins at 10 seconds and doubles on repeated throttling up to
+five minutes. Longer provider retry hints take precedence within the seven-day
+safety limit. The archive panel and progress ladder link errors and fallback
+steps to the original request. Open the details for the status, redacted
+rate-limit message and any retry time. Older responses may lack these details.
 
 
 One instance owns one collection. The dashboard explicitly displays the currently selected destination collection and provider type, without exposing the internal connector ID; switch collections before creating a connector for another destination. Only provider types not already configured in that collection are selectable when creating a connector. For Twitter, the dashboard exposes admission per account, resolving previously inherited admission to its effective value; the portable format still supports the connector default. RSS retains a per-feed fallback for unmatched authors and PubMed retains its connector-wide admission policy. Media and feed limits use the shared size sliders, with compact binary labels (e.g. 512K, 8M) and exact byte values in the tooltip, accessible value and stored definitions. Nonstandard saved values remain selectable; unset feed limits use the configured server default. Configure the existing scheduler, for example with a TOML definition:

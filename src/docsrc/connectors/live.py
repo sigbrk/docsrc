@@ -114,6 +114,10 @@ class LivePolls:
                             record_http_failure(accounting, response, self.clock())
                         if attempt:
                             backend_metrics.record(accounting, *attempt)
+                            service, request, _ = attempt
+                            if service == "twexapi":
+                                # Persist the response boundary for scheduling and restarts.
+                                accounting["twex_request_at"] = request["at"]
                         accounting["live_polls"] = runs
                         self.db.execute("UPDATE connector_runtime SET counts=?" + where,
                                         (json.dumps(accounting, separators=(",", ":")), *key))
@@ -168,9 +172,10 @@ class LivePoll:
             self.info["source_ref"] = source_ref
         self.steps: dict[str | tuple, dict] = {}
         self.services = owner.backend_hosts.get(kind, {})
+        self.last_failure = None
 
     def fallback(self, reason, target):
-        self.mutate(lambda: self.step("fallback", detail=reason, target=target))
+        self.mutate(lambda: self.step("fallback", detail=reason, target=target, failure=self.last_failure))
 
     def snapshot(self) -> dict:
         updated = max((s.get("ended_at", s["at"]) for s in self.steps.values()), default=self.info["started_at"])
@@ -322,6 +327,7 @@ class LivePoll:
             slot = (entry["phase"],self.services.get(entry["host"]))
             if self.id not in self.owner.active or self.steps.get(slot) is not entry:
                 return
+            self.last_failure = dict(response_id=response["id"], at=response["at"]) if response else None
             self.steps[slot] = dict(entry, ended_at=self.owner.now(),
                 duration_ms=round((time.monotonic()-started)*1000), **fields)
             attempt = self._attempt(self.steps[slot])

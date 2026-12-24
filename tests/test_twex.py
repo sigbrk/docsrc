@@ -26,10 +26,12 @@ def tweet(sid="42"):
 class KeyTest(unittest.TestCase):
     def test_starter_spacing_inside_one_poll(self):
         state=Path("synthetic-pacing")
-        with patch.dict(twex._next_request,{},clear=True), patch.object(twex.time,"monotonic",side_effect=[10,11]), \
+        with patch.dict(twex._next_request,{},clear=True), patch.object(twex.time,"monotonic",side_effect=[10,15,16,22]), \
                 patch.object(twex.time,"sleep") as wait:
-            twex._pace(state)
-            twex._pace(state)
+            with twex._pace(state):
+                pass  # Five seconds spent waiting for the first response.
+            with twex._pace(state):
+                pass
             wait.assert_called_once_with(4)
 
     def test_key_is_private_and_never_follows_symlinks(self):
@@ -432,6 +434,47 @@ class TwexTest(unittest.TestCase):
         self.assertTrue(self.s.list(LOCAL_OWNER)[0]["twexapi"]["exhausted"])
         self.assertEqual(dict(self.db.execute("SELECT provider,archive_attempts FROM archive_provider_quota")),
                          {"twitter":1,"twexapi":2})
+
+    def test_archive_retries_throttle_without_skipping_page(self):
+        item=self.start_history()
+        self.step(0)
+        self.deny=HTTPError(twex.PAGE,429,"",{},None)
+        self.deny.body_json=json.dumps({"msg":"Rate limit exceeded. Retry after 12.4 seconds. Bearer synthetic",
+                                        "retry_after":14,"data":["private"]})
+        job=self.step(5)
+        self.assertEqual(job["due_at"],archive.stamp(NOW+timedelta(seconds=19)))
+        self.assertEqual(job["pages"],0)
+        record=json.loads(self.s._row(item["id"])["counts"])["http_failures"][-1]
+        self.assertEqual(job["last_error"]["response_id"],record["id"])
+        self.assertEqual(record["retry_after_seconds"],14)
+        self.assertIn("Rate limit exceeded",record["body_text"])
+        self.assertNotIn("synthetic",str(record))
+        self.assertNotIn("private",str(record))
+        self.step(18)
+        self.assertEqual(self.calls,[twex.BALANCE,twex.PAGE])
+        self.deny.body_json='{"msg":"Too many requests"}'
+        job=self.step(19)
+        self.assertEqual(job["due_at"],archive.stamp(NOW+timedelta(seconds=39)))
+        self.deny=None
+        job=self.step(39)
+        self.assertEqual(job["pages"],1)
+        self.assertEqual(self.calls,[twex.BALANCE,twex.PAGE,twex.PAGE,twex.PAGE])
+
+    def test_archive_fallback_links_original_request(self):
+        item=self.start_history()
+        self.step(0)
+        self.deny=HTTPError(twex.PAGE,401,"",{},None)
+        self.deny.body_json='{"detail":"Invalid API key synthetic"}'
+        job=self.step(5)
+        record=json.loads(self.s._row(item["id"])["counts"])["http_failures"][-1]
+        self.assertNotIn("synthetic",str(record))
+        self.assertIn("Replace",record["body_note"])
+        self.assertEqual(job["fallback_error"]["response_id"],record["id"])
+        for t in (6,7,11,18):
+            job=self.step(t)
+        run=self.s.live_polls.view("reference",item["generation"])[0]
+        self.assertEqual(run["fallback_error"]["response_id"],record["id"])
+        self.assertEqual(next(s for s in run["steps"] if s["phase"]=="fallback")["failure"]["response_id"],record["id"])
 
     def test_rate_limit_is_not_a_credit_error(self):
         self.configure()

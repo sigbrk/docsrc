@@ -2214,7 +2214,8 @@ class Scheduler:
                 "phase":"credentials" if isinstance(error,SubstackCookieError) else "discovery"}
             def commit():
                 self._fence(lease,deadline=False)
-                archive.cooldown(self.db,provider,self.clock(),error)
+                if isinstance(error,HTTPError) and error.code==429:
+                    archive.cooldown(self.db,provider,self.clock(),error,self._row(lease.instance_id)["failure_count"]+1)
                 with self.db:
                     root=_poll_counts(self._row(lease.instance_id)["counts"])
                     now=self.clock()
@@ -2271,7 +2272,10 @@ class Scheduler:
             delay=min(3600,delay+random.randint(0,delay//5))
         if code=="rate_limited":
             limit=ts.MAX_RETRY_AFTER_SECONDS if lease.author_key else 3600
-            delay=min(limit,max(delay,300,archive.retry_after_seconds(exc,self.clock())))
+            if urlsplit(getattr(exc,"url","") or "").hostname==twex.HOST:
+                delay=archive.twex_delay(exc,self.clock(),failures)
+            else:
+                delay=min(limit,max(delay,300,archive.retry_after_seconds(exc,self.clock())))
             if lease.definition.kind == "reddit" and isinstance(exc, HTTPError):
                 delay = max(delay, retry_reset_seconds(exc, self.clock()))
         elif lease.definition.kind=="twitter" and isinstance(exc,HTTPError) and 500<=exc.code<=599:

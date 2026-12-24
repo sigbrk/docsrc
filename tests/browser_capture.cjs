@@ -1375,10 +1375,35 @@ async function assertArchiveHttpInspector(page,publication){
       assert.ok(ladder.some(r=>r.label==="Fallback"));
       assert.ok(ladder.some(r=>r.label==="HTTP 200"));
       assert.equal(new Set(ladder.map(r=>r.key)).size,ladder.length);
-      let balance=0;
+      let balance=0,showFallback=true,throttled=false;
+      const failure={at:new Date().toISOString(),response_id:"a".repeat(32)};
+      const throttle={...failure,response_id:"b".repeat(32),phase:"request",code:"rate_limited"};
+      await page.route("**/connectors/errors/"+throttle.response_id,route=>route.fulfill({json:{
+        id:throttle.response_id,host:"api.twexapi.io",kind:"twitter",lane:"archive",status:429,
+        body_text:"Rate limit exceeded. Retry after 12 seconds.",retry_after_seconds:12,at:failure.at}}));
+      await page.route("**/connectors/errors/"+failure.response_id,route=>route.fulfill({json:{
+        id:failure.response_id,host:"api.twexapi.io",kind:"twitter",lane:"archive",status:401,
+        endpoint:"/twitter/tweets-replies/page",body_note:"TwexAPI rejected authentication.",at:failure.at}}));
       await page.route("**/connectors/status",async route=>{
         const response=await route.fetch(),data=await response.json();
         data.items[0].twexapi={credits:balance,checked_at:new Date().toISOString(),exhausted:!balance};
+        if(showFallback){
+          const item=data.items[0],source=item.authors[0],reason="TwexAPI HTTP 401";
+          source.archive={status:"running",counts:{saved:0,existing:0,skipped:0},pending:0,
+            fallback_reason:reason,fallback_error:failure,last_backend:"twexapi"};
+          item.live_polls=[{id:"test-fallback",source:source.author_url,origin:"archive",outcome:"complete",pages:0,
+            pending:0,started_at:failure.at,finished_at:failure.at,steps:[{at:failure.at,phase:"fallback",
+            target:"twitter",detail:reason,failure}]}];
+          if(throttled){
+            item.enabled=true;
+            const due_at=new Date(Date.now()+12000).toISOString();
+            source.archive={...source.archive,fallback_reason:null,last_error:throttle,due_at,
+              wait:{reason:"provider_cooldown",backend:"twexapi",until:due_at}};
+            item.live_polls=[{...item.live_polls[0],id:"test-throttle",outcome:"failed",due_at,...throttle,
+              steps:[{phase:"timeline",host:"api.twexapi.io",status:429,response_id:throttle.response_id,
+                at:failure.at,ended_at:failure.at,duration_ms:300}]}];
+          }
+        }
         await route.fulfill({response,json:data});
       });
       await page.evaluate(()=>refreshConnectors());
@@ -1389,6 +1414,30 @@ async function assertArchiveHttpInspector(page,publication){
       balance=800;
       await page.evaluate(()=>refreshConnectors());
       await card.getByText(/800 credits as of/).waitFor();
+      const checkFailure=async control=>{
+        await control.click({timeout:4000});
+        const modal=page.getByRole("dialog",{name:"HTTP 401 response details"});
+        await modal.getByText("TwexAPI rejected authentication.").waitFor({timeout:4000});
+        await page.keyboard.press("Escape");
+      };
+      await checkFailure(card.locator(".poll-history").getByRole("button",{name:/TwexAPI HTTP 401/}));
+      await providerView(card,"details");
+      await checkFailure(card.getByRole("button",{name:"TwexAPI HTTP 401",exact:true}));
+      throttled=true;
+      await page.evaluate(()=>refreshConnectors());
+      const checkThrottle=async control=>{
+        await control.click({timeout:4000});
+        const modal=page.getByRole("dialog",{name:"HTTP 429 response details"});
+        await modal.getByText("Rate limit exceeded. Retry after 12 seconds.").waitFor({timeout:4000});
+        await modal.getByText("HTTP status",{exact:true}).waitFor({timeout:4000});
+        await page.keyboard.press("Escape");
+      };
+      await checkThrottle(card.getByRole("button",{name:/TwexAPI · Provider rate-limit cooldown/}));
+      await providerView(card,"telemetry");
+      await checkThrottle(card.locator(".poll-history").getByText("Request failed",{exact:true}));
+      showFallback=false;
+      await page.evaluate(()=>refreshConnectors());
+      await providerView(card,"telemetry");
       const pollPath="**/connectors/reference-twitter/actions";
       const pending=[];
       let unblock;

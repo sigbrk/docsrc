@@ -246,11 +246,18 @@ def retry_after_seconds(error: Exception, now: datetime) -> int:
         return 0
 
 
-def cooldown(db, provider, now, error):
+def twex_delay(error, now, failures):
+    # Respect both the header and JSON hint. Repeated throttling backs off
+    # even when the provider omits a retry time.
+    delay=min(300,10*2**min(5,max(0,failures-1)))
+    return min(ts.MAX_RETRY_AFTER_SECONDS,max(delay,retry_after_seconds(error,now),getattr(error,"twex_retry",0)))
+
+
+def cooldown(db, provider, now, error, failures=1):
     if ((provider not in QUOTA_PROVIDERS and provider != "reddit") or
             not isinstance(error, HTTPError) or error.code != 429):
         return
-    delay = max(300, retry_after_seconds(error, now))
+    delay = twex_delay(error,now,failures) if provider=="twexapi" else max(300, retry_after_seconds(error, now))
     # This quota is also consulted by live discovery after a restart.
     if provider in ("twitter","twexapi"):
         delay = min(ts.MAX_RETRY_AFTER_SECONDS, delay)
@@ -332,6 +339,7 @@ class ArchiveManager:
         row = self.db.execute("""SELECT job_id,revision,status,due_at,
             json_extract(state,'$.last_backend') AS last_backend,
             json_extract(state,'$.fallback_reason') AS fallback_reason,
+            json_extract(state,'$.fallback_error') AS fallback_error,
             json_extract(state,'$.quota_provider') AS quota_provider,
             json_extract(state,'$.anchor') AS started_at,
             json_extract(state,'$.oldest_at') AS oldest_at,
@@ -353,6 +361,8 @@ class ArchiveManager:
         pending_request_id=fields.pop("pending_request_id")
         now=self.clock()
         provider=fields.pop("quota_provider")
+        if fields["fallback_error"]:
+            fields["fallback_error"]=current_http_reference(json.loads(fields["fallback_error"]),now)
         if (provider=="twexapi" and row["status"]=="running"
                 and (not wait or wait["reason"] not in {"live_batch","live_poll_active"})):
             wait=self.wait(instance_id,"twexapi",now)
@@ -512,8 +522,9 @@ class ArchiveManager:
                     if backend and backend!=service:
                         continue
                     live=start()
+                    fallback=current_http_reference(state.get("fallback_error"),self.clock())
                     if state.get("fallback_reason") and service=="twitter":
-                        live.step("fallback",detail=state["fallback_reason"],target=service)
+                        live.step("fallback",detail=state["fallback_reason"],target=service,failure=fallback)
                     if task is not None:
                         at=self.clock()
                         provider=service
@@ -530,7 +541,7 @@ class ArchiveManager:
                             live.finish("deferred",code="archive_quota",due_at=available,
                                         quota_provider=provider,wait_reason=quota_info["wait_reason"],
                                         request_limit=quota_info["effective_requests_per_hour"],
-                                        fallback_reason=state.get("fallback_reason"))
+                                        fallback_reason=state.get("fallback_reason"),fallback_error=fallback)
                             continue
                         if task.provider_request and definition.kind=="twitter":
                             state["last_backend"]="twexapi" if provider=="twexapi" else "fxtwitter"
@@ -545,7 +556,7 @@ class ArchiveManager:
                         except Exception as error:
                             provider_failure=task.provider_request
                             if provider_failure and self.matches(row):
-                                cooldown(self.db, provider, self.clock(), error)
+                                cooldown(self.db, provider, self.clock(), error, state.get("retry_failures",0)+1)
                             raise
                         if not self.matches(row):
                             return None
@@ -554,6 +565,11 @@ class ArchiveManager:
                         phase="processing"
                         live.step("archive_process")
                         adapter.accept(state, result)
+                        if service=="twexapi" and task.provider_request:
+                            if live.last_failure and state.get("fallback_reason"):
+                                state["fallback_error"]=live.last_failure
+                            else:
+                                state.pop("fallback_error",None)
                     if not self.matches(row):
                         return None
                     state.pop("last_error", None)
@@ -595,6 +611,8 @@ class ArchiveManager:
                     # Other transient errors use bounded backoff, not a possibly
                     # week-long live monitoring interval.
                     if provider_failure and isinstance(error,HTTPError) and error.code==429:
+                        if provider=="twexapi":
+                            state["retry_failures"]=min(16,state.get("retry_failures",0)+1)
                         state["waiting_for_quota"]=True
                         if definition.kind=="twitter":
                             state["quota_route"]=adapter.quota_route(config,publication,self.library.installation.state)

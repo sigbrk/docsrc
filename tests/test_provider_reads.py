@@ -280,6 +280,25 @@ class ProviderReadTest(unittest.TestCase):
         self.assertIn("[redacted] [redacted]", error.body_json)
         self.assertNotIn("secret", error.body_json)
 
+    def test_twex_throttle_on_wire(self):
+        from docsrc.acquisition import twex
+        from docsrc.connectors.http_diagnostics import http_failure
+        wire=self.root/"wire"
+        response=(b'HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\n'
+                  b'Retry-After: 24\r\nConnection: close\r\n\r\n'
+                  b'{"msg":"Rate limit exceeded. Retry after 2.35 seconds. privatecursor synthetic-key",'
+                  b'"data":{"access_token":"secret"}}')
+        with transport(response,wire=wire), patch.object(twex,"key",return_value="synthetic-key"):
+            with self.assertRaises(HTTPError) as raised:
+                provider_read.ProviderReads(None).run(lambda:twex.fetch(self.root,twex.PAGE,4096,twex.HOST,
+                    payload={"screen_name":"Fixture","next_cursor":"privatecursor"}))
+        self.assertIn(b"Authorization: Bearer synthetic-key\r\n",wire.read_bytes())
+        failure=http_failure(raised.exception,"twitter","https://x.com/Fixture","archive","now")
+        self.assertEqual(failure["retry_after_seconds"],24)
+        self.assertIn("Rate limit exceeded",failure["body_text"])
+        for secret in ("synthetic-key","privatecursor","secret"):
+            self.assertNotIn(secret,str(failure))
+
     def test_fxtwitter_requests_on_wire_and_retry_after_failed_continuation(self):
         # Exercise the real HTTP writer and worker, replacing only the public socket.
         from docsrc.core.status import connector_http_failure
