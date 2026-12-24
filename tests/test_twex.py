@@ -27,10 +27,9 @@ class KeyTest(unittest.TestCase):
         from docsrc.acquisition.cookies import CookieAccessError
         with TemporaryDirectory() as tmp, patch.dict("os.environ",DOCSRC_TWEXAPI_KEY_FILE=""):
             state=Path(tmp)
-            directory=state/"cookies"/"twexapi.io"
-            directory.parent.mkdir(mode=0o700)
+            directory=state/"api-keys"
             directory.mkdir(mode=0o700)
-            path=directory/"api.twexapi.io.cookie"
+            path=directory/"twexapi.key"
             path.write_text("synthetic\n")
             path.chmod(0o600)
             self.assertEqual(twex.key(state),"synthetic")

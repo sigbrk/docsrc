@@ -70,21 +70,31 @@ def cookie_directory(site: str, *, state: Path | None = None,
         finally:
             os.close(directory)
         return
-    root = _open_cookie(cookie_state(state), _DIR_FLAGS, "The selected Docsrc state directory")
+    with private_directory(cookie_state(state), "cookies", site) as directory:
+        yield directory
+
+
+@contextmanager
+def private_directory(state: Path, *parts: str, create: bool = False) -> Iterator[int]:
+    """Walk fixed installation-relative names with private, no-follow directory handles."""
+    fd = _open_cookie(state, _DIR_FLAGS, "The selected Docsrc state directory")
     try:
-        cookies = _open_cookie("cookies", _DIR_FLAGS, "The state cookies/ directory", directory=root)
-        try:
-            _private_directory(cookies, "The state cookies/ directory")
-            directory = _open_cookie(site, _DIR_FLAGS, f"The cookies/{site}/ directory", directory=cookies)
-            try:
-                _private_directory(directory, f"The cookies/{site}/ directory")
-                yield directory
-            finally:
-                os.close(directory)
-        finally:
-            os.close(cookies)
+        for index, name in enumerate(parts):
+            if not name or "/" in name or name in (".", ".."):
+                raise CookieAccessError("Invalid credential directory.")
+            if create:
+                try:
+                    os.mkdir(name, 0o700, dir_fd=fd)
+                except FileExistsError:
+                    pass
+            label = "The " + ("state " if index == 0 else "") + "/".join(parts[:index+1]) + "/ directory"
+            child = _open_cookie(name, _DIR_FLAGS, label, directory=fd)
+            os.close(fd)
+            fd = child
+            _private_directory(fd, label)
+        yield fd
     finally:
-        os.close(root)
+        os.close(fd)
 
 
 def read_private_cookie(path: str | Path, limit: int, *, directory: int | None = None) -> bytes:

@@ -1262,6 +1262,50 @@ async function assertArchiveHttpInspector(page,publication){
     assert.equal(await page.getByText("Full access without sign-in",{exact:true}).count(),0);
     assert.equal(await page.locator("#session-label").textContent(),trusted?"Trusted local access":"Owner session");
     await assertConnectorCache(page,catalogue);
+    if(process.argv.includes("--provider-credentials")){
+      await page.getByRole("button",{name:"Settings",exact:true}).click();
+      await settingsTab(page,"Credentials");
+      const action=name=>page.getByRole("button",{name,exact:true});
+      const dialog=page.getByRole("dialog");
+      const save=async()=>{
+        await action("Save credential").click();
+        await dialog.waitFor({state:"detached"});
+      };
+      await action("Add TwexAPI key").click();
+      const key=dialog.getByLabel("API key");
+      assert.equal(await key.getAttribute("type"),"password");
+      await key.fill("synthetic-initial");
+      await save();
+      await action("Replace TwexAPI key").click();
+      assert.equal(await key.inputValue(),"");
+      await key.fill("synthetic-rotated");
+      await save();
+      const filename=path.join(state,"api-keys","twexapi.key");
+      assert.equal(fs.readFileSync(filename,"utf8"),"synthetic-rotated");
+      await action("Add publication cookie").click();
+      await dialog.getByLabel("Publication hostname").fill("fixture.example.org");
+      await dialog.getByLabel("Session cookie").fill("substack.sid=synthetic-session");
+      await save();
+      await action("Remove fixture.example.org").waitFor();
+      await action("Add YouTube cookies").click();
+      const jar="# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t0\tSID\tsynthetic-youtube\n";
+      await dialog.getByLabel("YouTube cookie file").setInputFiles({
+        name:"cookies.txt",mimeType:"text/plain",buffer:Buffer.from(jar)});
+      await save();
+      await action("Remove YouTube").waitFor();
+      assert.equal(fs.readFileSync(path.join(state,"cookies","youtube.com","youtube.com.cookie"),"utf8"),jar);
+      assert.ok(!await page.evaluate(()=>[document.body.innerText,JSON.stringify(localStorage),JSON.stringify(sessionStorage)]
+        .some(text=>text.includes("synthetic-rotated")||text.includes("synthetic-session"))));
+      await action("Remove TwexAPI").click();
+      await dialog.getByRole("button",{name:"Remove",exact:true}).click();
+      await action("Add TwexAPI key").waitFor();
+      assert.equal(fs.existsSync(filename),false);
+      await page.setViewportSize({width:390,height:844});
+      assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth+1));
+      assert.deepEqual(errors,[]);
+      console.log("Provider key rotation, scoped cookies, upload and removal passed");
+      return;
+    }
     if(process.argv.includes("--twexapi")){
       const filename=path.join(root,"twitter.json");
       fs.writeFileSync(filename,JSON.stringify({kind:"twitter",settings:{accounts:[{author_url:"https://x.com/Fixture"}]}}));

@@ -4,14 +4,14 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 import json
-import os
 from pathlib import Path
 import re
 from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 from . import network
-from .cookies import CookieAccessError, cookie_directory, read_private_cookie
+from .cookies import CookieAccessError
+from .api_keys import api_key
 from .tweet_timeline import HOST as FX, MAX_PAGE_BYTES, cursor_value, validate_status
 from .tweet_fetch import TweetResponse
 
@@ -37,15 +37,14 @@ def _update(state: Path, **values) -> None:
 
 
 def key(state: Path) -> str:
-    override = os.environ.get("DOCSRC_TWEXAPI_KEY_FILE")
-    if override:
-        raw = read_private_cookie(Path(override), 8192)
-    else:
-        with cookie_directory("twexapi.io", state=state) as directory:
-            raw = read_private_cookie("api.twexapi.io.cookie", 8192, directory=directory)
-    if not re.fullmatch(rb"[!-~]+", raw.strip()):
-        raise CookieAccessError("Invalid TwexAPI key file")
-    return raw.strip().decode("ascii")
+    token = api_key("twexapi", state)
+    if not token:
+        raise CookieAccessError("Set the TwexAPI key in Settings → Credentials.")
+    return token
+
+
+def clear_status(state: Path) -> None:
+    _status.pop(state, None)
 
 
 def credits(data: object) -> int:
@@ -81,7 +80,7 @@ def fetch(state: Path, url: str, size: int, host: str, *, payload=None) -> bytes
         token = key(state)
     except (OSError, CookieAccessError):
         _update(state, problem="key")
-        raise network.ProviderResponseError("Check the private TwexAPI key file.") from None
+        raise network.ProviderResponseError("Check the TwexAPI key in Settings → Credentials.") from None
     try:
         raw = network.fetch(url, size, HOST, bearer=token, json_body=payload,
                             http_errors=True, capture_error_json=True, accept="application/json")

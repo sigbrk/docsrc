@@ -49,7 +49,7 @@ field("lan-warning").hidden=location.protocol!=="http:"||["127.0.0.1","localhost
 function scopedPath(path) {
   if(selectedCollection && path.startsWith("/api/v2/") &&
      !path.startsWith("/api/v2/session") && path!=="/api/v2/access" && path!=="/api/v2/models/codex" && path.split("?")[0]!=="/api/v2/collections" &&
-     path!=="/api/v2/settings/server-transfers" &&
+     path!=="/api/v2/settings/server-transfers" && path!=="/api/v2/settings/credentials" &&
      !path.startsWith("/api/v2/collections/")) {
     return "/api/v2/collections/"+selectedCollection+path.slice("/api/v2".length);
   }
@@ -1951,6 +1951,111 @@ field("staging-limits").onsubmit=report(async()=>{
     max_bytes:Number(field("max-bytes").value),overflow_policy:field("staging-overflow").value});
   await settings();announce("Staging limits saved.");
 });
+const providerCredentialPath="/api/v2/settings/credentials";
+let providerCredentialLoad=0;
+async function loadProviderCredentials(message=""){
+  const generation=++providerCredentialLoad,scope=undoScope();
+  const status=field("provider-credential-status"),keys=field("provider-key-list"),cookies=field("provider-cookie-list");
+  status.textContent="Loading credentials…";
+  try{
+    const data=await call(providerCredentialPath);
+    if(generation!==providerCredentialLoad||scope!==undoScope()||sessionSuspended)return;
+    keys.replaceChildren();cookies.replaceChildren();
+    for(const item of data.items){
+      const cookie=["youtube","substack"].includes(item.provider);
+      const label=({twexapi:"TwexAPI",openai:"OpenAI",openrouter:"OpenRouter",youtube:"YouTube",
+        substack:item.host==="substack.com"?"Substack · shared":item.host})[item.provider];
+      const saved=item.revision&&item.revision!=="missing";
+      const row=append(cookie?cookies:keys,"section",""),heading=append(row,"div","");
+      heading.className="status-title";
+      append(heading,"strong",label);
+      badge(heading,item.blocked?"read only":saved?"saved":"not configured");
+      if(item.blocked){quietText(row,item.blocked);continue;}
+      const actions=panelActions(row);
+      const edit=(saved?"Replace ":"Add ")+label+(cookie?" cookies":" key");
+      button(actions,edit,()=>editProviderCredential(item,label,data.youtube_limit));
+      if(saved)button(actions,"Remove",async()=>{
+        if(!await confirmDashboardAction("Remove "+label+"?",
+          "This deletes the saved credential for every collection on this installation. It does not revoke it with the provider.",
+          "Remove",{destructive:true}))return;
+        if(scope!==undoScope())return;
+        await call(providerCredentialPath,{provider:item.provider,host:item.host,revision:item.revision,action:"remove"});
+        await loadProviderCredentials(label+" removed.");
+      },"danger").setAttribute("aria-label","Remove "+label);
+    }
+    if(!data.items.find(i=>i.provider==="substack")?.blocked)
+      button(panelActions(cookies),"Add publication cookie",()=>editProviderCredential(
+        {provider:"substack",host:"",revision:"missing"},"Substack publication",data.youtube_limit));
+    status.textContent=message;
+  }catch(error){
+    if(generation===providerCredentialLoad)status.textContent=error.message;
+  }
+}
+field("refresh-provider-credentials").onclick=()=>void loadProviderCredentials();
+
+function editProviderCredential(item,label,limit){
+  const scope=undoScope(),youtube=item.provider==="youtube",substack=item.provider==="substack";
+  const dialog=append(document.body,"dialog","");
+  dialog.className="dashboard-dialog";
+  const title=(item.revision==="missing"?"Add ":"Replace ")+label;
+  dialog.setAttribute("aria-label",title);
+  append(dialog,"h3",title);
+  quietText(dialog,"Used across all collections on this installation. Saved values cannot be displayed again.");
+  if(!field("lan-warning").hidden)
+    append(dialog,"p","This connection uses unencrypted LAN HTTP. Anyone monitoring the network could read this credential.").className="warning-text";
+  const form=append(dialog,"form","");form.className="form-grid";form.autocomplete="off";
+  function input(title,tag="input"){
+    const container=append(form,"label",title);
+    container.className="capture-wide";
+    const control=append(container,tag,"");
+    control.autocomplete="off";control.spellcheck=false;
+    return control;
+  }
+  let host;
+  if(substack&&!item.host){
+    host=input("Publication hostname");host.placeholder="newsletter.example.org";host.required=true;
+  }
+  const help=youtube?"Export only YouTube cookies in Netscape format. Choose a file or paste its contents. Saving enables authenticated retrieval for completed uploads.":
+    substack?"Paste substack.sid=VALUE or connect.sid=VALUE from your signed-in browser. Separate both with a semicolon if needed.":
+    "Paste the key alone, without a Bearer prefix.";
+  quietText(form,help).classList.add("capture-wide");
+  const secret=input(youtube?"Netscape cookie text":substack?"Session cookie":"API key",youtube?"textarea":"input");
+  if(youtube)secret.rows=5;
+  else{secret.type="password";secret.autocomplete="new-password";secret.required=true;}
+  let file;
+  if(youtube){
+    file=input("YouTube cookie file");file.type="file";
+    file.onchange=()=>{if(file.files.length)secret.value="";};
+    secret.oninput=()=>{file.value="";};
+  }
+  const error=append(form,"p","");error.setAttribute("role","alert");error.className="warning-text capture-wide";
+  const actions=panelActions(form);actions.classList.add("capture-wide");
+  const cancel=button(actions,"Cancel",()=>dialog.close());
+  const save=append(actions,"button","Save credential");save.type="submit";save.className="primary";
+  form.onsubmit=async event=>{
+    event.preventDefault();
+    if(save.disabled||scope!==undoScope())return;
+    save.disabled=cancel.disabled=true;error.textContent="";
+    try{
+      if(host?.value.trim().toLowerCase()==="substack.com")throw Error("Use the shared Substack row for a .substack.com session.");
+      const source=file?.files[0];
+      if(source&&source.size>limit)throw Error("Choose a cookie file no larger than "+formatBytes(limit)+".");
+      const value=source?await source.text():secret.value.trim();
+      if(!value)throw Error("Enter a credential before saving.");
+      if(!dialog.open||scope!==undoScope())return;
+      await call(providerCredentialPath,{provider:item.provider,host:host?host.value.trim().toLowerCase():item.host,
+        revision:item.revision,action:"save",value});
+      dialog.close();
+      if(scope===undoScope())await loadProviderCredentials(label+" saved.");
+    }catch(exc){
+      error.textContent=exc.message;
+    }finally{save.disabled=cancel.disabled=false;}
+  };
+  dialog.addEventListener("close",()=>{form.reset();dialog.remove();},{once:true});
+  showDashboardDialog(dialog);
+  (host||secret).focus();
+}
+
 let serverTransferStorageBusy=false,serverTransferRevision,serverTransferExpiry;
 async function loadServerTransferStorage(update){
   if(serverTransferStorageBusy)return;
@@ -4889,7 +4994,7 @@ function connectorPollStatus(parent,item,running,focusedStamp=null,before=null){
     const line=quietText(section,"TwexAPI · "+balance);
     if(t.exhausted||t.problem==="key"){
       line.classList.add("warning-text");
-      line.append(t.exhausted?" · Using FxTwitter. Top up at ":" · Using FxTwitter. Check the private API key file in Connector settings. ");
+      line.append(t.exhausted?" · Using FxTwitter. Top up at ":" · Using FxTwitter. Check the API key in Settings → Credentials. ");
       const link=append(line,"a","TwexAPI dashboard");
       link.href="https://twexapi.io/dashboard";link.target="_blank";link.rel="noopener noreferrer";
     }
@@ -6330,9 +6435,9 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
         credentialHelp.classList.add("provider-wide");
         const steps=append(credentialHelp,"ol","");
         append(steps,"li","Open a subscriber-only article while signed in. In browser developer tools (Storage/Application → Cookies), find substack.sid or connect.sid. Copy the actual name and value; do not share them.");
-        append(steps,"li","On the Docsrc server, create cookies/substack.com/ inside the state directory shown in Settings → Installation (default Linux: ~/.local/state/docsrc; macOS: ~/Library/Application Support/Docsrc).");
-        append(steps,"li","Save the session as substack.com.cookie for a shared .substack.com cookie, or PUBLICATION.substack.com.cookie for a host-specific cookie. Custom domains require their exact hostname, e.g. newsletter.example.org.cookie. Use a local text editor: substack.sid=VALUE or connect.sid=VALUE; separate both with a semicolon if needed.");
-        append(steps,"li","The service user must own the cookie directories (chmod 700) and regular cookie file (chmod 600). No symlinks. Poll again after saving or refreshing the cookie; no restart needed.");
+        append(steps,"li","Open Settings → Credentials → Site cookies. Choose the shared Substack session only for a .substack.com cookie. For a publication or custom domain, choose Add publication cookie and enter its exact hostname.");
+        append(steps,"li","Paste substack.sid=VALUE or connect.sid=VALUE. Separate both with a semicolon if needed. Existing substack.com.cookie and publication-specific files remain in cookies/substack.com/.");
+        append(steps,"li","Save and poll again. No restart is needed.");
         quietText(credentialHelp,"Optional: DOCSRC_SUBSTACK_COOKIES_DIR overrides the directory with an absolute path. Restart Docsrc only when changing that environment variable. An empty override disables cookie lookup.");
         const updateHelp=()=>{
           const authenticated=acquisition.value==="subscriber";
@@ -6577,7 +6682,7 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
     numericFields.push({key:"archive_max_pages",...historyPages});
     const mediaOptions=[["none","None"],["images","Images"],["videos","Videos"],["all","All"]];
     const backends=[["fxtwitter","FxTwitter"],["twexapi","TwexAPI with FxTwitter fallback"]];
-    const backendHelp="For polling and historical archives. Save the TwexAPI dashboard key alone in cookies/twexapi.io/api.twexapi.io.cookie under the server state directory. Service user only, directories 0700, file 0600. TwexAPI returns up to 20 posts per page. A fresh poll checks credits when the request budget permits.";
+    const backendHelp="For polling and historical archives. Add your TwexAPI dashboard key in Settings → Credentials → API keys. TwexAPI returns up to 20 posts per page. A fresh poll checks credits when the request budget permits.";
     const backend=control(panel,"Default X backend",values.backend||"fxtwitter",{choices:backends});
     help(backend,backendHelp);
     const defaultMedia=control(panel,"Default download media",values.default_media||"images",{choices:mediaOptions});

@@ -7,6 +7,7 @@ original writer prepares, fences, commits and publishes all results.
 from __future__ import annotations
 
 from concurrent.futures import Future
+from functools import partial
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
 import json
@@ -146,7 +147,8 @@ def configure(db: sqlite3.Connection, actor: Actor, collection: str, expected_re
 
 
 def control(db: sqlite3.Connection, actor: Actor, collection: str, expected_revision: int, *,
-            enable: bool, allow_hosted: bool = False, now: datetime | None = None) -> dict:
+            enable: bool, allow_hosted: bool = False, now: datetime | None = None,
+            installation_state: Path | None = None) -> dict:
     _write(db, actor, collection)
     row = status(db, actor, collection)
     if row is None or row["revision"] != expected_revision:
@@ -159,9 +161,7 @@ def control(db: sqlite3.Connection, actor: Actor, collection: str, expected_revi
         if db.execute("SELECT 1 FROM semantic_jobs WHERE collection=? AND state='running'",
                       (collection,)).fetchone():
             raise Conflict("settle the existing semantic job before resuming")
-        # When invoked through the service, credentials must exist in the
-        # service environment, not merely the calling shell.
-        key_for(row["model"])
+        key_for(row["model"], installation_state)
         with db:
             db.execute("""UPDATE semantic_schedules SET enabled=1,revision=revision+1,
                 due_at=?,last_status='ready' WHERE collection=?""", (_stamp(now or _now()), collection))
@@ -239,8 +239,7 @@ class FailedInference:
 
 
 def _infer(future: Future, provider, model: str, payload: dict, max_output_tokens: int, system: str) -> None:
-    # This is the only function run on the worker. No DB, file or service
-    # access; no provider exceptions or untrusted output in logs.
+    # The worker receives no DB or service handle. Only the provider reads its key.
     try:
         value = provider(model, system, payload, max_output_tokens=max_output_tokens)
         future.set_result(asdict(value))
@@ -337,7 +336,7 @@ class Scheduler:
         try:
             # Credentials and the actual source version are rechecked for each
             # call. New captures or revisions are excluded by the snapshot.
-            key_for(run.model)
+            key_for(run.model, self.library.installation.state)
             stage="publication"
             if SemanticRegistry(self.db).status(actor,run.collection)["pending_publication"]:
                 publication=pipeline.publish_pending(self.library,actor,run.collection,limit=128)
@@ -385,8 +384,9 @@ class Scheduler:
         else:
             self.flight=flight
         try:
+            invoke=partial(infer,installation_state=self.library.installation.state)
             provider=self.provider if self.provider is not None else (
-                pipeline.infer_classification if kind=="classify" else infer)
+                partial(pipeline.infer_classification,provider=invoke) if kind=="classify" else invoke)
             Thread(target=_infer,args=(future,provider,model,payload,max_output_tokens,system),
                    daemon=True,name="docsrc-semantic-inference").start()
         except RuntimeError:
@@ -470,7 +470,7 @@ class Scheduler:
             self.manual_run=run
             return {**self._next_manual(run,actor),"scope":scope}
         elif kind=="consolidate":
-            key_for(model)
+            key_for(model, self.library.installation.state)
             prepared=consolidation.prepare(self.library,actor,collection,model,max_input_tokens=max_input_tokens)
             job_id=prepared["job_id"]
             if job_id is None:
@@ -485,7 +485,7 @@ class Scheduler:
             job_id=prepared["job_id"]
             system=dossiers.SYSTEM
             try:
-                key_for(model)
+                key_for(model, self.library.installation.state)
             except CoreError:
                 SemanticRegistry(self.db).fail(actor,collection,job_id,"provider_error")
                 detail=ProviderError("configuration unavailable",detail_code="provider_configuration").detail()
@@ -692,7 +692,7 @@ class Scheduler:
             self._advance(row,"manual_job")
             return True
         try:
-            key_for(row["model"])
+            key_for(row["model"], self.library.installation.state)
         except CoreError:
             self._advance(row,"missing_credential",pause=True)
             return True

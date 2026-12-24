@@ -5,12 +5,12 @@ from dataclasses import replace
 from datetime import datetime, timezone
 import base64
 import json
-import os
 from pathlib import Path, PurePath
 import tempfile
 import time
 import urllib.request
 
+from .api_keys import api_key
 from .tls import tls_context
 from typing import Any
 
@@ -93,7 +93,7 @@ class VisionFallbackError(CoreError):
     """A definitive provider rejection or complete unusable response."""
 
 
-def extract_vision(original: Artifact, profile: str, model: str) -> tuple[dict, bytes]:
+def extract_vision(original: Artifact, profile: str, model: str, *, installation_state: Path | None = None) -> tuple[dict, bytes]:
     """One explicitly authorized call through the extracted native JSON handler."""
     if len(original.data) > MAX_HOSTED_IMAGE:
         raise CoreError("image exceeds hosted vision input budget")
@@ -105,9 +105,9 @@ def extract_vision(original: Artifact, profile: str, model: str) -> tuple[dict, 
                                  suffix=PurePath(original.name).suffix.lower())
         except (CodexUnavailable,CodexInvalidResponse) as exc:
             raise VisionFallbackError("Codex unavailable or returned unusable JSON") from exc
-    key = os.environ.get("OPENROUTER_API_KEY")
+    key = api_key("openrouter", installation_state)
     if not key:
-        raise VisionFallbackError("hosted vision requires an operator-configured OPENROUTER_API_KEY")
+        raise VisionFallbackError("Set the OpenRouter key in Settings → Credentials or OPENROUTER_API_KEY for hosted vision.")
     with tempfile.TemporaryDirectory(prefix="docsrc-vision-") as folder, conversion_budget(60):
         path = Path(folder) / ("image" + PurePath(original.name).suffix.lower())
         path.write_bytes(original.data)
@@ -271,7 +271,7 @@ def _tweet_packets(original: Artifact, parsed: dict, raw: Artifact, model: str) 
     return tuple(packets)
 
 
-def screenshot(request: AcquisitionRequest, profile: str) -> tuple[DocumentPacket, ...]:
+def screenshot(request: AcquisitionRequest, profile: str, *, installation_state: Path | None = None) -> tuple[DocumentPacket, ...]:
     assert request.file is not None
     original = request.file
     validate_image(original)
@@ -281,7 +281,7 @@ def screenshot(request: AcquisitionRequest, profile: str) -> tuple[DocumentPacke
     attempts = []
     for model in models:
         try:
-            parsed, response = extract_vision(original, profile, model)
+            parsed, response = extract_vision(original, profile, model, installation_state=installation_state)
         except VisionFallbackError as exc:
             attempts.append({"model": model, "outcome": "provider_or_response_failure"})
             if model == models[-1]:

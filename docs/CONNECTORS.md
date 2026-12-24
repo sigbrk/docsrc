@@ -143,7 +143,7 @@ These are possible adapters, not promises of unrestricted provider access. Start
 | Substack | Public publication watch list; authorized subscriber capture planned | Feed preview, explicit link retrieval or bookmark | Public RSS adapter |
 | YouTube channel/playlist | Channel, feed, video ID | Caption retrieval, language/coverage/provenance; no empty transcript claims | First feed extension |
 | Podcast | RSS/video feed, episode/enclosure ID | Published transcript or captions; optional bounded audio/transcription under explicit policy | Feed first; audio later |
-| X/Twitter | Public author profile URLs, per-account policies, paginated FxTwitter timeline | Available author thread or focal-only, permitted media and native identity | Implemented author connector; live commissioning pending |
+| X/Twitter | Public author profile URLs, per-account policies, paginated FxTwitter or TwexAPI timeline | Available author thread or focal-only, permitted media and native identity | Implemented author connector; live commissioning pending |
 | Reddit | Account watch list, posts and/or comments | Text from the Arctic Shift archive, scoped to the configured account | Experimental |
 | Paper/preprint | arXiv, journal feeds, Crossref/OpenAlex | Metadata/abstract, verified DOI/PMID, permitted PDF | Use-driven |
 | Official releases/filings | Agency/issuer/release feed | Published report, filing, transcript | Use-driven; not financial price data |
@@ -175,14 +175,20 @@ Public monitoring works with the backend alone. Feed records remain previews, no
 
 Substack does not document an RSS paid/free field. For newly discovered revisions, a final visible “Read more” hyperlink in `content:encoded` returning to the same article is a best-effort paid-preview signal. Docsrc adds `substack/likely-paid-preview` to the staged or saved metadata (including link-acquisition requests) and labels it in the inbox. This is not proof of subscription status, and no marker means unknown, not free. By default it does not change admission, acquisition, identity, replay or coverage. Enable **Skip likely paid previews** (`skip_paid_previews = true`) on a publication to omit positively detected previews from public admission and notifications. This is not a guarantee of complete free articles. It is ignored in subscriber mode so authorized paid articles can be acquired. Skipped previews are not permanent receipts or baseline IDs; turning off the filter can admit still-visible posts, and previously saved documents are unaffected. Exact feed evidence may still contain the skipped items alongside eligible items.
 
+### Provider credentials
+
+Installation owners can add, replace or remove keys and site cookies under **Settings → Credentials**. Use localhost or HTTPS when submitting secrets. The dashboard shows saved status across collections and never returns stored values. Changes apply to subsequent requests.
+
+Docsrc stores keys under `api-keys/` in the installation state as `twexapi.key`, `openai.key` and `openrouter.key`. Existing cookies stay under `cookies/` and appear automatically. Keep both directories private (0700) and files service-owned (0600). Host overrides take precedence and disable dashboard edits for that provider. Unset the override and restart the service to manage it here. The overrides are `DOCSRC_TWEXAPI_KEY_FILE`, `OPENAI_API_KEY`, `OPENROUTER_API_KEY`, `DOCSRC_SUBSTACK_COOKIES_DIR` and `DOCSRC_YOUTUBE_COOKIES_FILE`.
+
 ### Experimental subscriber acquisition
 
 For a publication you already subscribe to (free or paid), choose **Retrieve subscriber articles (experimental)** in its acquisition settings (or set `acquisition = "subscriber"`). Native `PUBLICATION.substack.com` and exact custom publication origins are accepted. Custom-domain acquisition is experimental and requires its own valid same-origin session; a native-domain session is never sent there. The backend discovers posts through anonymous RSS, then retrieves the same post through Substack's undocumented `/api/v1/posts/SLUG` endpoint using your existing session. Live monitoring does not automate login, follow authenticated redirects, fetch arbitrary URLs, or enumerate archives; use the explicit historical archive action for that. Set **Max article size** per publication (`max_article_bytes`, default 1 MiB) as needed; the host-local `DOCSRC_SUBSTACK_MAX_POST_MIB` sets the default for new/unset settings and the standalone probe. The total poll byte budget also applies. No registry migration is required.
 
-Credentials are host-local and never part of connector settings, requests, exports or the registry. The publication editor provides a **Subscriber cookie setup** disclosure when subscriber retrieval is selected. Settings → Installation shows the running service's state directory. **Check local session** in the Substack error details checks the file using the running service's configuration and permissions. Only an actual poll or archive attempt verifies subscriber access with Substack.
+Credentials are host-local and never part of connector settings, exports or the registry. The publication editor provides a **Subscriber cookie setup** disclosure when subscriber retrieval is selected. Settings → Installation shows the running service's state directory. **Check local session** in the Substack error details checks the file using the running service's configuration and permissions. Only an actual poll or archive attempt verifies subscriber access with Substack.
 
 1. In a signed-in browser, open a subscriber-only article you can read. In the browser's Storage/Application cookie inspector, find the session cookie (accepted names: `substack.sid` or `connect.sid`) and check its Domain field. A session scoped to `.substack.com` can be shared by native publications. A host-only or custom-domain cookie must remain scoped to that exact host. Do not export all your browser cookies or share the value.
-2. As the service user, place the session in the selected Docsrc installation state under `cookies/substack.com/` (both directories mode 0700, file mode 0600). No environment variable is required. A shared `.substack.com` session goes in `substack.com.cookie`; `PUBLICATION.substack.com.cookie` overrides it for a native publication; a custom domain requires its exact hostname, e.g. `newsletter.example.org.cookie`. An invalid override is an error, not a reason to fall back. Use a local text editor to enter only the actual session cookie as `substack.sid=VALUE` or `connect.sid=VALUE` (separate both with a semicolon and space if needed). Never enter credentials on the command line. The optional absolute directory override `DOCSRC_SUBSTACK_COOKIES_DIR` takes precedence over this location; an explicitly empty override disables lookup.
+2. In **Settings → Credentials**, choose the shared Substack cookie or **Add publication cookie** for an exact hostname. Paste only the session cookie as `substack.sid=VALUE` or `connect.sid=VALUE`. Alternatively, as the service user, place the session in the selected Docsrc installation state under `cookies/substack.com/` (both directories mode 0700, file mode 0600). No environment variable is required. A shared `.substack.com` session goes in `substack.com.cookie`; `PUBLICATION.substack.com.cookie` overrides it for a native publication; a custom domain requires its exact hostname, e.g. `newsletter.example.org.cookie`. An invalid override is an error, not a reason to fall back. Use a local text editor to enter only the actual session cookie as `substack.sid=VALUE` or `connect.sid=VALUE` (separate both with a semicolon and space if needed). Never enter credentials on the command line. The optional absolute directory override `DOCSRC_SUBSTACK_COOKIES_DIR` takes precedence over this location; an explicitly empty override disables lookup.
 3. Before enabling acquisition, run the local probe below. It makes one anonymous and one authenticated request to the same subscriber-only article. It saves nothing and outputs only counts, access checks and status. The optional ending check compares a sentence entered locally from the signed-in article.
 
 ~~~sh
@@ -215,10 +221,9 @@ in `[settings]` or on an individual `[[settings.accounts]]` entry. Omit the
 account field to inherit. These choices apply to scheduled and manual connector
 polls and Archive history. Standalone URL imports and profile previews remain unchanged.
 
-Create a key in the [TwexAPI dashboard](https://twexapi.io/dashboard). Save only
-the key in `cookies/twexapi.io/api.twexapi.io.cookie` under the installation's
-private state directory. Both directories must belong to the service user with
-mode 0700 and the regular file with mode 0600. An absolute host-local
+Create a key in the [TwexAPI dashboard](https://twexapi.io/dashboard). Choose
+**Settings → Credentials → Add TwexAPI key** and paste the key without the
+Bearer prefix. Docsrc stores it in `api-keys/twexapi.key`. An absolute host-local
 `DOCSRC_TWEXAPI_KEY_FILE` overrides the file. Never put a key into a connector
 definition. The installation shares one balance across collections.
 
@@ -413,7 +418,7 @@ yt-dlp's per-video metadata has a 32 MiB output limit. On a server that needs la
 
 #### Optional authenticated YouTube caption retrieval
 
-Without a cookie file, requests are public-only. If YouTube blocks public access, the installation owner may opt in to using an authorized YouTube session for monitored public uploads. Export a YouTube-only Netscape-format cookie file using the [yt-dlp YouTube cookie guidance](https://github.com/yt-dlp/yt-dlp/wiki/Extractors#exporting-youtube-cookies). Do not export cookies for unrelated sites. Save it as `cookies/youtube.com/youtube.com.cookie` inside the selected installation state, owned by the service user, with mode 0600 and no symlink (both directories mode 0700). For example, with the Linux default installation:
+Without a cookie file, requests are public-only. If YouTube blocks public access, the installation owner may opt in to using an authorized YouTube session for monitored public uploads. Export a YouTube-only Netscape-format cookie file using the [yt-dlp YouTube cookie guidance](https://github.com/yt-dlp/yt-dlp/wiki/Extractors#exporting-youtube-cookies). Do not export cookies for unrelated sites. Upload or paste the file (up to 1 MiB) in **Settings → Credentials → Add YouTube cookies**. Alternatively, save it as `cookies/youtube.com/youtube.com.cookie` inside the selected installation state, owned by the service user, with mode 0600 and no symlink (both directories mode 0700). For example, with the Linux default installation:
 
 ```sh
 cd "${XDG_STATE_HOME:-$HOME/.local/state}/docsrc"

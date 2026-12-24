@@ -596,6 +596,17 @@
 <form id="tag-form"><label>Tags (one per line) <textarea id="tag-input" class="fit-textarea" rows="3" placeholder=" " required></textarea></label>
 <button id="tag-add">Add tags</button></form></section>
 </div></section>
+<section class="card" id="provider-keys">
+<div class="panel-heading"><h4>API keys</h4><button type="button" class="quiet" id="refresh-provider-credentials">Refresh credentials</button></div>
+<p class="muted">Shared across this installation. Saving a key leaves provider selection and hosted processing permissions unchanged.</p>
+<p role="status" id="provider-credential-status"></p>
+<div id="provider-key-list" class="rows"></div>
+</section>
+<section class="card" id="provider-cookies">
+<h4>Site cookies</h4>
+<p class="muted">Existing files stay in place. Shared Substack sessions apply only to native publication domains. Exact host cookies take precedence.</p>
+<div id="provider-cookie-list" class="rows"></div>
+</section>
 <section class="settings-group" aria-labelledby="settings-installation">
 <h3 id="settings-installation">Installation and access</h3>
 <div id="settings" class="card">
@@ -603,7 +614,7 @@
 <div id="installation-access"></div>
 <details class="disclosure installation-details"><summary>Paths and installation ID</summary><div id="installation-paths"></div></details>
 </div>
-<h4>Credentials</h4><p class="muted">Issue tokens with the trusted local CLI.</p><div id="credentials" class="rows"></div>
+<h4>Docsrc access tokens</h4><p class="muted">Issue tokens with the trusted local CLI.</p><div id="credentials" class="rows"></div>
 </section>
 </section>
 <section id="operations-page" class="dashboard-page" hidden><h2>Operations</h2><p class="muted">Inspect durable work and recover interrupted operations without acquiring new documents.</p><div id="ops"></div></section>

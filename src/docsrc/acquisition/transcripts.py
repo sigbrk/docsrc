@@ -125,6 +125,25 @@ def _youtube_auth_error(authenticated: bool, completed_only: bool) -> YouTubeAcq
     return YouTubeAcquisitionError(detail, authentication_required=True)
 
 
+def validate_youtube_cookies(raw: bytes) -> None:
+    lines = raw.decode("utf-8").splitlines()
+    if not lines or lines[0] not in ("# Netscape HTTP Cookie File", "# HTTP Cookie File"):
+        raise CookieAccessError("Expected a Netscape-format cookie file (first line: # Netscape HTTP Cookie File).")
+    count = 0
+    for line in lines[1:]:
+        if line.startswith("#HttpOnly_"):
+            line = line.removeprefix("#HttpOnly_")
+        elif not line.strip() or line.startswith("#"):
+            continue
+        fields = line.split("\t")
+        domain = fields[0].casefold().removeprefix(".")
+        if len(fields) != 7 or not (domain == "youtube.com" or domain.endswith(".youtube.com")):
+            raise CookieAccessError("The file contains a malformed row or non-YouTube cookie. Export only YouTube cookies in Netscape format.")
+        count += 1
+    if not count:
+        raise CookieAccessError("The file contains no YouTube cookies.")
+
+
 def _youtube_cookie_copy(scratch: Path, *, installation_state: Path | None = None) -> Path | None:
     """A private default file opts in, or an explicit host-only override."""
     configured = os.environ.get(YOUTUBE_COOKIES_ENV)
@@ -140,22 +159,7 @@ def _youtube_cookie_copy(scratch: Path, *, installation_state: Path | None = Non
             except FileNotFoundError:
                 # Without an opted-in default file, continue public-only.
                 return None
-        lines = raw.decode("utf-8").splitlines()
-        if not lines or lines[0] not in ("# Netscape HTTP Cookie File", "# HTTP Cookie File"):
-            raise CookieAccessError("Expected a Netscape-format cookie file (first line: # Netscape HTTP Cookie File).")
-        count = 0
-        for line in lines[1:]:
-            if line.startswith("#HttpOnly_"):
-                line = line.removeprefix("#HttpOnly_")
-            elif not line.strip() or line.startswith("#"):
-                continue
-            fields = line.split("\t")
-            domain = fields[0].casefold().removeprefix(".")
-            if len(fields) != 7 or not (domain == "youtube.com" or domain.endswith(".youtube.com")):
-                raise CookieAccessError("The file contains a malformed row or non-YouTube cookie. Export only YouTube cookies in Netscape format.")
-            count += 1
-        if not count:
-            raise CookieAccessError("The file contains no YouTube cookies.")
+        validate_youtube_cookies(raw)
         # yt-dlp can rewrite its cookie jar. Never pass the operator's file
         # directly, or carry updated cookies into the corpus or another job.
         target = scratch / "youtube.cookies"

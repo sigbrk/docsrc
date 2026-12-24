@@ -114,6 +114,10 @@ def _read_session_cookie(host: str, installation_state: Path | None) -> tuple[st
     except OSError:
         raise SubstackCookieError(f"Cannot read {filename} under {location}. Check the server's file permissions and retry.") from None
 
+    return parse_session_cookie(raw, filename, location), filename, location
+
+
+def parse_session_cookie(raw: bytes, filename: str, location: str) -> str:
     values = {}
     try:
         for pair in raw.decode("ascii").strip(" \t\r\n").split(";"):
@@ -129,8 +133,8 @@ def _read_session_cookie(host: str, installation_state: Path | None) -> tuple[st
         raise SubstackCookieError(
             f"Invalid format in {filename} under {location}. Paste the actual cookie name and value as "
             "substack.sid=VALUE or connect.sid=VALUE (separate both with a semicolon). "
-            "Use a local editor, not JSON, a browser export or only the value. Then retry.") from None
-    return "; ".join(f"{name}={value}" for name,value in values.items()), filename, location
+            "Use Settings → Credentials or a local editor. Then retry.") from None
+    return "; ".join(f"{name}={value}" for name,value in values.items())
 
 
 def fetch_post(url: str, size: int, host: str, *, authenticated: bool = True,

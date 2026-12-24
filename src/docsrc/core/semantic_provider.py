@@ -3,7 +3,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import json
-import os
+from pathlib import Path
+from docsrc.acquisition.api_keys import api_key
 import re
 import urllib.error
 import urllib.request
@@ -160,21 +161,21 @@ def _load(request: urllib.request.Request) -> bytes:
         return stream.read(MAX_RESPONSE + 1)
 
 
-def key_for(model: str) -> str | None:
+def key_for(model: str, state: Path | None = None) -> str | None:
     provider, _ = parse_model(model)
     if provider == "codex":
         from dardatech_platform.codex_provider import codex_config
         codex_config(model)
         return None
     name = "OPENAI_API_KEY" if provider == "openai" else "OPENROUTER_API_KEY"
-    key = os.environ.get(name)
-    if not key or any(ord(c) < 33 or ord(c) > 126 for c in key):
-        raise CoreError("configure " + name + " before authorizing hosted indexing")
+    key = api_key(provider, state)
+    if not key:
+        raise CoreError("Configure the key in Settings → Credentials or set " + name + " before authorizing hosted indexing.")
     return key
 
 
 def infer(model: str, system: str, payload: dict, *, max_output_tokens: int = MAX_OUTPUT_TOKENS,
-          output_schema: dict | None = None, load=None) -> Inference:
+          output_schema: dict | None = None, load=None, installation_state: Path | None = None) -> Inference:
     """Exactly one text-only request. Never sends attachments, tools or local paths."""
     provider, name = parse_model(model)
     if type(max_output_tokens) is not int or not 1024 <= max_output_tokens <= MAX_PROVIDER_OUTPUT_TOKENS:
@@ -210,7 +211,7 @@ def infer(model: str, system: str, payload: dict, *, max_output_tokens: int = MA
         except (CoreError, OSError):
             raise ProviderError("restricted Codex inference failed", detail_code="codex_execution_failed") from None
     try:
-        key = key_for(model)
+        key = key_for(model, installation_state)
     except CoreError:
         raise ProviderError("semantic provider credential unavailable",detail_code="provider_configuration") from None
     assert key is not None

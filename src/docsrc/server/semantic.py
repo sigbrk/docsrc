@@ -211,7 +211,7 @@ def configure(library,actor,collection: str,m: ScheduleInput) -> dict:
 
 
 def control(library,actor,collection: str,m: ControlInput) -> dict:
-    return semantic_schedule.control(library.db,actor,collection,m.revision,
+    return semantic_schedule.control(library.db,actor,collection,m.revision,installation_state=library.installation.state,
         enable=m.action=="resume",allow_hosted=m.allow_hosted)
 
 

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import asdict
+from functools import partial
 import json
 from pathlib import Path
 import subprocess
@@ -147,7 +148,7 @@ def execute(library, actor, args, selection):
             max_output_tokens=args.max_output_tokens,max_documents=args.max_documents,
             max_batches_per_day=args.max_batches_per_day)
     if action in {"pause","resume"}:
-        return schedule.control(library.db,actor,collection,args.revision,enable=action=="resume",
+        return schedule.control(library.db,actor,collection,args.revision,installation_state=library.installation.state,enable=action=="resume",
                                 allow_hosted=getattr(args,"allow_hosted",False))
     from .core import semantic_consolidation as consolidation
     if action=="proposals":
@@ -209,8 +210,10 @@ def run(args, *, invoke=_invoke, provider=infer_classification) -> dict:
         raise CoreError("hosted indexing requires explicit local owner consent")
     if not 1 <= args.max_batches <= 100 or not 1024 <= args.max_output_tokens <= 16384:
         raise ValueError("invalid indexing run limits")
-    key_for(args.model)
     state = args.installation.expanduser().absolute()
+    key_for(args.model,state)
+    if provider is infer_classification:
+        provider=partial(infer_classification,provider=partial(infer,installation_state=state))
     collection = args.collection
     selection = []
     for name in ("author", "tag", "kind"):
@@ -289,8 +292,10 @@ def run_consolidation(args, *, invoke=_invoke, provider=infer) -> dict:
         raise CoreError("hosted consolidation requires explicit local owner consent")
     if not 1024<=args.max_output_tokens<=16384:
         raise ValueError("invalid consolidation output token budget")
-    key_for(args.model)
     state=args.installation.expanduser().absolute()
+    key_for(args.model,state)
+    if provider is infer:
+        provider=partial(infer,installation_state=state)
     prepared=invoke(state,args.collection,["prepare-consolidation","--model",args.model,
         "--max-input-tokens",str(args.max_input_tokens)])
     if prepared["job_id"] is None:
@@ -329,7 +334,9 @@ def run_dossier(args, *, invoke=_invoke, provider=infer) -> dict:
     job_id=prepared["job_id"]
     fence=["--expect-installation",prepared["installation_id"]]
     try:
-        key_for(args.model)
+        key_for(args.model,state)
+        if provider is infer:
+            provider=partial(infer,installation_state=state)
         result=provider(args.model,DOSSIER_SYSTEM,prepared["payload"],max_output_tokens=args.max_output_tokens)
     except CoreError as exc:
         detail=exc.detail() if isinstance(exc,ProviderError) else ProviderError("configuration unavailable",detail_code="provider_configuration").detail()
@@ -347,6 +354,8 @@ def run_check(args, *, provider=infer) -> dict:
     if not args.allow_hosted or args.destination is not None or args.collection is not None:
         raise CoreError("provider check requires local consent and selects no collection")
     try:
+        if provider is infer:
+            provider=partial(infer,installation_state=args.installation.expanduser().absolute())
         result=provider(args.model, 'Return only the JSON object {"ok":true}. Do not use tools.',
                         {"fixture":"synthetic provider check"}, max_output_tokens=4096,
                         output_schema={"type":"object","properties":{"ok":{"type":"boolean"}},

@@ -151,6 +151,7 @@ const desk=(()=>{
       for(const card of cards)card.hidden=label!==group;
     }
     if(group==="Storage")void loadServerTransferStorage();
+    if(group==="Credentials")void loadProviderCredentials();
     if(group==="Collections")void loadCollectionSettings();
   }
   function undoSettings(){
@@ -199,7 +200,7 @@ const desk=(()=>{
     add("Indexing",card("semantic-review-mode-form"));
     add("Delivery",jump("Retention and recovery","Open delivery settings","consumers-page"));
     add("Storage",field("server-transfer-storage"),card("obsidian-routing"),field("settings"));
-    add("Credentials",field("settings-installation").parentElement);
+    add("Credentials",field("provider-keys"),field("provider-cookies"),field("settings-installation").parentElement);
     for(const id of ["settings-browser-preferences","settings-collection-preferences"])field(id).parentElement.remove();
     const index=[];
     for(const [name,{cards}] of settingGroups){
