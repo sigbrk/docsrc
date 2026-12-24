@@ -1198,7 +1198,7 @@ const desk=(()=>{
     const columns=[
       ["Source",s=>isFeedKind(kind)?rssFeedName(s.endpoint):connectorHandle(s)||s.endpoint],
       ["Status",s=>s.queued_addition?"Queued":s.error_code?"Failed":s.pending_batch?"Pending":!s.enabled||!item.enabled?"Paused":
-        item.progress?.account===s.author_url&&["discovering","admitting"].includes(item.progress.phase)?"Polling":s.overdue_seconds>0?"Overdue":"Enabled"],
+        s.backend_active||item.progress?.account===s.author_url&&["discovering","admitting"].includes(item.progress.phase)?"Polling":s.overdue_seconds>0?"Overdue":"Enabled"],
       ["Last success",s=>s.last_success],
       ["Next poll",s=>s.due_at],
       ["Discovered",s=>s.intake_progress?.discovered??s.acceptance?.discovered],
@@ -1209,6 +1209,11 @@ const desk=(()=>{
       ["Routing",s=>humanLabel(sourceRouting(s,item).mode||"")],
     ];
     if(kind==="twitter")columns.splice(2,0,["Tier",s=>xPollTier(s)]);
+    if(item.backend_telemetry?.length>1){
+      const label=id=>item.backend_telemetry.find(b=>b.id===id)?.label||"—";
+      columns.splice(2,0,["Backend",s=>label(s.configured_backend)+(s.backend_override?" · override":" · default")],
+        ["Last used",s=>label(s.last_backend)+(s.last_backend&&s.last_backend!==s.configured_backend?" · fallback":"")]);
+    }
     const ordered=orderWatchMembers(sources,connectorWatchOrder.get(item.generation));
     const root=el(parent,"div","monitor-table");
     const tools=el(root,"div","desk-tools");

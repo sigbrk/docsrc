@@ -258,6 +258,145 @@ class TwexTest(unittest.TestCase):
         self.assertEqual(archive.quota(self.db,"twitter",self.now)["archive_attempts"],0)
         self.assertEqual(archive.quota(self.db,"twexapi",self.now)["archive_attempts"],2)
 
+    def test_live_fallback_honors_fx_gate_then_resumes_without_rebilling(self):
+        item=self.configure()
+        self.now+=timedelta(minutes=30)
+        self.deny=HTTPError(twex.PAGE,403,"private",{},None)
+        self.assertTrue(archive.reserve(self.db,"twitter",self.now,item["id"]))
+        deferred=self.s.poll(LOCAL_OWNER,item["id"])
+        self.assertEqual(deferred["deferred_reason"],"provider_pacing")
+        self.assertEqual(deferred["authors"][0]["effective_backend"],"twitter")
+        self.assertEqual(self.calls,[twex.BALANCE,twex.PAGE])
+        self.s.get=lambda *args:page()
+        self.now+=timedelta(minutes=30)
+        resumed=self.s.poll(LOCAL_OWNER,item["id"])
+        self.assertIsNone(resumed["error_code"])
+        self.assertEqual(resumed["authors"][0]["effective_backend"],"twexapi")
+        self.assertEqual(resumed["authors"][0]["last_backend"],"twitter")
+        self.assertEqual(self.calls,[twex.BALANCE,twex.PAGE])
+
+    def test_transport_failure_visible_when_fx_recovers(self):
+        self.configure()
+        self.deny=TimeoutError("private")
+        self.s.get=lambda *args:page()
+        item=self.poll()
+        root=json.loads(self.s._row(item["id"])["counts"])
+        failure=root["http_failures"][-1]
+        self.assertIsNone(failure["status"])
+        self.assertEqual(failure["host"],twex.HOST)
+        self.assertNotIn("private",str(root))
+        self.assertEqual(root["backend_metrics"]["twexapi"]["recent"][0]["error"],"Transport")
+
+    def test_failed_attempt_survives_successful_fallback(self):
+        from docsrc.acquisition.provider_read import request_observer
+        self.configure()
+        def observed_fx(url,size,host):
+            with request_observer.get().request(url,host,39):
+                return page()
+        self.s.get=observed_fx
+        for payload,expected in [(b'{"code":403,"msg":"secret"}',"API 403"),
+                                 (b'{"invalid":"secret"}',"Invalid response")]:
+            def read(url,*args,**kw):
+                return payload if url==twex.PAGE else self.read(url,*args,**kw)
+            with patch.object(twex.network,"fetch",read):
+                item=self.poll()
+            run=self.s.live_polls.view("reference",item["generation"])[0]
+            self.assertEqual(run["outcome"],"complete")
+            steps=[s for s in run["steps"] if s["phase"] in ("timeline","fallback")]
+            self.assertEqual([s.get("host") for s in steps],[twex.HOST,None,twex.FX])
+            services={b["id"]:b for b in item["backend_telemetry"]}
+            attempt=services["twexapi"]["recent"][0]
+            self.assertEqual(attempt["error"],expected)
+            self.assertEqual(steps[0]["response_id"],attempt["response_id"])
+            self.assertTrue(services["twitter"]["recent"][0]["fallback"])
+            root=json.loads(self.s._row(item["id"])["counts"])
+            self.assertIn(attempt["response_id"],[f["id"] for f in root["http_failures"]])
+            self.assertNotIn("secret",str(root))
+        self.assertEqual(services["twexapi"]["counts"]["failed"],2)
+        self.assertEqual(services["twitter"]["counts"]["fallbacks"],2)
+
+    def test_parallel_archives(self):
+        self.parallel(history=True)
+
+    def test_parallel_backends(self):
+        self.parallel(history=False)
+
+    def test_archive_while_other_backend_polls(self):
+        self.parallel(history=False,mixed=True)
+
+    def test_parallel_manual_polls(self):
+        self.parallel(history=False,manual=True)
+
+    def parallel(self,history,mixed=False,manual=False):
+        from docsrc.server.runtime import WriterDispatch
+        from threading import Event
+        import time
+        item=self.s.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="backfill",
+            backfill_days=1,admission_default="stage",settings={"backend":"twexapi","accounts":[
+                {"author_url":"https://x.com/Fixture","media":"none","include_thread":False},
+                {"author_url":"https://x.com/Other","backend":"fxtwitter","media":"none"}]}))
+        if history or mixed:
+            definition=ScheduleDefinition.model_validate(item["definition"])
+            for account in definition.settings["accounts"]:
+                account["enabled"]=bool(mixed and account["backend"]!="fxtwitter")
+            item=self.s.configure(LOCAL_OWNER,definition,expected_revision=item["revision"])
+        item=self.s.control(LOCAL_OWNER,item["id"],item["revision"],enabled=True)
+        if history or mixed:
+            for author in item["authors"]:
+                if author["enabled"]:
+                    continue
+                self.s.archives.control(LOCAL_OWNER,item["id"],author["author_url"],"archive_start",
+                                        item["revision"],item["generation"],None,None)
+        self.now+=timedelta(minutes=30)
+        dispatch=WriterDispatch(self.db)
+        self.addCleanup(dispatch.close)
+        started,release=Event(),Event()
+        def blocked(*args,**kw):
+            started.set()
+            self.assertTrue(release.wait(10))
+            return self.read(*args,**kw)
+        def pump(done):
+            deadline=time.monotonic()+5
+            while not done():
+                self.assertLess(time.monotonic(),deadline)
+                if not dispatch.run_one():
+                    time.sleep(.001)
+        def launch(backend):
+            if manual:
+                source=item["authors"][int(backend=="twitter")]["author_url"]
+                return dispatch.submit(lambda:self.s.poll_steps(LOCAL_OWNER,item["id"],author_url=source,mutate=dispatch.mutate),
+                                       network=True,lane="poll")
+            return dispatch.submit(lambda:self.s.run_due_steps(LOCAL_OWNER,backend=backend,mutate=dispatch.mutate),
+                                   network=True,lane="backend:"+backend)
+        self.s.get=lambda *args:page()
+        with patch.object(twex.network,"fetch",blocked):
+            first=launch("twexapi")
+            try:
+                pump(lambda:started.is_set() or first.done())
+                if first.done():
+                    self.fail(first.result())
+                second=launch("twitter")
+                pump(second.done)
+                second.result()
+                self.assertFalse(first.done())
+                other=self.s.list(LOCAL_OWNER)[0]["authors"][1]
+                self.assertTrue(other["archive"]["pages"] if history or mixed else other["last_success"])
+            finally:
+                release.set()
+                pump(first.done)
+            first.result()
+        result=self.s.list(LOCAL_OWNER)[0]
+        if mixed:
+            self.assertTrue(result["authors"][0]["last_success"])
+            self.assertEqual(archive.quota(self.db,"twitter",self.now)["archive_attempts"],1)
+        elif history:
+            for backend in ("twitter","twexapi"):
+                self.assertEqual(archive.quota(self.db,backend,self.now)["archive_attempts"],1)
+        else:
+            self.assertTrue(all(a["last_success"] for a in result["authors"]),result["last_poll_error"])
+            self.assertEqual([a["last_backend"] for a in result["authors"]],["twexapi","twitter"])
+        self.assertIsNone(result["lease_until"])
+
     def test_mixed_live_schedule_selects_author_outside_cooldown(self):
         item=self.s.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="backfill",
             backfill_days=1,admission_default="stage",settings={"backend":"twexapi","accounts":[

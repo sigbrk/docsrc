@@ -895,6 +895,7 @@ class SchedulerTest(unittest.TestCase):
             before=dict(scheduler._row(item["id"]))
             counts=json.loads(before.pop("counts"))
             self.assertEqual(counts.pop("lease_configuration_revision"),lease.revision)
+            self.assertEqual(counts.pop("backend_leases")[endpoint]["epoch"],lease.epoch)
         with open_installation(self.state) as (i,db):
             recover_interrupted_polls(db)
             recover_interrupted_polls(db)

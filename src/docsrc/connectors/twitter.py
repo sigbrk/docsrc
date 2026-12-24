@@ -126,9 +126,21 @@ class TwitterSettings(Config):
 class TwitterConnector:
     kind="twitter"
     label="X / Twitter author timelines"
+    backends={"twitter":"FxTwitter","twexapi":"TwexAPI"}
+    backend_aliases={"fxtwitter":"twitter"}
+    backend_hosts={"api.twexapi.io":"twexapi","api.fxtwitter.com":"twitter"}
+
     contract_version=1
     config_model=TwitterSettings
     start_modes=("from_now","backfill")
+
+    @staticmethod
+    def backend_selector(config,installation):
+        from .twitter_schedule import live_provider
+        from docsrc.acquisition import twex
+        # Resolve credentials once per selection pass, even on large lists.
+        ready=any(map(config.uses_twex,config.accounts)) and twex.configured(installation)
+        return lambda account,state: live_provider(config,account,state) if ready else "twitter"
 
     def hosts(self,config: TwitterSettings) -> frozenset[str]:
         from docsrc.acquisition.twex import HOST as TWEX_HOST

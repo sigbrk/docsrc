@@ -47,18 +47,22 @@ class ProviderPacing:
 
 
 def live_provider(config,account,state):
+    if state.get("fallback_pending"):
+        return "twitter"
     cursor=(json.loads(state["cursor"]) or {}).get("cursor") if state.get("cursor") else None
     if config.uses_twex(account) and (not cursor or cursor.startswith(TWEX_PREFIX)):
         return "twexapi"
     return "twitter"
 
 
-def provider_pacing(db) -> ProviderPacing:
+def provider_pacing(db,provider="twitter") -> ProviderPacing:
     """Use the strictest configured limits across local X connectors.
 
     Paused connectors may be polled manually; their limits also participate.
     Fenced/importing collections cannot execute provider requests here.
     """
+    if provider=="twexapi":
+        return ProviderPacing(STARTER_GAP,DEFAULT_BACKOFF_INITIAL_SECONDS,DEFAULT_BACKOFF_MAX_SECONDS)
     row=db.execute("""SELECT
         MAX(coalesce(json_extract(i.definition,'$.settings.page_gap_seconds'),?)),
         MAX(coalesce(json_extract(i.definition,'$.settings.backoff_initial_seconds'),?)),
@@ -71,21 +75,26 @@ def provider_pacing(db) -> ProviderPacing:
                           row[2] if row[2] is not None else DEFAULT_BACKOFF_MAX_SECONDS)
 
 
-def provider_health(db) -> dict:
+def health_key(provider):
+    return "twex_health" if provider=="twexapi" else "provider_health"
+
+
+def provider_health(db,provider="twitter") -> dict:
     """Latest shared provider outcome, persisted with its originating poll."""
-    row=db.execute("""SELECT json_extract(r.counts,'$.provider_health') AS health
+    key=health_key(provider)
+    row=db.execute(f"""SELECT json_extract(r.counts,'$.{key}') AS health
         FROM connector_runtime r JOIN connector_instances i ON i.id=r.instance_id
         WHERE json_extract(i.definition,'$.kind')='twitter'
-        AND json_type(r.counts,'$.provider_health')='object'
+        AND json_type(r.counts,'$.{key}')='object'
         AND NOT EXISTS (SELECT 1 FROM collection_transfers t WHERE t.collection=i.collection)
-        ORDER BY json_extract(r.counts,'$.provider_health.at') DESC,
-                 json_extract(r.counts,'$.provider_health.sequence') DESC LIMIT 1""").fetchone()
+        ORDER BY json_extract(r.counts,'$.{key}.at') DESC,
+                 json_extract(r.counts,'$.{key}.sequence') DESC LIMIT 1""").fetchone()
     return json.loads(row["health"]) if row else {"failures":0,"until":None,"sequence":0}
 
 
-def discovery_outcome(db,now: datetime,success: bool,author: str) -> dict:
-    health=provider_health(db)
-    pacing=provider_pacing(db)
+def discovery_outcome(db,now: datetime,success: bool,author: str,provider="twitter") -> dict:
+    health=provider_health(db,provider)
+    pacing=provider_pacing(db,provider)
     # Keep the shared gate independent of one broken account, even when the
     # same handle is watched in more than one collection. Old observations
     # cannot corroborate a fresh outage after a long idle period.
@@ -101,8 +110,8 @@ def discovery_outcome(db,now: datetime,success: bool,author: str) -> dict:
             "until":stamp(now+timedelta(seconds=delay)) if delay else None}
 
 
-def provider_backoff(db,now: datetime) -> str|None:
-    until=provider_health(db)["until"]
+def provider_backoff(db,now: datetime,provider="twitter") -> str|None:
+    until=provider_health(db,provider)["until"]
     return until if until and until>stamp(now) else None
 
 
@@ -116,7 +125,7 @@ def provider_timing(db,now: datetime,provider: str="twitter") -> tuple[str,str|N
         pause=row[0] if row and row[0] and row[0]>current else None
         last=db.execute("""SELECT max(json_extract(counts,'$.twex_request_at')) FROM connector_runtime""").fetchone()[0]
         gate=stamp(datetime.fromisoformat(last)+timedelta(seconds=STARTER_GAP)) if last else current
-        return max(current,gate,pause or current),pause
+        return max(current,gate,pause or current,provider_backoff(db,now,provider) or current),pause
     gap=provider_pacing(db).page_gap_seconds
     for row in db.execute("""SELECT r.counts FROM connector_runtime r
         JOIN connector_instances i ON i.id=r.instance_id WHERE json_extract(i.definition,'$.kind')='twitter'"""):

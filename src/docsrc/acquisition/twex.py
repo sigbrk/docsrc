@@ -12,6 +12,7 @@ from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 from . import network
+from .provider_read import request_observer
 from .cookies import CookieAccessError
 from .api_keys import api_key
 from .tweet_timeline import HOST as FX, MAX_PAGE_BYTES, cursor_value, validate_status
@@ -106,8 +107,21 @@ def fetch(state: Path, url: str, size: int, host: str, *, payload=None) -> bytes
     except (OSError, CookieAccessError):
         _update(state, problem="key")
         raise network.ProviderResponseError("Check the TwexAPI key in Settings → Credentials.") from None
+    _pace(state)
+    observer = request_observer.get()
+    if observer is None:
+        return _fetch(state, url, size, token, payload)
+    # Include envelope validation in the same attempt as the transport.
+    with observer.request(url, host, 39):
+        reset = request_observer.set(None)
+        try:
+            return _fetch(state, url, size, token, payload)
+        finally:
+            request_observer.reset(reset)
+
+
+def _fetch(state, url, size, token, payload):
     try:
-        _pace(state)
         raw = network.fetch(url, size, HOST, bearer=token, json_body=payload,
                             http_errors=True, capture_error_json=True, accept="application/json")
     except HTTPError as error:
@@ -121,8 +135,12 @@ def fetch(state: Path, url: str, size: int, host: str, *, payload=None) -> bytes
         code = obj.get("code", 200)
         if code != 200:
             code = int(code)
+            if not 1 <= code <= 999999:
+                raise ValueError
             _error(state, code, str(obj.get("msg") or obj.get("detail") or obj.get("message") or obj.get("error")))
-            raise HTTPError(url, code, "TwexAPI request failed", None, None)
+            error = HTTPError(url, code, "TwexAPI request failed", None, None)
+            error.api_status = code
+            raise error
         if url == BALANCE:
             amount = credits(obj["data"])
             _update(state, credits=amount, checked_at=datetime.now(timezone.utc).isoformat(),
@@ -132,7 +150,9 @@ def fetch(state: Path, url: str, size: int, host: str, *, payload=None) -> bytes
         _update(state, problem=None, exhausted=False)
         return TweetResponse(raw, url, result)
     except (ValueError, KeyError, AttributeError, TypeError, InvalidOperation, OverflowError, RecursionError):
-        raise network.ProviderResponseError("Invalid TwexAPI response.") from None
+        error = network.ProviderResponseError("Invalid TwexAPI response.")
+        error.http_response = HTTPError(url, 200, "Invalid TwexAPI response", None, None)
+        raise error from None
 
 
 def post(item: dict, *, quoted: bool = False) -> dict:
@@ -273,15 +293,20 @@ def route(state: Path, enabled: bool, get, *, history: bool = False, check_balan
             except (OSError, network.ProviderResponseError) as error:
                 if isinstance(error, HTTPError) and error.code == 429:
                     raise
+                if observe := getattr(request_observer.get(), "fallback", None):
+                    observe("TwexAPI request failed", "twitter")
                 if history:
                     if status(state).get("exhausted"):
                         reason = "TwexAPI credits exhausted"
                     elif isinstance(error, HTTPError):
-                        reason = f"TwexAPI HTTP {error.code}"
+                        reason = f"TwexAPI {error.code} inside HTTP 200" if getattr(error,"api_status",None) else f"TwexAPI HTTP {error.code}"
                     elif isinstance(error, OSError):
                         reason = "TwexAPI network error"
                     else:
                         reason = "TwexAPI response could not be used"
                     raise RetryFx(reason) from None
+        elif enabled:
+            if observe := getattr(request_observer.get(), "fallback", None):
+                observe("TwexAPI credits exhausted", "twitter")
         return get(url, size, host)
     return request

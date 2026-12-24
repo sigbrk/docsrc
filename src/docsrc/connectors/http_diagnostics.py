@@ -48,7 +48,8 @@ def http_failure(error, provider, source_key, lane, at, *, request_url=None, aut
     if authenticated is None:
         authenticated = getattr(error, "subscriber_request", None)
     response = error if isinstance(error, HTTPError) else getattr(error, "http_response", None)
-    if not isinstance(response, HTTPError) or not 100 <= response.code <= 599:
+    if not isinstance(response, HTTPError) or not (100 <= response.code <= 599 or
+            getattr(response,"api_status",None) and urlsplit(response.url).hostname=="api.twexapi.io"):
         return None
 
     try:
@@ -69,6 +70,10 @@ def http_failure(error, provider, source_key, lane, at, *, request_url=None, aut
     if authenticated is not None:
         result["subscriber_request"] = authenticated
     if request.hostname == "api.twexapi.io":
+        if getattr(response,"api_status",None):
+            result.update(http_status=200,api_status=response.code)
+        elif response.code==200:
+            result["body_note"]="Invalid TwexAPI response"
         # A credentialed API may echo request fields. Keep only safe metadata.
         if request.path in {"/balance","/twitter/tweets-replies/page","/twitter/tweets/thread_by_id","/twitter/tweets/lookup"}:
             result["endpoint"]=request.path

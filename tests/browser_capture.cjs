@@ -1328,7 +1328,8 @@ async function assertArchiveHttpInspector(page,publication){
     }
     if(process.argv.includes("--twexapi")){
       const filename=path.join(root,"twitter.json");
-      fs.writeFileSync(filename,JSON.stringify({kind:"twitter",settings:{accounts:[{author_url:"https://x.com/Fixture"}]}}));
+      fs.writeFileSync(filename,JSON.stringify({kind:"twitter",settings:{accounts:[
+        {author_url:"https://x.com/Fixture"},{author_url:"https://x.com/Other",backend:"fxtwitter"}]}}));
       cli("connectors","configure",filename);
       await page.getByRole("button",{name:"Connectors",exact:true}).click();
       await page.evaluate(()=>refreshConnectors());
@@ -1356,6 +1357,24 @@ async function assertArchiveHttpInspector(page,publication){
       await card.getByLabel("Default X backend",{exact:true}).waitFor({state:"detached"});
       await providerView(card,"telemetry");
       await card.getByText(/TwexAPI · Balance unavailable/).waitFor();
+      const backendTabs=card.getByRole("navigation",{name:"Backend telemetry"});
+      for(const label of ["TwexAPI","FxTwitter","Overview"]){
+        await backendTabs.getByRole("button",{name:label,exact:true}).click();
+        assert.equal(await card.locator(".connector-live-polls").isVisible(),label==="Overview");
+        if(label!=="Overview")await card.locator(".connector-backends .connector-activity-plot").waitFor();
+      }
+      const ladder=await page.evaluate(()=>{
+        const at=new Date().toISOString(),shared={phase:"timeline",at,ended_at:at,duration_ms:10,status:200};
+        return livePollView({definition:{kind:"twitter"},status_at:at,enabled:true},
+          {started_at:at,finished_at:at,origin:"manual",outcome:"complete",steps:[
+            {...shared,host:"api.twexapi.io",api_status:403,response_id:"failed"},
+            {at,phase:"fallback",target:"FxTwitter",detail:"TwexAPI request failed"},
+            {...shared,host:"api.fxtwitter.com"}]}).rows;
+      });
+      assert.match(ladder.find(r=>r.error?.response_id==="failed").detail,/TwexAPI 403/);
+      assert.ok(ladder.some(r=>r.label==="Fallback"));
+      assert.ok(ladder.some(r=>r.label==="HTTP 200"));
+      assert.equal(new Set(ladder.map(r=>r.key)).size,ladder.length);
       let balance=0;
       await page.route("**/connectors/status",async route=>{
         const response=await route.fetch(),data=await response.json();
@@ -1370,8 +1389,27 @@ async function assertArchiveHttpInspector(page,publication){
       balance=800;
       await page.evaluate(()=>refreshConnectors());
       await card.getByText(/800 credits as of/).waitFor();
+      const pollPath="**/connectors/reference-twitter/actions";
+      const pending=[];
+      let unblock;
+      const both=new Promise(resolve=>{unblock=resolve;});
+      const snapshot=await page.evaluate(()=>connectorItems.find(item=>item.definition.kind==="twitter"));
+      await page.route(pollPath,async route=>{
+        pending.push(route.request().postDataJSON().author_url);
+        if(pending.length===2)unblock();
+        await both;
+        await route.fulfill({json:{...snapshot,coverage:"provider_window"}});
+      });
+      try{
+        await card.getByRole("button",{name:"Run once",exact:true}).click();
+        await page.locator("#status").filter({hasText:"2/2 authors attempted"}).waitFor({timeout:5000});
+        assert.deepEqual(pending.sort(),["https://x.com/Fixture","https://x.com/Other"]);
+      }finally{
+        unblock();
+        await page.unroute(pollPath);
+      }
       await providerView(card,"details");
-      await card.locator(".watched-author").getByRole("button",{name:"Edit",exact:true}).click();
+      await card.locator(".watched-author").filter({hasText:"Fixture"}).getByRole("button",{name:"Edit",exact:true}).click();
       const authorBackend=card.getByLabel("Author X backend",{exact:true});
       assert.equal(await authorBackend.locator("option").first().textContent(),"Inherit · TwexAPI with FxTwitter fallback");
       fs.unlinkSync(path.join(state,"api-keys","twexapi.key"));
