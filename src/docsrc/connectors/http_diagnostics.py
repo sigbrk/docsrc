@@ -48,7 +48,8 @@ def http_failure(error, provider, source_key, lane, at, *, request_url=None, aut
     if authenticated is None:
         authenticated = getattr(error, "subscriber_request", None)
     response = error if isinstance(error, HTTPError) else getattr(error, "http_response", None)
-    if not isinstance(response, HTTPError) or not 100 <= response.code <= 599:
+    if not isinstance(response, HTTPError) or not (100 <= response.code <= 599 or
+            getattr(response,"api_status",None) and urlsplit(response.url).hostname=="api.twexapi.io"):
         return None
 
     try:
@@ -68,10 +69,23 @@ def http_failure(error, provider, source_key, lane, at, *, request_url=None, aut
             result["endpoint"] = request.path
     if authenticated is not None:
         result["subscriber_request"] = authenticated
-    if body_json := getattr(response, "body_json", None):
-        result["body_json"] = body_json
-    if note := getattr(response, "body_note", None):
-        result["body_note"] = note
+    if request.hostname == "api.twexapi.io":
+        if getattr(response,"api_status",None):
+            result.update(http_status=200,api_status=response.code)
+        elif response.code==200:
+            result["body_note"]="Invalid TwexAPI response"
+        if message := getattr(response,"twex_message",None):
+            result["body_text"]=message
+        if note := getattr(response,"twex_note",None):
+            result["body_note"]=note
+        # A credentialed API may echo request fields. Keep only safe metadata.
+        if request.path in {"/balance","/twitter/tweets-replies/page","/twitter/advanced_search/page","/twitter/tweets/thread_by_id","/twitter/tweets/lookup"}:
+            result["endpoint"]=request.path
+    else:
+        if body_json := getattr(response, "body_json", None):
+            result["body_json"] = body_json
+        if note := getattr(response, "body_note", None):
+            result["body_note"] = note
 
     # Paths may contain private article slugs, tokens or opaque cursors.
     # Retain only known route templates and whether a continuation was requested.
@@ -121,6 +135,8 @@ def http_failure(error, provider, source_key, lane, at, *, request_url=None, aut
                 result["retry_after_at"] = retry_at.isoformat()
         except (ValueError, OverflowError):
             pass
+    if hint := getattr(response,"retry_seconds",None):
+        result["retry_after_seconds"]=max(result.get("retry_after_seconds",0),hint)
     ray = headers.get("CF-Ray", "")
     if re.fullmatch(r"[A-Fa-f0-9]{16}-[A-Z]{3}", ray):
         result["cloudflare_ray"] = ray

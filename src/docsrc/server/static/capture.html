@@ -177,6 +177,7 @@
 <input id="library-website" type="search" maxlength="253" aria-label="Website" placeholder="All websites" autocomplete="off">
 <ul id="library-website-suggestions" class="search-suggestions" aria-label="Website suggestions" hidden></ul></div>
 <label>Tag origin <select id="library-source-tag-origin"><option value="all">All documents</option><option value="manual">Manually tagged</option><option value="automated">Automatically tagged</option><option value="semantic">Semantically tagged</option></select></label>
+<label>X reposts <select id="library-reposts"><option value="">All documents</option><option value="only">Only RT @handle: posts</option></select></label>
 <label>Indexing <select id="library-indexed"><option value="">All documents</option><option value="true">Indexed</option><option value="false">Not indexed</option></select></label>
 <label>Sort by <select id="library-sort"><option value="">Default order</option><option value="newest">Newest saved</option><option value="oldest">Oldest saved</option><option value="title">Title A–Z</option></select></label>
 <label>Since <input id="library-since" placeholder="YYYY-MM-DD" maxlength="10"></label>
@@ -596,6 +597,22 @@
 <form id="tag-form"><label>Tags (one per line) <textarea id="tag-input" class="fit-textarea" rows="3" placeholder=" " required></textarea></label>
 <button id="tag-add">Add tags</button></form></section>
 </div></section>
+<section class="card" id="provider-keys">
+<div class="panel-heading"><h4>API keys</h4><button type="button" class="quiet" id="refresh-provider-credentials">Refresh credentials</button></div>
+<p class="muted">Keys are shared across this installation. Codex uses its own CLI sign-in.</p>
+<p role="status" id="provider-credential-status"></p>
+<div id="provider-key-list" class="rows"></div>
+<details id="direct-api-keys">
+<summary>Optional OpenAI and OpenRouter API keys</summary>
+<p class="muted">Only needed for direct API calls. OpenAI and OpenRouter models use these keys independently of CLI sign-in. OpenRouter also supports hosted vision and author resolution. Saving a key leaves provider selection and permissions unchanged.</p>
+<div id="direct-key-list" class="rows"></div>
+</details>
+</section>
+<section class="card" id="provider-cookies">
+<h4>Site cookies</h4>
+<p class="muted">Existing files stay in place. Shared Substack sessions apply only to native publication domains. Exact host cookies take precedence.</p>
+<div id="provider-cookie-list" class="rows"></div>
+</section>
 <section class="settings-group" aria-labelledby="settings-installation">
 <h3 id="settings-installation">Installation and access</h3>
 <div id="settings" class="card">
@@ -603,7 +620,7 @@
 <div id="installation-access"></div>
 <details class="disclosure installation-details"><summary>Paths and installation ID</summary><div id="installation-paths"></div></details>
 </div>
-<h4>Credentials</h4><p class="muted">Issue tokens with the trusted local CLI.</p><div id="credentials" class="rows"></div>
+<h4>Docsrc access tokens</h4><p class="muted">Issue tokens with the trusted local CLI.</p><div id="credentials" class="rows"></div>
 </section>
 </section>
 <section id="operations-page" class="dashboard-page" hidden><h2>Operations</h2><p class="muted">Inspect durable work and recover interrupted operations without acquiring new documents.</p><div id="ops"></div></section>

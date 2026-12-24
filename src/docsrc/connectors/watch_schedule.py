@@ -120,11 +120,16 @@ def new_state(definition: ScheduleDefinition,config: WatchSettings,account: Watc
 
 
 def initial_states(definition: ScheduleDefinition,config: WatchSettings,now: datetime) -> dict:
-    return {
-        member_key(account):new_state(definition,config,account,stamp(now),
-            stamp(now+timedelta(seconds=0 if isinstance(config, (RSSSettings, RedditSettings)) or account.priority else index*config.min_interval_seconds/max(1,len(config.accounts)))))
-        for index,account in enumerate(config.accounts)
-    }
+    groups={}
+    for account in config.accounts:
+        service=getattr(account,"backend",None) or getattr(config,"backend",None)
+        groups.setdefault(service,[]).append(account)
+    result={}
+    for members in groups.values():
+        for index,account in enumerate(members):
+            delay=0 if isinstance(config,(RSSSettings, RedditSettings)) or account.priority else index*config.min_interval_seconds/len(members)
+            result[member_key(account)]=new_state(definition,config,account,stamp(now),stamp(now+timedelta(seconds=delay)))
+    return result
 
 
 def states(row,config: WatchSettings) -> tuple[dict,str|None]:
@@ -208,7 +213,7 @@ def update_configuration(old_definition: ScheduleDefinition,old_config: WatchSet
             raise ValueError("finish the Reddit account’s open window before changing which items it polls")
         old_interval=interval(old_definition,old_config,previous,state)
         if isinstance(config,TwitterSettings):
-            if previous.include_replies!=account.include_replies:
+            if previous.include_replies!=account.include_replies or previous.include_reposts!=account.include_reposts:
                 state.pop("posting",None)
                 state["rate_per_day"]=None
                 state.pop("page_capacity",None)

@@ -295,7 +295,7 @@ class ConnectorConfigInput(Strict):
 
 class ConnectorControlInput(Strict):
     revision: int=Field(ge=1)
-    action: str=Field(pattern=r"^(pause|resume|poll|discard_pending|delete|remove_source|archive_start|archive_pause|archive_resume|archive_skip|archive_cancel)$")
+    action: str=Field(pattern=r"^(pause|resume|poll|discard_pending|delete|remove_source|archive_start|archive_start_full|archive_start_older|archive_pause|archive_resume|archive_skip|archive_cancel)$")
     digest: str | None=Field(default=None,pattern=r"^[0-9a-f]{64}$")
     generation: str | None=Field(default=None,pattern=r"^[0-9a-f]{32}$")
     author_url: str | None=Field(default=None,max_length=2048)
@@ -319,6 +319,7 @@ class ArchiveQuotaInput(Strict):
 
 class SearchInput(Strict):
     indexed: bool | None = None
+    reposts: bool = False
     sort: Literal["default","newest","oldest","title"] = "default"
     bookmarked: bool = False
     monitored_source: str = Field(default="",pattern=r"^(?:[0-9a-f]{32})?$")
@@ -345,7 +346,7 @@ class BookmarkInput(Strict):
 # (including downloads and destructive-operation planning) are not included.
 _METADATA_GET={"/api/v2/capture-tags","/api/v2/access","/api/v2/session","/api/v2/capabilities",
                "/api/v2/collections","/api/v2/name","/api/v2/overview","/api/v2/navigation-counts","/api/v2/operations","/api/v2/models/codex",
-               "/api/v2/settings","/api/v2/settings/server-transfers","/api/v2/sources","/api/v2/sources/profiles","/api/v2/sources/library-authors","/api/v2/connectors","/api/v2/connectors/status","/api/v2/connectors/activity","/api/v2/connectors/classifier","/api/v2/consumers",
+               "/api/v2/settings","/api/v2/settings/credentials","/api/v2/settings/server-transfers","/api/v2/sources","/api/v2/sources/profiles","/api/v2/sources/library-authors","/api/v2/connectors","/api/v2/connectors/status","/api/v2/connectors/activity","/api/v2/connectors/classifier","/api/v2/consumers",
                "/api/v2/connectors/substack/session-check","/api/v2/consumers/audit","/api/v2/consumers/waiting","/api/v2/library","/api/v2/library/tags","/api/v2/library/suggestions","/api/v2/library/withdrawn","/api/v2/staging","/api/v2/staging/suggestions","/api/v2/staging/examples","/api/v2/staging/classifier-audit",
                "/api/v2/index/status","/api/v2/index/activity","/api/v2/index/topics","/api/v2/index/authors","/api/v2/index/author-review",
                "/api/v2/index/proposals","/api/v2/index/dossiers","/api/v2/index/reviews"}
@@ -612,7 +613,7 @@ class Handler(BaseHTTPRequestHandler):
         route=unscoped_route(self.path)
         if route is None:
             return False
-        if route=="/api/v2/connectors/twitter/poll-tier":
+        if route in ("/api/v2/connectors/twitter/poll-tier","/api/v2/settings/credentials"):
             self._buffered_body=self._body()
             return False
         if route=="/api/v2/connectors/configure":
@@ -873,6 +874,21 @@ class Handler(BaseHTTPRequestHandler):
             return
         if principal.role!="owner":
             raise AuthorizationError("owner access required")
+        if path=="/api/v2/settings/credentials" and not scoped and not parsed.query:
+            from . import provider_credentials
+            state=lib.installation.state
+            if post:
+                change=self._model(provider_credentials.CredentialChange)
+                try:
+                    provider_credentials.update(state,change)
+                except UnicodeError:
+                    raise HttpError(422,"Use a valid UTF-8 credential file.") from None
+                except ValueError as exc:
+                    raise HttpError(422,str(exc)) from None
+                self._json(200,{"ok":True})
+            else:
+                self._json(200,provider_credentials.inventory(state))
+            return
         if path=="/api/v2/settings/server-transfers" and not scoped and not parsed.query:
             state=lib.installation.state
             if post:
@@ -1231,7 +1247,9 @@ class Handler(BaseHTTPRequestHandler):
         if path=="/api/v2/connectors" and not post:
             from docsrc.core.source_directory import source_choices
             from docsrc.connectors import archive
-            self._json(200,{"archive_quotas":[archive.quota_view(lib.db,p,scheduler.clock()) for p in sorted(archive.PROVIDERS)],
+            from docsrc.acquisition import twex
+            self._json(200,{"twexapi_ready":twex.configured(lib.installation.state),
+                            "archive_quotas":[archive.quota_view(lib.db,p,scheduler.clock()) for p in sorted(archive.QUOTA_PROVIDERS)],
                             "items":connector_items(),"kinds":scheduler.catalogue(),"source_choices":source_choices(lib.db,collection),
                             "classifier":admission_classifier.status(lib,actor,collection),
                             "scheduler":connector_heartbeat()})
@@ -1251,7 +1269,9 @@ class Handler(BaseHTTPRequestHandler):
         if path=="/api/v2/connectors/status" and not post:
             from docsrc.core.source_directory import source_choices
             from docsrc.connectors import archive
-            self._json(200,{"archive_quotas":[archive.quota_view(lib.db,p,scheduler.clock()) for p in sorted(archive.PROVIDERS)],
+            from docsrc.acquisition import twex
+            self._json(200,{"twexapi_ready":twex.configured(lib.installation.state),
+                            "archive_quotas":[archive.quota_view(lib.db,p,scheduler.clock()) for p in sorted(archive.QUOTA_PROVIDERS)],
                             "items":connector_items(),"source_choices":source_choices(lib.db,collection),"scheduler":connector_heartbeat(),
                             "classifier":admission_classifier.status(lib,actor,collection)})
             return
@@ -1458,7 +1478,7 @@ class Handler(BaseHTTPRequestHandler):
             result=Catalog(lib).search(actor,Selection(tuple(m.author),tuple(m.tags),tuple(m.kind),m.since,m.until,tuple(m.topics)),collection,
                                                query=m.query,limit=m.limit,offset=m.offset,dashboard_preview=preview,tag_origin=m.tag_origin,
                                                monitored_source=m.monitored_source,bookmarked=m.bookmarked,website=m.website,
-                                               indexed=m.indexed,sort=m.sort)
+                                               indexed=m.indexed,sort=m.sort,reposts=m.reposts)
             if m.dashboard_previews:
                 result["library_sequence"]=library_sequence(lib,collection)
             self._json(200,result)

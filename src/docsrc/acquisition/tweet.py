@@ -251,6 +251,13 @@ def tweet(locator: str, *, record: Artifact | None = None, include_thread: bool 
         responses.append({"url": origin, "name": asset.name, "sha256": asset.digest})
     # Exact responses and media are kept independently. The stable observation
     # index relates them without introducing capture timestamps into version identity.
+    if capture["provider"]=="fxtwitter-timeline" and any(
+            a.name=="timeline-page.json" and json.loads(a.data).get("provider")=="twexapi"
+            for a in article_observations if a.role=="provenance"):
+        capture["provider"]="twexapi-timeline"
+    elif capture["provider"]=="fxtwitter" and any(
+            origin.startswith("https://api.twexapi.io/") for origin,_ in fetcher.raw_responses):
+        capture["provider"]="twexapi"
     record = {"provider": capture["provider"], "status_id": status_id,
               "author_key": key, "responses": responses, "media": capture["media"],
               "media_inventory": capture["media_inventory"]}

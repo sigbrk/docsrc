@@ -17,6 +17,7 @@ from uuid import uuid4
 from docsrc.acquisition.network import Redirect, failure_detail
 from docsrc.acquisition.provider_read import request_observer
 from docsrc.core.models import fingerprint
+from . import backend_metrics
 from .http_diagnostics import http_failure, http_failure_cutoff, record_http_failure
 
 MAX_INSTANCES = 100
@@ -28,7 +29,7 @@ class LivePolls:
     Live and manual work can overlap. Finished runs never evict active ones.
     Values published under the lock are replaced, never mutated in place.
     """
-    def __init__(self, db=None, clock=lambda: datetime.now(timezone.utc)):
+    def __init__(self, db=None, clock=lambda: datetime.now(timezone.utc), *, registry=None):
         raw = os.getenv("DOCSRC_LIVE_POLL_HISTORY", "8")
         if not raw.isascii() or not raw.isdecimal() or len(raw) > 3 or not 1 <= int(raw) <= 100:
             raise ValueError("DOCSRC_LIVE_POLL_HISTORY requires an integer from 1 to 100")
@@ -38,6 +39,10 @@ class LivePolls:
         self.loaded = db is None
         self.lock = Lock()
         self.active: dict[str, LivePoll] = {}
+        if registry is None:
+            from .registry import CONNECTORS
+            registry = CONNECTORS
+        self.backend_hosts = {k:getattr(adapter,"backend_hosts",{}) for k,adapter in registry.items()}
         self.history: OrderedDict[tuple[str, str], deque] = OrderedDict()
 
     def now(self):
@@ -90,7 +95,7 @@ class LivePolls:
                 self.history[key] = deque((run for run in runs if run["finished_at"] > cutoff), maxlen=self.limit)
             self.persist(key)
 
-    def persist(self, key, response=None):
+    def persist(self, key, response=None, attempt=None):
         # Only the writer touches SQLite. Never wait for it holding the reader
         # lock, or commit unrelated work if a caller already has a transaction.
         if self.db is None or self.db.in_transaction:
@@ -99,13 +104,16 @@ class LivePolls:
         where = " WHERE instance_id=(SELECT id FROM connector_instances WHERE collection=? AND generation=?)"
         try:
             with self.db:
-                if response:
+                if response or attempt:
                     # Include failed lookups that the adapter handled internally
                     # (e.g. a recovered thread request or archive fallback).
                     row = self.db.execute("SELECT counts FROM connector_runtime" + where, key).fetchone()
                     if row:
                         accounting = json.loads(row[0])
-                        record_http_failure(accounting, response, self.clock())
+                        if response:
+                            record_http_failure(accounting, response, self.clock())
+                        if attempt:
+                            backend_metrics.record(accounting, *attempt)
                         accounting["live_polls"] = runs
                         self.db.execute("UPDATE connector_runtime SET counts=?" + where,
                                         (json.dumps(accounting, separators=(",", ":")), *key))
@@ -124,6 +132,12 @@ class LivePolls:
         with self.lock:
             self.active[run.id] = run
         return run
+
+    def busy(self, generation, source):
+        ref = fingerprint(source)
+        with self.lock:
+            return any(run.key[1] == generation and run.info.get("source_ref") == ref
+                       for run in self.active.values())
 
     def view(self, collection: str, generation: str) -> list[dict]:
         self.restore()
@@ -152,7 +166,12 @@ class LivePoll:
         self.info = dict(id=self.id, source=source, origin=origin, page=page, started_at=owner.now())
         if source_ref:
             self.info["source_ref"] = source_ref
-        self.steps: dict[str, dict] = {}
+        self.steps: dict[str | tuple, dict] = {}
+        self.services = owner.backend_hosts.get(kind, {})
+        self.last_failure = None
+
+    def fallback(self, reason, target):
+        self.mutate(lambda: self.step("fallback", detail=reason, target=target, failure=self.last_failure))
 
     def snapshot(self) -> dict:
         updated = max((s.get("ended_at", s["at"]) for s in self.steps.values()), default=self.info["started_at"])
@@ -160,7 +179,7 @@ class LivePoll:
 
     def step(self, name: str, **fields) -> None:
         # Coalesce item progress and repeated requests of the same kind.
-        # One bounded slot per phase, regardless of the number of items.
+        # One bounded slot per phase and service, regardless of item count.
         with self.owner.lock:
             if self.id not in self.owner.active:
                 return
@@ -204,7 +223,8 @@ class LivePoll:
         path = urlsplit(url).path
         phase = "request"
         if self.kind == "twitter":
-            phase = ("timeline" if path.endswith("/statuses") else
+            phase = ("timeline" if path.endswith("/statuses") or path in ("/twitter/tweets-replies/page","/twitter/advanced_search/page") else
+                     "request" if path=="/balance" else
                      "media" if host.endswith(".twimg.com") else "thread")
         elif self.kind == "substack":
             phase = "article" if path.startswith("/api/v1/posts/") else "listing" if path.endswith("/archive") else "feed"
@@ -217,8 +237,9 @@ class LivePoll:
             phase = "search" if path.endswith("/esearch.fcgi") else "records"
         started = time.monotonic()
         with self.owner.lock:
-            previous = self.steps.get(phase, {})
-            entry = dict(phase=phase, at=self.owner.now(), host=host, seconds=seconds, number=previous.get("number", 0)+1)
+            slot = (phase,self.services.get(host))
+            previous = self.steps.get(slot, {})
+            entry = dict(id=uuid4().hex, phase=phase, at=self.owner.now(), host=host, seconds=seconds, number=previous.get("number", 0)+1)
             if previous:
                 failed = previous.get("status", 0) >= 400 or "api_status" in previous or "error" in previous
                 entry["failed"] = previous.get("failed", 0) + int(failed)
@@ -230,15 +251,16 @@ class LivePoll:
                 if previous.get("status", 0) >= 400:
                     entry["last_failure"] = f'HTTP {previous["status"]}'
                 if "api_status" in previous:
-                    entry["last_failure"] = f'FxTwitter API {previous["api_status"]}'
+                    entry["last_failure"] = f'{host} API {previous["api_status"]}'
             if self.id in self.owner.active:
-                self.steps[phase] = entry
+                self.steps[slot] = entry
         self.mutate(lambda: self.owner.persist(self.key))
         try:
             yield
         except HTTPError as exc:
             response = self._diagnostic(exc)
-            self._response(entry, started, response=response, status=exc.code,
+            self._response(entry, started, response=response, status=200 if getattr(exc,"api_status",None) else exc.code,
+                           **({"api_status":exc.code} if getattr(exc,"api_status",None) else {}),
                            response_id=response["id"] if response else None)
             raise
         except Redirect:
@@ -246,7 +268,17 @@ class LivePoll:
             raise
         except Exception as exc:
             detail = failure_detail(exc) if isinstance(exc, (OSError, ValueError)) else "Request failed"
-            self._response(entry, started, error=detail)
+            response = self._diagnostic(exc)
+            if response:
+                detail = response.get("body_note") or detail
+            elif host in self.services:
+                # A transport failure has no HTTP status or provider body.
+                response = dict(id=uuid4().hex, at=self.owner.now(), host=host, status=None,
+                                source=self.info["source"], body_note=detail,
+                                lane="archive" if self.info["origin"]=="archive" else "poll")
+            self._response(entry, started, error=detail, response=response,
+                           invalid_response=bool(response and response["status"]==200),
+                           response_id=response["id"] if response else None)
             raise
         else:
             self._response(entry, started, status=200)
@@ -263,14 +295,36 @@ class LivePoll:
             if self.id not in self.owner.active:
                 return
             phase = "timeline" if urlsplit(error.url).path.endswith("/statuses") else "thread"
-            if step := self.steps.get(phase):
-                self.steps[phase] = dict(step, api_status=error.code, response_id=response["id"])
-        self.mutate(lambda: self.owner.persist(self.key, response))
+            slot = (phase,self.services.get(urlsplit(error.url).hostname))
+            if step := self.steps.get(slot):
+                self.steps[slot] = dict(step, api_status=error.code, response_id=response["id"])
+            attempt = self._attempt(self.steps[slot], True) if step else None
+        self.mutate(lambda: self.owner.persist(self.key, response, attempt))
+
+    def _attempt(self, entry, correction=False):
+        service = self.services.get(entry["host"], self.kind if not self.services else None)
+        if not service:
+            return None
+        status = entry.get("status")
+        error = ("API " + str(entry["api_status"]) if entry.get("api_status") else
+                 "Invalid response" if entry.get("invalid_response") else
+                 "Transport" if entry.get("error") else
+                 "HTTP " + str(status) if status and status >= 400 else None)
+        switch = self.steps.get("fallback")
+        attempt = dict(id=entry["id"], at=entry["ended_at"], phase=entry["phase"],
+                       lane="archive" if self.info["origin"] == "archive" else "live",
+                       source=self.info["source"], duration_ms=entry["duration_ms"], error=error,
+                       response_id=entry.get("response_id"), status=status,
+                       fallback=bool(switch and switch.get("target") == service))
+        return service, attempt, correction
 
     def _response(self, entry: dict, started: float, response=None, **fields) -> None:
         with self.owner.lock:
-            if self.id not in self.owner.active or self.steps.get(entry["phase"]) is not entry:
+            slot = (entry["phase"],self.services.get(entry["host"]))
+            if self.id not in self.owner.active or self.steps.get(slot) is not entry:
                 return
-            self.steps[entry["phase"]] = dict(entry, ended_at=self.owner.now(),
+            self.last_failure = dict(response_id=response["id"], at=response["at"]) if response else None
+            self.steps[slot] = dict(entry, ended_at=self.owner.now(),
                 duration_ms=round((time.monotonic()-started)*1000), **fields)
-        self.mutate(lambda: self.owner.persist(self.key, response))
+            attempt = self._attempt(self.steps[slot])
+        self.mutate(lambda: self.owner.persist(self.key, response, attempt))

@@ -895,6 +895,7 @@ class SchedulerTest(unittest.TestCase):
             before=dict(scheduler._row(item["id"]))
             counts=json.loads(before.pop("counts"))
             self.assertEqual(counts.pop("lease_configuration_revision"),lease.revision)
+            self.assertEqual(counts.pop("backend_leases")[endpoint]["epoch"],lease.epoch)
         with open_installation(self.state) as (i,db):
             recover_interrupted_polls(db)
             recover_interrupted_polls(db)
@@ -1231,8 +1232,12 @@ class SchedulerTest(unittest.TestCase):
             pub=Scheduler(lib,clock=self.clock,get=get)
             pub.configure(LOCAL_OWNER,ScheduleDefinition(kind="pubmed",settings={"query":"fixture"},
                           initial_mode="backfill",backfill_days=7,admission_default=AdmissionPolicy.AUTO_SAVE))
-            with patch("docsrc.connectors.pubmed.time.sleep"):
-                self.assertIsNone(pub.poll(LOCAL_OWNER,"reference-pubmed")["error_code"])
+            with patch("docsrc.acquisition.pacing.sleep") as wait:
+                result=pub.poll(LOCAL_OWNER,"reference-pubmed")
+                self.assertIsNone(result["error_code"])
+                self.assertEqual(result["backend_telemetry"][0]["rate"]["interval_seconds"],0.35)
+                wait.assert_called_once()
+                self.assertEqual(pub.poll(LOCAL_OWNER,"reference-pubmed")["deferred_reason"],"provider_pacing")
             row=lib.list(LOCAL_OWNER)[0]
             self.assertEqual(row["namespace"],"pubmed")
             self.assertEqual(lib.read_artifact(LOCAL_OWNER,row["document_id"],row["version_id"],"provider_record","pubmed.xml"),XML)

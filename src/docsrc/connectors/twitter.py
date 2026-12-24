@@ -25,6 +25,7 @@ DEFAULT_PRIORITY_INTERVAL_SECONDS = 600
 DEFAULT_PAGE_GAP_SECONDS = 15
 DEFAULT_BACKOFF_INITIAL_SECONDS = 30
 DEFAULT_BACKOFF_MAX_SECONDS = 300
+Backend = Literal["fxtwitter", "twexapi"]
 PollTier = Literal["high", "standard", "low"]
 POLL_TIERS = ("high", "standard", "low")
 
@@ -33,9 +34,11 @@ POLL_TIERS = ("high", "standard", "low")
 class TwitterPage(PollResult):
     usable: int
     capacity_sample: int | None
+    has_older: bool = False
 
 
 class TwitterAccount(SourceMetadata):
+    backend: Backend | None = None
     author_url: str = Field(max_length=2048)
     media: Literal["none","images","videos","all"] | None = None
     image_max_bytes: int = Field(default=8*1024**2,ge=1,le=25*1024**2)
@@ -43,6 +46,7 @@ class TwitterAccount(SourceMetadata):
     caption_language: str | None = Field(default=None, max_length=32)
     include_thread: bool = True
     include_replies: bool = True
+    include_reposts: bool = False
     reply_criteria: ReplyCriteria = "selective"
     admission: AdmissionPolicy | None = None
     policy: PolicyOverride | None = None
@@ -77,6 +81,8 @@ class TwitterAccount(SourceMetadata):
 
 
 class TwitterSettings(Config):
+    backend: Backend = "fxtwitter"
+
     accounts: list[TwitterAccount] = Field(min_length=1,max_length=100)
     adaptive_polling: bool = True
     default_media: Literal["none","images","videos","all"] = "images"
@@ -93,6 +99,9 @@ class TwitterSettings(Config):
     backoff_max_seconds: int = Field(default=DEFAULT_BACKOFF_MAX_SECONDS,ge=60,le=1800)
     page_size: int = Field(default=20,ge=1,le=100)
     archive_max_pages: int = Field(default=MAX_SCAN_PAGES,ge=1,le=10000)
+
+    def uses_twex(self, account: TwitterAccount) -> bool:
+        return (account.backend or self.backend) == "twexapi"
 
     @property
     def priority_count(self) -> int:
@@ -119,12 +128,25 @@ class TwitterSettings(Config):
 class TwitterConnector:
     kind="twitter"
     label="X / Twitter author timelines"
+    backends={"twitter":"FxTwitter","twexapi":"TwexAPI"}
+    backend_aliases={"fxtwitter":"twitter"}
+    backend_hosts={"api.twexapi.io":"twexapi","api.fxtwitter.com":"twitter"}
+
     contract_version=1
     config_model=TwitterSettings
     start_modes=("from_now","backfill")
 
+    @staticmethod
+    def backend_selector(config,installation):
+        from .twitter_schedule import live_provider
+        from docsrc.acquisition import twex
+        # Resolve credentials once per selection pass, even on large lists.
+        ready=any(map(config.uses_twex,config.accounts)) and twex.configured(installation)
+        return lambda account,state: live_provider(config,account,state) if ready else "twitter"
+
     def hosts(self,config: TwitterSettings) -> frozenset[str]:
-        return frozenset({HOST})
+        from docsrc.acquisition.twex import HOST as TWEX_HOST
+        return frozenset({HOST, TWEX_HOST}) if any(map(config.uses_twex, config.accounts)) else frozenset({HOST})
 
     def identity_scope(self,config: TwitterSettings):
         # The collection owns one watch list. The scheduler binds each
@@ -161,7 +183,7 @@ class TwitterConnector:
         account=config.accounts[0]
         requested=min(config.page_size,context.limits.items)
         page=fetch_page(account.author_url,begin=begin,end=context.end,
-            count=requested,cursor=current,
+            count=requested,cursor=current,include_reposts=account.include_reposts,
             include_replies=account.include_replies,include_thread=account.include_thread,media=account.media or config.default_media,
             image_max_bytes=account.image_max_bytes,video_max_bytes=account.video_max_bytes,caption_language=account.caption_language,
             get=context.fetch,max_page_bytes=min(MAX_PAGE_BYTES,context.limits.bytes),
@@ -194,5 +216,5 @@ class TwitterConnector:
             page.next_cursor is not None or page.scanned>=requested) else None
         if page.next_cursor is not None and older<OLDER_PAGE_BOUNDARY:
             next_cursor={**state,"pages":pages,"cursor":page.next_cursor,"seen":history,"older_pages":older}
-            return TwitterPage(discoveries,next_cursor,"continuation",page.usable,sample)
-        return TwitterPage(discoveries,reset,"provider_window",page.usable,sample)
+            return TwitterPage(discoveries,next_cursor,"continuation",page.usable,sample,page.has_older)
+        return TwitterPage(discoveries,reset,"provider_window",page.usable,sample,page.has_older)

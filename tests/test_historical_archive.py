@@ -515,9 +515,14 @@ class ArchiveTest(unittest.TestCase):
             job=self.step(s,0)
             self.assertEqual(job["status"],"running")
             self.assertEqual(job["due_at"],archive.stamp(self.now+timedelta(minutes=15)))
+            blocked=s.poll(LOCAL_OWNER,item["id"])
+            self.assertEqual(blocked["deferred_until"],job["due_at"])
+            self.assertEqual(blocked["backend_telemetry"][0]["rate"]["effective_per_hour"],0)
             s.get=self.get
             job=self.step(s,15)
             self.assertEqual(job["pending"],2,job)
+            rate=s.list(LOCAL_OWNER)[0]["backend_telemetry"][0]["rate"]
+            self.assertEqual((rate["configured_per_hour"],rate["effective_per_hour"]),(120,60))
 
     def test_quota_increase_wakes_rate_limited_job_after_cooldown(self):
         with open_installation(self.state) as (i,db):

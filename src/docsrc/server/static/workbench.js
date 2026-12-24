@@ -151,6 +151,7 @@ const desk=(()=>{
       for(const card of cards)card.hidden=label!==group;
     }
     if(group==="Storage")void loadServerTransferStorage();
+    if(group==="Credentials")void loadProviderCredentials();
     if(group==="Collections")void loadCollectionSettings();
   }
   function undoSettings(){
@@ -199,7 +200,7 @@ const desk=(()=>{
     add("Indexing",card("semantic-review-mode-form"));
     add("Delivery",jump("Retention and recovery","Open delivery settings","consumers-page"));
     add("Storage",field("server-transfer-storage"),card("obsidian-routing"),field("settings"));
-    add("Credentials",field("settings-installation").parentElement);
+    add("Credentials",field("provider-keys"),field("provider-cookies"),field("settings-installation").parentElement);
     for(const id of ["settings-browser-preferences","settings-collection-preferences"])field(id).parentElement.remove();
     const index=[];
     for(const [name,{cards}] of settingGroups){
@@ -327,7 +328,7 @@ const desk=(()=>{
     const sort=field(prefix+"-sort");
     sort.addEventListener("change",()=>rememberOrder(prefix));
     if(!stage){
-      sort.onchange=field("library-indexed").onchange=report(submitLibrarySearch);
+      sort.onchange=field("library-reposts").onchange=field("library-indexed").onchange=report(submitLibrarySearch);
     }else{
       const toolbar=form.querySelector(".queue-search");
       toolbar.append(field("stage-classify"),field("stage-reclassify"));
@@ -1197,7 +1198,7 @@ const desk=(()=>{
     const columns=[
       ["Source",s=>isFeedKind(kind)?rssFeedName(s.endpoint):connectorHandle(s)||s.endpoint],
       ["Status",s=>s.queued_addition?"Queued":s.error_code?"Failed":s.pending_batch?"Pending":!s.enabled||!item.enabled?"Paused":
-        item.progress?.account===s.author_url&&["discovering","admitting"].includes(item.progress.phase)?"Polling":s.overdue_seconds>0?"Overdue":"Enabled"],
+        s.backend_active||item.progress?.account===s.author_url&&["discovering","admitting"].includes(item.progress.phase)?"Polling":s.overdue_seconds>0?"Overdue":"Enabled"],
       ["Last success",s=>s.last_success],
       ["Next poll",s=>s.due_at],
       ["Discovered",s=>s.intake_progress?.discovered??s.acceptance?.discovered],
@@ -1208,6 +1209,11 @@ const desk=(()=>{
       ["Routing",s=>humanLabel(sourceRouting(s,item).mode||"")],
     ];
     if(kind==="twitter")columns.splice(2,0,["Tier",s=>xPollTier(s)]);
+    if(item.backend_telemetry?.length>1){
+      const label=id=>item.backend_telemetry.find(b=>b.id===id)?.label||"—";
+      columns.splice(2,0,["Backend",s=>label(s.configured_backend)+(s.backend_override?" · override":" · default")],
+        ["Last used",s=>label(s.last_backend)+(s.last_backend&&s.last_backend!==s.configured_backend?" · fallback":"")]);
+    }
     const ordered=orderWatchMembers(sources,connectorWatchOrder.get(item.generation));
     const root=el(parent,"div","monitor-table");
     const tools=el(root,"div","desk-tools");

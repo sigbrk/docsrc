@@ -220,6 +220,13 @@ def _prepared_reply_preview(directory: Path,plan: dict,timeline: dict|None=None)
                 continue
             thread=response.get("thread")
             candidates=[response.get("status"),response.get("tweet"),*(thread[:100] if isinstance(thread,list) else [])]
+            if isinstance(response.get("data"),list):
+                from docsrc.acquisition.twex import post
+                for item in response["data"][:100]:
+                    try:
+                        candidates.append(post(item))
+                    except (KeyError,ValueError,TypeError,AttributeError,OverflowError):
+                        continue
             for value in candidates:
                 try:
                     node=validate_status(value)
@@ -601,7 +608,7 @@ class Staging:
         directory,prepared=self._payload(row,"prepared_payload")
         for packet in prepared["packets"]:
             provenance=packet["provenance"]
-            if provenance["producer"]!="native-tweet-fetch" or provenance["detail"]!="fxtwitter-timeline":
+            if provenance["producer"]!="native-tweet-fetch" or provenance["detail"] not in ("fxtwitter-timeline","twexapi-timeline"):
                 continue
             for entry in packet["assets"]:
                 if (entry["role"],entry["name"])==("provenance","observation.json"):
@@ -1464,6 +1471,25 @@ class Staging:
         self._review_permission(actor, collection)
         return self._summary(self._row(collection,candidate_id), preview=True)
 
+    def _connector_tweet_transport(self, row, locator: str):
+        """Only use paid reads for a still-configured source of this candidate."""
+        from docsrc.acquisition import twex
+        from docsrc.acquisition.tweet import live_http
+        from docsrc.acquisition.tweet_identity import twitter_key_from_url
+        from docsrc.connectors.twitter import TwitterSettings
+        settings=self.db.execute("""SELECT json_extract(i.definition,'$.settings')
+            FROM connector_instances i JOIN stage_requests r
+            ON r.collection=i.collection AND r.actor='connector-'||i.generation
+            WHERE r.collection=? AND r.candidate_id=? AND json_extract(i.definition,'$.kind')='twitter'
+            LIMIT 1""",(row["collection"],row["id"])).fetchone()
+        if settings:
+            config=TwitterSettings.model_validate_json(settings[0])
+            handle=twitter_key_from_url(locator)
+            if handle and any(config.uses_twex(a) and twitter_key_from_url(a.author_url)==handle
+                              for a in config.accounts):
+                return twex.tweet_transport(self.library.installation.state,live_http)
+        return None
+
     def reply_context_steps(self,actor: Actor,candidate_id: str,revision: int,collection: str="reference"):
         """Read one verified immediate parent for an existing timeline reply.
 
@@ -1500,7 +1526,9 @@ class Staging:
             focal={"id":live_status_id(preview["url"]),"url":preview["url"],"text":preview["text"],
                    "created_at":preview["published_at"],"author":{"screen_name":preview["handle"]},
                    "replying_to":preview.get("reply_handle")}
-            reference,parent,_=yield IO(lambda:resolve_reply_context(focal,reference=reference))
+            transport=self._connector_tweet_transport(row,preview["url"])
+            get=(lambda url,size,host:transport(url,limit=size,retries=1)) if transport else None
+            reference,parent,_=yield IO(lambda:resolve_reply_context(focal,reference=reference,get=get))
             post=_tweet_post_preview(parent,8192,reference["id"])
         except HTTPError as exc:
             current()
@@ -1756,6 +1784,8 @@ class Staging:
                 request=replace(request,tweet_media=timeline_media,
                                 large_media_override=request.large_media_override and timeline_media!="none")
             profile = validate_request(request)
+            if profile=="tweet" and tweet_transport is None:
+                tweet_transport=self._connector_tweet_transport(row,request.locator)
             media_cache=self._tweet_media_cache(row) if profile=="tweet" else {}
             if request.vision_model and not (actor.can_use_hosted_vision and command.allow_hosted_vision):
                 raise CoreError("hosted vision requires explicit authorized reviewer approval")

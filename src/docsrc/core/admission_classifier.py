@@ -6,6 +6,7 @@ module does not create source versions or invoke semantic indexing.
 """
 from __future__ import annotations
 
+from functools import partial
 from collections import Counter
 from datetime import datetime,timedelta,timezone
 import json
@@ -1245,7 +1246,8 @@ def assess_steps(library,collection: str,principal: str,plan: dict,entries: list
         if progress:
             progress(len(batch))
         try:
-            result=yield IO(lambda:(provider or infer)(config.model,SYSTEM,wire,
+            state=library.installation.state
+            result=yield IO(lambda:(provider or partial(infer,installation_state=state))(config.model,SYSTEM,wire,
                 max_output_tokens=config.max_output_tokens,output_schema=schema),connector_generation=connector_generation)
             if not isinstance(result,Inference):
                 raise ValueError("invalid inference result")

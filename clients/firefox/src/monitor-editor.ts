@@ -191,6 +191,7 @@ function renderForm(m:Monitoring,form:HTMLFormElement,storageKey:string,draft:Au
     const checks=el('div','','checks');discovery.append(checks);
     const enabled=box(checks,'Monitor this author',a.enabled);
     const thread=box(checks,'Include author thread',a.include_thread);
+    const reposts=box(checks,'Include reposts',a.include_reposts??false);
     const timing=el('div');discovery.append(timing);
     const selectedTier=a.poll_tier??(a.priority?'high':'standard');
     const atHighLimit=selectedTier!=='high'&&m.priority_count>=m.priority_author_limit;
@@ -244,7 +245,7 @@ function renderForm(m:Monitoring,form:HTMLFormElement,storageKey:string,draft:Au
     const fields:Record<string,EditorField>={
         ...(source?{source}:{}),...(researchPriority?{researchPriority}:{}),reason,
         ...origin.fields,admission,archive,delivery,...Object.fromEntries(rubrics),
-        enabled,thread,tier,initial,poll,days,media,image,video,
+        enabled,thread,reposts,tier,initial,poll,days,media,image,video,
     };
     const readDraft=():DraftValues=>({
         ...Object.fromEntries(Object.entries(fields).map(([key,field])=>[key,fieldValue(field)])),
@@ -316,7 +317,7 @@ function renderForm(m:Monitoring,form:HTMLFormElement,storageKey:string,draft:Au
             const account:Account={...a,admission:null,enabled:enabled.checked,priority:tierValue==='high',
                 ...(a.poll_tier===undefined?{}:{poll_tier:tierValue as PollTier}),monitoring_reason:reason.value,source_identity:sourceIdentity,
                 ...(researchPriority?{research_priority:choiceValue(researchPriority) as ResearchPriority}:{}),
-                discovery_context:origin.read(),media:optional(choiceValue(media)),include_replies:choiceValue(replies)!=='disabled',reply_criteria:preferred,include_thread:thread.checked,
+                discovery_context:origin.read(),media:optional(choiceValue(media)),include_replies:choiceValue(replies)!=='disabled',reply_criteria:preferred,include_thread:thread.checked,include_reposts:reposts.checked,
                 poll_interval_seconds:poll.value?Math.round(Number(poll.value)*60):null,
                 image_max_bytes:Math.round(Number(image.value)*1048576),video_max_bytes:Math.round(Number(video.value)*1048576),
                 initial_mode:m.monitored?a.initial_mode:initialValue,

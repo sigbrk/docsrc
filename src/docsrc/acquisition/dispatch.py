@@ -286,7 +286,7 @@ def produce(request: AcquisitionRequest, *, installation_state: Path | None = No
     if profile in VISION_PROFILES:
         return tuple(replace(p, metadata=tagged(p), assets=(*p.assets, *request.evidence),
                              observation_assets=(*p.observation_assets, *request.observation_assets))
-                     for p in screenshot(request, profile))
+                     for p in screenshot(request, profile, installation_state=installation_state))
     if profile == "bookmark":
         assert request.locator is not None
         packet = bookmark(request.locator)

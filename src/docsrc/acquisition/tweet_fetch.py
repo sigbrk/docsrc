@@ -7,12 +7,25 @@ import re
 import time
 import urllib.error
 from typing import Callable
+from contextlib import nullcontext
 from urllib.parse import urlparse, urlsplit, urljoin
 
 from .network import Redirect, clean_url, fetch, failure_detail, error_json_preview, MAX_ERROR_JSON_BYTES, ProviderBody
 from .provider_read import request_observer
 
 from .tweet_identity import live_status_id, live_node_id, live_date_fields, normalize_twitter_author_key, twitter_key_from_url
+
+
+class TweetResponse(bytes):
+    """Keep wire evidence and its origin alongside a provider's parsed representation."""
+    origin: str
+    parsed: dict
+
+    def __new__(cls, raw: bytes, origin: str, parsed: dict):
+        value = super().__new__(cls, raw)
+        value.origin = origin
+        value.parsed = parsed
+        return value
 
 
 LIVE_TWEET_SETTINGS = {
@@ -64,7 +77,7 @@ def check_api_retryable_status(url: str, data: bytes) -> None:
 
 
 def live_http(url: str, *, media: bool = False, retries: int = 2,
-              limit: int | None = None, on_attempt=None, on_error=None) -> bytes:
+              limit: int | None = None, request_scope=None) -> bytes:
     """Original allowlist/retry policy on the shared public-origin transport."""
     live_check_http_url(url, media)
     limit = limit if limit is not None else (LIVE_MEDIA_LIMIT if media else LIVE_JSON_LIMIT)
@@ -79,26 +92,21 @@ def live_http(url: str, *, media: bool = False, retries: int = 2,
             current = clean_url(url,provider_request=True)
             for _ in range(4):
                 live_check_http_url(current, media)
-                if on_attempt is not None:
-                    on_attempt(current)
                 try:
-                    data = fetch(current, limit, urlsplit(current).hostname or '',
-                                 allow_redirects=True, http_errors=True,
-                                 **({"capture_error_json":True} if not media and on_error is not None else {}),
-                                 user_agent="ingest-source/1.0 (local tweet archive)",
-                                 accept="*/*" if media else "application/json",
-                                 timeout=timeout, read_seconds=timeout*3)
-                    if not isinstance(data, bytes):
-                        raise ValueError('unexpected tweet response')
-                    if not media and on_error is not None:
-                        check_api_retryable_status(current,data)
-                    return data
+                    with request_scope(current) if request_scope else nullcontext():
+                        data = fetch(current, limit, urlsplit(current).hostname or '',
+                                     allow_redirects=True, http_errors=True,
+                                     **({"capture_error_json":True} if not media and request_scope is not None else {}),
+                                     user_agent="ingest-source/1.0 (local tweet archive)",
+                                     accept="*/*" if media else "application/json",
+                                     timeout=timeout, read_seconds=timeout*3)
+                        if not isinstance(data, bytes):
+                            raise ValueError('unexpected tweet response')
+                        if not media and request_scope is not None:
+                            check_api_retryable_status(current,data)
+                        return data
                 except Redirect as redirect:
                     current = clean_url(urljoin(current, redirect.location))
-                except Exception as error:
-                    if on_error is not None:
-                        on_error(current,error)
-                    raise
             raise ValueError('tweet redirect limit exceeded')
         except urllib.error.HTTPError as exc:
             if exc.code not in (408, 500, 502, 503, 504) or attempt + 1 == retries:
@@ -175,7 +183,10 @@ class LiveTweetFetcher:
 
     def request_json(self, url, retries=2):
         raw = self.transport(url, retries=retries)
-        obj = json.loads(raw)
+        if isinstance(raw, TweetResponse):
+            url, obj = raw.origin, raw.parsed
+        else:
+            obj = json.loads(raw)
         if not isinstance(obj, dict):
             raise ValueError('invalid tweet API response')
         # Immutable evidence: clone before adding translations to API objects.

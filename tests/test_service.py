@@ -136,6 +136,61 @@ class ServiceTest(unittest.TestCase):
         self.assertEqual(code,202,body)
         return json.loads(body)
 
+    def test_provider_credentials_owner_only_and_write_only(self):
+        from docsrc.acquisition import twex, substack
+        endpoint="/api/v2/settings/credentials"
+        shared=self.state/"cookies"/"substack.com"/"substack.com.cookie"
+        shared.parent.parent.mkdir(mode=0o700)
+        shared.parent.mkdir(mode=0o700)
+        original=b"substack.sid=synthetic-existing\n"
+        shared.write_bytes(original)
+        shared.chmod(0o600)
+        self.start()
+        headers=self.login()
+        def inventory():
+            items=self.owner_call("GET",endpoint)["items"]
+            self.assertNotIn("synthetic",json.dumps(items))
+            return {(row["provider"],row["host"]):row for row in items}
+        self.assertNotEqual(inventory()["substack","substack.com"]["revision"],"missing")
+        self.assertEqual(shared.read_bytes(),original)
+        add={"action":"save","provider":"twexapi","value":"synthetic-1","revision":"missing"}
+        for method in ("GET","POST"):
+            self.assertEqual(self.http(method,endpoint,add if method=="POST" else None,self.bearer())[0],403)
+        self.assertEqual(self.http("POST",endpoint,add,{**headers,"X-CSRF-Token":"invalid"})[0],403)
+        self.assertFalse((self.state/"api-keys").exists())
+        self.assertEqual(self.owner_call("POST",endpoint,add),{"ok":True})
+        path=self.state/"api-keys"/"twexapi.key"
+        self.assertEqual(path.stat().st_mode & 0o777,0o600)
+        self.assertEqual(path.parent.stat().st_mode & 0o777,0o700)
+        self.assertEqual(twex.key(self.state),"synthetic-1")
+        self.assertFalse((self.state/"cookies"/"twexapi.io").exists())
+        rev=inventory()["twexapi",""]["revision"]
+        self.assertEqual(self.http("POST",endpoint,add,headers)[0],409)
+        self.owner_call("POST",endpoint,{**add,"value":"synthetic-2","revision":rev})
+        for invalid in ({"value":"synthetic invalid"},{"host":"../secrets"},{"path":"synthetic"},
+                        {"provider":"substack","host":"../example.org"},{"provider":"youtube"},
+                        {"provider":"substack","host":"fixture.substack.com"}):
+            code,_,raw=self.http("POST",endpoint,{**add,**invalid},headers)
+            self.assertEqual(code,422,raw)
+            self.assertNotIn(b"synthetic",raw)
+        self.assertEqual(twex.key(self.state),"synthetic-2")
+        self.owner_call("POST",endpoint,{**add,"provider":"substack","host":"fixture.substack.com",
+                                      "value":"connect.sid=synthetic-new"})
+        self.assertEqual(substack.session_cookie("fixture.substack.com",installation_state=self.state),
+                         "connect.sid=synthetic-new")
+        self.stop()
+        self.start()
+        self.login()
+        current=inventory()
+        self.assertEqual(twex.key(self.state),"synthetic-2")
+        for pair in (("twexapi",""),("substack","fixture.substack.com")):
+            self.owner_call("POST",endpoint,{"provider":pair[0],"host":pair[1],
+                                             "revision":current[pair]["revision"],"action":"remove"})
+        self.assertFalse(path.exists())
+        self.assertEqual(shared.read_bytes(),original)
+        self.assertEqual(substack.session_cookie("fixture.substack.com",installation_state=self.state),
+                         "substack.sid=synthetic-existing")
+
     def test_semantic_worker_commands_while_service_runs(self):
         from docsrc.cli import parser
         from docsrc.core.semantic_provider import Inference

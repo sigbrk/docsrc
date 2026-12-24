@@ -316,6 +316,13 @@ async function assertLibraryWebsiteFilters(page) {
     await request;
     await chip("Substack").waitFor({state:"hidden"});
     await page.getByRole("button",{name:"Clear filters",exact:true}).click();
+    await openQueueFilters(page,"library");
+    const reposts=page.locator("#library-reposts");
+    const matches=page.waitForResponse(r=>r.url().endsWith("/library/search")&&r.request().postDataJSON()?.reposts);
+    await reposts.selectOption("only");
+    assert.equal((await matches).status(),200);
+    await page.getByRole("button",{name:"Clear filters",exact:true}).click();
+    assert.equal(await reposts.inputValue(),"");
   }finally{
     await page.unroute(suggestions);
     await page.getByRole("button",{name:"Overview",exact:true}).click();
@@ -1230,7 +1237,9 @@ async function assertArchiveHttpInspector(page,publication){
       if(service.exitCode!==null)throw Error("Fixture service exited");
       try {
         const descriptor=JSON.parse(fs.readFileSync(path.join(state,"service.json"),"utf8"));
-        if((await fetch(descriptor.http_origin+"/",{signal:AbortSignal.timeout(1000)})).ok) {
+        const probe=await fetch(descriptor.http_origin+"/",{signal:AbortSignal.timeout(1000)});
+        await probe.arrayBuffer();
+        if(probe.ok) {
           origin=descriptor.http_origin;break;
         }
       }catch{}
@@ -1265,6 +1274,239 @@ async function assertArchiveHttpInspector(page,publication){
     assert.equal(await page.getByText("Full access without sign-in",{exact:true}).count(),0);
     assert.equal(await page.locator("#session-label").textContent(),trusted?"Trusted local access":"Owner session");
     await assertConnectorCache(page,catalogue);
+    if(process.argv.includes("--provider-credentials")){
+      const shared=path.join(state,"cookies","substack.com","substack.com.cookie");
+      const youtube=path.join(state,"cookies","youtube.com","youtube.com.cookie");
+      const existing="# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t0\tSID\texisting-youtube\n";
+      for(const [name,body] of [[shared,"substack.sid=existing-shared"],[youtube,existing]]){
+        fs.mkdirSync(path.dirname(name),{recursive:true,mode:0o700});
+        fs.writeFileSync(name,body,{mode:0o600});
+      }
+      await page.getByRole("button",{name:"Settings",exact:true}).click();
+      await settingsTab(page,"Credentials");
+      const action=name=>page.getByRole("button",{name,exact:true});
+      const dialog=page.getByRole("dialog");
+      const save=async()=>{
+        await action("Save credential").click();
+        await dialog.waitFor({state:"detached"});
+      };
+      await action("Replace YouTube cookies").waitFor();
+      await action("Replace Substack · shared cookies").waitFor();
+      assert.equal(await page.locator("#provider-cookie-list").getByText("Readable",{exact:true}).count(),2);
+      assert.equal(await action("Add OpenAI key").isVisible(),false);
+      await page.locator("#direct-api-keys summary").click();
+      await action("Add OpenAI key").waitFor();
+      await page.locator("#direct-api-keys summary").click();
+      await action("Add TwexAPI key").click();
+      const key=dialog.getByLabel("API key");
+      assert.equal(await key.getAttribute("type"),"password");
+      await key.fill("synthetic-initial");
+      await save();
+      await action("Replace TwexAPI key").click();
+      assert.equal(await key.inputValue(),"");
+      await key.fill("synthetic-rotated");
+      await save();
+      const filename=path.join(state,"api-keys","twexapi.key");
+      assert.equal(fs.readFileSync(filename,"utf8"),"synthetic-rotated");
+      await action("Add publication cookie").waitFor();
+      assert.equal(await page.locator("#provider-cookie-list").getByText("Readable",{exact:true}).count(),2);
+      await action("Add publication cookie").click();
+      await dialog.getByLabel("Publication hostname").fill("fixture.example.org");
+      await dialog.getByLabel("Session cookie").fill("substack.sid=synthetic-session");
+      await save();
+      await action("Remove fixture.example.org").waitFor();
+      assert.equal(fs.readFileSync(shared,"utf8"),"substack.sid=existing-shared");
+      assert.equal(fs.readFileSync(youtube,"utf8"),existing);
+      await action("Replace YouTube cookies").click();
+      const jar="# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t0\tSID\tsynthetic-youtube\n";
+      await dialog.getByLabel("YouTube cookie file").setInputFiles({
+        name:"cookies.txt",mimeType:"text/plain",buffer:Buffer.from(jar)});
+      await save();
+      await action("Remove YouTube").waitFor();
+      assert.equal(fs.readFileSync(path.join(state,"cookies","youtube.com","youtube.com.cookie"),"utf8"),jar);
+      assert.ok(!await page.evaluate(()=>[document.body.innerText,JSON.stringify(localStorage),JSON.stringify(sessionStorage)]
+        .some(text=>text.includes("synthetic-rotated")||text.includes("synthetic-session"))));
+      await action("Remove TwexAPI").click();
+      await dialog.getByRole("button",{name:"Remove",exact:true}).click();
+      await action("Add TwexAPI key").waitFor();
+      assert.equal(fs.existsSync(filename),false);
+      await page.setViewportSize({width:390,height:844});
+      assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth+1));
+      assert.deepEqual(errors,[]);
+      console.log("Provider key rotation, scoped cookies, upload and removal passed");
+      return;
+    }
+    if(process.argv.includes("--twexapi")){
+      const filename=path.join(root,"twitter.json");
+      fs.writeFileSync(filename,JSON.stringify({kind:"twitter",settings:{accounts:[
+        {author_url:"https://x.com/Fixture"},{author_url:"https://x.com/Other",backend:"fxtwitter"}]}}));
+      cli("connectors","configure",filename);
+      await page.getByRole("button",{name:"Connectors",exact:true}).click();
+      await page.evaluate(()=>refreshConnectors());
+      await page.getByRole("tab",{name:"X / Twitter",exact:true}).click();
+      const card=page.locator('#connector-list > [data-connector-kind="twitter"]');
+      await card.getByRole("button",{name:"Connector settings",exact:true}).click();
+      const wait=await page.evaluate(()=>{
+        const item={enabled:true,definition:{kind:"twitter"},status_at:"2026-01-01T07:00:18Z"};
+        const run={origin:"archive",steps:[],outcome:"deferred",code:"archive_quota",quota_provider:"twitter",
+          wait_reason:"archive_pacing",request_limit:120,fallback_reason:"TwexAPI HTTP 403",
+          started_at:item.status_at,finished_at:item.status_at,due_at:"2026-01-01T07:00:36Z"};
+        return livePollView(item,run).rows.at(-1).detail;
+      });
+      assert.match(wait,/FxTwitter.*Archive request spacing.*120\/h.*TwexAPI HTTP 403.*Eligible in 18 s/);
+      const backend=card.getByLabel("Default X backend",{exact:true});
+      const option=backend.locator('option[value="twexapi"]');
+      assert.equal(await option.evaluate(el=>el.disabled),true);
+      assert.equal(await backend.locator('option[value="fxtwitter"]').evaluate(el=>el.disabled),false);
+      fs.mkdirSync(path.join(state,"api-keys"),{mode:0o700});
+      fs.writeFileSync(path.join(state,"api-keys","twexapi.key"),"synthetic-key",{mode:0o600});
+      await page.evaluate(()=>refreshConnectors());
+      await page.waitForFunction(()=>document.querySelector('option[value="twexapi"]:enabled'));
+      await backend.selectOption("twexapi");
+      await card.getByRole("button",{name:"Save connector",exact:true}).click();
+      await card.getByLabel("Default X backend",{exact:true}).waitFor({state:"detached"});
+      await providerView(card,"telemetry");
+      await card.getByText(/TwexAPI · Balance unavailable/).waitFor();
+      for(const [key,checked] of [["archive_resume_at",true],["archive_search_before",false]]){
+        await page.evaluate(key=>confirmArchive({definition:{kind:"twitter"},enabled:true},
+          {[key]:new Date().toISOString()},{}),key);
+        const dialog=page.getByRole("dialog",{name:"Archive history",exact:true});
+        assert.equal(await dialog.getByRole("checkbox").isChecked(),checked);
+        if(!checked)await dialog.getByText(/15 credits per result/).waitFor();
+        await dialog.getByRole("button",{name:"Cancel"}).click();
+      }
+      const backendTabs=card.getByRole("navigation",{name:"Backend telemetry"});
+      for(const label of ["TwexAPI","FxTwitter","Overview"]){
+        await backendTabs.getByRole("button",{name:label,exact:true}).click();
+        assert.equal(await card.locator(".connector-live-polls").isVisible(),label==="Overview");
+        if(label!=="Overview"){
+          await card.locator(".connector-backends .connector-activity-plot").waitFor();
+          await card.getByText("Configured rate",{exact:true}).waitFor();
+          await card.getByText("Effective rate",{exact:true}).waitFor();
+        }else await card.getByText("Configured / effective per hour",{exact:true}).waitFor();
+      }
+      const ladder=await page.evaluate(()=>{
+        const at=new Date().toISOString(),shared={phase:"timeline",at,ended_at:at,duration_ms:10,status:200};
+        return livePollView({definition:{kind:"twitter"},status_at:at,enabled:true},
+          {started_at:at,finished_at:at,origin:"manual",outcome:"complete",steps:[
+            {...shared,host:"api.twexapi.io",api_status:403,response_id:"failed"},
+            {at,phase:"fallback",target:"FxTwitter",detail:"TwexAPI request failed"},
+            {...shared,host:"api.fxtwitter.com"}]}).rows;
+      });
+      assert.match(ladder.find(r=>r.error?.response_id==="failed").detail,/TwexAPI 403/);
+      assert.ok(ladder.some(r=>r.label==="Fallback"));
+      assert.ok(ladder.some(r=>r.label==="HTTP 200"));
+      assert.equal(new Set(ladder.map(r=>r.key)).size,ladder.length);
+      let balance=0,showFallback=true,throttled=false;
+      const failure={at:new Date().toISOString(),response_id:"a".repeat(32)};
+      const throttle={...failure,response_id:"b".repeat(32),phase:"request",code:"rate_limited"};
+      await page.route("**/connectors/errors/"+throttle.response_id,route=>route.fulfill({json:{
+        id:throttle.response_id,host:"api.twexapi.io",kind:"twitter",lane:"archive",status:429,
+        body_text:"Rate limit exceeded. Retry after 12 seconds.",retry_after_seconds:12,at:failure.at}}));
+      await page.route("**/connectors/errors/"+failure.response_id,route=>route.fulfill({json:{
+        id:failure.response_id,host:"api.twexapi.io",kind:"twitter",lane:"archive",status:401,
+        endpoint:"/twitter/tweets-replies/page",body_note:"TwexAPI rejected authentication.",at:failure.at}}));
+      await page.route("**/connectors/status",async route=>{
+        const response=await route.fetch(),data=await response.json();
+        data.items[0].twexapi={credits:balance,checked_at:new Date().toISOString(),exhausted:!balance};
+        if(showFallback){
+          const item=data.items[0],source=item.authors[0],reason="TwexAPI HTTP 401";
+          source.archive={status:"running",counts:{saved:0,existing:0,skipped:0},pending:0,
+            fallback_reason:reason,fallback_error:failure,last_backend:"twexapi"};
+          item.live_polls=[{id:"test-fallback",source:source.author_url,origin:"archive",outcome:"complete",pages:0,
+            pending:0,started_at:failure.at,finished_at:failure.at,steps:[{at:failure.at,phase:"fallback",
+            target:"twitter",detail:reason,failure}]}];
+          if(throttled){
+            item.enabled=true;
+            const due_at=new Date(Date.now()+12000).toISOString();
+            source.archive={...source.archive,fallback_reason:null,last_error:throttle,due_at,
+              wait:{reason:"provider_cooldown",backend:"twexapi",until:due_at}};
+            item.live_polls=[{...item.live_polls[0],id:"test-throttle",outcome:"failed",due_at,...throttle,
+              steps:[{phase:"timeline",host:"api.twexapi.io",status:429,response_id:throttle.response_id,
+                at:failure.at,ended_at:failure.at,duration_ms:300}]}];
+          }
+        }
+        await route.fulfill({response,json:data});
+      });
+      await page.evaluate(()=>refreshConnectors());
+      const notice=page.getByRole("button",{name:"Dismiss TwexAPI credits exhausted notification"});
+      await notice.click();
+      await page.evaluate(()=>refreshConnectors());
+      assert.equal(await notice.isVisible(),false);
+      balance=800;
+      await page.evaluate(()=>refreshConnectors());
+      await card.getByText(/800 credits as of/).waitFor();
+      const checkFailure=async control=>{
+        await control.click({timeout:4000});
+        const modal=page.getByRole("dialog",{name:"HTTP 401 response details"});
+        await modal.getByText("TwexAPI rejected authentication.").waitFor({timeout:4000});
+        await page.keyboard.press("Escape");
+      };
+      await checkFailure(card.locator(".poll-history").getByRole("button",{name:/TwexAPI HTTP 401/}));
+      await providerView(card,"details");
+      await checkFailure(card.getByRole("button",{name:"TwexAPI HTTP 401",exact:true}));
+      throttled=true;
+      await page.evaluate(()=>refreshConnectors());
+      const checkThrottle=async control=>{
+        await control.click({timeout:4000});
+        const modal=page.getByRole("dialog",{name:"HTTP 429 response details"});
+        await modal.getByText("Rate limit exceeded. Retry after 12 seconds.").waitFor({timeout:4000});
+        await modal.getByText("HTTP status",{exact:true}).waitFor({timeout:4000});
+        await page.keyboard.press("Escape");
+      };
+      await checkThrottle(card.getByRole("button",{name:/TwexAPI · Provider rate-limit cooldown/}));
+      await providerView(card,"telemetry");
+      await checkThrottle(card.locator(".poll-history").getByText("Request failed",{exact:true}));
+      showFallback=false;
+      await page.evaluate(()=>refreshConnectors());
+      await providerView(card,"telemetry");
+      const pollPath="**/connectors/reference-twitter/actions";
+      const pending=[];
+      let unblock;
+      const both=new Promise(resolve=>{unblock=resolve;});
+      const snapshot=await page.evaluate(()=>connectorItems.find(item=>item.definition.kind==="twitter"));
+      await page.route(pollPath,async route=>{
+        pending.push(route.request().postDataJSON().author_url);
+        if(pending.length===2)unblock();
+        await both;
+        await route.fulfill({json:{...snapshot,coverage:"provider_window"}});
+      });
+      try{
+        await card.getByRole("button",{name:"Run once",exact:true}).click();
+        await page.locator("#status").filter({hasText:"2/2 authors attempted"}).waitFor({timeout:5000});
+        assert.deepEqual(pending.sort(),["https://x.com/Fixture","https://x.com/Other"]);
+      }finally{
+        unblock();
+        await page.unroute(pollPath);
+      }
+      await providerView(card,"details");
+      await card.locator(".watched-author").filter({hasText:"Fixture"}).getByRole("button",{name:"Edit",exact:true}).click();
+      const reposts=card.getByLabel("Include reposts",{exact:true});
+      assert.equal(await reposts.isChecked(),false);
+      await reposts.check();
+      const authorBackend=card.getByLabel("Author X backend",{exact:true});
+      assert.equal(await authorBackend.locator("option").first().textContent(),"Inherit · TwexAPI with FxTwitter fallback");
+      fs.unlinkSync(path.join(state,"api-keys","twexapi.key"));
+      await page.evaluate(()=>refreshConnectors());
+      assert.equal(await authorBackend.locator('option[value="twexapi"]').evaluate(el=>el.disabled),true);
+      await authorBackend.selectOption("fxtwitter");
+      await card.getByRole("button",{name:"Save changes",exact:true}).click();
+      await card.getByLabel("Author X backend",{exact:true}).waitFor({state:"detached"});
+      const saved=cli("connectors","list").items[0].definition.settings;
+      assert.equal(saved.backend,"twexapi");
+      assert.equal(saved.accounts[0].backend,"fxtwitter");
+      assert.equal(saved.accounts[0].include_reposts,true);
+      assert.equal(saved.accounts[1].include_reposts,false);
+      assert.ok(await page.evaluate(()=>{
+        const root=document.createElement("div"),begin="2026-01-01T00:00:00Z",end="2026-01-20T00:00:00Z";
+        const reached_at="2026-01-09T12:00:00Z";
+        connectorWindowStats(root,{window_begin:begin,window_summary:{initial_backfill:true,begin,end,reached_at,pages:2}},"fixture");
+        return root.textContent.includes("Reached "+absoluteDate(reached_at));
+      }));
+      assert.deepEqual(errors,[]);
+      console.log("TwexAPI settings, credit notification and recovery passed");
+      return;
+    }
     if(!positionFixture)await assertDashboardCardGrids(page);
     if(process.argv.includes("--card-grids")){
       assert.deepEqual(errors,[]);

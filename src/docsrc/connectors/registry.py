@@ -15,6 +15,21 @@ from .watch_schedule import WATCH_KINDS
 CONNECTORS: dict[str, SourceConnector[Any]] = {"rss": RSSConnector(), "substack": SubstackConnector(), "pubmed": PubMedConnector(), "twitter": TwitterConnector(), "youtube": YouTubeConnector(), "reddit": RedditConnector()}
 
 
+def backends(adapter):
+    """Stable service IDs double as scheduler lanes and telemetry keys."""
+    return getattr(adapter,"backends", {adapter.kind:adapter.label})
+
+
+def backend_lanes(registry=CONNECTORS):
+    lanes={}
+    for kind,adapter in registry.items():
+        for service in backends(adapter):
+            if service in lanes:
+                raise ValueError(f"Duplicate connector backend ID: {service}")
+            lanes[service]=kind
+    return lanes
+
+
 def discovery_scope(definition: ScheduleDefinition, adapter: SourceConnector[Any], config: Config) -> str:
     watch = definition.kind in WATCH_KINDS
     return fingerprint([definition.collection, definition.kind, adapter.identity_scope(config),

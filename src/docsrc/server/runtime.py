@@ -23,6 +23,7 @@ from uuid import uuid4
 
 from docsrc.core.commands import CoreError,Conflict
 from docsrc.acquisition.model_download import model_download_consent
+from docsrc.connectors.registry import backend_lanes
 from docsrc.acquisition.provider_read import ProviderReads
 from docsrc.core.collections import local_installation_actor
 from docsrc.connectors.scheduler import Scheduler,LeaseLost,recover_batches,recover_interrupted_polls
@@ -53,7 +54,14 @@ class WriterDispatch:
     """
     def __init__(self,db=None):
         self.queue=Queue()
+        services=backend_lanes()
         self.network_queues={lane:Queue() for lane in ("interactive","poll","classification","recurring","capture","reply")}
+        self.network_queues.update({"backend:"+b:Queue() for b in services})
+        # Manual sweeps submit one request per service. Let the next free
+        # slot take the next poll, with the same bounded input queue.
+        width=max(list(services.values()).count(kind) for kind in set(services.values()))
+        for index in range(1,width):
+            self.network_queues[f"poll:{index}"]=self.network_queues["poll"]
         self.bookkeeping=Queue()
         # Give every ready continuation a turn even under continuous
         # dashboard traffic. Short worker bookkeeping still goes first.
@@ -110,7 +118,7 @@ class WriterDispatch:
                 raise RuntimeError("cannot suspend an open mutation transaction")
             reads=None
             context=copy_context()
-            if pending.deadline is not None or lane in ("poll","recurring"):
+            if pending.deadline is not None or lane in ("poll","recurring") or lane.startswith(("backend:","poll:")):
                 reads=ProviderReads(pending.deadline)
                 future=self.executor.submit(context.run,reads.run,pending.work)
             else:
@@ -215,23 +223,37 @@ class SchedulerHeartbeat:
     def __init__(self):
         self._state=(None,None,None,False,None)
         self._paused=False
+        self._running={}
+        self._failed=set()
 
-    def begin(self) -> None:
+    def begin(self,lane="recurring") -> None:
         self._paused=False
         _,finished,_,_,error=self._state
-        self._state=(datetime.now(timezone.utc).isoformat(),finished,time.monotonic(),True,error)
+        self._running[lane]=time.monotonic()
+        self._state=(datetime.now(timezone.utc).isoformat(),finished,min(self._running.values()),True,error)
 
-    def finish(self,failed: bool=False) -> None:
+    def finish(self,failed: bool=False,lane="recurring") -> None:
         if self._paused:
             return
-        started,_,tick,_,_=self._state
-        self._state=(started,datetime.now(timezone.utc).isoformat(),tick,False,
-                     "scheduler_check_failed" if failed else None)
+        started,_,_,_,_=self._state
+        self._running.pop(lane,None)
+        if failed:
+            self._failed.add(lane)
+        else:
+            self._failed.discard(lane)
+        self._state=(started,datetime.now(timezone.utc).isoformat(),min(self._running.values(),default=time.monotonic()),
+                     bool(self._running),"scheduler_check_failed" if self._failed else None)
+
+    def inactive(self,lane):
+        if lane in self._failed:
+            self.finish(False,lane)
 
     def pause(self) -> None:
         started,finished,_,_,_=self._state
         self._state=(started,finished,None,False,None)
         self._paused=True
+        self._running.clear()
+        self._failed.clear()
 
     def view(self, *, empty_collection: bool = False) -> dict:
         started,finished,tick,checking,error=self._state
@@ -361,9 +383,16 @@ def serve(state: Path,port: int=8765, *, lan: str | None=None, authentication: s
                     app.connector_heartbeat.pause()
                     return
                 app.connector_heartbeat.begin()
+                scheduler.settle_pending_configurations(local_installation_actor(db))
+
+            def backend_job(backend,kind):
+                if not db.execute("""SELECT 1 FROM connector_instances WHERE json_extract(definition,'$.kind')=? LIMIT 1""",(kind,)).fetchone():
+                    app.connector_heartbeat.inactive(backend)
+                    return
+                app.connector_heartbeat.begin(backend)
                 failed=True
                 try:
-                    yield from scheduler.run_due_steps(local_installation_actor(db),limit=1,mutate=dispatch.mutate)
+                    yield from scheduler.run_due_steps(local_installation_actor(db),backend=backend,limit=1,mutate=dispatch.mutate)
                     failed=False
                 except LeaseLost:
                     # An owner can pause while discovery/inference is on
@@ -371,11 +400,11 @@ def serve(state: Path,port: int=8765, *, lan: str | None=None, authentication: s
                     # be fenced, not reported as a scheduler failure.
                     failed=False
                 except (CoreError,OSError,ValueError,sqlite3.Error) as exc:
-                    report_lane("connector",exc)
+                    report_lane("connector "+backend,exc)
                 finally:
                     if not failed:
-                        report_lane("connector",None)
-                    app.connector_heartbeat.finish(failed)
+                        report_lane("connector "+backend,None)
+                    app.connector_heartbeat.finish(failed,backend)
 
             with selectors.DefaultSelector() as selector:
                 selector.register(local,selectors.EVENT_READ)
@@ -384,6 +413,8 @@ def serve(state: Path,port: int=8765, *, lan: str | None=None, authentication: s
                 # on an unrelated provider without delaying the next poll.
                 jobs={"recurring":recurring,"capture":lambda:acquire_pending_capture_steps(lib),
                       "classification":inbox_classifications.tick}
+                for service,kind in scheduler.lanes.items():
+                    jobs["backend:"+service]=lambda b=service,k=kind:backend_job(b,k)
                 next_run=dict.fromkeys(jobs,0.0)
                 running={}
                 next_transfer_cleanup=0.0
@@ -416,8 +447,8 @@ def serve(state: Path,port: int=8765, *, lan: str | None=None, authentication: s
                                 del running[lane]
                                 error=job.exception()
                                 report_lane(lane,error)
-                                if error is not None and lane=="recurring":
-                                    app.connector_heartbeat.finish(True)
+                                if lane=="recurring":
+                                    app.connector_heartbeat.finish(error is not None)
                                 next_run[lane]=now+1
                         elif now>=next_run[lane]:
                             if lane=="classification" and not inbox_classifications.has_work():

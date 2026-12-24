@@ -286,7 +286,7 @@ def _capture_error(error: HTTPError, response: HTTPResponse, connection: socket.
                    timeout: float, read_seconds: float, cookie_header: str | None, query: str) -> None:
     error.body_json = None
     media = response.getheader("Content-Type", "").split(";", 1)[0].strip().lower()
-    plain = host == "api.fxtwitter.com" and media in {"", "text/plain"}
+    plain = host in ("api.fxtwitter.com", "api.twexapi.io") and media in {"", "text/plain"}
     if response.getheader("Content-Encoding", "identity").lower() != "identity":
         error.body_note = "Encoded error response."
         return
@@ -322,7 +322,8 @@ def fetch(url: str, limit: int, allowed_host: str, *, content_type: str | tuple[
           capture_error_json: bool = False,
           user_agent: str = "Docsrc/0.1", accept: str = "*/*",
           timeout: float = 8, read_seconds: float = 15,
-          cookie_header: str | None = None) -> bytes | tuple[str, bytes]:
+          cookie_header: str | None = None, bearer: str | None = None,
+          json_body: dict | list | None = None) -> bytes | tuple[str, bytes]:
     if limit <= 0 or not 0 < timeout <= 60 or not 0 < read_seconds <= 180:
         raise ValueError("invalid response budget")
     target = urlsplit(url)
@@ -339,19 +340,27 @@ def fetch(url: str, limit: int, allowed_host: str, *, content_type: str | tuple[
     if cookie_header is not None and (target.scheme != "https" or allow_redirects
             or isinstance(content_type, tuple) or not re.fullmatch(r"[ -~]{1,8192}", cookie_header)):
         raise ValueError("invalid credentialed request")
+    if bearer is not None or json_body is not None:
+        if (allowed_host != "api.twexapi.io" or target.scheme != "https" or allow_redirects
+                or isinstance(content_type, tuple) or cookie_header is not None
+                or not re.fullmatch(r"[!-~]{1,8192}", bearer or "")):
+            raise ValueError("invalid authenticated API request")
     if read := isolated_read.get():
         return read(url=url, limit=limit, allowed_host=allowed_host, content_type=content_type,
                     allow_redirects=allow_redirects, http_errors=http_errors, capture_error_json=capture_error_json,
                     user_agent=user_agent, accept=accept, timeout=timeout, read_seconds=read_seconds,
-                    cookie_header=cookie_header)
+                    cookie_header=cookie_header, bearer=bearer, json_body=json_body)
     with connect_public(allowed_host, port=80 if plain_http else 443, timeout=timeout, tls=not plain_http) as secured:
         conn = (HTTPConnection if plain_http else HTTPSConnection)(allowed_host, timeout=timeout)
         conn.sock = secured
         try:
             conn.request(
-                "GET",
+                "POST" if json_body is not None else "GET",
                 (target.path or "/") + ("?" + target.query if target.query else ""),
+                body=json.dumps(json_body).encode() if json_body is not None else None,
                 headers={
+                    **({"Authorization": "Bearer " + bearer} if bearer else {}),
+                    **({"Content-Type": "application/json"} if json_body is not None else {}),
                     "Accept-Encoding": "identity",
                     "User-Agent": user_agent,
                     "Accept": accept,
@@ -367,7 +376,8 @@ def fetch(url: str, limit: int, allowed_host: str, *, content_type: str | tuple[
             if http_errors and res.status != 200:
                 error = HTTPError(url, res.status, "provider HTTP error", res.headers, None)
                 if capture_error_json and 400 <= res.status <= 599:
-                    _capture_error(error, res, secured, allowed_host, limit, timeout, read_seconds, cookie_header, target.query)
+                    _capture_error(error, res, secured, allowed_host, limit, timeout, read_seconds,
+                                   "key=" + bearer if bearer else cookie_header, target.query)
                 raise error
             if res.status != 200:
                 raise ProviderResponseError(f"{allowed_host}: HTTP {res.status}")

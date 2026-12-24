@@ -235,6 +235,10 @@ class RedditSchedulerTest(unittest.TestCase):
                 self.assertEqual(timed_out["error_code"], "http_422")
                 self.assertEqual(timed_out["authors"][0]["last_completed_end"], unfinished)
                 provider.error = None
+                paced = scheduler.poll(LOCAL_OWNER, cid, author_url=author)
+                self.assertEqual(datetime.fromisoformat(paced["deferred_until"]), clock + timedelta(seconds=2))
+                self.assertEqual(paced["backend_telemetry"][0]["rate"]["effective_per_hour"],1800)
+                clock += timedelta(seconds=2)
                 resumed = scheduler.poll(LOCAL_OWNER, cid, author_url=author)
                 self.assertEqual(resumed["coverage"], "provider_window")
                 self.assertEqual(resumed["counts"]["replayed"], 1)
