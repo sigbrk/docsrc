@@ -14,13 +14,14 @@ from urllib.error import HTTPError
 from uuid import uuid4
 
 from docsrc.core.commands import Actor, Conflict
+from docsrc.core import admission_classifier as classifier
 from docsrc.core.io_steps import IO
 from docsrc.core.retention import identity_digest
 from . import watch_schedule as ws, twitter_schedule as ts
 from .base import PollBudgetExceeded, history_request_id
 from .http_diagnostics import current_http_reference, http_failure
 from .substack_archive import SubstackHistory, entry_identities
-from docsrc.acquisition import pacing as request_slots
+from docsrc.acquisition import pacing as request_slots, twex
 from .registry import backend_lanes
 from . import rate_limits
 from .rate_limits import quota, store_quota, retry_after_seconds, cooldown, live_gate
@@ -38,6 +39,15 @@ def stamp(value):
 
 def encoded(value):
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+
+
+def finish_recovery(state,status,now,limit):
+    state.pop("admission_plan",None)
+    if not (recovery:=state.get("recovery")):
+        return
+    summary={**recovery,"status":status,"finished_at":now,"started_at":state["anchor"],
+             "pages":state["pages"],"counts":state["counts"].copy(),"skipped_failed":state.get("skipped_failed",0)}
+    state["recovery_history"]=[summary,*state.get("recovery_history",[])][:limit]
 
 
 def prune_checkpoint(state, kind, source_key, excluded):
@@ -283,7 +293,18 @@ class ArchiveManager:
         return self.db.execute("SELECT * FROM connector_archives WHERE instance_id=? AND source_key=?",
                                (instance_id, source_key)).fetchone()
 
+    def recovering(self,instance_id,source_key):
+        return self.db.execute("""SELECT 1 FROM connector_archives WHERE instance_id=? AND source_key=?
+            AND status='running' AND json_type(state,'$.recovery')='object'""",(instance_id,source_key)).fetchone() is not None
+
     def _has_intake(self, instance_id, job_id, entry):
+        if rid:=entry.get("admission",{}).get("request_id"):
+            connector=self.scheduler._row(instance_id)
+            params=("connector-"+connector["generation"],connector["collection"],rid)
+            return self.db.execute("""SELECT 1 FROM requests WHERE actor=? AND collection=? AND id=?
+                UNION ALL SELECT 1 FROM stage_requests WHERE actor=? AND collection=? AND id=?
+                UNION ALL SELECT 1 FROM delivery_ext_intakes WHERE actor=? AND collection=? AND request_id=?""",
+                params*3).fetchone() is not None
         return self.db.execute("""SELECT 1 FROM requests WHERE collection=
             (SELECT collection FROM connector_instances WHERE id=?) AND actor=? AND id=?""",
             (instance_id,"archive-"+job_id,history_request_id(entry))).fetchone() is not None
@@ -322,6 +343,8 @@ class ArchiveManager:
             json_extract(state,'$.anchor') AS started_at,
             json_extract(state,'$.oldest_at') AS oldest_at,
             json_extract(state,'$.resumed_from') AS resumed_from,
+            json_extract(state,'$.recovery') AS recovery,
+            json_extract(state,'$.recovery_history') AS recovery_history,
             json_type(state,'$.verify_cursor') IS NOT NULL AS verification_pending,
             json_extract(state,'$.cursor_restarted') AS cursor_restarted,
             json_extract(state,'$.counts') AS counts,
@@ -329,6 +352,7 @@ class ArchiveManager:
             json_array_length(state,'$.pending') AS pending,
             json_extract(state,'$.pending[0].id') AS pending_id,
             json_extract(state,'$.pending[0].request_id') AS pending_request_id,
+            json_extract(state,'$.pending[0].admission.request_id') AS pending_admission_id,
             coalesce(json_extract(state,'$.waiting_for_quota'),0) AS waiting_for_quota,
             coalesce(json_extract(state,'$.pages'),0) AS pages,
             coalesce(json_extract(state,'$.focal_only'),0) AS focal_only,
@@ -338,8 +362,13 @@ class ArchiveManager:
         if row is None:
             return None
         fields=dict(row)
+        fields["recovery"]=json.loads(fields["recovery"]) if fields["recovery"] else None
+        fields["recovery_history"]=json.loads(fields["recovery_history"] or "[]")
         pending_id=fields.pop("pending_id")
         pending_request_id=fields.pop("pending_request_id")
+        pending_admission_id=fields.pop("pending_admission_id")
+        if fields["recovery"] and not row["pending"] and wait and wait["reason"] in {"live_poll_active","live_batch"}:
+            wait=None
         now=self.clock()
         provider=fields.pop("quota_provider")
         if fields["fallback_error"]:
@@ -364,7 +393,7 @@ class ArchiveManager:
                 "wait":blocking,
                 "can_skip":bool(row["status"]=="paused" and row["last_error"] and pending_id is not None
                                 and not self._has_intake(instance_id,row["job_id"],
-                                    {"id":pending_id,"request_id":pending_request_id}))}
+                                    {"id":pending_id,"request_id":pending_request_id,"admission":{"request_id":pending_admission_id}}))}
 
     def remove_missing(self, instance_id, config):
         keys = {ws.member_key(a) for a in config.accounts}
@@ -373,7 +402,7 @@ class ArchiveManager:
                 self.db.execute("DELETE FROM connector_archives WHERE instance_id=? AND source_key=?",
                                 (instance_id, row["source_key"]))
 
-    def control(self, actor, instance_id, source_key, action, revision, generation, archive_revision, job_id):
+    def control(self, actor, instance_id, source_key, action, revision, generation, archive_revision, job_id, *, archive_range=None):
         connector = self.scheduler._row(instance_id)
         self.scheduler._owner(actor, connector["collection"])
         if connector["config_revision"] != revision or connector["generation"] != generation:
@@ -389,8 +418,10 @@ class ArchiveManager:
                 (row is not None and (row["revision"] != archive_revision or row["job_id"] != job_id))):
             raise Conflict("Archive changed; refresh before changing archival.")
         now = stamp(self.clock())
+        if (archive_range is not None)!=(action=="archive_start_range") or (archive_range and definition.kind!="twitter"):
+            raise ValueError("Date ranges require a new X archive.")
         with self.db:
-            if action == "archive_start" or (action in ("archive_start_full","archive_start_older") and definition.kind=="twitter"):
+            if action == "archive_start" or (action in ("archive_start_full","archive_start_older","archive_start_range") and definition.kind=="twitter"):
                 if row and row["status"] in {"running", "paused"}:
                     raise Conflict("An archive already exists; resume or cancel it first.")
                 state = {"anchor": now, "last_step_at": now, "pending": [], **HISTORY_ADAPTERS[definition.kind].initial_checkpoint(),
@@ -399,6 +430,23 @@ class ArchiveManager:
                     account=next(a for a in config.accounts if ws.member_key(a)==source_key)
                     state["quota_provider"]="twexapi" if config.uses_twex(account) else "twitter"
                     resume=history_resume(config,account,members[source_key])
+                    if row:
+                        state["recovery_history"]=json.loads(row["state"]).get("recovery_history",[])[:config.recovery_history_limit]
+                    if action=="archive_start_range":
+                        if not twex.configured(self.library.installation.state):
+                            raise Conflict("Add a TwexAPI key in Settings → Credentials before starting a dated archive.")
+                        try:
+                            begin,end=(datetime.fromisoformat(archive_range[k]) for k in ("begin","end"))
+                            if begin.utcoffset() is None or end.utcoffset() is None:
+                                raise ValueError
+                            begin,end=stamp(begin),min(now,stamp(end))
+                        except (ValueError,OverflowError) as exc:
+                            raise ValueError("Enter valid start and end dates with a time zone.") from exc
+                        if begin>=end or begin<"2006-01-01":
+                            raise ValueError("Choose a past range beginning in 2006 or later.")
+                        state.update(quota_provider="twexapi",search_until=ceil(datetime.fromisoformat(end).timestamp()),
+                            search_since=int(datetime.fromisoformat(begin).timestamp()),search_reposts=archive_range["include_reposts"],
+                            recovery={**archive_range,"begin":begin,"end":end,"scanned":0,"estimated_credits":0})
                     if action=="archive_start_older":
                         member=members[source_key]
                         oldest=legacy_backfills(self.db,connector).get(source_key)
@@ -427,6 +475,10 @@ class ArchiveManager:
                 if action=="archive_resume" and definition.kind=="twitter":
                     for field in ("balance_checked","retry_fx","fallback_scan","cursor_restarted"):
                         state.pop(field,None)
+                if action in {"archive_skip","archive_cancel"} and state.get("admission_plan"):
+                    affected=state["pending"][:1] if action=="archive_skip" else state["pending"]
+                    classifier.cancel_pending(self.db,definition.collection,"connector-"+generation,self.clock(),
+                        request_ids=[entry["admission"]["request_id"] for entry in affected])
                 if action=="archive_skip":
                     if not state["pending"] or not state.get("last_error"):
                         raise Conflict("Only a failed pending post can be skipped.")
@@ -439,6 +491,8 @@ class ArchiveManager:
                     if oldest is None or datetime.fromisoformat(entry["date"])<datetime.fromisoformat(oldest):
                         state["oldest_at"]=entry["date"]
                 if after == "cancelled":
+                    if state.get("recovery"):
+                        finish_recovery(state,after,now,config.recovery_history_limit)
                     state["pending"] = []
                     state.pop("buffered", None)
                 if after in {"running","cancelled"}:
@@ -448,6 +502,19 @@ class ArchiveManager:
                 self.db.execute("""UPDATE connector_archives SET revision=revision+1,status=?,due_at=?,state=?
                     WHERE instance_id=? AND source_key=?""", (after, now, encoded(state), instance_id, source_key))
         return self.scheduler._view(self.scheduler._row(instance_id))
+
+    def _apply_coverage(self,row,state,config):
+        run=state["recovery"]
+        account=next(a for a in config.accounts if ws.member_key(a)==row["source_key"])
+        if (state.get("skipped_failed") or (account.include_replies and not run["include_replies"])
+                or (account.include_reposts and not run["include_reposts"])):
+            return
+        root=json.loads(self.scheduler._row(row["instance_id"])["counts"])
+        member=root["author_schedule"][row["source_key"]]
+        if not member.get("verify_since") or (member.get("window_begin") and member["counts"]["window"].get("reconcile")):
+            return
+        ts.recovered_range(member,run["begin"],run["end"],config.recovery_history_limit)
+        self.db.execute("UPDATE connector_runtime SET counts=? WHERE instance_id=?",(encoded(root),row["instance_id"]))
 
     def run_step(self, actor, *, backend=None, mutate=lambda work:work()):
         if not actor.can_manage_identity or not actor.can_review:
@@ -461,7 +528,9 @@ class ArchiveManager:
         gates={}
         rows = self.db.execute("""SELECT a.instance_id,a.source_key,i.collection,i.generation,i.config_revision,json_extract(i.definition,'$.kind') AS kind,
             a.due_at, json_extract(a.state,'$.quota_provider') AS quota_provider,
-            json_extract(a.state,'$.quota_route') AS quota_route
+            json_extract(a.state,'$.quota_route') AS quota_route,
+            (json_type(a.state,'$.recovery')='object' AND json_array_length(a.state,'$.pending')=0
+             AND json_extract(a.state,'$.exhausted')=0) AS range_listing
             FROM connector_archives a JOIN connector_instances i ON i.id=a.instance_id
             WHERE a.status='running' AND i.enabled=1
             AND (a.due_at<=? OR (json_extract(i.definition,'$.kind')='twitter'
@@ -474,9 +543,9 @@ class ArchiveManager:
                 continue
             if backend and self.scheduler.lanes[backend]!=candidate["kind"]:
                 continue
-            if self.scheduler.live_polls.busy(candidate["generation"],candidate["source_key"]):
+            if self.scheduler.live_polls.busy(candidate["generation"],candidate["source_key"],archive=True,listing=candidate["range_listing"]):
                 continue
-            if self.live_busy(candidate["instance_id"],candidate["source_key"],now):
+            if not candidate["range_listing"] and self.live_busy(candidate["instance_id"],candidate["source_key"],now):
                 continue
             # Read one checkpoint at a time; do not materialize every
             # author's pending evidence merely to find the next due job.
@@ -502,6 +571,7 @@ class ArchiveManager:
             live=None
             def start():
                 run=self.scheduler.live_polls.start(scope,row["generation"],definition.kind,row["source_key"],"archive",mutate=mutate)
+                run.range_listing=bool(row["range_listing"])
                 run.step("archive_prepare")
                 return run
             try:
@@ -512,6 +582,9 @@ class ArchiveManager:
                     self.scheduler._owner(actor, scope)
                     self.library.recover()
                     self.library.require_promotion_fence(scope)
+                    if recovery:=state.get("recovery"):
+                        publication=publication.model_copy(update={"backend":"twexapi",
+                            "include_reposts":recovery["include_reposts"],"include_replies":recovery["include_replies"]})
                     adapter = HISTORY_ADAPTERS[definition.kind](self.scheduler, publication, definition, worker)
                     task = adapter.prepare(state)
                     service=(task.quota_provider if task else None) or state.get("quota_provider") or definition.kind
@@ -571,7 +644,12 @@ class ArchiveManager:
                             rate_limits.observe(self.db,provider,self.clock(),row["instance_id"],live.last_failure)
                         phase="processing"
                         live.step("archive_process")
-                        adapter.accept(state, result)
+                        if recovery and task.provider_request and provider=="twexapi" and result[0]=="response":
+                            recovery["estimated_credits"]+=5
+                        if recovery and recovery["normal_processing"] and result[0] in ("packet","focal_packet"):
+                            yield from self.scheduler.admit_recovered(row,state,adapter,result,live,mutate)
+                        else:
+                            adapter.accept(state, result)
                         if service=="twexapi" and task.provider_request:
                             if live.last_failure and state.get("fallback_reason"):
                                 state["fallback_error"]=live.last_failure
@@ -585,6 +663,8 @@ class ArchiveManager:
                     state.pop("retry_failures",None)
                     status = "completed" if state.get("finished") else "running"
                     due = stamp(self.clock())
+                    if status=="completed" and recovery:
+                        finish_recovery(state,status,due,config.recovery_history_limit)
                     if state.pop("waiting_for_credits",False):
                         due=stamp(self.clock()+timedelta(seconds=config.backoff_max_seconds))
                 except Exception as error:
@@ -649,6 +729,8 @@ class ArchiveManager:
                 if self.matches(row):
                     state["last_step_at"]=stamp(self.clock())
                     with self.db:
+                        if status=="completed" and recovery:
+                            self._apply_coverage(row,state,config)
                         if failure:
                             self.scheduler.record_archive_failure(row["instance_id"],row["source_key"],row["job_id"],failure,response,instant)
                         self.db.execute("""UPDATE connector_archives SET status=?,due_at=?,state=?
@@ -672,4 +754,4 @@ class ArchiveManager:
         connector = self.scheduler._row(row["instance_id"])
         return (connector["enabled"] and connector["generation"] == row["generation"]
                 and connector["config_revision"] == row["config_revision"]
-                and not self.live_busy(row["instance_id"],row["source_key"],self.clock()))
+                and (row["range_listing"] or not self.live_busy(row["instance_id"],row["source_key"],self.clock())))

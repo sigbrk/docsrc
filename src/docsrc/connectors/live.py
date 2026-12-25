@@ -133,10 +133,13 @@ class LivePolls:
             self.active[run.id] = run
         return run
 
-    def busy(self, generation, source):
+    def busy(self, generation, source, *, archive=False, listing=False):
         ref = fingerprint(source)
         with self.lock:
+            # A range listing only checkpoints evidence. Actual admission
+            # and every other archive slice still exclude a live writer.
             return any(run.key[1] == generation and run.info.get("source_ref") == ref
+                       and (run.info["origin"]=="archive" if listing else archive or not run.range_listing)
                        for run in self.active.values())
 
     def view(self, collection: str, generation: str) -> list[dict]:
@@ -169,6 +172,7 @@ class LivePoll:
         self.steps: dict[str | tuple, dict] = {}
         self.services = owner.backend_hosts.get(kind, {})
         self.last_failure = None
+        self.range_listing = False
 
     def fallback(self, reason, target):
         self.mutate(lambda: self.step("fallback", detail=reason, target=target, failure=self.last_failure))

@@ -47,6 +47,37 @@ class ProviderPacing:
         return self.page_budget*0.8
 
 
+def recovered_range(state,begin,end,limit):
+    """Subtract verified time only. A middle repair leaves two separate gaps."""
+    if not state.get("verify_since"):
+        return
+    gaps=[(state["verify_since"],state["verify_until"]),*state.get("verify_remaining",[])]
+    remaining=[]
+    for a,b in gaps:
+        if b<=begin or end<=a:
+            remaining.append((a,b))
+            continue
+        if a<begin:
+            remaining.append((a,begin))
+        if b>end:
+            remaining.append((end,b))
+    if remaining==gaps:
+        return
+    state.pop("verify_split",None)
+    state.pop("verify_remaining",None)
+    if not remaining:
+        for field in ("verify_since","verify_until","verify_open","verify_due"):
+            state.pop(field,None)
+        return
+    state["verify_since"],state["verify_until"]=remaining[0]
+    if len(remaining)>1:
+        # Coalesce the oldest excess boundaries conservatively. Never
+        # treat an unsearched interval as covered to meet the history bound.
+        if len(remaining)>limit+1:
+            remaining=remaining[:limit]+[(remaining[limit][0],remaining[-1][1])]
+        state["verify_remaining"]=remaining[1:]
+
+
 def note_fallback(state,window,config):
     """Keep one conservative interval, including mixed and failed scans."""
     if not (config.uses_twex(config.accounts[0]) or state.get("timeline_checked",{}).get("twexapi")):
@@ -54,7 +85,10 @@ def note_fallback(state,window,config):
     if window["begin"]>=window["end"]:
         return
     state.setdefault("verify_since",window["begin"])
-    state["verify_until"]=window["end"]
+    if rest:=state.get("verify_remaining"):
+        rest[-1]=[rest[-1][0],window["end"]]
+    else:
+        state["verify_until"]=window["end"]
     state["verify_open"]=True
 
 
@@ -69,14 +103,23 @@ def complete_scan(state,window):
         state.pop("verify_due",None)
         if window["end"]<state["verify_until"]:
             state["verify_since"]=window["end"]
+        elif rest:=state.get("verify_remaining"):
+            state["verify_since"],state["verify_until"]=rest.pop(0)
+            if not rest:
+                state.pop("verify_remaining")
         else:
             state.pop("verify_since")
             state.pop("verify_until")
     elif state.get("verify_since"):
         # Include the interval since the last fallback. A long outage can
         # exceed the available profile depth during the first catch-up scan.
-        if backend=="twexapi" and state.get("verify_open") and window["end"]>state["verify_until"]:
-            state["verify_until"]=window["end"]
+        rest=state.get("verify_remaining")
+        last=rest[-1][1] if rest else state["verify_until"]
+        if backend=="twexapi" and state.get("verify_open") and window["end"]>last:
+            if rest:
+                rest[-1]=[rest[-1][0],window["end"]]
+            else:
+                state["verify_until"]=window["end"]
             state.pop("verify_open")
         state["verify_due"]=backend=="twexapi" and not state.get("verify_open")
 

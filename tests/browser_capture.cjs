@@ -1436,6 +1436,32 @@ async function assertArchiveHttpInspector(page,publication){
         if(!checked)await dialog.getByText(/15 credits per result/).waitFor();
         await dialog.getByRole("button",{name:"Cancel"}).click();
       }
+      await page.evaluate(()=>confirmArchive({definition:{kind:"twitter"},enabled:true},
+        {rate_per_day:4,archive:{recovery_history:[{status:"completed",begin:"2026-01-01",end:"2026-01-05"}]}},{}));
+      const rangeDialog=page.getByRole("dialog",{name:"Archive history",exact:true});
+      const scope=rangeDialog.getByLabel("Archive scope");
+      assert.equal(await scope.inputValue(),"full");
+      await scope.selectOption("range");
+      assert.equal(await rangeDialog.getByLabel("Apply normal source processing").isChecked(),false);
+      await rangeDialog.getByLabel("Period").selectOption("custom");
+      await rangeDialog.getByLabel("From",{exact:true}).fill("2026-01-01");
+      await rangeDialog.getByLabel("Through",{exact:true}).fill("2026-01-02");
+      await rangeDialog.getByText(/Overlaps a completed recovery/).waitFor();
+      assert.ok(await rangeDialog.getByRole("button",{name:"Start archive"}).isDisabled());
+      await rangeDialog.getByLabel("Recheck overlapping dates").check();
+      assert.ok(await rangeDialog.getByRole("button",{name:"Start archive"}).isEnabled());
+      await rangeDialog.getByRole("button",{name:"Cancel"}).click();
+      await providerView(card,"details");
+      const rangeAuthor=card.locator(".watched-author").filter({hasText:"Other"});
+      await rangeAuthor.getByRole("button",{name:"Archive history",exact:true}).click();
+      await rangeDialog.getByLabel("Archive scope").selectOption("range");
+      await rangeDialog.getByLabel("Period").selectOption("1");
+      await rangeDialog.getByRole("button",{name:"Start archive"}).click();
+      await rangeAuthor.getByText("Archive only",{exact:true}).waitFor({timeout:5000});
+      await rangeAuthor.getByRole("button",{name:"Cancel archive"}).click();
+      await rangeAuthor.getByText(/Recovery history · 1/).click({timeout:5000});
+      await rangeAuthor.getByRole("region",{name:"Recovery history"}).getByText(/Cancelled/i).waitFor({timeout:5000});
+      await providerView(card,"telemetry");
       const backendTabs=card.getByRole("navigation",{name:"Backend telemetry"});
       for(const label of ["TwexAPI","FxTwitter","Overview"]){
         await backendTabs.getByRole("button",{name:label,exact:true}).click();

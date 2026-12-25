@@ -105,16 +105,19 @@ class TwitterHistory:
             return "twexapi"
         return "twitter"
 
-    def _route(self,provider,search_until=None,search_reposts=False):
+    def _route(self,provider,search_until=None,search_reposts=False,search_since=None):
         # Use the exact backend reserved on the writer, even if a concurrent
         # poll changes the observed balance before the worker runs.
         return twex.route(self.lib.installation.state,provider=="twexapi",self._get,history=True,search_until=search_until,
-                          include_reposts=search_reposts)
+                          include_reposts=search_reposts,search_since=search_since)
 
     def _page(self, state):
         if state["pages"]>=self.config.archive_max_pages:
             raise PollBudgetExceeded("Historical timeline page limit reached. Increase the maximum archive pages and resume.")
         provider=self._provider(state)
+        recovery=state.get("recovery")
+        if recovery and provider!="twexapi":
+            raise TwitterArchiveError("Dated search requires TwexAPI. Check your key and credits, then resume this range.")
         current=cursor_value(state["cursor"])
         # A failed TwexAPI page can otherwise bounce between two first
         # pages forever when the providers issue different cursors.
@@ -129,15 +132,18 @@ class TwitterHistory:
             current=None
         until=state.get("search_until")
         end=datetime.fromtimestamp(until,timezone.utc) if until else datetime.fromisoformat(state["anchor"])
+        begin=datetime(1970,1,1,tzinfo=timezone.utc)
+        if recovery:
+            begin,end=(datetime.fromisoformat(recovery[k]) for k in ("begin","end"))
         def get():
             try:
-                page=fetch_page(self.account.author_url,begin=datetime(1970,1,1,tzinfo=timezone.utc),
+                page=fetch_page(self.account.author_url,begin=begin,
                     end=end,count=min(self.config.page_size,self.definition.budget.items),
-                    cursor=current,include_replies=True,include_thread=self.account.include_thread,
+                    cursor=current,include_replies=not recovery or self.account.include_replies,include_thread=self.account.include_thread,
                     include_reposts=self.account.include_reposts,
                     media=self.account.media or self.config.default_media,image_max_bytes=self.account.image_max_bytes,
                     video_max_bytes=self.account.video_max_bytes,caption_language=self.account.caption_language,
-                    get=self._route(provider,until,state.get("search_reposts",False)),max_page_bytes=min(MAX_PAGE_BYTES,self.definition.budget.bytes),
+                    get=self._route(provider,until,state.get("search_reposts",False),state.get("search_since")),max_page_bytes=min(MAX_PAGE_BYTES,self.definition.budget.bytes),
                     max_results=self.definition.budget.items,retry_not_found=False)
             except twex.RetryFx as error:
                 return ("retry_fx",str(error))
@@ -150,6 +156,10 @@ class TwitterHistory:
             return ("page",(page,current))
         return HistoricalStep(get,quota_provider=provider)
 
+    @staticmethod
+    def pending_request(entry):
+        return decode_request_bytes(entry["request"],{k:_decode_blob(v) for k,v in entry["blobs"].items()})
+
     def _identity(self, entry):
         return DocumentIdentity("tweet_status",entry["id"])
 
@@ -158,7 +168,8 @@ class TwitterHistory:
         previous=state.get("oldest_at")
         if previous is None or datetime.fromisoformat(entry["date"])<datetime.fromisoformat(previous):
             state["oldest_at"]=entry["date"]
-        state["counts"][outcome]+=1
+        outcome={"duplicate":"existing","suppressed":"skipped"}.get(outcome,outcome)
+        state["counts"][outcome]=state["counts"].get(outcome,0)+1
 
     def _existing(self,state):
         entry=state["pending"][0]
@@ -168,6 +179,11 @@ class TwitterHistory:
                 "SELECT 1 FROM revoked_requests WHERE collection=? AND actor=? AND id=?",
                 (self.collection,self.actor.id,rid)).fetchone():
             self._settle(state,"skipped")
+            return True
+        if entry.get("item_key") and (prior:=self.db.execute("""SELECT request_id,disposition FROM connector_items
+                WHERE instance_id=? AND item_key=?""",(self.definition.id,entry["item_key"])).fetchone()):
+            same=prior["request_id"]==entry.get("admission",{}).get("request_id")
+            self._settle(state,prior["disposition"] if same else "existing")
             return True
         source=self.lib._document(self.collection,identity)
         if source is not None and source["visibility"]!="active":
@@ -199,7 +215,7 @@ class TwitterHistory:
         if state["pending"]:
             return None
         paid=state.get("last_backend")=="twexapi"
-        if (not paid and isinstance(error,HTTPError) and error.code in (401,403,404)
+        if (not state.get("recovery") and not paid and isinstance(error,HTTPError) and error.code in (401,403,404)
                 and self.quota_route(self.config,self.account,self.lib.installation.state)=="exhausted"):
             # A blocked fallback should not strand the job after a top-up.
             self.remember_twex(state)
@@ -266,7 +282,7 @@ class TwitterHistory:
             self._settle(state,"skipped")
             return None
         if not entry.get("checked_repost") and not self.account.include_reposts:
-            request=decode_request_bytes(entry["request"],{k:_decode_blob(v) for k,v in entry["blobs"].items()})
+            request=self.pending_request(entry)
             if any(repost_text(json.loads(asset.data).get("text")) for asset in request.evidence
                    if asset.role=="tweet_record"):
                 self._settle(state,"skipped")
@@ -408,8 +424,17 @@ class TwitterHistory:
                         raise TwitterArchiveError("Timeline returned two empty first pages. Check the profile or switch backend and resume.")
             state.pop("confirm_empty",None)
             pending=[]
+            admissions=[]
             retained=skipped=0
+            recovery=state.get("recovery")
+            if recovery:
+                recovery["scanned"]+=page.billable_rows
+                recovery["estimated_credits"]+=15*page.billable_rows
+                state.pop("admission_plan",None)
             for ordinal,item in enumerate(page.items):
+                if recovery and item.is_reply and not recovery["include_replies"]:
+                    skipped+=1
+                    continue
                 if suppressed(self.db,self.collection,[item.identity]):
                     skipped+=1
                     continue
@@ -422,7 +447,13 @@ class TwitterHistory:
                     "identity_digest":identity_digest(item.identity),"request":plan,
                     "blobs":{k:_encode_blob(v) for k,v in blobs.items()}}
                 entry["request_id"]=history_request_id(entry,state["pages"]+1,ordinal)
+                if recovery:
+                    entry["item_key"]=fingerprint([item.identity.external_id,item.revision])
+                    if recovery["normal_processing"]:
+                        admissions.append((item,entry))
                 pending.append(entry)
+            if admissions:
+                self.scheduler.freeze_recovery_page(self,state,admissions)
             state["counts"]["skipped"]+=skipped
             state.update(pending=pending,cursor=page.next_cursor,seen=seen,pages=state["pages"]+1,
                          exhausted=page.next_cursor is None)
@@ -455,11 +486,16 @@ class TwitterHistory:
             return
         if phase not in {"packet","focal_packet"}:
             raise TwitterArchiveError("Unexpected historical tweet result. Resume to retry.")
-        if (post_type:=entry.get("post_type")) in ("post","reply"):
-            value=replace(value,provenance=replace(value.provenance,
-                detail=f"{value.provenance.detail}; type={post_type}"))
+        value=self.typed_packet(entry,value)
         receipt=self.lib.save(self.actor,IntakeRequest(history_request_id(entry),self.collection,
             AdmissionPolicy.AUTO_SAVE,value),delivery_enabled=False)
         if phase=="focal_packet" and receipt.status=="saved":
             state["focal_only"]=state.get("focal_only",0)+1
         self._settle(state,"saved" if receipt.status=="saved" else "existing")
+
+    @staticmethod
+    def typed_packet(entry,value):
+        if (post_type:=entry.get("post_type")) in ("post","reply"):
+            value=replace(value,provenance=replace(value.provenance,
+                detail=f"{value.provenance.detail}; type={post_type}"))
+        return value

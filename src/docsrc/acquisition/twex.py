@@ -270,7 +270,7 @@ def normalize(url: str, obj: dict, payload: dict | list, *, include_reposts=Fals
         cursor = cursor_value(obj.get("next_cursor"))
         if type(more) is not bool or (more and not cursor):
             raise ValueError
-        return {"code": 200, "results": nodes, "filtered_page": bool(rows) and not nodes,
+        return {"code": 200, "results": nodes, "filtered_page": bool(rows) and not nodes, "billable_rows": len(rows),
                 "cursor": {"bottom": cursor_value(PREFIX + cursor) if more else None}}
     sid = payload["tweet_id"] if url == THREAD else payload[0]
     focal = next((n for n in nodes if n["id"] == sid), None)

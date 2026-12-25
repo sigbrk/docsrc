@@ -533,6 +533,16 @@ class BudgetExceeded(CoreError):
 
 
 @dataclass(frozen=True)
+class RecoveryAdmission:
+    instance_id: str
+    generation: str
+    definition: ScheduleDefinition
+    author_key: str
+    monitoring_reason: str | None = None
+    live: LivePoll | None = None
+
+
+@dataclass(frozen=True)
 class Lease:
     instance_id: str
     generation: str
@@ -1547,7 +1557,8 @@ class Scheduler:
         if not row["window_begin"]:
             reconcile=(definition.kind=="twitter" and state.get("verify_due") and
                        state.get("verify_since") and is_twex and row["last_completed_end"] and
-                       not twex.status(self.library.installation.state).get("exhausted"))
+                       not twex.status(self.library.installation.state).get("exhausted") and
+                       not self.archives.recovering(instance_id,author_key))
             if reconcile:
                 # Replay only after a fresh live scan. Keep the live high-water
                 # mark fixed even when a recovery scan takes multiple leases.
@@ -1705,6 +1716,97 @@ class Scheduler:
             return replace(result,items=tuple(items)),tuple(unavailable)
         return (yield self._discovery_io(lease,enrich))
 
+    def freeze_recovery_page(self,adapter,state,items):
+        """Snapshot source policy once for the page, before processing any items."""
+        definition,account=adapter.definition,adapter.account
+        key=ws.member_key(account)
+        row=self._row(definition.id)
+        revision,config=classifier.settings(self.db,definition.collection)
+        plan=state["admission_plan"]={"policies":{},"replayed":0,
+            "classifier":{"revision":revision,"config":config.model_dump(mode="json")}}
+        reason=directory.reason_for_definition(self.db,definition.model_dump(mode="json"),key)
+        context=RecoveryAdmission(definition.id,row["generation"],definition,key,reason)
+        policy=account.resolve_policy(definition.resolve_policy(config.defaults))
+        for item,pending in items:
+            discovery=Discovery(item.identity.external_id,item.revision,self.clock(),item.identity,item.metadata,
+                account.admission or definition.admission_default or AdmissionPolicy.STAGE,item.request,
+                revision_evidence=item.revision,resolved_policy=policy,
+                monitoring_reason=account.monitoring_reason,author_key=key,post_type=pending["post_type"],
+                discovery_context=account.discovery_context.classifier_context() if account.discovery_context else None)
+            entry,_,snapshot=self._admission_entry(context,discovery,pending["item_key"],self._binding(discovery),config,account)
+            plan["policies"][entry["policy_key"]]=snapshot
+            # Share the item ledger with live polling, but isolate an interrupted
+            # assessment from subsequently discovered evidence for the same post.
+            entry["request_id"]=entry["request_id"][:-64]+fingerprint([adapter.actor.id,pending["request_id"],entry["item_key"]])
+            pending["admission"]=entry
+
+    def admit_recovered(self,row,state,adapter,result,live,mutate):
+        """Use the archive fence and already acquired packet. Never claim a polling window."""
+        def fence(**_):
+            if not self.archives.matches(row):
+                raise LeaseLost("Archive changed during recovery.")
+            self.library.require_promotion_fence(row["collection"])
+        fence()
+        if adapter._existing(state):
+            return
+        pending=state["pending"][0]
+        entry={**pending["admission"],"kind":"request","request":pending["request"]}
+        plan={**state["admission_plan"],"items":[entry]}
+        context=RecoveryAdmission(row["instance_id"],row["generation"],adapter.definition,row["source_key"],live=live)
+        actor=Actor("connector-"+row["generation"],frozenset({row["collection"]}),can_save=True,can_stage=True)
+        packet=adapter.typed_packet(pending,result[1])
+        counts,_=yield from self._admit_items(context,actor,plan,lambda _:packet,mutate,fence,
+            classify_load=lambda _:adapter.pending_request(pending))
+        disposition=next(k for k,n in counts.items() if n)
+        if result[0]=="focal_packet" and disposition=="saved":
+            state["focal_only"]=state.get("focal_only",0)+1
+        adapter._settle(state,disposition)
+
+    def _admission_entry(self,lease,item,key,binding,classification_config,account):
+        admission=item.admission if item.change=="upsert" else AdmissionPolicy.STAGE
+        policy=item.resolved_policy or classification_config.defaults.resolve(legacy_override(admission))
+        if item.change!="upsert":
+            policy=policy.model_copy(update={"admission":"review"})
+        origin={"discovery_context":item.discovery_context} if item.discovery_context else {}
+        policy_snapshot={"policy":policy.model_dump(mode="json"),"monitoring_reason":lease.monitoring_reason if lease.monitoring_reason is not None else item.monitoring_reason,**origin}
+        policy_key=fingerprint(policy_snapshot)
+        # Provider-derived labels are prospective intake metadata, not a
+        # change to previously observed immutable provider revisions.
+        value=item.input
+        if item.intake_metadata is not None:
+            value=replace(value,metadata=item.intake_metadata)
+        if item.intake_tags:
+            if isinstance(value,DocumentPacket):
+                value=replace(value,metadata=replace(value.metadata,tags=(*value.metadata.tags,*item.intake_tags),
+                              automated_tags=(*value.metadata.automated_tags,*item.intake_tags)))
+            else:
+                value=replace(value,tags=(*value.tags,*item.intake_tags),
+                              automated_tags=(*value.automated_tags,*item.intake_tags))
+        if isinstance(value,AcquisitionRequest):
+            profile=validate_request(value)
+            # Automatic retrieval only accepts single-output URL requests.
+            if value.file is not None or value.vision_model is not None or profile in MULTI_PROFILES:
+                raise ValueError("unsupported recurring locator acquisition profile")
+        # Keep the same item key and frozen request IDs on retries.
+        # New author-scoped receipts retain attribution without another table.
+        prefix="poll-"+(lease.author_key.rsplit("/",1)[-1]+"-" if lease.author_key and lease.definition.kind not in ws.FEED_KINDS else "")
+        if lease.author_key and item.post_type:prefix+=item.post_type+"-"
+        attempt=0
+        if lease.definition.kind=="youtube":
+            from .youtube import retry_attempt
+            attempt=retry_attempt(lease.cursor,item.provider_item_id)
+        request_key=[lease.generation,key] if not attempt else [lease.generation,key,"caption_retry",attempt]
+        entry={"item_key":key,"binding":binding,
+                        "request_id":prefix+fingerprint(request_key),
+                        "identity":asdict(item.identity),"admission":admission.value,
+                        "author_key":item.author_key if lease.definition.kind in ws.FEED_KINDS else item.author_key or lease.author_key,"post_type":item.post_type,
+                        **({"source_key":lease.author_key} if lease.definition.kind in ws.FEED_KINDS or
+                           lease.definition.kind=="reddit" else {}),"metadata":(item.intake_metadata or item.metadata).record(),
+                        "policy_key":policy_key,"observed_at":_stamp(item.observed_at),
+                        **({"reply_criteria":account.reply_criteria} if lease.definition.kind=="twitter" and item.post_type=="reply" else {}),
+                        **origin}
+        return entry,value,policy_snapshot
+
     def _freeze(self,lease: Lease,result: PollResult,*,classification: tuple[int,ClassifierSettings]|None=None) -> dict:
         self._fence(lease)
         collection=lease.definition.collection
@@ -1725,6 +1827,7 @@ class Scheduler:
         activity=0
         activity_start=None
         fresh=set()
+        account=None
         hours=Counter()
         recent=0
         if lease.author_key is not None:
@@ -1767,48 +1870,8 @@ class Scheduler:
                         activity+=1
                         hours[str(date.astimezone(timezone.utc).hour)]+=1
                         recent+=int(date>=lease.end-timedelta(hours=1))
-            admission=item.admission if item.change=="upsert" else AdmissionPolicy.STAGE
-            policy=item.resolved_policy or classification_config.defaults.resolve(legacy_override(admission))
-            if item.change!="upsert":
-                policy=policy.model_copy(update={"admission":"review"})
-            origin={"discovery_context":item.discovery_context} if item.discovery_context else {}
-            policy_snapshot={"policy":policy.model_dump(mode="json"),"monitoring_reason":lease.monitoring_reason if lease.monitoring_reason is not None else item.monitoring_reason,**origin}
-            policy_key=fingerprint(policy_snapshot)
-            # Provider-derived labels are prospective intake metadata, not a
-            # change to previously observed immutable provider revisions.
-            value=item.input
-            if item.intake_metadata is not None:
-                value=replace(value,metadata=item.intake_metadata)
-            if item.intake_tags:
-                if isinstance(value,DocumentPacket):
-                    value=replace(value,metadata=replace(value.metadata,tags=(*value.metadata.tags,*item.intake_tags),
-                                  automated_tags=(*value.metadata.automated_tags,*item.intake_tags)))
-                else:
-                    value=replace(value,tags=(*value.tags,*item.intake_tags),
-                                  automated_tags=(*value.automated_tags,*item.intake_tags))
-            if isinstance(value,AcquisitionRequest):
-                profile=validate_request(value)
-                # Automatic retrieval only accepts single-output URL requests.
-                if value.file is not None or value.vision_model is not None or profile in MULTI_PROFILES:
-                    raise ValueError("unsupported recurring locator acquisition profile")
-            # Keep the same item key and frozen request IDs on retries.
-            # New author-scoped receipts retain attribution without another table.
-            prefix="poll-"+(lease.author_key.rsplit("/",1)[-1]+"-" if lease.author_key and lease.definition.kind not in ws.FEED_KINDS else "")
-            if lease.author_key and item.post_type:prefix+=item.post_type+"-"
-            attempt=0
-            if lease.definition.kind=="youtube":
-                from .youtube import retry_attempt
-                attempt=retry_attempt(lease.cursor,item.provider_item_id)
-            request_key=[lease.generation,key] if not attempt else [lease.generation,key,"caption_retry",attempt]
-            entry={"item_key":key,"binding":binding,
-                            "request_id":prefix+fingerprint(request_key),
-                            "identity":asdict(item.identity),"admission":admission.value,
-                            "author_key":item.author_key if lease.definition.kind in ws.FEED_KINDS else item.author_key or lease.author_key,"post_type":item.post_type,
-                            **({"source_key":lease.author_key} if lease.definition.kind in ws.FEED_KINDS or
-                               lease.definition.kind=="reddit" else {}),"metadata":(item.intake_metadata or item.metadata).record(),
-                            "policy_key":policy_key,"observed_at":_stamp(item.observed_at),
-                            **({"reply_criteria":account.reply_criteria} if lease.definition.kind=="twitter" and item.post_type=="reply" else {}),
-                            **origin}
+            entry,value,policy_snapshot=self._admission_entry(lease,item,key,binding,classification_config,account)
+            policy_key=entry["policy_key"]
             if (request_revoked(self.db,"connector-"+lease.generation,collection,entry["request_id"])
                     or self._suppressed(collection,entry,value)):
                 entries.append(suppressed_entry(entry))
@@ -1904,23 +1967,13 @@ class Scheduler:
                 return True
         return False
 
-    def _admit_steps(self,lease: Lease,mutate: Callable,*,resumed: bool):
-        batch=self._batch(lease)
-        if batch is None:
-            raise IntegrityError("missing frozen connector batch")
-        plan=json.loads(batch["plan"])
-        if lease.author_key is not None and plan.get("author")!=lease.author_key:
-            raise IntegrityError("frozen page belongs to another author")
-        work=self.library.installation.work/batch["work_id"]
-        checked_dir(work)
+    def _admit_items(self,lease,actor,plan,load,mutate,fence,*,resumed=False,classify_load=None):
+        """Use one admission and receipt path for live pages and opted-in recovery."""
         collection=lease.definition.collection
-        actor=Actor("connector-"+lease.generation,frozenset({collection}),can_save=True,can_stage=True)
         counts=Counter(replayed=plan["replayed"])
         live=lease.live
         live.step("page",total=len(plan["items"]),replayed=plan["replayed"],resumed=resumed)
         deferred=[]
-        def load(entry):
-            return decode_packet(work,entry["packet"]) if entry["kind"]=="packet" else decode_request(work,entry["request"])
         def removed(entry):
             return entry["kind"]=="suppressed" or request_revoked(self.db,actor.id,collection,entry["request_id"])
         # Exclude replays and suppressed identities before any hosted egress.
@@ -1934,10 +1987,10 @@ class Scheduler:
                 if not removed(entry) and not self._suppressed(collection,entry,load(entry)):
                     eligible.append(entry)
             yield from classifier.assess_steps(self.library,collection,actor.id,plan,eligible,
-                load=load,fence=lambda:self._fence(lease),clock=self.clock,progress=live.classification,
+                load=classify_load or load,fence=fence,clock=self.clock,progress=live.classification,
                 connector_generation=lease.generation)
         for index,entry in enumerate(plan["items"],1):
-            self._fence(lease)
+            fence()
             require_no_deletion(self.db,collection)
             prior=self.db.execute("SELECT binding,disposition FROM connector_items WHERE instance_id=? AND item_key=?",
                                   (lease.instance_id,entry["item_key"])).fetchone()
@@ -2004,10 +2057,10 @@ class Scheduler:
                                 try:
                                     yield from staging.review_steps(reviewer,ReviewCommand(
                                         "transient-acquire-"+fingerprint(entry["request_id"]),candidate_id,row["revision"],"acquire"),collection,
-                                        approved_thread=True,before_commit=lambda:self._fence(lease),
+                                        approved_thread=True,before_commit=lambda:fence(),
                                         connector_generation=lease.generation,
                                         **({"tweet_transport":self._live_tweet_transport(lease,mutate)}
-                                           if lease.definition.kind=="twitter" else {}))
+                                           if lease.definition.kind=="twitter" and isinstance(value,AcquisitionRequest) else {}))
                                 except CoreError:
                                     pass
                             row=staging._row(collection,candidate_id)
@@ -2015,7 +2068,7 @@ class Scheduler:
                     if removed(entry):
                         disposition="suppressed"
                     elif packets:
-                        self._fence(lease)
+                        fence()
                         try:
                             classifier.admit_automatic_delivery(self.library,actor,collection,entry["request_id"],
                                 assessment,packets,candidate_id)
@@ -2043,10 +2096,10 @@ class Scheduler:
                         receipt=Staging(self.library).stage(actor,command,initial_filtered=True)
                     else:
                         try:
-                            receipt=yield from acquire_steps(self.library,actor,command,before_commit=lambda:self._fence(lease),
+                            receipt=yield from acquire_steps(self.library,actor,command,before_commit=lambda:fence(),
                                 allow_staged_revisions=True,connector_generation=lease.generation,
                                 **({"tweet_transport":self._live_tweet_transport(lease,mutate)}
-                                   if lease.definition.kind=="twitter" else {}))
+                                   if lease.definition.kind=="twitter" and isinstance(value,AcquisitionRequest) else {}))
                         except (CoreError, NoCaptionTrack) as exc:
                             if removed(entry):
                                 receipt=None
@@ -2055,7 +2108,7 @@ class Scheduler:
                                     or isinstance(exc,YouTubeAcquisitionError) and not exc.item_unavailable):
                                 raise
                             else:
-                                self._fence(lease)
+                                fence()
                                 from .youtube import defer_acquisition, YouTubeSettings
                                 config=YouTubeSettings.model_validate(lease.definition.settings)
                                 if not isinstance(exc,YouTubeAcquisitionError) and defer_acquisition(plan["cursor"],lease.cursor,entry["identity"]["external_id"],
@@ -2078,7 +2131,7 @@ class Scheduler:
             # Once a shared core receipt exists, its stable request key makes
             # this small bookkeeping transaction replayable after a crash.
             with self.db:
-                self._fence(lease,deadline=False)
+                fence(deadline=False)
                 self.db.execute("INSERT INTO connector_items VALUES (?,?,?,?,?,?,?,?,?)",
                                 (lease.instance_id,entry["item_key"],entry["binding"],ledger_request_id,
                                  actual_admission.value,disposition,entry["observed_at"],entry.get("post_type"),entry.get("source_key")))
@@ -2092,6 +2145,24 @@ class Scheduler:
                                     (_json(root),lease.instance_id))
             counts[disposition]+=1
             live.step("intake",counts=dict(counts))
+        return counts,deferred
+
+    def _admit_steps(self,lease: Lease,mutate: Callable,*,resumed: bool):
+        batch=self._batch(lease)
+        if batch is None:
+            raise IntegrityError("missing frozen connector batch")
+        plan=json.loads(batch["plan"])
+        if lease.author_key is not None and plan.get("author")!=lease.author_key:
+            raise IntegrityError("frozen page belongs to another author")
+        work=self.library.installation.work/batch["work_id"]
+        checked_dir(work)
+        collection=lease.definition.collection
+        actor=Actor("connector-"+lease.generation,frozenset({collection}),can_save=True,can_stage=True)
+        live=lease.live
+        def load(entry):
+            return decode_packet(work,entry["packet"]) if entry["kind"]=="packet" else decode_request(work,entry["request"])
+        counts,deferred=yield from self._admit_items(lease,actor,plan,load,mutate,
+            lambda **options:self._fence(lease,**options),resumed=resumed)
         now=self.clock()
         continuation=plan["coverage"]=="continuation"
         catchup=lease.end<now-timedelta(seconds=lease.definition.interval_seconds)
@@ -2198,7 +2269,7 @@ class Scheduler:
                 gap=twex.STARTER_GAP
             cutoff=_parse(state["last_completed_end"]) if lease.reconcile else lease.end
             state["due_at"]=ws.next_due(config,account,state["interval_seconds"],cutoff,self.clock(),gap)
-            if state.get("verify_due"):
+            if state.get("verify_due") and not self.archives.recovering(lease.instance_id,lease.author_key):
                 state["due_at"]=_stamp(self.clock()+timedelta(seconds=gap))
         pending=self._pending_sources(lease.instance_id)
         remaining=root.pop("backend_leases",{})

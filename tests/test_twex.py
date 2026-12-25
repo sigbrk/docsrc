@@ -372,6 +372,134 @@ class TwexTest(unittest.TestCase):
         self.s.control(LOCAL_OWNER,item["id"],item["revision"],enabled=True)
         self.assertIsNone(archive.quota_view(self.db,"twitter",self.now)["wait_reason"])
 
+    def start_range(self,normal=False,admission="stage"):
+        item=self.s.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",admission_default=admission,
+            settings={"backend":"fxtwitter","accounts":[{"author_url":"https://x.com/Fixture",
+            "enabled":False,"media":"none","include_thread":False}]}))
+        item=self.s.control(LOCAL_OWNER,item["id"],item["revision"],enabled=True)
+        self.params=dict(begin=(NOW-timedelta(hours=2)).isoformat(),end=NOW.isoformat(),
+                         include_replies=True,include_reposts=False,normal_processing=normal)
+        self.s.archives.control(LOCAL_OWNER,item["id"],"https://x.com/Fixture","archive_start_range",
+                                item["revision"],item["generation"],None,None,archive_range=self.params)
+        return item
+
+    def complete_range(self):
+        def read(url,*args,**kw):
+            if url!=twex.SEARCH:
+                return self.read(url,*args,**kw)
+            self.calls.append(url)
+            query=kw["json_body"]["searchTerms"][0]
+            self.assertIn("since_time:"+str(int((NOW-timedelta(hours=2)).timestamp())),query)
+            self.assertIn("until_time:"+str(int(NOW.timestamp())),query)
+            self.assertIn("-filter:retweets",query)
+            return json.dumps({"data":[tweet(),dict(tweet("49"),created_at=NOW.isoformat()),
+                dict(tweet("48"),created_at=(NOW-timedelta(days=3)).isoformat())],"has_next_page":False}).encode()
+        with patch.object(twex.network,"fetch",read):
+            for t in range(0,600,60):
+                job=self.step(t)
+                if job["status"]!="running":
+                    break
+        self.assertEqual(job["status"],"completed",job)
+        self.assertEqual(job["recovery"]["scanned"],3)
+        self.assertEqual(job["recovery"]["estimated_credits"],45)
+        self.assertEqual(self.calls,[twex.BALANCE,twex.SEARCH])
+        return job
+
+    def test_manual_range_listing_and_live_poll_same_author(self):
+        item=self.start_range()
+        self.step(0)
+        self.now+=timedelta(minutes=3)
+        self.s.get=lambda *_:page()
+        listing=self.s.archives.run_step(LOCAL_OWNER,backend="twexapi")
+        work=next(listing)
+        live=self.s.poll(LOCAL_OWNER,item["id"],author_url="https://x.com/Fixture")["authors"][0]
+        self.assertTrue(live["last_completed_end"])
+        with patch.object(twex.network,"fetch",return_value=b'{"data":[],"has_next_page":false}'):
+            with self.assertRaises(StopIteration):
+                listing.send(work.work())
+        current=self.s.list(LOCAL_OWNER)[0]["authors"][0]
+        self.assertEqual(current["last_completed_end"],live["last_completed_end"])
+        self.assertEqual(current["archive"]["status"],"completed")
+
+    def test_manual_range_subtracts_only_covered_intervals(self):
+        state={"verify_since":"01","verify_until":"10","verify_due":True}
+        twitter_schedule.recovered_range(state,"03","07",20)
+        self.assertEqual((state["verify_since"],state["verify_until"]),("01","03"))
+        twitter_schedule.complete_scan(state,{"reconcile":True,"end":"03"})
+        self.assertEqual((state["verify_since"],state["verify_until"]),("07","10"))
+        twitter_schedule.recovered_range(state,"06","11",20)
+        self.assertFalse(state.get("verify_since"))
+
+    def test_manual_range_owns_slot_and_never_uses_fx_for_search(self):
+        item=self.start_range()
+        self.balance=0
+        self.step(0)
+        job=self.step(60)
+        self.assertEqual(job["status"],"paused")
+        self.assertIn("credits",job["last_error"]["detail"])
+        self.assertEqual(self.calls,[twex.BALANCE])
+        def control(action,job,options=None):
+            return self.s.archives.control(LOCAL_OWNER,item["id"],"https://x.com/Fixture",action,
+                item["revision"],item["generation"],job["revision"],job["job_id"],archive_range=options)["authors"][0]["archive"]
+        with self.assertRaises(archive.Conflict):
+            control("archive_start",job)
+        cancelled=control("archive_cancel",job)
+        self.assertEqual(cancelled["recovery_history"][0]["status"],"cancelled")
+        with self.assertRaises(ValueError):
+            control("archive_start_range",cancelled,dict(self.params,begin=self.params["end"]))
+        with patch.object(twex,"configured",return_value=False),self.assertRaises(archive.Conflict):
+            control("archive_start_range",cancelled,self.params)
+
+    def test_manual_range_replay_deduplicates_and_keeps_history(self):
+        item=self.start_range(normal=True)
+        first=self.complete_range()
+        self.s.archives.control(LOCAL_OWNER,item["id"],"https://x.com/Fixture","archive_start_range",
+            item["revision"],item["generation"],first["revision"],first["job_id"],archive_range=self.params)
+        self.calls.clear()
+        self.now+=timedelta(hours=1)
+        def read(url,*args,**kw):
+            if url==twex.SEARCH:
+                self.calls.append(url)
+                return json.dumps({"data":[tweet()],"has_next_page":False}).encode()
+            return self.read(url,*args,**kw)
+        with patch.object(twex.network,"fetch",read):
+            for _ in range(6):
+                self.now+=timedelta(minutes=1)
+                self.s.run_due(LOCAL_OWNER)
+        job=self.s.list(LOCAL_OWNER)[0]["authors"][0]["archive"]
+        self.assertEqual(job["status"],"completed")
+        self.assertEqual(job["counts"]["existing"],1)
+        self.assertEqual(len(job["recovery_history"]),2)
+        self.assertEqual(self.calls,[twex.BALANCE,twex.SEARCH])
+        self.assertEqual(self.db.execute("SELECT count(*) FROM connector_items").fetchone()[0],1)
+
+    def test_manual_range_default_save_preserves_poll_and_history(self):
+        item=self.start_range()
+        job=self.complete_range()
+        self.assertEqual(job["counts"]["saved"],1)
+        self.assertEqual(job["recovery_history"][0]["status"],"completed")
+        self.assertFalse(self.db.execute("SELECT 1 FROM admission_decisions").fetchone())
+        self.s=Scheduler(self.s.library,get=self.fx,clock=lambda:self.now)
+        resumed=self.s.archives.control(LOCAL_OWNER,item["id"],"https://x.com/Fixture","archive_start",
+                                item["revision"],item["generation"],job["revision"],job["job_id"])
+        source=resumed["authors"][0]
+        self.assertIsNone(source["last_completed_end"])
+        self.assertIsNone(source["archive"]["recovery"])
+        self.assertEqual(source["archive"]["recovery_history"],job["recovery_history"])
+
+    def test_manual_range_normal_processing(self):
+        self.start_range(normal=True)
+        job=self.complete_range()
+        self.assertEqual(job["counts"]["staged"],1)
+        self.assertEqual(self.db.execute("SELECT disposition FROM connector_items").fetchone()[0],"staged")
+        self.assertIsNone(self.s.list(LOCAL_OWNER)[0]["authors"][0]["last_completed_end"])
+
+    def test_manual_range_normal_auto_save(self):
+        self.start_range(normal=True,admission="auto_save")
+        job=self.complete_range()
+        self.assertEqual(job["counts"]["saved"],1)
+        self.assertEqual(self.db.execute("SELECT disposition FROM connector_items").fetchone()[0],"saved")
+
     def test_archive(self):
         item=self.configure(enabled=False)
         item=self.s.control(LOCAL_OWNER,item["id"],item["revision"],enabled=True)
