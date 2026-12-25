@@ -433,7 +433,7 @@ const desk=(()=>{
     const entry={row,card,key,check,box,seenKey,title,byline:byline.join(" · ")};
     if(q.seen.has(seenKey))row.dataset.seen="true";
     const itemLabel=el(row,"div","desk-fill");
-    const open=button(itemLabel,"",()=>choose(q,entry,true,true),"open-item");
+    const open=button(itemLabel,"",()=>choose(q,entry,true,true),"open-item desk-row-action");
     open.title=title;open.setAttribute("aria-label","Read "+title);
     append(open,"strong",title);
     const metaRow=el(itemLabel,"div","item-meta");
