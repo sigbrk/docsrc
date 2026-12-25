@@ -2,7 +2,18 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {execFileSync} from 'node:child_process';
 import {readFileSync,readdirSync} from 'node:fs';
-import {join} from 'node:path';
+import {join,resolve} from 'node:path';
+import {homedir} from 'node:os';
+import {outputDirectory} from '../scripts/output.mjs';
+
+test('Firefox output defaults to artifacts and the command line overrides the environment',()=>{
+  assert.equal(outputDirectory([],{}),resolve('artifacts'));
+  const env={DOCSRC_FIREFOX_OUT_DIR:'~/Downloads'};
+  assert.equal(outputDirectory([],env),join(homedir(),'Downloads'));
+  assert.equal(outputDirectory(['--out-dir','my builds'],env),resolve('my builds'));
+  assert.throws(()=>outputDirectory(['--out-dir=dist/packages']),/outside dist/);
+  assert.throws(()=>outputDirectory(['--out-dir=']),/non-empty/);
+});
 
 function files(root,dir=''){
   return readdirSync(join(root,dir),{withFileTypes:true}).flatMap(entry=>{
@@ -12,7 +23,7 @@ function files(root,dir=''){
 }
 
 test('XPI contains all and only built extension files at the archive root',()=>{
-  const xpi='artifacts/docsrc-firefox.xpi';
+  const xpi=join(outputDirectory(),'docsrc-firefox.xpi');
   execFileSync('unzip',['-tq',xpi]);
   const names=execFileSync('unzip',['-Z1',xpi],{encoding:'utf8'}).trim().split('\n')
     .filter(name=>!name.endsWith('/')).sort();

@@ -65,6 +65,8 @@ npm run build
 
 The build produces **`artifacts/docsrc-firefox.xpi`**, an unsigned package, and the unpacked `dist/` directory. The same XPI is available from a successful GitHub Actions run under the `docsrc-firefox-unsigned` artifact (extract the outer Actions download ZIP first).
 
+To write the XPI to Downloads, run `npm run build -- --out-dir ~/Downloads`. To use that directory for future builds in your shell, set `export DOCSRC_FIREFOX_OUT_DIR="$HOME/Downloads"`. The command-line option takes precedence. The unpacked build stays in `dist/`.
+
 - **Persistent local installation:** use Firefox 140+ Developer Edition, Nightly or a compatible ESR with unsigned extension installation allowed (`xpinstall.signatures.required=false`). Open `about:addons` → gear menu → **Install Add-on From File…**, and select the XPI. Reinstall the same package path after future builds to update the extension; the extension ID remains unchanged. Install only packages you trust.
 - **Temporary development testing:** open `about:debugging#/runtime/this-firefox` → **Load Temporary Add-on…** and select `dist/manifest.json`. This installation disappears on browser restart.
 - Ordinary Firefox release/beta installation requires a Mozilla-signed package (not yet commissioned).
