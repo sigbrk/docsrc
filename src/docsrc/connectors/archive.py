@@ -534,6 +534,7 @@ class ArchiveManager:
             return
         root=json.loads(self.scheduler._row(row["instance_id"])["counts"])
         member=root["author_schedule"][row["source_key"]]
+        ts.repair_backfill(member,config.recovery_history_limit)
         if not member.get("verify_since") or (member.get("window_begin") and member["counts"]["window"].get("reconcile")):
             return
         ts.recovered_range(member,run["begin"],run["end"],config.recovery_history_limit)

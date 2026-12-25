@@ -1449,6 +1449,24 @@ async function assertArchiveHttpInspector(page,publication){
       assert.ok(await rangeDialog.getByRole("button",{name:"Start archive"}).isEnabled());
       await rangeDialog.getByRole("button",{name:"Cancel"}).click();
       await providerView(card,"details");
+      const gapCheck=await page.evaluate(()=>{
+        const source={timeline_checked:{},window_begin:"2025-07-01T00:00:00Z",
+          verify_since:"2026-01-01T00:00:00.123456Z",verify_until:"2026-01-02T00:00:00Z",
+          verify_remaining:[["2026-01-03T00:00:00.654321Z","2026-01-04T00:00:00Z"]]};
+        source.window_summary={initial_backfill:true,begin:source.window_begin,end:source.verify_remaining[0][1],
+          reached_at:source.verify_since,pages:3,counts:{saved:4}};
+        const summary=document.createElement("div");
+        connectorWindowStats(summary,source,"fixture");
+        const dialog=document.createElement("div");
+        const read=archiveRangeFields(dialog,source,{},document.createElement("button"));
+        const first=read();
+        const period=dialog.querySelector("select");
+        period.value="gap-1";period.dispatchEvent(new Event("change",{bubbles:true}));
+        return [summary.textContent,first.begin,first.end,read().begin,read().end];
+      });
+      assert.match(gapCheck[0],/Unexplored .*Pending regular backfill.*Unverified interval/);
+      assert.deepEqual(gapCheck.slice(1),["2026-01-01T00:00:00.123456Z","2026-01-02T00:00:00Z",
+        "2026-01-03T00:00:00.654321Z","2026-01-04T00:00:00Z"]);
       const rangeAuthor=card.locator(".watched-author").filter({hasText:"Other"});
       const options=rangeAuthor.getByLabel("Archive options");
       await options.selectOption("full");

@@ -661,6 +661,9 @@ class Scheduler:
         definition=ScheduleDefinition.model_validate_json(row["definition"])
         config=ws.settings(definition)
         accounts,selected=ws.states(row,config)
+        if definition.kind=="twitter":
+            for member in accounts.values():
+                ts.repair_backfill(member,config.recovery_history_limit)
         return definition,config,accounts,selected
 
     def _pending_sources(self,instance_id: str) -> set[str]:
@@ -818,6 +821,7 @@ class Scheduler:
                     source["timeline_checked"]=member.get("timeline_checked",{})
                     source["verify_since"]=member.get("verify_since")
                     source["verify_until"]=member.get("verify_until")
+                    source["verify_remaining"]=member.get("verify_remaining",[])
                     resume=archive.history_resume(config,account,member)
                     if resume:
                         source["archive_resume_at"]=resume["oldest"]
@@ -1523,6 +1527,8 @@ class Scheduler:
                 is_twex=provider=="twexapi" and twex.configured(self.library.installation.state)
                 accounting["twex_request_at" if is_twex else "provider_request_at"]=_stamp(now)
             state=accounts[author_key]
+            if definition.kind=="twitter":
+                ts.repair_backfill(state,config.recovery_history_limit)
             account=next(a for a in config.accounts if ws.member_key(a)==author_key)
             mode,days=ws.effective_initial(definition,account)
             accounting.update(state["counts"],author_schedule=accounts,selected_author=author_key)
@@ -2184,6 +2190,7 @@ class Scheduler:
             window["pages"]+=1
             if lease.author_key is not None:
                 window["activity_count"]=window.get("activity_count",0)+plan.get("activity",0)
+            previous_reached=window.get("reached_at")
             if (window.get("initial_backfill") or lease.reconcile) and (reached:=plan.get("backfill_reached")):
                 window["reached_at"]=min(window.get("reached_at",reached),reached)
             if lease.definition.kind=="twitter":
@@ -2194,7 +2201,8 @@ class Scheduler:
                     if window["backend"]!=provider:
                         window["backend"]="mixed"
                 if provider=="twitter":
-                    ts.note_fallback(state,window,ws.settings(lease.definition))
+                    ts.note_fallback(state,window,ws.settings(lease.definition),
+                                     previous=previous_reached,continuation=continuation)
             if "twitter_sample" in plan:
                 twitter_activity.settle_page(window,plan["twitter_sample"])
                 if window.get("initial_backfill"):
@@ -2455,7 +2463,7 @@ class Scheduler:
                 member=accounting["author_schedule"][lease.author_key]
                 if member.get("last_timeline_backend")=="twitter":
                     selected=ws.settings(lease.definition)
-                    ts.note_fallback(member,accounting["window"],selected)
+                    ts.note_fallback(member,accounting["window"],selected,failed=True)
                     # A blocked FX continuation needs a fresh head request
                     # before Twex can take over, even for non-cursor errors.
                     rejected |= selected.uses_twex(selected.accounts[0]) and code!="rate_limited"

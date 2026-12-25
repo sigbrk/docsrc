@@ -263,6 +263,21 @@ with the author's repost and reply settings. FxTwitter-only sources never
 initiate paid searches. Tracking starts with observed scans. Earlier silent
 omissions cannot be inferred from an existing completed checkpoint.
 
+During an open initial X backfill, **Unexplored** dates stay queued for
+ordinary timeline paging. **Unverified interval** covers the dates reached
+through FxTwitter. Failed requests cannot advance that boundary. A successful
+terminal FxTwitter response commits the rest of the window, so even an empty
+terminal result leaves those dates eligible for verification. A provider
+can silently truncate a timeline. Dates checked with TwexAPI reflect the
+provider's results and cannot guarantee completeness.
+
+Existing open backfills use the oldest settled post date to narrow legacy
+whole-window gaps on load. This preserves the cursor and does not start a
+search. A mixed legacy scan cannot reliably attribute individual pages, so
+the traversed portion remains eligible for verification. With no usable date
+after settled pages, Docsrc retains the uncertain interval. Completed windows
+remain unchanged. Separate gaps can be selected individually under **Period**.
+
 Search pages share normal polling quotas, deduplication, suppression and
 admission rules. The gap check shows dates, settled pages and the oldest
 processed date. It leaves the live checkpoint and posting-rate estimate

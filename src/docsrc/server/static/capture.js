@@ -3438,7 +3438,13 @@ function archiveRangeFields(dialog,source,desired,start){
   const isoDay=d=>new Date(d.getTime()-d.getTimezoneOffset()*60000).toISOString().slice(0,10);
   const presets=[["1","Last 24 hours"],["7","Last 7 days"],["30","Last 30 days"]];
   if(source.timeline_checked?.twexapi)presets.push(["twex","Since last successful TwexAPI poll"]);
-  if(source.verify_since)presets.unshift(["gap","Unverified interval"]);
+  const gaps=new Map();
+  if(source.verify_since){
+    gaps.set("gap",[source.verify_since,source.verify_until]);
+    for(const pair of source.verify_remaining||[])gaps.set("gap-"+gaps.size,pair);
+    presets.unshift(...Array.from(gaps,([id,[begin,end]])=>[id,"Unverified interval"+
+      (gaps.size>1?" · "+connectorDateRange(begin,end):"")]));
+  }
   presets.push(["custom","Custom dates"]);
   const preset=connectorControl(box,"Period",source.verify_since?"gap":"7",{choices:presets});
   const dates=append(box,"div","");dates.className="toolbar";
@@ -3457,12 +3463,13 @@ function archiveRangeFields(dialog,source,desired,start){
   function update(event){
     start.disabled=false;params=null;
     dates.hidden=preset.value!=="custom";
+    const gap=gaps.get(preset.value);
     let begin,end=now;
     if(preset.value==="custom"){
       begin=new Date(from.value+"T00:00:00");
       end=new Date(to.value+"T00:00:00");end.setDate(end.getDate()+1);
-    }else if(preset.value==="gap"){
-      begin=new Date(source.verify_since);end=new Date(source.verify_until);
+    }else if(gap){
+      begin=new Date(gap[0]);end=new Date(gap[1]);
     }else if(preset.value==="twex")begin=new Date(source.timeline_checked.twexapi);
     else begin=new Date(now-Number(preset.value)*86400000);
     if(end>now)end=now;
@@ -3484,8 +3491,8 @@ function archiveRangeFields(dialog,source,desired,start){
       confirm.parentElement.hidden=false;start.disabled=!confirm.checked;
     }
     // Keep the scheduler's microsecond boundaries for an exact gap repair.
-    params={begin:preset.value==="gap"?source.verify_since:begin.toISOString(),
-      end:preset.value==="gap"?source.verify_until:end.toISOString(),include_replies:replies.checked,
+    params={begin:gap?.[0]??begin.toISOString(),
+      end:gap?.[1]??end.toISOString(),include_replies:replies.checked,
       include_reposts:reposts.checked,normal_processing:normal.checked};
   }
   box.onchange=update;update();
@@ -4673,10 +4680,20 @@ function connectorWindowStats(parent,source,key){
       " page"+(summary.pages===1?"":"s")+(summary.pages?" · "+(processed?formatNumber(processed)+" processed":source.channel_id?"0 completed":"0 new"):"")).className="window-overview";
   }
   const content=append(group,"div","");content.className="window-details";
+  const backfilling=summary?.initial_backfill&&source.window_begin&&source.timeline_checked;
+  if(backfilling){
+    const reached=summary.reached_at;
+    if(reached&&summary.backend==="twexapi"&&!source.verify_since)
+      quietText(content,"Checked with TwexAPI · "+connectorDateRange(reached,summary.end));
+    if((reached||!summary.pages)&&summary.begin<(reached||summary.end))
+      quietText(content,"Unexplored · "+connectorDateRange(summary.begin,reached||summary.end)+" · Pending regular backfill");
+  }
   if(source.verify_since){
-    const range=connectorDateRange(source.verify_since,source.verify_until);
+    const more=source.verify_remaining?.length||0;
+    const range=connectorDateRange(source.verify_since,source.verify_until)+(more?" · "+more+" more in date recovery":"");
     quietText(content,"Unverified interval · "+range+" · "+(summary?.reconcile&&source.window_begin?
-      "Checking with TwexAPI":"A successful TwexAPI poll schedules a dated search. Check the backend, key and credits if waiting."));
+      "Checking with TwexAPI":backfilling?"Recover this range now or wait for a fresh TwexAPI poll after backfill.":
+      "A successful TwexAPI poll schedules a dated search. Check the backend, key and credits if waiting."));
   }
   if(summary){
     quietText(content,"Window outcomes: "+outcomes(summary.counts));

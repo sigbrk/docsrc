@@ -142,6 +142,90 @@ class TwexTest(unittest.TestCase):
             self.assertFalse(self.poll()["twexapi"]["exhausted"])
             self.assertIn(twex.PAGE,self.calls)
 
+    def test_partial_backfill_repairs_legacy_gap_and_preserves_cursor(self):
+        item=self.s.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="backfill",
+            backfill_days=180,admission_default="auto_save",settings={"backend":"twexapi","accounts":[
+                {"author_url":"https://x.com/Fixture","media":"none","include_thread":False}]}))
+        first=NOW-timedelta(days=2)
+        second=NOW-timedelta(days=4)
+        self.balance=0
+        self.s.get=lambda *_:page(node(42,date=first),bottom="more")
+        source=self.poll()["authors"][0]
+        window=source["window_summary"]
+        self.assertEqual(source["verify_since"],archive.stamp(first))
+        self.assertEqual(source["verify_until"],window["end"])
+        self.assertLess(window["begin"],source["verify_since"])
+
+        # Simulate a pre-upgrade source, including its opaque continuation.
+        key="https://x.com/fixture"
+        def root():
+            return json.loads(self.db.execute("SELECT counts FROM connector_runtime WHERE instance_id=?",
+                                             (item["id"],)).fetchone()[0])
+        old=root()
+        member=old["author_schedule"][key]
+        member["verify_since"]=window["begin"]
+        with self.db:
+            self.db.execute("UPDATE connector_runtime SET counts=? WHERE instance_id=?",(json.dumps(old),item["id"]))
+        def failure(url,*_):
+            raise HTTPError(url,503,"Unavailable",{},None)
+        self.s=Scheduler(self.s.library,get=failure,clock=lambda:self.now)
+        restored=self.s.list(LOCAL_OWNER)[0]["authors"][0]
+        self.assertEqual(restored["verify_since"],archive.stamp(first))
+        self.now+=timedelta(hours=1)
+        failed=self.s.poll(LOCAL_OWNER,item["id"])["authors"][0]
+        self.assertTrue(failed["error_code"])
+        saved=root()["author_schedule"][key]
+        self.assertEqual(saved["verify_since"],archive.stamp(first))
+        self.assertEqual(saved["cursor"],member["cursor"])
+        self.assertIsNone(saved["last_completed_end"])
+        self.s.get=lambda *_:page(node(41,date=second),bottom="more2")
+        self.now+=timedelta(hours=1)
+        continued=self.poll()["authors"][0]
+        self.assertEqual(continued["verify_since"],archive.stamp(second))
+        self.assertEqual(continued["verify_until"],window["end"])
+        self.assertNotIn(twex.SEARCH,self.calls)
+
+    def test_legacy_repair_needs_an_open_backfill_and_reliable_progress(self):
+        window={"initial_backfill":True,"begin":"01","end":"30","pages":2}
+        state={"window_begin":"01","window_end":"30","counts":{"window":window},
+               "verify_since":"01","verify_until":"30","verify_open":True}
+        twitter_schedule.repair_backfill(state,20)
+        self.assertEqual(state["verify_since"],"01")  # Undated pages are ambiguous.
+        window["reached_at"]="20"
+        completed=dict(state,window_begin=None,last_completed_end="30")
+        twitter_schedule.repair_backfill(completed,20)
+        self.assertEqual(completed["verify_since"],"01")
+        twitter_schedule.recovered_range(state,"21","24",20)
+        twitter_schedule.repair_backfill(state,20)
+        twitter_schedule.repair_backfill(state,20)
+        self.assertEqual((state["verify_since"],state["verify_until"]),("20","21"))
+        self.assertEqual(state["verify_remaining"],[("24","30")])
+        state["counts"]["window"]=dict(window,pages=0,reached_at=None)
+        twitter_schedule.repair_backfill(state,20)
+        self.assertNotIn("verify_since",state)
+
+    def test_backfill_gaps_preserve_verified_and_recovered_segments(self):
+        from docsrc.connectors.twitter import TwitterSettings
+        config=TwitterSettings(backend="twexapi",accounts=[{"author_url":"https://x.com/Fixture"}])
+        state={}
+        window={"initial_backfill":True,"begin":"01","end":"30","reached_at":"25"}
+        twitter_schedule.note_fallback(state,window,config,failed=True)
+        self.assertNotIn("verify_since",state)
+        # Twex covered 25..30. Only the next, settled FX page needs checking.
+        window["reached_at"]="20"
+        twitter_schedule.note_fallback(state,window,config,previous="25",continuation=True)
+        self.assertEqual((state["verify_since"],state["verify_until"]),("20","25"))
+        twitter_schedule.recovered_range(state,"21","23",20)
+        window["reached_at"]="15"
+        twitter_schedule.note_fallback(state,window,config,previous="20",continuation=True)
+        self.assertEqual((state["verify_since"],state["verify_until"]),("15","21"))
+        self.assertEqual(state["verify_remaining"],[("23","25")])
+        # A terminal FX page would advance the checkpoint. Keep the tail
+        # recoverable even if the provider silently truncated the timeline.
+        twitter_schedule.note_fallback(state,window,config,previous="15")
+        self.assertEqual((state["verify_since"],state["verify_until"]),("01","21"))
+        self.assertEqual(state["verify_remaining"],[("23","25")])
+
     def test_reconcile_partial_fallback_after_restart(self):
         self.s.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="backfill",
             backfill_days=1,admission_default="auto_save",settings={"backend":"twexapi","accounts":[

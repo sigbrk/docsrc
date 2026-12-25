@@ -47,11 +47,33 @@ class ProviderPacing:
         return self.page_budget*0.8
 
 
+def _gaps(state):
+    if not state.get("verify_since"):
+        return []
+    return [(state["verify_since"],state["verify_until"]),
+            *(tuple(pair) for pair in state.get("verify_remaining",[]))]
+
+
+def _store_gaps(state,gaps,limit):
+    split=state.get("verify_split")
+    if split and not (gaps and gaps[0][0]<split<gaps[0][1]):
+        state.pop("verify_split",None)
+    state.pop("verify_remaining",None)
+    if not gaps:
+        for field in ("verify_since","verify_until","verify_open","verify_due"):
+            state.pop(field,None)
+        return
+    state["verify_since"],state["verify_until"]=gaps[0]
+    if len(gaps)>1:
+        # Coalesce excess boundaries conservatively rather than lose a gap.
+        if len(gaps)>limit+1:
+            gaps=gaps[:limit]+[(gaps[limit][0],gaps[-1][1])]
+        state["verify_remaining"]=gaps[1:]
+
+
 def recovered_range(state,begin,end,limit):
     """Subtract verified time only. A middle repair leaves two separate gaps."""
-    if not state.get("verify_since"):
-        return
-    gaps=[(state["verify_since"],state["verify_until"]),*state.get("verify_remaining",[])]
+    gaps=_gaps(state)
     remaining=[]
     for a,b in gaps:
         if b<=begin or end<=a:
@@ -61,35 +83,54 @@ def recovered_range(state,begin,end,limit):
             remaining.append((a,begin))
         if b>end:
             remaining.append((end,b))
-    if remaining==gaps:
-        return
-    state.pop("verify_split",None)
-    state.pop("verify_remaining",None)
-    if not remaining:
-        for field in ("verify_since","verify_until","verify_open","verify_due"):
-            state.pop(field,None)
-        return
-    state["verify_since"],state["verify_until"]=remaining[0]
-    if len(remaining)>1:
-        # Coalesce the oldest excess boundaries conservatively. Never
-        # treat an unsearched interval as covered to meet the history bound.
-        if len(remaining)>limit+1:
-            remaining=remaining[:limit]+[(remaining[limit][0],remaining[-1][1])]
-        state["verify_remaining"]=remaining[1:]
+    if remaining!=gaps:
+        if remaining and remaining[-1][1]<gaps[-1][1]:
+            state.pop("verify_open",None)
+        _store_gaps(state,remaining,limit)
 
 
-def note_fallback(state,window,config):
-    """Keep one conservative interval, including mixed and failed scans."""
-    if not (config.uses_twex(config.accounts[0]) or state.get("timeline_checked",{}).get("twexapi")):
+def repair_backfill(state,limit):
+    """Narrow legacy whole-window gaps only while the older tail is still queued."""
+    if not state.get("verify_since") or not state.get("window_begin") or state.get("last_completed_end"):
         return
-    if window["begin"]>=window["end"]:
+    window=state["counts"]["window"]
+    if (not window or not window.get("initial_backfill") or window.get("reconcile")
+            or window["begin"]!=state["window_begin"] or window["end"]!=state["window_end"]
+            or state["verify_since"]<window["begin"] or state["verify_until"]>window["end"]):
         return
-    state.setdefault("verify_since",window["begin"])
-    if rest:=state.get("verify_remaining"):
-        rest[-1]=[rest[-1][0],window["end"]]
-    else:
-        state["verify_until"]=window["end"]
-    state["verify_open"]=True
+    reached=window.get("reached_at")
+    if reached and state["verify_since"]<reached<window["end"]:
+        recovered_range(state,window["begin"],reached,limit)
+    elif not window["pages"]:
+        # Failed discovery did not consume a page. The same frozen window retries.
+        recovered_range(state,window["begin"],window["end"],limit)
+
+
+def note_fallback(state,window,config,*,previous=None,continuation=False,failed=False):
+    """Track settled FX spans newest first, preserving any intervening repairs."""
+    if not (config.uses_twex(config.accounts[0]) or state.get("timeline_checked",{}).get("twexapi")
+            or window.get("backend")=="mixed" or state.get("verify_since")):
+        return
+    begin,end=window["begin"],window["end"]
+    if window.get("initial_backfill"):
+        if failed:
+            return
+        # A terminal response commits the entire remaining window, even if
+        # empty. Keep that tail uncertain in case FX silently omitted posts.
+        if continuation:
+            begin=window.get("reached_at",end)
+        end=previous or end
+    if begin>=end:
+        return
+    merged=[]
+    for a,b in sorted([*_gaps(state),(begin,end)]):
+        if merged and a<=merged[-1][1]:
+            merged[-1]=(merged[-1][0],max(b,merged[-1][1]))
+        else:
+            merged.append((a,b))
+    _store_gaps(state,merged,config.recovery_history_limit)
+    if end==window["end"]:
+        state["verify_open"]=True
 
 
 def complete_scan(state,window):
