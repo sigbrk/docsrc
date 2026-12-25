@@ -52,6 +52,9 @@ def finish_recovery(state,status,now,limit):
 
 def prune_checkpoint(state, kind, source_key, excluded):
     """Remove exact focal matches and return whether entries and the failed focal item were removed."""
+    parked_removed = False
+    if "paused_archive" in state:
+        parked_removed, _ = prune_checkpoint(state["paused_archive"]["state"], kind, source_key, excluded)
     focal = next(iter(state["pending"]), None)
     removed = []
     for queue in ("pending", "buffered"):
@@ -64,7 +67,7 @@ def prune_checkpoint(state, kind, source_key, excluded):
             (removed if keys & excluded else remaining).append(entry)
         state[queue] = remaining
     if not removed:
-        return False, False
+        return parked_removed, False
     focal_removed = removed[0] is focal
     if focal_removed:
         # The error and skip permission described that focal item.
@@ -332,6 +335,16 @@ class ArchiveManager:
                     AND b.state IN ('writing','ready') AND json_extract(b.plan,'$.author')=?))""",
             (instance_id,source_key,source_key,stamp(now),source_key,stamp(now),source_key)).fetchone() is not None
 
+    def _restore_paused(self, row, state, now):
+        """Finish a date range without advancing or restarting the suspended full archive."""
+        parked = state["paused_archive"]
+        checkpoint = parked["state"]
+        checkpoint["recovery_history"] = state["recovery_history"]
+        self.db.execute("""UPDATE connector_archives SET job_id=?,revision=?,status='paused',due_at=?,state=?
+            WHERE instance_id=? AND source_key=? AND job_id=? AND revision=?""",
+            (parked["job_id"], parked["revision"] + 1, now, encoded(checkpoint),
+             row["instance_id"], row["source_key"], row["job_id"], row["revision"]))
+
     def view(self, instance_id, source_key, wait=None):
         # Status polling must not load or serialize the private checkpoint's
         # potentially large pending timeline/API bytes on every refresh.
@@ -344,6 +357,7 @@ class ArchiveManager:
             json_extract(state,'$.oldest_at') AS oldest_at,
             json_extract(state,'$.resumed_from') AS resumed_from,
             json_extract(state,'$.recovery') AS recovery,
+            json_type(state,'$.paused_archive') IS NOT NULL AS has_paused_archive,
             json_extract(state,'$.recovery_history') AS recovery_history,
             json_type(state,'$.verify_cursor') IS NOT NULL AS verification_pending,
             json_extract(state,'$.cursor_restarted') AS cursor_restarted,
@@ -422,7 +436,10 @@ class ArchiveManager:
             raise ValueError("Date ranges require a new X archive.")
         with self.db:
             if action == "archive_start" or (action in ("archive_start_full","archive_start_older","archive_start_range") and definition.kind=="twitter"):
-                if row and row["status"] in {"running", "paused"}:
+                previous = json.loads(row["state"]) if row else {}
+                suspend = (action == "archive_start_range" and row and row["status"] == "paused"
+                           and not previous.get("recovery") and "paused_archive" not in previous)
+                if row and row["status"] in {"running", "paused"} and not suspend:
                     raise Conflict("An archive already exists; resume or cancel it first.")
                 state = {"anchor": now, "last_step_at": now, "pending": [], **HISTORY_ADAPTERS[definition.kind].initial_checkpoint(),
                          "counts": {"saved": 0, "existing": 0, "skipped": 0}}
@@ -431,7 +448,10 @@ class ArchiveManager:
                     state["quota_provider"]="twexapi" if config.uses_twex(account) else "twitter"
                     resume=history_resume(config,account,members[source_key])
                     if row:
-                        state["recovery_history"]=json.loads(row["state"]).get("recovery_history",[])[:config.recovery_history_limit]
+                        state["recovery_history"]=previous.pop("recovery_history",[])[:config.recovery_history_limit]
+                    if suspend:
+                        state["paused_archive"] = {"job_id": row["job_id"], "revision": row["revision"],
+                                                   "state": previous}
                     if action=="archive_start_range":
                         if not twex.configured(self.library.installation.state):
                             raise Conflict("Add a TwexAPI key in Settings → Credentials before starting a dated archive.")
@@ -499,8 +519,11 @@ class ArchiveManager:
                     state.pop("last_error", None)
                     state.pop("waiting_for_quota",None)
                     state.pop("retry_failures",None)
-                self.db.execute("""UPDATE connector_archives SET revision=revision+1,status=?,due_at=?,state=?
-                    WHERE instance_id=? AND source_key=?""", (after, now, encoded(state), instance_id, source_key))
+                if after == "cancelled" and "paused_archive" in state:
+                    self._restore_paused(row, state, now)
+                else:
+                    self.db.execute("""UPDATE connector_archives SET revision=revision+1,status=?,due_at=?,state=?
+                        WHERE instance_id=? AND source_key=?""", (after, now, encoded(state), instance_id, source_key))
         return self.scheduler._view(self.scheduler._row(instance_id))
 
     def _apply_coverage(self,row,state,config):
@@ -733,9 +756,12 @@ class ArchiveManager:
                             self._apply_coverage(row,state,config)
                         if failure:
                             self.scheduler.record_archive_failure(row["instance_id"],row["source_key"],row["job_id"],failure,response,instant)
-                        self.db.execute("""UPDATE connector_archives SET status=?,due_at=?,state=?
-                            WHERE instance_id=? AND source_key=? AND job_id=? AND revision=?""",
-                            (status, due, encoded(state), row["instance_id"], row["source_key"], row["job_id"], row["revision"]))
+                        if status == "completed" and "paused_archive" in state:
+                            self._restore_paused(row, state, due)
+                        else:
+                            self.db.execute("""UPDATE connector_archives SET status=?,due_at=?,state=?
+                                WHERE instance_id=? AND source_key=? AND job_id=? AND revision=?""",
+                                (status, due, encoded(state), row["instance_id"], row["source_key"], row["job_id"], row["revision"]))
                     live=live or start()
                     live.finish("failed" if failure else "complete",archive_status=status,
                                 counts=dict(state["counts"]),pending=len(state["pending"]),pages=state["pages"],

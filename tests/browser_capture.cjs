@@ -1437,11 +1437,8 @@ async function assertArchiveHttpInspector(page,publication){
         await dialog.getByRole("button",{name:"Cancel"}).click();
       }
       await page.evaluate(()=>confirmArchive({definition:{kind:"twitter"},enabled:true},
-        {rate_per_day:4,archive:{recovery_history:[{status:"completed",begin:"2026-01-01",end:"2026-01-05"}]}},{}));
+        {rate_per_day:4,archive:{recovery_history:[{status:"completed",begin:"2026-01-01",end:"2026-01-05"}]}},{},true));
       const rangeDialog=page.getByRole("dialog",{name:"Archive history",exact:true});
-      const scope=rangeDialog.getByLabel("Archive scope");
-      assert.equal(await scope.inputValue(),"full");
-      await scope.selectOption("range");
       assert.equal(await rangeDialog.getByLabel("Apply normal source processing").isChecked(),false);
       await rangeDialog.getByLabel("Period").selectOption("custom");
       await rangeDialog.getByLabel("From",{exact:true}).fill("2026-01-01");
@@ -1453,12 +1450,42 @@ async function assertArchiveHttpInspector(page,publication){
       await rangeDialog.getByRole("button",{name:"Cancel"}).click();
       await providerView(card,"details");
       const rangeAuthor=card.locator(".watched-author").filter({hasText:"Other"});
-      await rangeAuthor.getByRole("button",{name:"Archive history",exact:true}).click();
-      await rangeDialog.getByLabel("Archive scope").selectOption("range");
+      const options=rangeAuthor.getByLabel("Archive options");
+      await options.selectOption("full");
+      await rangeDialog.getByRole("button",{name:"Start archive"}).click();
+      await rangeAuthor.getByRole("button",{name:"Pause archive"}).waitFor();
+      const recover=rangeAuthor.getByRole("button",{name:"Recover date range…"});
+      assert.ok(await recover.isDisabled());
+      assert.equal(await rangeAuthor.locator(":scope > .panel-actions").getByRole("button",{name:"Pause archive"}).count(),0);
+      await page.evaluate(()=>{
+        const item=connectorItems.find(i=>i.definition.kind==="twitter");
+        const source=item.authors.find(a=>a.author_url.toLowerCase().endsWith("/other"));
+        const at=new Date().toISOString();
+        const run={started_at:at,source:source.author_url,source_ref:source.source_ref,page:1};
+        const active={...item,enabled:true,authors:item.authors.map(a=>a!==source?a:{...a,
+          progress:{phase:"admitting",completed:1,total:3,counts:{saved:1}}}),
+          live_polls:[{...run,id:"test-live",origin:"manual",steps:[{phase:"page",at,total:3,replayed:0},
+            {phase:"intake",at,action:"save",index:2,counts:{saved:1}}]},
+            {...run,id:"test-archive",origin:"archive",steps:[{phase:"archive_render",at}]}]};
+        const old=connectorItems;
+        try{
+          renderConnectors([active],true);
+          const author=document.querySelector('[aria-label="Poll progress"][data-source="'+source.author_url+'"]').closest(".watched-author");
+          const poll=author.querySelector(".source-steps[data-operation=poll]");
+          const archive=author.querySelector(".source-steps[data-operation=archive]");
+          if(!poll.textContent.includes("1 of 3 processed")||!archive.textContent.includes("Preparing archive document")
+            ||poll.textContent.includes("Preparing archive document")||author.querySelector("progress"))
+            throw Error("Unexpected concurrent ladders: "+author.textContent);
+        }finally{renderConnectors(old,true);}
+      });
+      await rangeAuthor.getByRole("button",{name:"Pause archive"}).click();
+      await recover.click();
+      await rangeDialog.getByText(/Full history will stay paused/).waitFor();
       await rangeDialog.getByLabel("Period").selectOption("1");
       await rangeDialog.getByRole("button",{name:"Start archive"}).click();
       await rangeAuthor.getByText("Archive only",{exact:true}).waitFor({timeout:5000});
-      await rangeAuthor.getByRole("button",{name:"Cancel archive"}).click();
+      await rangeAuthor.getByRole("button",{name:"Cancel recovery"}).click();
+      await rangeAuthor.getByRole("button",{name:"Resume archive"}).waitFor();
       await rangeAuthor.getByText(/Recovery history · 1/).click({timeout:5000});
       await rangeAuthor.getByRole("region",{name:"Recovery history"}).getByText(/Cancelled/i).waitFor({timeout:5000});
       await providerView(card,"telemetry");
@@ -2521,7 +2548,7 @@ async function assertArchiveHttpInspector(page,publication){
     const archiveDialog=page.getByRole("dialog",{name:"Archive history"});
     await archiveDialog.getByRole("button",{name:"Start archive",exact:true}).click();
     await subPublication.getByRole("heading",{name:"Historical archival",exact:true}).waitFor();
-    const publicationActions=subPublication.locator(":scope > .panel-actions").filter({hasText:"Poll now"});
+    const publicationActions=subPublication.locator(".panel-stat-section").filter({hasText:"Historical archival"});
     await publicationActions.getByRole("button",{name:"Pause archive",exact:true}).waitFor();
     assert.equal(subConfig().authors[0].archive.status,"running");
     await publicationActions.getByRole("button",{name:"Pause archive",exact:true}).click();
@@ -2875,18 +2902,18 @@ async function assertArchiveHttpInspector(page,publication){
     assert.equal(await networkStatus.locator(".connector-last-error").count(),0);
     assert.equal(await networkStatus.locator(".connector-activity-column").last().getAttribute("aria-pressed"),"true");
     const priorityCard=twitterRow.locator(".watched-author").first();
-    await priorityCard.getByRole("button",{name:"Archive history",exact:true}).click();
+    await priorityCard.getByLabel("Archive options").selectOption("full");
     const xArchiveDialog=page.getByRole("dialog",{name:"Archive history"});
     await xArchiveDialog.getByText("Save available historical posts and replies locally, without classification or delivery.",{exact:true}).waitFor();
     await xArchiveDialog.getByRole("button",{name:"Start archive",exact:true}).click();
     await priorityCard.getByRole("heading",{name:"Historical archival",exact:true}).waitFor();
-    const authorActions=priorityCard.locator(":scope > .panel-actions").filter({hasText:"Poll now"});
+    const authorActions=priorityCard.locator(".panel-stat-section").filter({hasText:"Historical archival"});
     await authorActions.getByRole("button",{name:"Pause archive",exact:true}).click();
     await authorActions.getByRole("button",{name:"Resume archive",exact:true}).click();
     await authorActions.getByRole("button",{name:"Cancel archive",exact:true}).click();
-    await authorActions.getByRole("button",{name:"Archive again",exact:true}).waitFor();
+    await authorActions.locator("option[value=full]").waitFor({state:"attached"});
     assert.equal(cli("connectors","list").items.find(x=>x.definition.kind==="twitter").authors[0].archive.status,"cancelled");
-    const tier=authorActions.getByRole("combobox",{name:"Polling tier",exact:true});
+    const tier=priorityCard.getByRole("combobox",{name:"Polling tier",exact:true});
     await tier.selectOption("high");
     await priorityCard.locator(".state-pill").filter({hasText:/^High tier$/}).waitFor();
     const filters=twitterRow.getByRole("group",{name:"Filter monitored authors"});
@@ -3259,8 +3286,8 @@ async function assertArchiveHttpInspector(page,publication){
       const busyAuthor=twitterRow.locator(".watched-author").filter({hasText:"@Fixture"});
       assert.equal(await busyAuthor.locator("details").count(),0);
       await busyAuthor.getByRole("button",{name:"Poll now",exact:true}).click();
-      await busyAuthor.getByLabel("Processing discovered items",{exact:true}).waitFor();
-      assert.equal(await busyAuthor.getByLabel("Processing discovered items",{exact:true}).getAttribute("value"),"1");
+      await busyAuthor.getByLabel("Poll progress").getByText(/1 of .* processed/).waitFor();
+      assert.equal(await busyAuthor.getByRole("progressbar").count(),0);
       assert.equal(await busyAuthor.getByRole("button",{name:"Poll now",exact:true}).isDisabled(),true);
       assert.equal(await busyAuthor.getByRole("button",{name:"Edit",exact:true}).isEnabled(),true);
       assert.equal(await twitterRow.locator('button[data-author-add="bottom"]').isEnabled(),true);
@@ -3556,7 +3583,7 @@ async function assertArchiveHttpInspector(page,publication){
           {phase:"page",at:stamp,total:3,replayed:0},{phase:"intake",at:stamp,action:"save",index:2,counts:{saved:1}}]}]};
         await providerView(twitterRow,"telemetry");
         await livePoll.getByText("Saving item 2",{exact:true}).waitFor();
-        assert.equal(await livePoll.getByRole("progressbar").getAttribute("value"),"1");
+        await livePoll.getByText(/1 of 3 processed/).waitFor();
         await providerView(twitterRow,"details");
         assert.equal(await authorAddInline.getByLabel("Author profile URL",{exact:true}).inputValue(),"https://x.com/duringpoll");
         await authorAddInline.getByRole("button",{name:"Add author",exact:true}).click();

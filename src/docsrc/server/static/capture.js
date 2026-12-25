@@ -3249,6 +3249,7 @@ let twexReady=false;
 function setTwexReady(ready){
   twexReady=!!ready;
   for(const option of document.querySelectorAll("option[value='twexapi']"))option.disabled=!twexReady;
+  for(const recover of document.querySelectorAll("[data-recover-paused]"))recover.disabled=!twexReady;
 }
 let readCollectionDraft=null;
 const authorDrafts=new Map();
@@ -3431,7 +3432,7 @@ async function archiveAction(item,source,action,range=null){
     if(scope===undoScope())await refreshConnectors();
   }finally{archiveControlsBusy.delete(key);if(scope===undoScope())renderConnectors(connectorItems);}
 }
-function archiveRangeFields(dialog,source,desired,scope,full,start){
+function archiveRangeFields(dialog,source,desired,start){
   const box=append(dialog,"div","");box.className="form-grid";
   const now=new Date();
   const isoDay=d=>new Date(d.getTime()-d.getTimezoneOffset()*60000).toISOString().slice(0,10);
@@ -3454,9 +3455,7 @@ function archiveRangeFields(dialog,source,desired,scope,full,start){
   const confirm=connectorControl(box,"Recheck overlapping dates",false,{type:"checkbox"});
   let params;
   function update(event){
-    full.hidden=scope.value==="range";box.hidden=!full.hidden;
     start.disabled=false;params=null;
-    if(box.hidden)return;
     dates.hidden=preset.value!=="custom";
     let begin,end=now;
     if(preset.value==="custom"){
@@ -3489,46 +3488,46 @@ function archiveRangeFields(dialog,source,desired,scope,full,start){
       end:preset.value==="gap"?source.verify_until:end.toISOString(),include_replies:replies.checked,
       include_reposts:reposts.checked,normal_processing:normal.checked};
   }
-  scope.onchange=update;box.onchange=update;update();
+  box.onchange=update;update();
   return ()=>params;
 }
-function confirmArchive(item,source,desired){
+function confirmArchive(item,source,desired,dated=false){
   const dialog=append(document.body,"dialog","");dialog.className="dashboard-dialog-wide";
   dialog.setAttribute("aria-label","Archive history");
   append(dialog,"h3","Archive history");
   const twitter=item.definition.kind==="twitter";
-  const scope=twitter?connectorControl(dialog,"Archive scope","full",{choices:[["full","Full history"],["range","Date range · TwexAPI"]]}):null;
-  if(scope&&!twexReady){
-    scope.querySelector("option[value=range]").disabled=true;
-    quietText(dialog,"Add a TwexAPI key in Settings → Credentials to recover a date range.");
-  }
-  const full=append(dialog,"div","");
-  append(full,"p",twitter?"Save available historical posts and replies locally, without classification or delivery.":"Save available historical articles locally, without classification or delivery.");
-  if(twitter)quietText(full,"Uses the author's thread and media settings. Includes the author's own replies regardless of live reply policy. "+
-    (desired?.include_reposts?"Reposts are included.":"Reposts are excluded."));
-  else quietText(dialog,desired.acquisition==="subscriber"?"Uses the configured subscriber session for gated articles.":"Subscriber-only articles will be skipped. Enable subscriber retrieval in publication settings to include them.");
   let action="archive_start";
-  if(twitter&&(source.archive_resume_at||source.archive_search_before)){
-    const resume=source.archive_resume_at;
-    const label=append(full,"label","");label.className="check";
-    const choice=append(label,"input","");choice.type="checkbox";choice.checked=!!resume;
-    append(label,"span",resume?"Continue from saved backfill · "+dateStamp(resume):
-      "Search before the oldest saved post · "+dateStamp(source.archive_search_before));
-    quietText(full,resume?(source.archive_exhausted?
-      "The provider reported no further pages during backfill. Clear this option to scan again.":
-      "Reuses the saved timeline position. A page that crosses the cutoff may be read again. Clear this option to scan from the newest post."):
-      "This backfill has no saved cursor. TwexAPI dated search costs 15 credits per result. Search may miss posts. Leave unchecked to scan from the newest post at 5 credits per timeline result.");
-    choice.onchange=()=>{action=resume?(choice.checked?"archive_start":"archive_start_full"):
-      (choice.checked?"archive_start_older":"archive_start");};
+  if(dated){
+    append(dialog,"p","Recover date range · TwexAPI");
+    if(source.archive?.status==="paused")quietText(dialog,"Full history will stay paused at its saved position.");
+  }else{
+    const full=append(dialog,"div","");
+    append(full,"p",twitter?"Save available historical posts and replies locally, without classification or delivery.":"Save available historical articles locally, without classification or delivery.");
+    if(twitter)quietText(full,"Uses the author's thread and media settings. Includes the author's own replies regardless of live reply policy. "+
+      (desired?.include_reposts?"Reposts are included.":"Reposts are excluded."));
+    else quietText(dialog,desired.acquisition==="subscriber"?"Uses the configured subscriber session for gated articles.":"Subscriber-only articles will be skipped. Enable subscriber retrieval in publication settings to include them.");
+    if(twitter&&(source.archive_resume_at||source.archive_search_before)){
+      const resume=source.archive_resume_at;
+      const label=append(full,"label","");label.className="check";
+      const choice=append(label,"input","");choice.type="checkbox";choice.checked=!!resume;
+      append(label,"span",resume?"Continue from saved backfill · "+dateStamp(resume):
+        "Search before the oldest saved post · "+dateStamp(source.archive_search_before));
+      quietText(full,resume?(source.archive_exhausted?
+        "The provider reported no further pages during backfill. Clear this option to scan again.":
+        "Reuses the saved timeline position. A page that crosses the cutoff may be read again. Clear this option to scan from the newest post."):
+        "This backfill has no saved cursor. TwexAPI dated search costs 15 credits per result. Search may miss posts. Leave unchecked to scan from the newest post at 5 credits per timeline result.");
+      choice.onchange=()=>{action=resume?(choice.checked?"archive_start":"archive_start_full"):
+        (choice.checked?"archive_start_older":"archive_start");};
+    }
   }
   if(!item.enabled)quietText(dialog,"The job will wait until the connector is resumed.");
   const footer=panelActions(dialog);
   const start=button(footer,"Start archive",async()=>{
     const range=readRange?.();
-    if(scope?.value==="range"&&!range)return;
+    if(dated&&!range)return;
     dialog.close();await archiveAction(item,source,range?"archive_start_range":action,range);
   },"primary");
-  const readRange=scope?archiveRangeFields(dialog,source,desired,scope,full,start):null;
+  const readRange=dated?archiveRangeFields(dialog,source,desired,start):null;
   dialog.append(footer);
   button(footer,"Cancel",()=>dialog.close());
   dialog.addEventListener("close",()=>dialog.remove(),{once:true});showDashboardDialog(dialog);
@@ -3538,10 +3537,13 @@ function recoverySummary(counts){
     ["transient","forwarded"],["skipped","skipped"]].filter(([k])=>k==="saved"||counts[k])
     .map(([k,label])=>formatNumber(counts[k])+" "+label).join(" · ");
 }
-function archiveStatus(parent,item,source){
+function archiveStatus(parent,item,source,desired){
+  if(!Object.prototype.hasOwnProperty.call(source,"archive"))return;
   const job=source.archive;
-  if(!job)return;
   const section=statSection(parent,"Historical archival");
+  archiveControls(panelActions(section),item,source,desired);
+  if(!job)return;
+  if(job.has_paused_archive)quietText(section,"Full history is paused. Finish or cancel recovery to resume it.");
   const status=archiveProgressStatus(item,job);
   const next=job.wait?job.wait.until:job.last_error||job.verification_pending?job.due_at:null;
   const failure=archiveErrorInfo(item.definition.kind,source);
@@ -3571,7 +3573,10 @@ function archiveStatus(parent,item,source){
         (h.normal_processing?"Normal":"Archive only")+(h.include_replies?" · Replies":"")+(h.include_reposts?" · Reposts":""),
         formatNumber(h.scanned),recoverySummary(h.counts),formatNumber(h.estimated_credits)]));
   }
-  if(status==="Running")meter(section,run?"Recovering posts":"Archiving history",0,null,job.pending?formatNumber(job.pending)+" awaiting processing":null);
+  if(job.status==="running")sourceLadder(section,item,source,true,status==="Running"?{
+    key:"archive",label:run?"Recovering posts":"Archiving history",tone:"info",at:item.status_at||job.started_at,
+    detail:job.pending?formatNumber(job.pending)+" awaiting processing":"Preparing next step…"
+  }:null);
   if(job.focal_only)quietText(section,formatNumber(job.focal_only)+" "+(job.focal_only===1?"post":"posts")+" saved from verified timeline evidence because thread retrieval was unavailable.");
   if(job.counts.skipped>(job.skipped_failed||0))quietText(section,item.definition.kind==="twitter"?"Skipped posts include exclusions and previously removed items.":"Skipped: gated posts without subscriber acquisition, or previously removed sources.");
   if(job.skipped_failed)quietText(section,formatNumber(job.skipped_failed)+" failed "+(job.skipped_failed===1?"post":"posts")+" skipped manually.");
@@ -3648,21 +3653,42 @@ function syncConnectorProgressNotices(items){
   }else removeProgressNotice("scheduled-poll");
 }
 function archiveControls(tools,item,source,desired){
-  if(!Object.prototype.hasOwnProperty.call(source,"archive"))return;
   const job=source.archive;
   const busy=archiveControlsBusy.has(item.generation+":"+source.author_url);
   const action=(label,name)=>{const b=button(tools,label,()=>archiveAction(item,source,name));b.disabled=!desired||busy;return b;};
-  if(!job||["completed","cancelled"].includes(job.status)){
+  const idle=!job||["completed","cancelled"].includes(job.status);
+  if(item.definition.kind==="twitter"&&(idle||!job.recovery)){
+    const keyHint="Add a TwexAPI key in Settings → Credentials to recover a date range.";
+    if(idle){
+      const menu=append(tools,"select","");
+      menu.setAttribute("aria-label","Archive options");
+      menu.append(new Option("Archive options…",""),new Option("Full history","full"),
+        new Option("Date range · TwexAPI","twexapi"));
+      menu.options[0].disabled=true;
+      menu.options[2].disabled=!twexReady;
+      menu.disabled=!desired||busy;
+      menu.title=twexReady?"Choose an archive to configure.":keyHint;
+      menu.onchange=()=>{const dated=menu.value==="twexapi";menu.value="";confirmArchive(item,source,desired,dated);};
+      return;
+    }
+    const recover=button(tools,"Recover date range…",()=>confirmArchive(item,source,desired,true));
+    recover.disabled=!desired||busy||job.status==="running"||!twexReady;
+    if(job.status==="paused"&&desired&&!busy)recover.dataset.recoverPaused="";
+    recover.title=!twexReady?keyHint:job.status==="running"?"Pause full history to recover a date range.":
+      "Choose a period to recover with TwexAPI. Full history stays paused.";
+  }
+  if(idle){
     const start=action(job?"Archive again":"Archive history","archive_start");
-    start.title=item.definition.kind==="twitter"?"Archive full history or recover a date range with TwexAPI.":"Save available historical articles locally without classification or delivery. Subscriber posts require subscriber acquisition.";
+    start.title="Save available historical articles locally without classification or delivery. Subscriber posts require subscriber acquisition.";
     start.onclick=report(()=>confirmArchive(item,source,desired));
   }else{
-    action(job.status==="running"?"Pause archive":"Resume archive",job.status==="running"?"archive_pause":"archive_resume");
+    const target=job.recovery?"recovery":"archive";
+    action((job.status==="running"?"Pause ":"Resume ")+target,job.status==="running"?"archive_pause":"archive_resume");
     if(job.can_skip){
       const skip=action("Skip failed post & resume","archive_skip");
       skip.title="Leave this failed post out of this job and continue with the next post. Starting a new job can retry it.";
     }
-    action("Cancel archive","archive_cancel").title="Stop this historical job. Already saved documents remain.";
+    action("Cancel "+target,"archive_cancel").title="Stop this historical job. Already saved documents remain.";
   }
 }
 let connectorProfileRequest=null,connectorProfileTimer=null;
@@ -4542,11 +4568,25 @@ function updateConnectorCreate(){
   create.disabled=expanded?!!connectorEditPanel.querySelector('[aria-busy="true"]'):!available||!!connectorEditPanel||authorDrafts.size>0;
   create.title=available||expanded?"":"All supported connector types are already configured for this collection.";
 }
-function connectorProgress(parent,progress,running,pending=false){
+function sourceLadder(parent,item,source,archive,fallback){
+  const list=append(parent,"ol","");
+  list.className="progress-ladder poll-steps source-steps";
+  list.setAttribute("aria-label",archive?"Archive progress":"Poll progress");
+  list.dataset.generation=item.generation;
+  list.dataset.source=source?.author_url||"";
+  list.dataset.operation=archive?"archive":"poll";
+  list.fallbackStep=fallback;
+}
+function connectorProgress(parent,item,source,progress,running,pending=false){
   const status=append(parent,"div","");status.setAttribute("role","status");status.className="connector-progress";
-  if(progress?.total!=null){
-    meter(status,running?"Processing discovered items":"Current batch",progress.completed,progress.total,
-      progress.completed+" / "+progress.total);
+  const batch=progress?.total!=null;
+  sourceLadder(status,item,source,false,{
+    key:batch?"intake":"discovery",at:item.status_at||new Date().toISOString(),tone:running?"info":pending?"warn":"neutral",
+    label:batch?(running?"Processing":"Current batch"):"Discovery",
+    detail:batch?progress.completed+" of "+progress.total+" processed":
+      running?"Retrieving provider page…":pending?"Pending batch requires attention":"Preparing poll…"
+  });
+  if(batch){
     countsRow(status,progress.counts,connectorCountLabels);
     if(!running&&progress.pending_items?.length){
       const details=append(status,"section","");details.className="connector-window-summary";
@@ -4555,9 +4595,6 @@ function connectorProgress(parent,progress,running,pending=false){
       const list=append(details,"ul","");
       for(const item of progress.pending_items)link(append(list,"li",""),item.title,item.url);
     }
-  }else{
-    if(!pending||running)meter(status,"Discovering documents",0,null,running?"Retrieving provider page…":"Preparing poll…");
-    else quietText(status,"Pending batch requires attention");
   }
 }
 function connectorDateRange(begin,end){
@@ -4920,13 +4957,13 @@ function connectorMemberFailure(parent,item,source){
   connectorFailureLine(parent,connectorDiagnostic(error.code,error.detail)+" · "+source.failure_count+
     " consecutive failure"+(source.failure_count===1?"":"s"),error);
 }
-function connectorMemberDetails(parent,item,source,progress,inProgress,pending){
+function connectorMemberDetails(parent,item,source,progress,inProgress,pending,desired){
   connectorMemberFailure(parent,item,source);
   connectorCollectionMetrics(parent,source);
-  if(progress||inProgress||pending)connectorProgress(parent,progress,inProgress,pending);
+  if(progress||inProgress||pending)connectorProgress(parent,item,source,progress,inProgress,pending);
   if(item.definition.kind==="youtube")connectorCaptionQueue(parent,source,item);
   connectorWindowStats(parent,source,item.generation+":"+source.author_url);
-  archiveStatus(parent,item,source);
+  archiveStatus(parent,item,source,desired);
 }
 // The provider group is structural only: each operational panel is a sibling
 // card, sharing its connector identity, tab selection and pending-removal fence.
@@ -5184,17 +5221,12 @@ function renderPollSteps(list,rows){
     pollText(mark,({good:"✓",info:"●",neutral:"↻",warn:"◷",danger:"!"})[step.tone]);
     if(time.dateTime!==step.at){time.dateTime=step.at;pollText(time,pollTime(step.at));}
     pollText(label,step.label);
-    pollDetail(body.lastElementChild,step.detail,step.error);
+    const progress=step.progress;
+    const detail=progress?[progress.count+" of "+progress.total+" processed",step.detail].filter(Boolean).join(" · "):step.detail;
+    pollDetail(body.lastElementChild,detail,step.error);
     line.onclick=step.error?event=>{
       if(!event.target.closest("button"))body.lastElementChild.querySelector("button")?.click();
     }:null;
-    const bar=body.querySelector(".meter");
-    if(step.progress){
-      const {count,total}=step.progress;
-      const text=count+" of "+total+" processed";
-      if(!bar)body.prepend(meter(body,"Items",count,total,text));
-      else if(bar.querySelector("strong").textContent!==text)updateMeter(bar,count,total,text);
-    }else bar?.remove();
   }
   for(const line of existing.values())line.remove();
 }
@@ -5307,6 +5339,20 @@ function syncLivePollCard(card,item){
 }
 function syncLivePolls(items){
   const byGeneration=new Map(items.map(item=>[item.generation,item]));
+  // Live changes bypass the main card render, including while an editor is open.
+  const active=new Map();
+  for(const list of field("connector-list").querySelectorAll(".source-steps")){
+    const item=byGeneration.get(list.dataset.generation);
+    if(!item)continue;
+    if(!active.has(item))active.set(item,(item.live_polls||[]).filter(run=>!run.outcome)
+      .map(run=>({archive:run.origin==="archive",view:livePollView(item,run)})));
+    const match=active.get(item).find(({archive,view})=>archive===(list.dataset.operation==="archive")&&
+      (!list.dataset.source||view.watched?.author_url===list.dataset.source));
+    const rows=match?.view.rows;
+    const visible=rows?.length?rows:list.fallbackStep?[list.fallbackStep]:[];
+    list.hidden=!visible.length;
+    renderPollSteps(list,visible);
+  }
   for(const card of field("connector-list").querySelectorAll(".connector-live-polls")){
     const item=byGeneration.get(card.parentElement.dataset.generation);
     if(item)syncLivePollCard(card,item);
@@ -5570,7 +5616,7 @@ function connectorDisplaySignature(items){
         caption_ready:a.caption_queue?.map(upload=>Date.parse(upload.eligible_at)<=connectorNow(item))})),
       youtube_profiles:item.definition.kind==="youtube"?editableConnectorDefinition(item).settings.channels.map(a=>sourceProfile(youtubeEndpoint(a))):null};
   });
-  return JSON.stringify([view,connectorClassifier?.revision,[...connectorBusy],[...connectorControlsBusy],
+  return JSON.stringify([view,twexReady,connectorClassifier?.revision,[...connectorBusy],[...connectorControlsBusy],
     [...archiveControlsBusy],[...connectorPollAuthor]],(key,value)=>
     key==="coverage_lag_seconds"&&value!=null?Math.floor(value/60):
       key==="overdue_seconds"&&value!=null?Math.ceil(value/60):value);
@@ -5599,7 +5645,7 @@ function renderConnectors(items,force=false){
   connectorItems=items;
   items=visibleConnectors(items);
   const panel=field("connector-list");
-  if(activeConnectorTab==="twitter"&&(panel.querySelector(".connector-poll-tier"+pollTierInteraction)||
+  if(activeConnectorTab==="twitter"&&(panel.querySelector(":is(.connector-poll-tier,[aria-label='Archive options'])"+pollTierInteraction)||
       !force&&[...pollTierEdits.values()].some(edit=>!edit.error&&edit.scope===undoScope()))){
     // Keep the open native control and optimistic selections in place.
     syncPollingTierControls(panel,items);preserveViewport(()=>syncLivePolls(items));return;
@@ -6264,7 +6310,7 @@ function renderConnectorsContent(items,force=false){
       const initial=quietText(header,"Initial collection: "+(definition.initial_mode==="backfill"?
         "Backfill "+definition.backfill_days+" day"+(definition.backfill_days===1?"":"s"):humanLabel(definition.initial_mode)));
       header.insertBefore(initial,controls);
-      if(running||localBusy||item.pending_batch)connectorProgress(header,progress,running||localBusy,item.pending_batch);
+      if(running||localBusy||item.pending_batch)connectorProgress(header,item,null,progress,running||localBusy,item.pending_batch);
     }
     backendTelemetry(row,item,live);
     connectorPollStatus(row,item,running||localBusy,focusedStamp,live);
@@ -6351,8 +6397,8 @@ function renderConnectorsContent(items,force=false){
             connectorMinutes(Math.ceil(author.coverage_target_seconds/60))+" old. Paused authors and connectors are exempt.":""
         ].filter(Boolean).join(" · ");
         if(coverageHelp)factsList.firstElementChild.title=coverageHelp;
-        connectorMemberDetails(a,item,author,authorProgress,inProgress,pending);
         const desiredAuthor=desired.settings.accounts.find(x=>x.author_url.toLowerCase()===author.author_url.toLowerCase());
+        connectorMemberDetails(a,item,author,authorProgress,inProgress,pending,desiredAuthor);
         const tools=panelActions(a);
         const tier=append(tools,"select","");
         tier.className="connector-poll-tier";
@@ -6367,7 +6413,6 @@ function renderConnectorsContent(items,force=false){
         retryTier.hidden=true;
         const pause=button(tools,desiredAuthor?.enabled?"Pause author":"Resume author",()=>changeAuthor(author));
         const poll=button(tools,"Poll now",()=>act("poll",null,author.author_url));
-        archiveControls(tools,item,author,desiredAuthor);
         const remove=button(tools,"Remove author",()=>removeWatchMember(item,author.author_url,connectorHandle(author),a.dataset.undoKey),"danger");
         authorEdit.dataset.unavailable=String(!desiredAuthor);pause.disabled=!desiredAuthor;
         const queuedMessages=[];
@@ -6415,7 +6460,7 @@ function renderConnectorsContent(items,force=false){
             "Every "+Math.round(channel.interval_seconds/3600*100)/100+" h",
             (mixedRouting?"Feed default: ":"")+policyLine(effectiveWatchPolicy(channel,item),{routing:mixedRouting})].join(" · ")).classList.add("connector-author-policy");
           connectorFacts(section,[connectorDue(item,channel,inProgress),["Last successful page",channel.last_success?dateStamp(channel.last_success):"Never"]]);
-          connectorMemberDetails(section,item,channel,channelProgress,inProgress,pending);
+          connectorMemberDetails(section,item,channel,channelProgress,inProgress,pending,desiredChannel);
         }
         if(!desiredChannel)quietText(section,"Removal queued.").classList.add("warning-text");
         else if(desiredChannel.enabled!==channel.enabled)quietText(section,desiredChannel.enabled?"Resume queued.":"Pause queued.").classList.add("warning-text");
@@ -6427,7 +6472,6 @@ function renderConnectorsContent(items,force=false){
           pause.disabled=!desiredChannel;
           const poll=button(tools,"Poll now",()=>act("poll",null,channel.author_url));
           poll.disabled=running||localBusy;
-          archiveControls(tools,item,channel,desiredChannel);
         }
         const remove=button(tools,"Remove "+memberNoun,()=>removeWatchMember(item,channel.author_url,name,section.dataset.undoKey),"danger");
         remove.disabled=!desiredChannel;

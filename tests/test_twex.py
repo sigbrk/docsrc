@@ -430,6 +430,51 @@ class TwexTest(unittest.TestCase):
         twitter_schedule.recovered_range(state,"06","11",20)
         self.assertFalse(state.get("verify_since"))
 
+    def test_recovery_preserves_paused_full_archive(self):
+        item=self.start_history()
+        self.step(0)
+        job=self.step(60)
+        params=dict(begin=(NOW-timedelta(hours=2)).isoformat(),end=NOW.isoformat(),
+                    include_replies=True,include_reposts=False,normal_processing=False)
+        def control(action,job,options=None):
+            return self.s.archives.control(LOCAL_OWNER,item["id"],"https://x.com/Fixture",action,
+                item["revision"],item["generation"],job["revision"],job["job_id"],archive_range=options)["authors"][0]["archive"]
+        def checkpoint():
+            return json.loads(self.db.execute("SELECT state FROM connector_archives").fetchone()[0])
+        with self.assertRaises(archive.Conflict):
+            control("archive_start_range",job,params)
+        paused=control("archive_pause",job)
+        original=checkpoint()
+        self.assertTrue(original["pending"])
+        run=control("archive_start_range",paused,params)
+        self.assertTrue(run["has_paused_archive"])
+        self.assertNotIn("paused_archive",run)
+        # Deletion must also prune suspended inputs without skipping the active focal post.
+        copy=checkpoint()
+        digest=original["pending"][0]["identity_digest"]
+        self.assertEqual(archive.prune_checkpoint(copy,"twitter","https://x.com/fixture",{digest}),(True,False))
+        self.assertNotIn(digest,{p["identity_digest"] for p in copy["paused_archive"]["state"]["pending"]})
+        run=control("archive_pause",run)
+        with self.assertRaises(archive.Conflict):
+            control("archive_start_range",run,params)
+        restored=control("archive_cancel",run)
+        self.assertEqual(restored["job_id"],paused["job_id"])
+        self.assertEqual(restored["status"],"paused")
+        with self.assertRaises(archive.Conflict):
+            control("archive_resume",paused)
+        control("archive_start_range",restored,params)
+        with patch.object(twex.network,"fetch",return_value=b'{"data":[],"has_next_page":false}'):
+            restored=self.step(120)
+            if restored["status"]=="running":
+                restored=self.step(180)
+        self.assertEqual(restored["job_id"],paused["job_id"])
+        self.assertEqual(restored["status"],"paused")
+        self.assertEqual([r["status"] for r in restored["recovery_history"]],["completed","cancelled"])
+        saved=checkpoint()
+        saved.pop("recovery_history")
+        self.assertEqual(saved,original)
+        self.assertEqual(control("archive_resume",restored)["status"],"running")
+
     def test_manual_range_owns_slot_and_never_uses_fx_for_search(self):
         item=self.start_range()
         self.balance=0
