@@ -1428,7 +1428,7 @@ async function assertArchiveHttpInspector(page,publication){
         return livePollView(item,run).rows.at(-1).detail;
       });
       assert.match(wait,/FxTwitter.*Archive request spacing.*120\/h.*TwexAPI HTTP 403.*Eligible in 18 s/);
-      const backend=card.getByLabel("Default X backend",{exact:true});
+      const backend=card.locator(".x-defaults").getByLabel("Timeline backend",{exact:true});
       const defaults=card.locator(".x-defaults:visible");
       await defaults.waitFor({timeout:4000});
       await defaults.evaluate(root=>{
@@ -1436,7 +1436,7 @@ async function assertArchiveHttpInspector(page,publication){
           root.style.flex="0 0 "+width+"px";
           const fields=[...root.querySelectorAll(".x-fields")];
           const toggles=root.querySelector(".x-toggles");
-          if(toggles.querySelectorAll("input[type=checkbox]").length!==2)throw Error("Missing polling toggle");
+          if(toggles.querySelectorAll("input[type=checkbox]").length!==1)throw Error("Missing polling toggle");
           if(root.scrollWidth>root.clientWidth+1)throw Error("Overflow at "+width);
           const [,initial,maximum]=root.querySelectorAll(".x-backoff input");
           if(width>440&&initial.getBoundingClientRect().top!==maximum.getBoundingClientRect().top)
@@ -1486,6 +1486,7 @@ async function assertArchiveHttpInspector(page,publication){
       await page.evaluate(()=>refreshConnectors());
       await page.waitForFunction(()=>document.querySelector('option[value="twexapi"]:enabled'));
       await backend.selectOption("adaptive");
+      assert.equal(await backend.locator("option:checked").textContent(),"FxTwitter live · TwexAPI fallback & history");
       const verification=card.getByRole("slider",{name:"Adaptive paid verification",exact:true});
       await verification.press("Home");
       await card.getByRole("slider",{name:/Hybrid page buffer/}).press("ArrowLeft");
@@ -1496,9 +1497,16 @@ async function assertArchiveHttpInspector(page,publication){
            steps:[{phase:"discovery",at,workload:"backfill",lookahead:true}]}).rows.map(r=>r.label);
       });
       assert.deepEqual(queued,["Backfill lookahead","Page buffered"]);
-      await card.getByLabel("Prefer FxTwitter for thread lookups").check();
+      const warning=await page.evaluate(()=>{
+        const at="2026-01-01T07:00:18Z";
+        return livePollView({enabled:true,definition:{kind:"twitter"},status_at:at},
+          {origin:"scheduled",started_at:at,finished_at:at,outcome:"complete",
+           steps:[{phase:"profile_check",at,detail:"Account privacy is unknown."}]}).rows;
+      });
+      assert.ok(warning.some(r=>r.label==="Profile check"&&r.detail==="Account privacy is unknown."));
+      await defaults.getByLabel("Post/thread lookup backend").selectOption("true");
       await card.getByRole("button",{name:"Save connector",exact:true}).click();
-      await card.getByLabel("Default X backend",{exact:true}).waitFor({state:"detached"});
+      await backend.waitFor({state:"detached"});
       await providerView(card,"telemetry");
       await card.locator(".connector-live-polls").evaluate(panel=>{
         for(const viewport of panel.querySelectorAll(".poll-viewport,.poll-history>div")){
@@ -1521,7 +1529,7 @@ async function assertArchiveHttpInspector(page,publication){
       await card.getByText(/Paid verification off/).waitFor();
       await card.getByRole("button",{name:"Connector settings",exact:true}).click();
       await backend.selectOption("twexapi");
-      await card.getByLabel("Prefer FxTwitter for thread lookups").uncheck();
+      await defaults.getByLabel("Post/thread lookup backend").selectOption("false");
       await card.getByRole("button",{name:"Save connector",exact:true}).click();
       await backend.waitFor({state:"detached"});
       await providerView(card,"telemetry");
@@ -1831,6 +1839,7 @@ async function assertArchiveHttpInspector(page,publication){
           const backend=item.backend_telemetry.find(b=>b.id==="twitter");
           backend.rate.reason="hourly_cutoff";
           backend.next_at="2099-01-01T12:00:00Z";
+          item.authors[1].protected=true;
           item.authors[0].effective_backend="twitter";
           item.authors[0].provider_next_at=backend.next_at;
           item.authors[0].due_at="2000-01-01T00:00:00Z";
@@ -1842,6 +1851,9 @@ async function assertArchiveHttpInspector(page,publication){
             throw Error("Missing provider gate");
           renderConnectors(items,true);
           const updated=group.querySelector(".monitor-table table");
+          const lock=updated.querySelector('.source-open [aria-label="Protected account"]');
+          if(!lock||!lock.closest("tr").textContent.includes("Protected")||
+             !group.querySelector(".watched-author .protected-lock"))throw Error("Missing protected source state");
           if(!before||before!==Array.from(updated.rows[0].cells,c=>c.offsetWidth).join())
             throw Error("Changing source status moved columns");
           const text=updated.querySelector("td button");
@@ -1935,14 +1947,18 @@ async function assertArchiveHttpInspector(page,publication){
       const reposts=card.getByLabel("Include reposts",{exact:true});
       assert.equal(await reposts.isChecked(),false);
       await reposts.check();
-      const authorBackend=card.getByLabel("Author X backend",{exact:true});
+      const authorFields=card.locator(".focused-author-fields");
+      const authorBackend=authorFields.getByLabel("Timeline backend",{exact:true});
+      const inherited=authorFields.getByLabel("Post/thread lookup backend").locator("option:checked");
+      assert.equal(await inherited.textContent(),"Inherit · TwexAPI first (follow timeline)");
       assert.equal(await authorBackend.locator("option").first().textContent(),"Inherit · TwexAPI with FxTwitter fallback");
       fs.unlinkSync(path.join(state,"api-keys","twexapi.key"));
       await page.evaluate(()=>refreshConnectors());
       assert.equal(await authorBackend.locator('option[value="twexapi"]').evaluate(el=>el.disabled),true);
       await authorBackend.selectOption("fxtwitter");
+      assert.equal(await inherited.textContent(),"Inherit · FxTwitter (follow timeline)");
       await card.getByRole("button",{name:"Save changes",exact:true}).click();
-      await card.getByLabel("Author X backend",{exact:true}).waitFor({state:"detached"});
+      await authorBackend.waitFor({state:"detached"});
       const saved=cli("connectors","list").items[0].definition.settings;
       assert.equal(saved.backend,"twexapi");
       assert.equal(saved.accounts[0].backend,"fxtwitter");

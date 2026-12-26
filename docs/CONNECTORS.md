@@ -229,15 +229,30 @@ API word counts are only corroborating evidence. Until a live paid session is te
 
 ### X backend and TwexAPI credits
 
-Under **Connectors → X / Twitter → Connector settings**, choose **Default X backend**.
+Under **Connectors → X / Twitter → Connector settings**, choose **Timeline backend**.
 FxTwitter remains the default. Adaptive and TwexAPI become selectable when Docsrc can read a key. To use a different provider for one watched author,
-choose **Edit → Author X backend**. Choose **Inherit** to follow future connector
+choose **Edit → Timeline backend**. Both backend dropdowns show the inherited setting. Choose **Inherit** to follow future connector
 changes. In a definition, set `backend` to `"adaptive"`, `"twexapi"` or `"fxtwitter"`
 in `[settings]` or on an individual `[[settings.accounts]]` entry. Omit the
 account field to inherit. These choices apply to scheduled and manual connector
 polls and Archive history. Standalone URL imports and profile previews remain unchanged.
 
-**Adaptive · FxTwitter first** is a best-effort cost option. Live polls try
+**Protected accounts.** When a timeline returns an empty first page or an
+access error, Docsrc checks the watched handle’s public FxTwitter profile
+when quota permits. This costs one free request. Live polls cache a public
+result for 24 hours and retry inconclusive checks after an hour on the next
+suspicious response. An empty page, filtered reposts or a denied thread
+lookup alone cannot establish that an account is protected.
+
+A confirmed protected profile shows a lock in the Sources table and author
+card. Docsrc holds polling, backfill and archival across restarts without
+advancing the checkpoint. When the account becomes public, open the author
+card and click **Poll now**. Only a matching public profile releases the hold.
+If access is still protected or unclear, the recheck uses no TwexAPI credits.
+Manually paused jobs stay paused.
+
+**FxTwitter live · TwexAPI fallback & history** is the adaptive timeline
+option. Live polls try
 FxTwitter first. A provider error or an empty first page for a previously
 active author schedules a TwexAPI retry when credits are available. After
 successive failures the author uses TwexAPI for 15 minutes, 1 hour, 6 hours,
@@ -250,7 +265,7 @@ usage at the time of the wait. The displayed time is the earliest eligibility,
 and a deferred manual click does not schedule a new poll for that time.
 
 For TwexAPI timeline pages with free lookups first, choose **TwexAPI with
-FxTwitter fallback** and enable **Prefer FxTwitter for thread lookups**. Check
+FxTwitter fallback** and set **Post/thread lookup backend** to **FxTwitter first**. Check
 individual author overrides too. In **Telemetry → FxTwitter → Edit request
 limit**, setting **Hourly request limit** to **Auto** restores the 7,200/hour
 local budget without changing the profile page gap. Save to apply across
@@ -270,11 +285,11 @@ shows per-author routes, free pages, fallbacks, checks and late discoveries.
 Estimated savings use 5 credits per free result before extra checks and retries.
 These counts cannot predict the bill or distinguish every edit from a missed post.
 
-In **Connector settings → Backend and polling**, enable **Prefer FxTwitter
-for thread lookups** (`hybrid_threads = true`) and click **Save connector**.
+In **Connector settings → Backend and polling**, set **Post/thread lookup backend**
+to **FxTwitter first** (`hybrid_threads = true`) and click **Save connector**.
 This works with either TwexAPI or Adaptive during live polling, backfill and
 full archival. The adjacent **Adaptive polling** checkbox adjusts timing.
-**Thread lookup backend** overrides the lookup preference per author.
+**Edit → Post/thread lookup backend** overrides the lookup preference per author.
 Supported thread and status requests try FxTwitter first and can retry on
 TwexAPI. Slow or unavailable FxTwitter responses can delay processing.
 The service can fetch threads and statuses for different posts from the same

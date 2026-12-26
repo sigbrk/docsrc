@@ -149,8 +149,8 @@ def states(row,config: WatchSettings) -> tuple[dict,str|None]:
 
 
 def schedule_due(config: WatchSettings,accounts: dict,now: datetime,*,pending: set[str]|frozenset[str]=frozenset()) -> str:
-    due=[accounts[member_key(a)]["due_at"] for a in config.accounts if a.enabled]
-    due.extend(accounts[key]["due_at"] for key in pending)
+    keys=pending.union(member_key(a) for a in config.accounts if a.enabled)
+    due=[accounts[key]["due_at"] for key in keys if not accounts[key].get("protected")]
     return min(due,default=stamp(now+timedelta(days=365)))
 
 

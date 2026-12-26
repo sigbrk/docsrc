@@ -3624,7 +3624,7 @@ function archiveStatus(parent,item,source,desired){
     quietText(section,replayWarning(job.replay_pause,"archive")).classList.add("warning-text");
   if(!job)return;
   if(job.has_paused_archive)quietText(section,"Full history is paused. Finish or cancel recovery to resume it.");
-  const status=archiveProgressStatus(item,job);
+  const status=source.protected&&job.status==="running"?"On hold · protected":archiveProgressStatus(item,job);
   const next=job.wait?job.wait.until:job.last_error||job.verification_pending?job.due_at:null;
   const failure=archiveErrorInfo(item.definition.kind,source);
   const error=failure&&{...failure,retry_at:job.status==="running"?next:null};
@@ -3737,7 +3737,7 @@ function syncConnectorProgressNotices(items){
       seenArchives.add(key);
       if(progressNotices.has(key)&&progressNotices.get(key).jobId!==job.job_id)removeProgressNotice(key);
       if(job.status!=="running"&&!progressNotices.has(key))continue;
-      const status=archiveProgressStatus(item,job),waiting=job.status==="running"&&status!=="Running";
+      const status=source.protected&&job.status==="running"?"On hold · protected":archiveProgressStatus(item,job),waiting=job.status==="running"&&status!=="Running";
       const saved=job.recovery?recoverySummary(job.counts):formatNumber(job.counts.saved)+" saved";
       const title="Archiving "+(item.definition.kind==="twitter"?connectorHandle(source):rssFeedName(source.endpoint));
       progressNotice(key,title,{state:waiting?"waiting":job.status,detail:status+" · "+saved});
@@ -3755,6 +3755,11 @@ function archiveControls(tools,item,source,desired){
   const job=source.archive;
   const busy=archiveControlsBusy.has(item.generation+":"+source.author_url);
   const action=(label,name)=>{const b=button(tools,label,()=>archiveAction(item,source,name));b.disabled=!desired||busy;return b;};
+  if(source.protected){
+    if(job?.status==="running")action("Pause archive","archive_pause");
+    if(["paused","running"].includes(job?.status))action("Cancel archive","archive_cancel");
+    return;
+  }
   if(source.history_retry?.replay_pause)action("Resume backfill","archive_resume_backfill");
   const idle=!job||["completed","cancelled"].includes(job.status);
   if(item.definition.kind==="twitter"&&(idle||!job.recovery)){
@@ -4908,6 +4913,16 @@ function connectorDiagnostic(code,detail){
   if(code?.startsWith("network_")||code?.startsWith("substack_")||code==="invalid_or_incomplete_provider_result")return detail;
   return message+" "+detail;
 }
+function protectedLock(parent){
+  const icon=document.createElementNS("http://www.w3.org/2000/svg","svg");
+  icon.setAttribute("viewBox","0 0 24 24");
+  icon.setAttribute("role","img");icon.setAttribute("aria-label","Protected account");
+  icon.classList.add("dashboard-inline-icon","protected-lock");
+  const path=document.createElementNS(icon.namespaceURI,"path");
+  path.setAttribute("d","M7 10V7a5 5 0 0 1 10 0v3M5 10h14v11H5zM12 14v3");
+  path.setAttribute("fill","none");path.setAttribute("stroke","currentColor");path.setAttribute("stroke-width","2");
+  icon.append(path);parent.append(icon);
+}
 function connectorHandle(source){
   if(source?.author_url?.startsWith("https://www.reddit.com/user/"))return "u/"+source.author_url.split("/").pop();
   return source?.author_url?source.author_url.startsWith("https://www.youtube.com/channel/")?
@@ -5116,6 +5131,7 @@ function connectorMinutes(minutes){
 function connectorDue(item,source,inProgress=false){
   const label=source.error_code?"Retry":source.window_begin?"Next page":"Next poll";
   if(inProgress)return [label,"In progress","warn"];
+  if(source.protected)return ["Polling","Paused · protected","warn"];
   if(!item.enabled||(source.enabled===false&&!source.pending_batch))return [label,"Paused"];
   if(item.scheduler_error)return ["Scheduler retry",shortDate(item.scheduler_error.retry_at),"warn"];
   const now=connectorNow(item),due=Date.parse(source.due_at),gate=Date.parse(source.provider_next_at||item.provider_next_at);
@@ -5172,7 +5188,7 @@ function connectorMemberFailure(parent,item,source){
   const failure=[source.last_poll_error,item.last_poll_error].find(error=>error?.code===source.error_code&&
     sameConnectorSource(kind,error.author_url,source.author_url));
   const error={...failure,kind,author_url:source.author_url,code:source.error_code,at:failure?.at||source.last_attempt,
-    routine:source.provider_retry&&!source.persistent_overdue,warning:source.provider_retry||retryWarning(source),retry_at:item.enabled&&source.enabled&&
+    routine:source.provider_retry&&!source.persistent_overdue,warning:source.provider_retry||retryWarning(source),retry_at:item.enabled&&source.enabled&&!source.protected&&
       (source.pending_batch?source.due_at:discoveryRetryAt(item,source.due_at))};
   connectorFailureLine(parent,connectorDiagnostic(error.code,error.detail)+" · "+source.failure_count+
     " consecutive failure"+(source.failure_count===1?"":"s"),error);
@@ -5185,11 +5201,11 @@ function connectorMemberDetails(parent,item,source,progress,inProgress,pending,d
   connectorCollectionMetrics(parent,source);
   if(source.routing){
     const r=source.routing;
-    const check=!r.check_at?"Paid verification off":item.twexapi?.exhausted?"Suspended":
+    const check=source.protected?"On hold":!r.check_at?"Paid verification off":item.twexapi?.exhausted?"Suspended":
       r.check_at>item.status_at?"Eligible "+absoluteDate(r.check_at):"Due";
-    const retry=r.until>item.status_at?"Retry FxTwitter after "+absoluteDate(r.until):
+    const retry=source.protected?"":r.until>item.status_at?"Retry FxTwitter after "+absoluteDate(r.until):
       r.until&&source.effective_backend==="twitter"?"FxTwitter retry first":"";
-    connectorFacts(parent,[["Adaptive · next page",source.effective_backend==="twexapi"?"TwexAPI":"FxTwitter"],
+    connectorFacts(parent,[["Adaptive · next page",source.protected?"On hold":source.effective_backend==="twexapi"?"TwexAPI":"FxTwitter"],
       ...(source.thread_policy?[["Threads on paid pages",threadPreference(source.thread_policy)]]:[]),
       [r.check_at?"Paid verification":"Verification",check],...(retry?[["Free retry",retry]]:[])]).classList.add("source-routing");
   }else if(source.configured_backend==="twexapi"&&source.thread_policy){
@@ -5303,7 +5319,7 @@ function livePollView(item,run,history=false){
     if(step.host){
       const slot=step.phase+"-"+step.host;
       const operation=({balance:"Balance",dated_search:"Dated search",status:"Post"})[step.operation]||
-        ({timeline:"Timeline",thread:"Thread",media:"Media",article:"Article",listing:"Archive listing",
+        ({profile:"Profile privacy",timeline:"Timeline",thread:"Thread",media:"Media",article:"Article",listing:"Archive listing",
         feed:"Feed",records:"Records",search:"Search",posts:"Posts",comments:"Comments",parents:"Parent post"})[step.phase]||"Provider";
       const suffix=step.number>1?" · Request "+step.number:"";
       if(step.failed){
@@ -5342,6 +5358,8 @@ function livePollView(item,run,history=false){
         if(step.timeline)row(slot+"-page",step.ended_at,"Timeline page",timelineDetails(step.timeline));
         if(!page&&!archive)state="Reading response";
       }
+    }else if(step.phase==="profile_check"){
+      row("profile_check",step.at,"Profile check",step.detail,"warn");
     }else if(step.phase==="fallback"){
       const target=item.backend_telemetry?.find(b=>b.id===step.target)?.label||step.target;
       row("fallback",step.at,"Fallback",step.detail+" · Switching to "+target,"warn",null,
@@ -5377,7 +5395,10 @@ function livePollView(item,run,history=false){
     }
   }
   const ended=run.finished_at;
-  if(run.replay_pause){
+  if(run.code==="protected_account"){
+    tone="warn";state="Protected";
+    row("end",ended,state,run.detail,tone);
+  }else if(run.replay_pause){
     tone="warn";state=archive?"Archive paused":"Backfill paused";
     row("end",ended,state,replayWarning(run.replay_pause,archive?"archive":"backfill"),tone);
   }else if(run.buffered){
@@ -5452,8 +5473,8 @@ function liveSchedulerText(item,active,stale){
   if(item.scheduler_error)return wait(connectorError(item.scheduler_error.code)+" Scheduler retry",item.scheduler_error.retry_at);
   if(Date.parse(item.provider_pause_until)>now)return wait("Provider rate limit ends",item.provider_pause_until);
   if(Date.parse(item.provider_backoff_until)>now)return wait("Provider backoff ends",item.provider_backoff_until);
-  const job=item.authors?.find(a=>a.archive?.status==="running")?.archive;
-  const noPoll=!item.due_at||item.authors&&!item.authors.some(a=>a.enabled||a.pending_batch);
+  const job=item.authors?.find(a=>!a.protected&&a.archive?.status==="running")?.archive;
+  const noPoll=!item.due_at||item.authors&&!item.authors.some(a=>!a.protected&&(a.enabled||a.pending_batch));
   if(noPoll&&job)return archiveProgressStatus(item,job)+(job.wait?.until?" · "+pollDue(job.wait.until,now):"");
   if(noPoll)return check+" · No poll scheduled";
   if(!item.pending_batch&&Date.parse(item.provider_next_at)>Math.max(now,Date.parse(item.due_at))){
@@ -5813,7 +5834,7 @@ function connectorPollStatus(parent,item,running,focusedStamp=null,before=null){
   const authors=Array.isArray(item.authors)?item.authors:null;
   const noun=authors?watchMemberNoun(item.definition.kind):"source";
   const sources=authors||[item];
-  const active=item.enabled?sources.filter(s=>s.enabled):[];
+  const active=item.enabled?sources.filter(s=>s.enabled&&!s.protected):[];
   const errors=sources.filter(s=>s.error_code);
   const activeErrors=active.filter(s=>s.error_code);
   const overdue=active.filter(s=>s.overdue_seconds>0);
@@ -6161,6 +6182,7 @@ function filterConnectorSources(panel,item,sources,noun){
   const kind=item.definition.kind,plural=noun==="search"?"searches":noun+"s",settings=authorSignalSettings();
   const filters=[["all","All "+plural,"Show all monitored "+plural,()=>true]];
   if(kind==="twitter"){
+    if(sources.some(a=>a.protected))filters.push(["protected","Protected","Polling and archival on hold",a=>a.protected]);
     for(const [tier,label] of xPollTiers)
       filters.push(["tier-"+tier,label+" tier","Polling tier for this author",a=>xPollTier(a)===tier,"neutral"]);
   }else if(kind==="youtube")
@@ -6173,8 +6195,8 @@ function filterConnectorSources(panel,item,sources,noun){
     ["signal","High signal",resolved+" and ≥"+settings.high+"% accepted",a=>authorSignal(a,settings)>=settings.high/100,"good"],
     ["noise","High noise",resolved+" and ≤"+settings.noise+"% accepted",a=>authorSignal(a,settings)<=settings.noise/100,"warn"],
     ["behind","Behind coverage","Coverage lag exceeds twice the current poll interval or 15 minutes, whichever is greater",
-      a=>item.enabled&&a.enabled&&authorHasCoverage(a)&&a.coverage_lag_seconds>Math.max(900,2*(a.interval_seconds||0)),"warn"],
-    ["failed","Poll failed","Unresolved poll error",a=>!!a.error_code,"danger"],
+      a=>item.enabled&&a.enabled&&!a.protected&&authorHasCoverage(a)&&a.coverage_lag_seconds>Math.max(900,2*(a.interval_seconds||0)),"warn"],
+    ["failed","Poll failed","Unresolved poll error",a=>!a.protected&&!!a.error_code,"danger"],
     ["paused","Paused","Paused at source or connector",a=>!a.enabled||!item.enabled],
     ["pending","Pending batch","Retained work to process",a=>!!a.pending_batch],
     ["review","Awaiting review","At least one item from this "+noun+" is pending in Staging’s review workflow",a=>a.acceptance?.pending_review>0,"warn"],
@@ -6549,7 +6571,7 @@ function renderConnectorsContent(items,force=false){
         connectorItems.some(current=>current.generation===item.generation);
       const stillHere=()=>sameWorkspace()&&connectorLoad===load&&activePage==="connectors-page";
       const order=a=>twitter?xPollTiers.findIndex(([tier])=>tier===xPollTier(a)):Number(!a.priority);
-      const targets=sweep?[...batches,...item.authors.filter(a=>a.enabled&&!a.pending_batch).sort((a,b)=>order(a)-order(b))]:
+      const targets=sweep?[...batches,...item.authors.filter(a=>a.enabled&&!a.pending_batch).sort((a,b)=>order(a)-order(b))].filter(a=>!a.protected):
         [item.authors?.find(a=>a.author_url===authorUrl)||{author_url:authorUrl,enabled:true}];
       if(!targets.length)return;
       const queues=new Map(),outcomes=new Map();
@@ -6565,6 +6587,7 @@ function renderConnectorsContent(items,force=false){
         return "Watch-list poll: "+outcomes.size+"/"+targets.length+" "+watchMemberNoun(definition.kind)+"s attempted · "+
           values.filter(x=>x==="complete").length+" completed · "+
           values.filter(x=>x==="failed").length+" failed · "+
+          (values.includes("protected")?values.filter(x=>x==="protected").length+" protected · ":"")+
           values.filter(x=>x==="continuation").length+" with more pages";
       };
       busy.add(item.generation);
@@ -6635,6 +6658,9 @@ function renderConnectorsContent(items,force=false){
             break;
           }
           if(sweep){
+            if(result.authors?.find(a=>a.author_url===url)?.protected){
+              outcomes.set(url,"protected");continue;
+            }
             // Only a provider-wide cooldown stops the remaining sources.
             const timing=schedule();
             const until=timing?timing.rate?.blocked_until||timing.pause_until||timing.backoff_until:result.provider_pause_until||result.provider_backoff_until;
@@ -6646,6 +6672,8 @@ function renderConnectorsContent(items,force=false){
             // connectors already continue pages through their scheduler.
             if(!result.error_code&&!result.enabled&&target.enabled&&result.coverage==="continuation")
               queue.push(target);
+          }else if(result.authors?.find(a=>a.author_url===url)?.protected){
+            stop=result.protection_detail||"Protected account. Polling and archival paused.";break;
           }else if(!result.error_code&&result.coverage==="continuation"&&
                    (!result.enabled||url&&result.authors?.find(a=>a.author_url===url)?.enabled===false)){
             queue.push(target);
@@ -6716,7 +6744,8 @@ function renderConnectorsContent(items,force=false){
       const capacity=item.provider_schedule;
       const noun=watchMemberNoun(definition.kind);
       const capacityText=quietText(header,item.authors.length+" watched "+noun+(item.authors.length===1?"":"s")+
-        " · "+item.authors.filter(a=>a.enabled).length+" enabled"+(capacity?
+        " · "+item.authors.filter(a=>a.enabled&&!a.protected).length+" enabled"+
+        (item.authors.some(a=>a.protected)?" · "+item.authors.filter(a=>a.protected).length+" protected":"")+(capacity?
           " · "+capacity.target_polls_per_hour+" planned polls/h · "+
           (capacity.target_requests_per_hour==null?"":capacity.target_requests_per_hour+" estimated requests/h · ")+
           capacity.page_budget_per_hour+" page slots/h":""));
@@ -6776,11 +6805,15 @@ function renderConnectorsContent(items,force=false){
         const backfill=author.initial_mode==="backfill"&&!author.last_completed_end;
         const paused=!item.enabled||!author.enabled;
         const due=connectorDue(item,author,inProgress);
-        const [status,tone]=inProgress?["Running","warn"]:pending?["Pending batch","warn"]:
+        const [status,tone]=inProgress?["Running","warn"]:author.protected?["Protected","warn"]:pending?["Pending batch","warn"]:
           author.error_code?pollFailureBadge(item,author):paused?["Paused","neutral"]:
           author.window_begin&&author.overdue_seconds?["Catching up","warn"]:
           author.overdue_seconds?["Coverage overdue","warn"]:author.window_begin?["Continuing","neutral"]:
           backfill?["Backfilling","neutral"]:!author.last_attempt?["Awaiting first poll","neutral"]:["Monitoring","good"];
+        if(author.protected){
+          protectedLock(heading);
+          quietText(a,"Polling and archival are on hold. Use Poll now to recheck the profile on FxTwitter. Work resumes once the account is public.").classList.add("warning-text");
+        }
         badge(heading,status,tone);
         filtered.sourceBadges(heading,author,status);
         if(author.monitoring_reason)append(a,"p",author.monitoring_reason).className="monitoring-reason";
@@ -6925,7 +6958,7 @@ function renderConnectorsContent(items,force=false){
       control.disabled?"Wait for the current action to finish.":"Resume recurring polling.";
     const run=button(controls,"Run once",()=>act("poll"));
     if(watchList)run.title="Poll all enabled sources once; settle any pending batch first";
-    run.disabled=running||localBusy||(item.authors?.every(a=>!a.enabled)&&!item.pending_batch);
+    run.disabled=running||localBusy||item.authors?.every(a=>a.protected||!a.enabled&&!a.pending_batch);
     if(run.disabled)run.title=running||localBusy?"A poll or connector action is already in progress.":"No enabled authors.";
     if(!item.enabled)for(const batch of batches){
       const name=watchList?(rss?batch.endpoint:connectorHandle(batch)):"";
@@ -7611,21 +7644,22 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
     const routing=section("Backend and polling");
     const route=fields(routing);
     const mediaOptions=[["none","None"],["images","Images"],["videos","Videos"],["all","All"]];
-    const backends=[["fxtwitter","FxTwitter"],["adaptive","Adaptive · FxTwitter first"],["twexapi","TwexAPI with FxTwitter fallback"]];
-    const backendHelp="Adaptive uses FxTwitter for live polls, with paid TwexAPI fallback, periodic checks and historical pages. To enable TwexAPI, add a key in Settings → Credentials → API keys. Each backend has its own quota in Scheduler. A fresh poll checks credits when the request budget permits.";
-    const backend=control(route,"Default X backend",values.backend||"fxtwitter",{choices:backends});
+    const backends=[["fxtwitter","FxTwitter"],["adaptive","FxTwitter live · TwexAPI fallback & history"],["twexapi","TwexAPI with FxTwitter fallback"]];
+    const backendHelp="FxTwitter live uses TwexAPI for fallback, periodic checks, backfill and archival. To enable TwexAPI, add a key in Settings → Credentials → API keys. Each backend has its own quota in Scheduler. A fresh poll checks credits when the request budget permits.";
+    const backend=control(route,"Timeline backend",values.backend||"fxtwitter",{choices:backends});
     for(const option of backend.querySelectorAll("option[value=twexapi],option[value=adaptive]"))option.disabled=!twexReady;
-    const verification=choiceSlider(route,"Adaptive paid verification",[0,1,3,6,12,24,48,72,168],
+    const lookupChoices=[["false","Follow timeline backend"],["true","FxTwitter first"]];
+    const hybrid=control(route,"Post/thread lookup backend",String(values.hybrid_threads??false),{choices:lookupChoices});
+    const verification=choiceSlider(fields(routing,1),"Adaptive paid verification",[0,1,3,6,12,24,48,72,168],
       twitterSetting(values,"verification_hours"),v=>!v?"Off":v===24?"Daily":v===168?"Weekly":"Every "+v+" h");
     numericFields.push({key:"verification_hours",...verification});
     help(verification.input,"Sample recent posts on the next due poll. Off disables periodic checks. Failure fallback and historical requests can still use credits.");
     help(backend,backendHelp);
-    const toggles=fields(routing);toggles.classList.add("x-toggles");
+    const toggles=fields(routing,1);toggles.classList.add("x-toggles");
     const adaptive=control(toggles,"Adaptive polling",values.adaptive_polling??true,{type:"checkbox"});
-    const hybrid=control(toggles,"Prefer FxTwitter for thread lookups",values.hybrid_threads??false,{type:"checkbox"});
     help(hybrid,"Applies to polling, backfill and historical archival. Try FxTwitter first for threads and individual posts, then TwexAPI on failure. Backfill and archival can buffer pages ahead.");
     append(adaptive.parentElement,"small","Adjust poll intervals to each author’s activity. The backend choice stays the same.");
-    append(hybrid.parentElement,"small","For hybrid fetching, choose TwexAPI with FxTwitter fallback above and enable this option. TwexAPI gets pages and FxTwitter tries threads and posts first.");
+    quietText(routing,"FxTwitter first tries free post and thread lookups, even on TwexAPI pages. Failed lookups can use TwexAPI credits.");
     const intervals=section("Polling intervals");
     quietText(intervals,"Standard and Low tiers batch new posts up to their page target. High priority and fixed intervals skip batching.");
     function timing(parent,key,label,scale,description){
@@ -7730,10 +7764,10 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
       initial.onchange=updateInitial;updateInitial();
       const interval=control(row,"Author poll override (minutes)",value.poll_interval_seconds==null?"":value.poll_interval_seconds/60,
         {type:"number",min:5,max:10080});interval.step="any";interval.placeholder="Automatic";
-      const authorBackend=control(row,"Author X backend",value.backend??"",{choices:[["","Inherit default"],...backends]});
+      const authorBackend=control(row,"Timeline backend",value.backend??"",{choices:[["","Inherit default"],...backends]});
       for(const option of authorBackend.querySelectorAll("option[value=twexapi],option[value=adaptive]"))option.disabled=!twexReady;
-      const threadRoute=control(row,"Thread lookup backend",value.hybrid_threads==null?"":String(value.hybrid_threads),
-        {choices:[["","Inherit default"],["true","FxTwitter first · buffer backfill and archive pages"],["false","Follow timeline backend"]]});
+      const threadRoute=control(row,"Post/thread lookup backend",value.hybrid_threads==null?"":String(value.hybrid_threads),
+        {choices:[["","Inherit default"],...lookupChoices]});
       help(threadRoute,"Applies to polling, backfill and archival. Backfill and archival share the hybrid page buffer.");
       help(authorBackend,backendHelp);
       const media=control(row,"Download media",value.media??"",{choices:[["","Inherit default"],...mediaOptions]});
@@ -7746,8 +7780,10 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
       function updateMedia(){
         const parentBackend=focused?(settingsParent().backend||"fxtwitter"):backend.value;
         authorBackend.options[0].textContent="Inherit · "+backends.find(([key])=>key===parentBackend)[1];
-        const inheritedHybrid=focused?settingsParent().hybrid_threads:hybrid.checked;
-        threadRoute.options[0].textContent="Inherit default · "+(inheritedHybrid?"FxTwitter first":"Follow timeline backend");
+        const inheritedHybrid=focused?settingsParent().hybrid_threads:hybrid.value==="true";
+        const timeline=authorBackend.value||parentBackend;
+        const follows={fxtwitter:"FxTwitter",twexapi:"TwexAPI first",adaptive:"FxTwitter live, TwexAPI for history"};
+        threadRoute.options[0].textContent="Inherit · "+(inheritedHybrid?"FxTwitter first":follows[timeline]+" (follow timeline)");
         const parentMedia=focused?(settingsParent().default_media||"images"):defaultMedia.value;
         media.options[0].textContent="Inherit · "+mediaOptions.find(([key])=>key===parentMedia)[1];
         const effective=media.value||parentMedia;
@@ -7758,7 +7794,7 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
           slider.input.parentElement.hidden=!visible;
         }
       }
-      media.onchange=updateMedia;updateMedia();
+      authorBackend.onchange=media.onchange=updateMedia;updateMedia();
       const checks=append(row,"div","");checks.className="provider-checks provider-wide";
       const tier=control(checks,"Polling tier",xPollTier(value),{choices:xPollTiers});
       help(tier,"High polls more often and goes first when due. Low polls less often. An explicit interval overrides the automatic cadence.");
@@ -7832,7 +7868,7 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
         values.accounts.map(a=>a.author_url===authorMode?accounts[0]:a)};
       if(accounts.filter(a=>xPollTier(a)==="high").length>readLimit())throw Error("Move authors out of the High tier before saving a lower limit.");
       return {adaptive_polling:adaptive.checked,...Object.fromEntries(numericFields.map(x=>[x.key,x.read()])),
-        backend:backend.value,hybrid_threads:hybrid.checked,default_media:defaultMedia.value,accounts};
+        backend:backend.value,hybrid_threads:hybrid.value==="true",default_media:defaultMedia.value,accounts};
     };
   }
   quietText(panel,"This provider has no dashboard editor.");
@@ -13291,7 +13327,10 @@ function sourceCard(parent,item,groupKey,visibleEndpoints){
     const profile=sourceProfile(endpoint);
     top.append(sourceEndpointIcon(endpoint,profile));
     append(top,"strong",sourceEndpointName(endpoint));
-    badge(top,sourceEndpointStatus[endpoint.status],endpoint.status==="monitoring"?"good":endpoint.status==="paused"?"warn":"neutral");
+    if(endpoint.protected){
+      protectedLock(top);
+      badge(top,"Protected","warn");
+    }else badge(top,sourceEndpointStatus[endpoint.status],endpoint.status==="monitoring"?"good":endpoint.status==="paused"?"warn":"neutral");
     routingBadge(top,endpoint.effective_policy,endpoint.routing_mixed);
     if(endpoint.platform!=="pubmed"&&endpoint.locator.startsWith("https://"))
       link(account,sourceEndpointUrl(endpoint),sourceEndpointUrl(endpoint));

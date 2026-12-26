@@ -95,6 +95,8 @@ class SourceProfilesTest(unittest.TestCase):
             ("twitter","https://x.com/removed","https://x.com/removed","removed"),
             ("youtube","https://www.youtube.com/channel/UCfixture","UCfixture","monitoring"),
             ("rss","https://fixture.substack.com/feed","fixture.substack.com","paused"))
+        endpoints["items"][0]["endpoints"].append({"platform":"twitter","locator":"https://x.com/locked",
+            "label":"@locked","status":"paused","protected":True})
         def lookup(platform,locator):
             started.set()
             release.wait(3)

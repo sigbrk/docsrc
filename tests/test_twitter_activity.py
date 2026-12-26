@@ -13,7 +13,7 @@ from docsrc.core.commands import LOCAL_OWNER
 from docsrc.core.installation import open_installation
 from docsrc.core.library import Library
 import test_twitter_timeline as fixture
-from test_twitter_timeline import NOW,node,page
+from test_twitter_timeline import NOW,node,page,public_profile
 
 
 def definition(**settings):
@@ -115,6 +115,8 @@ class ActivityTest(unittest.TestCase):
                          {"type":"tombstone"},node(5,replying_to_status="2"),bottom="next"),
                     None,page(first,node(2)),page()])
         def get(url,*_):
+            if "/statuses" not in url:
+                return public_profile(url)
             data=next(pages)
             if data is None:
                 raise HTTPError(url,500,"busy",None,None)

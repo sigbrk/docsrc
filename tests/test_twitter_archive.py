@@ -15,7 +15,7 @@ from docsrc.core import delivery
 from docsrc.core.commands import LOCAL_OWNER
 from docsrc.core.installation import initialize, open_installation
 from docsrc.core.library import Library
-from test_twitter_timeline import ARTICLE, ARTICLE_URL, NOW, node, page
+from test_twitter_timeline import ARTICLE, ARTICLE_URL, NOW, node, page, public_profile
 
 
 class TwitterHistoryTest(unittest.TestCase):
@@ -383,6 +383,8 @@ with open_installation(Path(sys.argv[1])) as (install,db):
         with open_installation(self.root) as (i,db):
             calls=[]
             def get(url,*_):
+                if "/statuses" not in url:
+                    return public_profile(url)
                 target=urlsplit(url)
                 author=target.path.split("/")[-2].lower()
                 history=parse_qs(target.query).get("with_replies")==["true"]

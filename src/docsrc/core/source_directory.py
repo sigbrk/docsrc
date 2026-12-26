@@ -378,12 +378,15 @@ def list_sources(db: sqlite3.Connection, actor: Actor, collection: str) -> dict:
     pending = {}
     for row in db.execute("""SELECT i.definition,i.enabled,i.id,i.generation,r.counts
         FROM connector_instances i JOIN connector_runtime r ON r.instance_id=i.id WHERE i.collection=?""", (collection,)):
+        counts=json.loads(row["counts"])
         for ep, policy in _endpoint_policies(json.loads(row["definition"]), config.defaults):
+            protected=ep.platform=="twitter" and counts.get("author_schedule",{}).get(ep.locator,{}).get("protected")
             current[ep.platform, ep.locator] = {
-                "label": ep.label, "status": "monitoring" if row["enabled"] and ep.enabled else "paused",
+                "label": ep.label, "status": "monitoring" if row["enabled"] and ep.enabled and not protected else "paused",
+                **({"protected": True} if protected else {}),
                 "connector_id": row["id"], "generation": row["generation"], **policy,
             }
-        queued = json.loads(row["counts"]).get("pending_configuration")
+        queued = counts.get("pending_configuration")
         if queued:
             for ep, policy in _endpoint_policies(queued["definition"], config.defaults):
                 pending[ep.platform,ep.locator] = {"label":ep.label,"status":"pending",

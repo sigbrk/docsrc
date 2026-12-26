@@ -37,6 +37,7 @@ class TwitterPage(PollResult):
     has_older: bool = False
     scanned: int = 0
     signature: str | None = None
+    filtered_page: bool = False
 
 
 class TwitterAccount(SourceMetadata):
@@ -243,5 +244,5 @@ class TwitterConnector:
             page.next_cursor is not None or page.scanned>=requested) else None
         if page.next_cursor is not None and older<OLDER_PAGE_BOUNDARY:
             next_cursor={**state,"pages":pages,"cursor":page.next_cursor,"seen":history,"older_pages":older}
-            return TwitterPage(discoveries,next_cursor,"continuation",page.usable,sample,page.has_older,page.scanned,page.signature)
-        return TwitterPage(discoveries,reset,"provider_window",page.usable,sample,page.has_older,page.scanned,page.signature)
+            return TwitterPage(discoveries,next_cursor,"continuation",page.usable,sample,page.has_older,page.scanned,page.signature,page.filtered_page)
+        return TwitterPage(discoveries,reset,"provider_window",page.usable,sample,page.has_older,page.scanned,page.signature,page.filtered_page)

@@ -253,7 +253,7 @@ class SourceProfileCache:
                         except ValueError:
                             request = locator
                     entry = self._entries.get(key)
-                    tracked = endpoint["status"] != "removed"
+                    tracked = endpoint["status"] != "removed" and not endpoint.get("protected")
                     if entry is None and tracked and not self._closed:
                         while len(self._entries) >= CACHE_LIMIT:
                             oldest = next((k for k,e in self._entries.items() if e.pending is None), None)

@@ -257,6 +257,7 @@ class LivePoll:
         phase = "request"
         if self.kind == "twitter":
             phase = ("timeline" if path.endswith("/statuses") or path in ("/twitter/tweets-replies/page","/twitter/advanced_search/page") else
+                     "profile" if path.startswith("/2/profile/") else
                      "request" if path=="/balance" else
                      "media" if host.endswith(".twimg.com") else "thread")
         elif self.kind == "substack":
@@ -338,7 +339,8 @@ class LivePoll:
         with self.owner.lock:
             if self.id not in self.owner.active:
                 return
-            phase = "timeline" if urlsplit(error.url).path.endswith("/statuses") else "thread"
+            path = urlsplit(error.url).path
+            phase = "timeline" if path.endswith("/statuses") else "profile" if path.startswith("/2/profile/") else "thread"
             slot = (phase,self.services.get(urlsplit(error.url).hostname))
             if step := self.steps.get(slot):
                 self.steps[slot] = dict(step, api_status=error.code, response_id=response["id"])
@@ -374,7 +376,7 @@ class LivePoll:
                        source=self.info["source"], source_ref=self.info.get("source_ref"),
                        duration_ms=entry["duration_ms"], error=error,
                        response_id=entry.get("response_id"), status=status,
-                       fallback=bool(switch and switch.get("target") == service))
+                       fallback=bool(entry["phase"]!="profile" and switch and switch.get("target") == service))
         if "timeline" in entry:
             attempt["timeline"] = entry["timeline"]
         return service, attempt, correction

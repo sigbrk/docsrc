@@ -40,6 +40,11 @@ def node(sid,author="fixture",date=NOW-timedelta(hours=1),**extra):
             "lang":"en","created_at":date.isoformat(),"author":{"id":"100","name":"Fixture Writer","screen_name":author},**extra}
 
 
+def public_profile(url):
+    handle=urlsplit(url).path.split("/")[-1]
+    return json.dumps({"code":200,"user":{"screen_name":handle,"protected":False}}).encode()
+
+
 def page(*nodes,bottom=None):
     return json.dumps({"code":200,"results":list(nodes),"cursor":{"top":None,"bottom":bottom}}).encode()
 
@@ -756,6 +761,8 @@ class TimelineTest(unittest.TestCase):
             current[0]+=timedelta(microseconds=1)
             return current[0]
         def get(url,*_):
+            if "/statuses" not in url:
+                return public_profile(url)
             author=urlsplit(url).path.split("/")[-2]
             calls.append(author)
             return page()
@@ -1174,6 +1181,8 @@ class TimelineTest(unittest.TestCase):
         current=[NOW-timedelta(hours=1)]
         calls=[]
         def get(url,*_):
+            if "/statuses" not in url:
+                return public_profile(url)
             name=urlsplit(url).path.split("/")[-2]
             calls.append(name)
             return page(*(node(n,author=name,date=NOW-timedelta(minutes=10)) for n in range(1,9))) if name=="busy" else page()
@@ -1322,6 +1331,8 @@ class TimelineTest(unittest.TestCase):
         calls=[]
         fail=[False]
         def get(url,*_):
+            if "/statuses" not in url:
+                return public_profile(url)
             calls.append(urlsplit(url).path.split("/")[-2])
             if fail[0]:
                 raise HTTPError(url,500,"provider error",None,None)
@@ -1376,6 +1387,8 @@ class TimelineTest(unittest.TestCase):
         current=[NOW]
         calls=[]
         def get(url,*_):
+            if "/statuses" not in url:
+                return public_profile(url)
             calls.append(urlsplit(url).path.split("/")[-2])
             return page()
         with open_installation(self.state) as (i,db):
@@ -1412,6 +1425,8 @@ class TimelineTest(unittest.TestCase):
         current=[NOW]
         calls=[]
         def get(url,*_):
+            if "/statuses" not in url:
+                return public_profile(url)
             name=urlsplit(url).path.split("/")[-2]
             calls.append(name)
             if name=="bad":

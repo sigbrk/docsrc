@@ -448,6 +448,8 @@ def demand(db,override: tuple[str,str,dict]|None=None) -> list[PollDemand]:
                 continue
             key=canonical_author(account.author_url)
             state=override[2] if override and override[:2]==(row["id"],key) else runtime[key]
+            if state.get("protected"):
+                continue
             desired=interval(definition,config,account,state)
             # The longer batching ceilings must never stretch a High author.
             maximum=desired if account.priority or account.poll_interval_seconds is not None else interval_bounds(config,account)[1]

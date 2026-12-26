@@ -103,6 +103,104 @@ class TwexTest(unittest.TestCase):
         self.assertIsNone(item["error_code"],item.get("last_poll_error"))
         return item
 
+    def test_protected_empty_twex_stops_until_public_profile(self):
+        item=self.configure()
+        item=self.s.control(LOCAL_OWNER,item["id"],item["revision"],enabled=True)
+        def empty(url,*args,**kw):
+            if url!=twex.PAGE:
+                return self.read(url,*args,**kw)
+            self.calls.append(url)
+            return b'{"code":200,"data":[],"has_next_page":false}'
+        user={"screen_name":"fixture","protected":True}
+        def profile(url,size,host):
+            self.calls.append(url)
+            self.assertEqual(url,"https://api.fxtwitter.com/2/profile/Fixture")
+            return json.dumps({"code":200,"user":user}).encode()
+        self.s.get=profile
+        with patch.object(twex.network,"fetch",empty):
+            source=self.poll()["authors"][0]
+        self.assertTrue(source["protected"])
+        self.assertIsNone(source["last_completed_end"])
+        self.assertEqual(self.calls,[twex.BALANCE,twex.PAGE,"https://api.fxtwitter.com/2/profile/Fixture"])
+        self.s=Scheduler(self.s.library,get=profile,clock=lambda:self.now)
+        self.calls.clear()
+        self.now+=timedelta(days=3)
+        self.assertFalse(self.s.due())
+        self.s.poll(LOCAL_OWNER,item["id"])
+        self.assertEqual(self.calls,[])
+        for value in (True,"false",False):
+            user["protected"]=value
+            self.now+=timedelta(minutes=5)
+            self.calls.clear()
+            result=self.s.poll(LOCAL_OWNER,item["id"],author_url=source["author_url"])["authors"][0]
+            self.assertEqual(result["protected"],value is not False)
+            self.assertEqual(self.calls[0],"https://api.fxtwitter.com/2/profile/Fixture")
+            if value is not False:
+                self.assertEqual(len(self.calls),1)
+                self.assertEqual(result["window_end"],source["window_end"])
+            else:
+                self.assertIn(twex.PAGE,self.calls)
+                self.assertEqual(result["last_completed_end"],source["window_end"])
+
+    def test_protected_archive_checks_before_second_empty_page(self):
+        item=self.configure(enabled=False)
+        item=self.s.control(LOCAL_OWNER,item["id"],item["revision"],enabled=True)
+        self.s.archives.control(LOCAL_OWNER,item["id"],"https://x.com/Fixture","archive_start",
+                                item["revision"],item["generation"],None,None)
+        self.s.get=lambda *_:b'{"code":200,"user":{"screen_name":"Fixture","protected":true}}'
+        self.archive_slice()
+        with patch.object(twex.network,"fetch",return_value=b'{"code":200,"data":[],"has_next_page":false}') as paid:
+            self.archive_slice()
+            self.archive_slice()
+            self.assertTrue(self.s.list(LOCAL_OWNER)[0]["authors"][0]["protected"])
+            self.archive_slice()
+            paid.assert_called_once()
+
+    def test_protected_free_denial_does_not_fallback(self):
+        self.s.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="from_now",
+            settings={"backend":"adaptive","accounts":[{"author_url":"https://x.com/Fixture"}]}))
+        def deny(url,*args):
+            if "/statuses" in url:
+                raise HTTPError(url,403,"Forbidden",{},None)
+            return b'{"code":200,"user":{"screen_name":"fixture","protected":true}}'
+        self.s.get=deny
+        self.assertTrue(self.poll()["authors"][0]["protected"])
+        self.assertFalse(self.calls)
+
+    def test_protected_author_does_not_delay_other_authors(self):
+        item=self.s.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="from_now",
+            settings={"accounts":[{"author_url":"https://x.com/Fixture"},{"author_url":"https://x.com/Other"}]}))
+        self.s.control(LOCAL_OWNER,item["id"],item["revision"],enabled=True)
+        def free(url,*args):
+            self.calls.append(url)
+            if "/statuses" in url:
+                return page()
+            return json.dumps({"code":200,"user":{"screen_name":url.split("/")[-1],
+                "protected":url.endswith("Fixture")}}).encode()
+        self.s.get=free
+        self.now+=timedelta(hours=1)
+        result=self.s.poll(LOCAL_OWNER,item["id"],author_url="https://x.com/Fixture")
+        self.assertEqual(result["poll_health"]["active"],1)
+        from docsrc.core.source_directory import list_sources
+        endpoints={e["locator"]:e for source in list_sources(self.db,LOCAL_OWNER,"reference")["items"]
+                   for e in source["endpoints"]}
+        self.assertTrue(endpoints["https://x.com/fixture"]["protected"])
+        self.assertEqual(endpoints["https://x.com/fixture"]["status"],"paused")
+        self.assertEqual(endpoints["https://x.com/other"]["status"],"monitoring")
+        self.now+=timedelta(minutes=1)
+        self.assertEqual(self.s.due(),[item["id"]])
+        self.calls.clear()
+        self.s.run_due(LOCAL_OWNER)
+        self.assertTrue(self.calls)
+        self.assertTrue(all("/Other" in url for url in self.calls))
+
+    def test_unconfirmed_profile_never_pauses_public_source(self):
+        self.configure("fxtwitter")
+        for user in ({"screen_name":"other","protected":True},{"screen_name":"fixture","protected":"true"},
+                     {"screen_name":"fixture","protected":False}):
+            self.s.get=lambda url,*args:page() if "/statuses" in url else json.dumps({"code":200,"user":user}).encode()
+            self.assertFalse(self.poll()["authors"][0]["protected"])
+
     def test_inherited_backend_and_thread(self):
         self.configure()
         result=self.poll()
@@ -235,7 +333,8 @@ class TwexTest(unittest.TestCase):
         self.balance=0
         with patch.object(self.s,"get",return_value=page()) as free:
             self.assertTrue(self.poll()["twexapi"]["exhausted"])
-            free.assert_called_once()
+            self.assertEqual(free.call_count,2)
+            self.assertTrue(free.call_args.args[0].endswith("/profile/Fixture"))
             self.assertEqual(self.calls,[twex.BALANCE])
             self.balance=100
             twex.usage._cache.clear()  # simulate restarting the service
@@ -746,7 +845,8 @@ class TwexTest(unittest.TestCase):
                                 item["revision"],item["generation"],None,None)
         self.s.get=lambda *_:page()
         self.assertEqual(self.step(0)["status"],"running")
-        stopped=self.step(60)
+        self.assertEqual(self.step(60)["status"],"running")  # separate profile quota slice
+        stopped=self.step(120)
         self.assertEqual(stopped["status"],"paused")
         self.assertIn("two empty",stopped["last_error"]["detail"])
 
@@ -755,6 +855,7 @@ class TwexTest(unittest.TestCase):
         self.step(0)
         with patch.object(twex.network,"fetch",return_value=b'{"data":[],"has_next_page":false}'):
             self.assertEqual(self.step(10)["status"],"running")
+        self.assertEqual(self.step(15)["status"],"running")
         rows=[dict(tweet(),retweeted_tweet={"id":"41"})]
         with patch.object(twex.network,"fetch",return_value=json.dumps(
                 {"data":rows,"has_next_page":False}).encode()):
@@ -1155,7 +1256,8 @@ class TwexTest(unittest.TestCase):
         self.now+=timedelta(minutes=30)
         with patch.object(self.s,"get",return_value=page()) as free:
             failed=self.s.poll(LOCAL_OWNER,"reference-twitter")["authors"][0]
-        free.assert_called_once()
+        self.assertEqual(free.call_count,2)
+        self.assertTrue(free.call_args.args[0].endswith("/profile/Fixture"))
         self.assertEqual(self.calls,[twex.BALANCE,twex.PAGE])
         self.assertEqual(failed["routing"]["fallbacks"],1)
         self.assertEqual(failed["last_completed_end"],first["last_completed_end"])
@@ -1867,8 +1969,9 @@ class TwexTest(unittest.TestCase):
             attempt=services["twexapi"]["recent"][0]
             self.assertEqual(attempt["error"],expected)
             self.assertEqual(steps[0]["response_id"],attempt["response_id"])
-            self.assertTrue(services["twitter"]["recent"][0]["fallback"])
-            self.assertEqual(services["twitter"]["recent"][0]["timeline"]["estimated_credits"],0)
+            free=next(r for r in services["twitter"]["recent"] if r["phase"]=="timeline")
+            self.assertTrue(free["fallback"])
+            self.assertEqual(free["timeline"]["estimated_credits"],0)
             self.assertNotIn("timeline",attempt)
             root=json.loads(self.s._row(item["id"])["counts"])
             self.assertIn(attempt["response_id"],[f["id"] for f in root["http_failures"]])

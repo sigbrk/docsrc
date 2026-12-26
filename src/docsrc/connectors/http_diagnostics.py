@@ -94,7 +94,9 @@ def http_failure(error, provider, source_key, lane, at, *, request_url=None, aut
             result.update(http_status=200, api_status=response.code)
         if text := getattr(response, "body_text", None):
             result["body_text"] = text
-        if re.fullmatch(r"/2/profile/[A-Za-z0-9_]{1,15}/statuses", request.path):
+        if re.fullmatch(r"/2/profile/[A-Za-z0-9_]{1,15}", request.path):
+            result["endpoint"] = "/2/profile/{handle}"
+        elif re.fullmatch(r"/2/profile/[A-Za-z0-9_]{1,15}/statuses", request.path):
             result["endpoint"] = "/2/profile/{handle}/statuses"
             params = request.query.split("&")
             result["continuation"] = any(pair.startswith("cursor=") for pair in params)

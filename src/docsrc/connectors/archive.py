@@ -151,6 +151,8 @@ def _next_live_poll(db, before, provider, *, parallel=False):
                 if not account.enabled or ws.member_key(account) in active:
                     continue
                 state=accounts[ws.member_key(account)]
+                if state.get("protected"):
+                    continue
                 if config.adaptive(account):
                     ts.project_route(definition,config,account,state,datetime.fromisoformat(state["due_at"]))
                 if ts.live_provider(config,account,state)!=provider:
@@ -547,6 +549,9 @@ class ArchiveManager:
                 (row is not None and (row["revision"] != archive_revision or row["job_id"] != job_id))):
             raise Conflict("Archive changed; refresh before changing archival.")
         now = stamp(self.clock())
+        if (definition.kind=="twitter" and members[source_key].get("protected")
+                and action not in ("archive_cancel","archive_pause")):
+            raise Conflict("Protected account. Use Poll now to check for public access first.")
         if (archive_range is not None)!=(action=="archive_start_range") or (archive_range and definition.kind!="twitter"):
             raise ValueError("Date ranges require a new X archive.")
         with self.db:
@@ -744,7 +749,9 @@ class ArchiveManager:
             # Read one checkpoint at a time; do not materialize every
             # author's pending evidence merely to find the next due job.
             connector = self.scheduler._row(candidate["instance_id"])
-            definition, config, _, _ = self.scheduler._watch_state(connector)
+            definition, config, members, _ = self.scheduler._watch_state(connector)
+            if members.get(candidate["source_key"],{}).get("protected"):
+                continue
             if definition.kind not in PROVIDERS:
                 continue
             publication = next((a for a in config.accounts if ws.member_key(a) == candidate["source_key"]), None)
@@ -916,6 +923,8 @@ class ArchiveManager:
                             yield from self.scheduler.admit_recovered(row,state,adapter,result,live,mutate)
                         else:
                             adapter.accept(state, result)
+                            if definition.kind=="twitter" and result[0]=="profile" and result[1] is None:
+                                live.step("profile_check",detail="FxTwitter could not confirm account privacy. Archive checks continue.")
                         if task.provider_request and (service=="twexapi" or result[0]=="retry_paid"):
                             if live.last_failure and state.get("fallback_reason"):
                                 state["fallback_error"]=live.last_failure
@@ -1009,7 +1018,10 @@ class ArchiveManager:
                     if state.get("replay_pause"):
                         status="paused"
                     state["last_step_at"]=stamp(self.clock())
+                    protected=definition.kind=="twitter" and state.pop("profile_protected",False)
                     with self.db:
+                        if protected:
+                            self.scheduler.record_protection(row["instance_id"],row["source_key"],True)
                         if status=="completed" and recovery:
                             self._apply_coverage(row,state,config)
                         if failure:
@@ -1021,7 +1033,11 @@ class ArchiveManager:
                                 WHERE instance_id=? AND source_key=? AND job_id=? AND revision=?""",
                                 (status, due, encoded(state), row["instance_id"], row["source_key"], row["job_id"], row["revision"]))
                     live=live or start()
-                    live.finish("failed" if failure else "complete",archive_status=status,
+                    if protected:
+                        live.finish("failed",code="protected_account",phase="discovery",
+                                    detail="X profile is protected. Polling and archival paused.")
+                    else:
+                        live.finish("failed" if failure else "complete",archive_status=status,
                                 replay_pause=state.get("replay_pause"),
                                 counts=dict(state["counts"]),pending=len(state["pending"]),pages=state["pages"],
                                 due_at=due if status=="running" else None,

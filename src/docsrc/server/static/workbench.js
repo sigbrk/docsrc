@@ -1215,7 +1215,7 @@ const desk=(()=>{
     const kind=item.definition.kind,desired=editableConnectorDefinition(item).settings[watchMemberField(kind)];
     const columns=[
       ["Source",s=>isFeedKind(kind)?rssFeedName(s.endpoint):connectorHandle(s)||s.endpoint],
-      ["Status",s=>s.queued_addition?"Queued":s.error_code?"Failed":s.pending_batch?"Pending":!s.enabled||!item.enabled?"Paused":
+      ["Status",s=>s.queued_addition?"Queued":s.protected?"Protected":s.error_code?"Failed":s.pending_batch?"Pending":!s.enabled||!item.enabled?"Paused":
         s.backend_active||item.progress?.account===s.author_url&&["discovering","admitting"].includes(item.progress.phase)?"Polling":s.overdue_seconds>0?"Overdue":"Enabled"],
       ["Last success",s=>s.last_success],
       ["Next poll",s=>s.due_at],
@@ -1306,11 +1306,12 @@ const desk=(()=>{
         if(name==="Source"){
           const go=button(cell,value,()=>showSource(parent.parentElement,source.author_url),"quiet");
           go.title=source.author_url;
+          if(source.protected)protectedLock(go);
           go.classList.add("source-open");go.setAttribute("aria-haspopup","dialog");
         }else if(name==="Status"){
           const label=!configured?"Removal queued":configured.enabled!==source.enabled?configured.enabled?"Resume queued":"Pause queued":value;
           tr.statusLabel=label;
-          const pill=badge(cell,label,label==="Failed"?"danger":label==="Enabled"?"good":label==="Overdue"?"warn":"neutral");
+          const pill=badge(cell,label,label==="Failed"?"danger":label==="Enabled"?"good":["Overdue","Protected"].includes(label)?"warn":"neutral");
           if(source.error_code)pill.title=connectorDiagnostic(source.error_code,source.last_poll_error?.detail);
         }else if(name==="Next poll"){
           const [label,when,tone]=connectorDue(item,source,item.progress?.account===source.author_url&&["discovering","admitting"].includes(item.progress.phase));
@@ -1382,6 +1383,7 @@ const desk=(()=>{
       row.toggleAttribute("data-undo-pending",undoPending(row.dataset.undoKey));
       const open=button(append(row,"td",""),sourceDisplayName(item),()=>openSourceDirectoryInspector(item,open),"quiet source-open");
       open.setAttribute("aria-haspopup","dialog");
+      if(endpoints.some(e=>e.protected))protectedLock(open);
       const priority=item.research_priority||"standard";
       append(row,"td",sourcePriorities[priority]).dataset.sortValue=priorities.length-priorities.indexOf(priority);
       append(row,"td",[...new Set(endpoints.map(e=>sourcePlatforms[e.platform]))].join(", ")||"—");

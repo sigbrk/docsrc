@@ -14,7 +14,7 @@ def routine_error(code: str | None) -> bool:
 def coverage(authors: list[dict], now: datetime, *, enabled: bool, scheduler_error: bool,
              rate_limited: bool) -> dict:
     """Use completed windows for freshness and validated pages for forward progress."""
-    active=[a for a in authors if enabled and a["enabled"]]
+    active=[a for a in authors if enabled and a["enabled"] and not a.get("protected")]
     latest=max((a["timeline_success"] for a in active if a["timeline_success"]),default=None)
     since=latest or min((a["monitoring_started_at"] for a in active),default=None)
     silent=(now-datetime.fromisoformat(since)).total_seconds() if since else 0

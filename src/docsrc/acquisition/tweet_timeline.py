@@ -48,6 +48,24 @@ def author_handle(url: str) -> str:
     return _profile_handle(url).lower()
 
 
+def profile_protected(url: str, get: Fetcher) -> bool | None:
+    """Only a matching public profile can establish account-level protection."""
+    handle = _profile_handle(url)
+    try:
+        raw = get(f"https://{HOST}/2/profile/{handle}", 128 * 1024, HOST)
+        response = json.loads(raw)
+    except (ValueError, OSError, RecursionError):
+        return None
+    if not isinstance(response, dict) or response.get("code") != 200:
+        return None
+    user = response.get("user")
+    if not isinstance(user, dict) or not isinstance(user.get("screen_name"), str):
+        return None
+    if user["screen_name"].lower() != handle.lower() or type(user.get("protected")) is not bool:
+        return None
+    return user["protected"]
+
+
 def canonical_author(url: str) -> str:
     return "https://x.com/"+author_handle(url)
 

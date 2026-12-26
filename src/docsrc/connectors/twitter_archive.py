@@ -20,7 +20,7 @@ from docsrc.acquisition import twex
 from docsrc.acquisition.tweet_fetch import TweetRequestNeeded, check_api_retryable_status, live_check_http_url, live_http
 from docsrc.acquisition.tweet_identity import twitter_key_from_url, repost_text
 from docsrc.acquisition.x_article import ArticleBodyUnavailable
-from docsrc.acquisition.tweet_timeline import TimelinePaginationStalled, TimelineReplay, remember_page, HOST, MAX_PAGE_BYTES, fetch_page, canonical_author, cursor_value
+from docsrc.acquisition.tweet_timeline import TimelinePaginationStalled, TimelineReplay, remember_page, HOST, MAX_PAGE_BYTES, fetch_page, canonical_author, cursor_value, profile_protected
 from docsrc.core.commands import IntakeRequest
 from docsrc.core.filesystem import artifact_limit
 from docsrc.core.models import AdmissionPolicy, DocumentIdentity, DocumentPacket, fingerprint, sha256
@@ -155,7 +155,8 @@ class TwitterHistory:
             except HTTPError as error:
                 # The live adapter retries this provider's transient timeline
                 # 404 once. History retries on a separate charged slice.
-                if error.code==404 and not state.get("retry_page"):
+                denied_head=not state.get("cursor") and not current and not until and provider=="twitter" and error.code in (401,403)
+                if (error.code==404 or denied_head) and not state.get("retry_page"):
                     return ("retry_page",None)
                 raise
             return ("page",(page,current))
@@ -309,6 +310,11 @@ class TwitterHistory:
                 entry["lookup_fallback"]=[phase,value,failure]
 
     def prepare(self,state,*,probe=False):
+        if state.get("check_profile"):
+            # A separate reserved step keeps one request per history slice.
+            def check():
+                return ("profile",profile_protected(self.account.author_url,self._get))
+            return HistoricalStep(check,quota_provider="twitter")
         if not state["pending"] and state.get("prefetched"):
             page=state["prefetched"].pop(0)
             state["counts"]["skipped"]+=page["counts"]["skipped"]
@@ -510,6 +516,11 @@ class TwitterHistory:
 
     def accept(self,state,result):
         phase,value=result
+        if phase=="profile":
+            state.pop("check_profile",None)
+            if value:
+                state["profile_protected"]=True
+            return
         if phase=="replay":
             state["replay_pause"]=value["signature"]
             if state.get("recovery"):
@@ -555,10 +566,15 @@ class TwitterHistory:
             return
         state.pop("retry_fx",None)
         if phase=="retry_page":
+            if not state.get("search_until") and not state.get("cursor"):
+                state["check_profile"]=True
             state["retry_page"]=True
             return
         if phase=="page":
             page,current=value
+            if (not current and not state.get("search_until") and not page.scanned
+                    and not page.filtered_page and not state.get("confirm_empty")):
+                state["check_profile"]=True
             if not state.get("search_until"):
                 provider="twexapi" if state.get("last_backend")=="twexapi" else "twitter"
                 if state.get("cursor") and state["cursor"]!=current:
