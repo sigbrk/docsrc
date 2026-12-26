@@ -4706,7 +4706,7 @@ function connectorProgress(parent,item,source,progress,running,pending=false){
     detail:batch?progress.completed+" of "+progress.total+" processed":
       running?"Retrieving provider page…":pending?"Pending batch requires attention":"Preparing poll…"
   });
-  if(source)createRunHistory(parent,true);
+  if(source)createRunHistory(parent,true).dataset.historyKey=status.dataset.ladder;
   if(batch){
     countsRow(status,progress.counts,connectorCountLabels);
     if(!running&&progress.pending_items?.length){
@@ -5191,10 +5191,13 @@ function connectorMemberDetails(parent,item,source,progress,inProgress,pending,d
   }else if(source.configured_backend==="twexapi"&&source.thread_policy){
     connectorFacts(parent,[["Timeline","TwexAPI"],["Threads on paid pages",threadPreference(source.thread_policy)]]).classList.add("source-routing");
   }
-  connectorProgress(parent,item,source,progress,inProgress,pending);
   if(item.definition.kind==="youtube")connectorCaptionQueue(parent,source,item);
   connectorWindowStats(parent,source,item.generation+":"+source.author_url);
   archiveStatus(parent,item,source,desired);
+  const polling=append(parent,"section","");
+  polling.className="source-polling";
+  append(polling,"h4","Live polling");
+  connectorProgress(polling,item,source,progress,inProgress,pending);
 }
 // The provider group is structural only: each operational panel is a sibling
 // card, sharing its connector identity, tab selection and pending-removal fence.
@@ -5499,11 +5502,12 @@ function createLivePollCard(parent,item){
   badge(header,"Idle","neutral");
   append(header,"time","").className="poll-freshness";
   const viewport=append(card,"div","");viewport.className="poll-viewport";viewport.tabIndex=0;
+  viewport.dataset.ladder=JSON.stringify([item.generation,"telemetry"]);
   emptyState(viewport,"").setAttribute("role","status");
   append(viewport,"div","").className="poll-runs";
   const health=append(card,"div","");health.className="poll-health";
   append(health,"span","Scheduler");append(health,"span","");
-  createRunHistory(card);
+  createRunHistory(card).dataset.historyKey=viewport.dataset.ladder;
   return card;
 }
 function syncPollSource(element,item,view,openEditor=true){
@@ -5997,7 +6001,7 @@ function beginConnectorEditor(panel,launch,openLabel,closeLabel){
     throw Error("Save or cancel the open connector editor first.");
   connectorEditPanel=panel;panel.replaceChildren();
   classifierSignature="";
-  for(const control of document.querySelectorAll("#connector-list button:not([data-provider-view],.table-sort,.source-open,.dialog-close),#connector-new"))control.disabled=true;
+  for(const control of document.querySelectorAll("#connector-list button:not([data-provider-view],.table-sort,.source-open,.dialog-close,.run-history button,.connector-live-polls button),#connector-new"))control.disabled=true;
   panelToggleState(launch,true,openLabel,closeLabel);launch.disabled=false;
   renderConnectorClassifier(connectorClassifier);
 }
@@ -6026,7 +6030,20 @@ function renderConnectors(items,force=false){
     for(const node of panel.querySelectorAll("[data-ladder]")){
       if(node.scrollTop)offsets.set(node.dataset.ladder,node.scrollTop);
     }
+    // A full refresh replaces source cards, even inside an open inspector.
+    // Reattach expanded history and restore its offset BEFORE deciding
+    // whether to insert new runs or hold them for the reader.
+    const histories=new Map();
+    for(const node of panel.querySelectorAll("[data-history-key]")){
+      histories.set(node.dataset.historyKey,{node,top:node.lastElementChild.scrollTop});
+    }
     renderConnectorsContent(items,force);
+    for(const current of panel.querySelectorAll("[data-history-key]")){
+      const saved=histories.get(current.dataset.historyKey);
+      if(!saved)continue;
+      if(current!==saved.node)current.replaceWith(saved.node);
+      if(saved.top)saved.node.lastElementChild.scrollTop=saved.top;
+    }
     // Live state keeps updating while an editor holds the rest of the view.
     syncLivePolls(items);
     if(offsets.size)for(const node of panel.querySelectorAll("[data-ladder]")){
@@ -6075,7 +6092,8 @@ function watchEditControl(item,member,card,header,available=true){
     profile.className="watch-site";
     profile.title="Open source website in a new tab";
   }
-  const edit=button(header,"Edit",()=>authorEditor(item,member,card,header.nextSibling));
+  const tools=panelActions(header);
+  const edit=button(tools,"Edit",()=>authorEditor(item,member,card,header.nextSibling));
   const key=authorDraftKey(item,member.author_url);
   edit.classList.add("author-edit-trigger");edit.dataset.scrollKey="author-edit:"+key;
   edit.dataset.authorDraftKey=key;edit.dataset.memberNoun=watchMemberNoun(item.definition.kind);
@@ -6721,8 +6739,7 @@ function renderConnectorsContent(items,force=false){
         const {header:authorHeader,identity:heading}=panelHeading(a,"@"+queued.author_url.split("/").pop());
         badge(heading,"Addition queued","warn");
         filtered.sourceBadges(heading,queued);
-        watchEditControl(item,queued,a,authorHeader);
-        const tools=panelActions(a);
+        const tools=watchEditControl(item,queued,a,authorHeader).parentElement;
         button(tools,"Remove author",()=>removeWatchMember(item,queued.author_url,connectorHandle(queued),a.dataset.undoKey),"danger");
         reattachWatchEditor(item,queued,a,authorHeader);
       }
@@ -6785,7 +6802,7 @@ function renderConnectorsContent(items,force=false){
         if(coverageHelp)factsList.firstElementChild.title=coverageHelp;
         const desiredAuthor=desired.settings.accounts.find(x=>x.author_url.toLowerCase()===author.author_url.toLowerCase());
         connectorMemberDetails(a,item,author,authorProgress,inProgress,pending,desiredAuthor);
-        const tools=panelActions(a);
+        const tools=authorEdit.parentElement;
         const tier=append(tools,"select","");
         tier.className="connector-poll-tier";
         tier.dataset.author=author.author_url.toLowerCase();
@@ -6808,7 +6825,7 @@ function renderConnectorsContent(items,force=false){
         }
         if(queuedMessages.length){
           const queuedStatus=quietText(a,queuedMessages.join(" "));
-          queuedStatus.classList.add("warning-text");a.insertBefore(queuedStatus,tools);
+          queuedStatus.classList.add("warning-text");authorHeader.after(queuedStatus);
         }
         const activeBackend=item.authors.some(a=>a.backend_active&&a.effective_backend===author.effective_backend);
         poll.disabled=localBusy||(author.effective_backend?activeBackend:running);
@@ -6838,7 +6855,7 @@ function renderConnectorsContent(items,force=false){
         const routing=filtered.sourceBadges(heading,channel,status),mixedRouting=routing?.dataset.routing==="mixed";
         if(channel.gap_detected)badge(heading,"Possible missed uploads","warn");
         const desiredChannel=desired.settings[memberField].find(a=>sameWatchMember(definition.kind,a,channel));
-        watchEditControl(item,channel,section,header,!!desiredChannel);
+        const edit=watchEditControl(item,channel,section,header,!!desiredChannel);
         if(channel.monitoring_reason)append(section,"p",channel.monitoring_reason).className="monitoring-reason";
         if(!channel.queued_addition){
           quietText(section,[(channel.initial_mode==="backfill"?"Backfill "+channel.backfill_days+" days":channel.initial_mode==="available"?(rss?"All available feed items":channel.backfill_uploads?"Backfill "+channel.backfill_uploads+" uploads":"Backfill all available uploads"):humanLabel(channel.initial_mode)),
@@ -6848,9 +6865,11 @@ function renderConnectorsContent(items,force=false){
           connectorFacts(section,[connectorDue(item,channel,inProgress),["Last successful page",channel.last_success?dateStamp(channel.last_success):"Never"]]);
           connectorMemberDetails(section,item,channel,channelProgress,inProgress,pending,desiredChannel);
         }
-        if(!desiredChannel)quietText(section,"Removal queued.").classList.add("warning-text");
-        else if(desiredChannel.enabled!==channel.enabled)quietText(section,desiredChannel.enabled?"Resume queued.":"Pause queued.").classList.add("warning-text");
-        const tools=panelActions(section);
+        if(!desiredChannel||desiredChannel.enabled!==channel.enabled){
+          const note=quietText(section,!desiredChannel?"Removal queued.":desiredChannel.enabled?"Resume queued.":"Pause queued.");
+          note.classList.add("warning-text");header.after(note);
+        }
+        const tools=edit.parentElement;
         if(!channel.queued_addition){
           if(!rss&&!reddit){const prioritize=button(tools,desiredChannel?.priority?"Remove priority":"Prioritize",()=>changeAuthor(channel,{priority:!desiredChannel?.priority}));
           prioritize.disabled=!desiredChannel;}
@@ -7073,7 +7092,7 @@ function syncAuthorDraftControls(){
       const noun=control.dataset.memberNoun||"author";
       panelToggleState(control,expanded,adding?"Add "+noun:"Edit",adding?"Close add "+noun:"Close editor");
       control.disabled=expanded?authorSaveBusy===key:control.dataset.unavailable==="true";
-    }else if(authorDrafts.size&&!control.closest(".connector-inline-editor,.provider-tabs,.source-open,.dialog-close,.table-sort"))control.disabled=true;
+    }else if(authorDrafts.size&&!control.closest(".connector-inline-editor,.provider-tabs,.source-open,.dialog-close,.table-sort,.run-history,.connector-live-polls"))control.disabled=true;
   }
   syncPollingTierControls(field("connector-list"),connectorItems);
   updateConnectorCreate();

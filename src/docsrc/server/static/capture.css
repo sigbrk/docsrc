@@ -173,6 +173,10 @@ pre.source-preview{font:14px/1.7 -apple-system,BlinkMacSystemFont,"Segoe UI",sys
 .watched-authors{display:grid;gap:12px;margin:12px 0}
 .watched-author{border:1px solid var(--border);border-radius:10px;padding:19px 20px;background:var(--surface-2);min-width:0}
 .watched-author>.panel-heading .status-title h3{font-size:20px;font-weight:700}
+.watched-author>.panel-heading>.panel-actions{margin:0;flex:1 1 auto;min-width:0}
+.watched-author>.panel-heading>.panel-actions select{width:auto;max-width:100%}
+.source-polling{margin-top:16px;padding-top:14px;border-top:1px solid var(--border)}
+.source-polling>h4{margin:0}
 .connector-controls{margin:10px 0}
 .connector-facts{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,145px),1fr));gap:10px 16px;margin:12px 0;font-size:13px}
 /* Use a shared label row so wrapping in one column never shifts its value. */
@@ -274,7 +278,10 @@ button.connector-error-control[data-tone=neutral]{--danger:var(--muted);--danger
   .source-acceptance .connector-accepted-metric>div{display:grid;grid-template-columns:1fr 1fr;gap:6px 16px;align-items:center}
   .source-acceptance .acceptance-by-type,.source-acceptance .acceptance-notes{margin:0}
 }
-.poll-viewport{height:clamp(10rem,28vh,18rem)}
+.source-polling>.connector-progress,.poll-viewport{height:clamp(25rem,54vh,32rem)}
+@media(max-width:640px){
+  .source-polling>.connector-progress,.poll-viewport{height:clamp(25rem,68vh,38rem)}
+}
 .run-history>.no-polls::before{content:"No recent polls.";color:var(--muted)}
 .poll-steps>li:has(.connector-error-control){cursor:pointer}
 .poll-steps .connector-error-control{max-width:100%;font-size:inherit;line-height:inherit;overflow-wrap:anywhere}

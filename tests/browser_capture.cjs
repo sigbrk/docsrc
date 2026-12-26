@@ -1594,6 +1594,10 @@ async function assertArchiveHttpInspector(page,publication){
         try{
           renderConnectors([active],true);
           const author=document.querySelector('[aria-label="Poll progress"][data-source="'+source.author_url+'"]').closest(".watched-author");
+          const actions=author.querySelector(":scope > .panel-heading > .panel-actions");
+          if(!actions?.querySelector(".author-edit-trigger")||!actions.textContent.includes("Poll now")||
+             !actions.textContent.includes("Remove author")||!author.lastElementChild.matches(".source-polling"))
+            throw Error("Source controls or live polling out of order");
           const poll=author.querySelector(".source-steps[data-operation=poll]");
           const archive=author.querySelector(".source-steps[data-operation=archive]");
           if(!poll.textContent.includes("1 of 3 processed")||!archive.textContent.includes("Preparing archive document")
@@ -1608,11 +1612,22 @@ async function assertArchiveHttpInspector(page,publication){
                author.getBoundingClientRect().bottom!==bottom)throw Error("Source ladder shifted card");
             viewport.scrollTop=50;
             if(!viewport.scrollTop)throw Error("Source ladder cannot scroll");
+            for(let i=0;i<20;i++)list.lastElementChild.remove();
           }
           const completed=n=>({...run,id:"finished-"+n,page:n,origin:"scheduled",finished_at:at,
             updated_at:at,outcome:"complete",steps:[{phase:"discovery",workload:"backfill",at},
               {phase:"timeline_fallback",at}]});
           const history=author.querySelector(".source-history"),list=history.lastElementChild;
+          const request=(phase,host)=>({phase,host,at,ended_at:at,duration_ms:700,status:200});
+          const hybrid={...completed(211),steps:[
+            {phase:"discovery",workload:"backfill",thread_policy:"free_first",at},
+            {...request("timeline","api.twexapi.io"),timeline:{number:96,returned:30,filtered_reposts:11,
+              signature:"004deb3fab86",oldest:at,newest:at,estimated_credits:150}},
+            {phase:"page",at,total:11,replayed:1},{phase:"intake",at,counts:{saved:11}},
+            request("thread","api.fxtwitter.com"),request("media","pbs.twimg.com")]};
+          syncLivePolls([{...active,live_polls:[hybrid]}]);
+          if(poll.children.length<10||poll.scrollHeight>poll.parentElement.clientHeight+1)
+            throw Error("Hybrid poll does not fit: "+poll.scrollHeight+" / "+poll.parentElement.clientHeight);
           const recent=Array.from({length:10},(_,i)=>completed(10-i));
           const idle={...active,source_runs:recent,live_polls:[]};
           syncLivePolls([idle]);
@@ -1621,13 +1636,19 @@ async function assertArchiveHttpInspector(page,publication){
           const height=history.offsetHeight;
           list.scrollTop=50;
           const offset=list.scrollTop;
-          syncLivePolls([{...idle,source_runs:[completed(11),...recent.slice(0,9)]}]);
+          list.children[2].open=true;
+          for(let n=11;n<=13;n++){
+            const next={...idle,source_runs:Array.from({length:10},(_,i)=>completed(n-i))};
+            renderConnectors([next],true);
+            if(!list.isConnected||!list.children[2].open||list.scrollTop!==offset)
+              throw Error("Full connector refresh lost history position: "+offset+" -> "+list.scrollTop);
+          }
           const jump=history.querySelector("button");
-          if(!offset||list.scrollTop!==offset||list.firstChild.dataset.run!=="finished-10"||jump.hidden)
+          if(!offset||list.scrollTop!==offset||list.firstChild.dataset.run!=="finished-10"||jump.hidden||jump.disabled||!jump.textContent.includes("3 new runs"))
             throw Error("New history displaced the current reader");
           jump.click();
-          if(list.scrollTop||list.firstChild.dataset.run!=="finished-11"||height!==history.offsetHeight)
-            throw Error("History failed to return to the newest poll");
+          if(list.scrollTop||list.firstChild.dataset.run!=="finished-13"||height!==history.offsetHeight)
+            throw Error("History failed to return to the newest poll "+JSON.stringify([list.scrollTop,list.firstChild.dataset.run,height,history.offsetHeight,jump.outerHTML]));
         }finally{renderConnectors(old,true);}
       });
       await rangeAuthor.getByRole("button",{name:"Pause archive"}).click();
@@ -1731,6 +1752,34 @@ async function assertArchiveHttpInspector(page,publication){
       await sourceDialog.getByText(/Repeated page #0123456789ab/).waitFor({timeout:4000});
       assert.ok(await sourceDialog.locator(".coverage-gap").evaluate(el=>parseFloat(el.style.left)>50));
       assert.ok(await sourceDialog.locator(".coverage-target").isVisible());
+      const checkHistoryRefresh=selector=>page.evaluate(async selector=>{
+        const previous=connectorItems,item=previous[0];
+        const sample=item.live_polls[0];
+        const render=n=>renderConnectors([{...item,live_polls:Array.from({length:10},(_,i)=>({
+          ...sample,id:"scroll-"+(n-i),page:n-i}))}],true);
+        try{
+          render(10);
+          const panel=document.querySelector(selector);
+          const list=panel.lastElementChild;
+          list.children[3].open=true;
+          list.scrollTop=list.scrollHeight;
+          const top=list.scrollTop;
+          if(!top)throw Error("Missing scrollable history in "+selector);
+          const inspector=panel.closest("dialog");
+          if(inspector)inspector.scrollTop=inspector.scrollHeight;
+          const position=inspector?.scrollTop;
+          render(11);
+          await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+          if(!list.isConnected||list.scrollTop!==top||!list.children[3].open||
+             position!==inspector?.scrollTop||list.firstChild.dataset.run!=="scroll-10")
+            throw Error("Lost history at bottom of "+selector);
+          const jump=panel.querySelector("h5 button");
+          if(jump.disabled||jump.hidden)throw Error("Cannot jump to newest poll in "+selector);
+          jump.click();
+          if(list.scrollTop||list.firstChild.dataset.run!=="scroll-11")throw Error("Stale history in "+selector);
+        }finally{renderConnectors(previous,true);}
+      },selector);
+      await checkHistoryRefresh("dialog.source-inspector[open] .source-history");
       assert.ok(await page.locator("#operation-notices").getByText(/backfill paused/i).count());
       assert.deepEqual(await page.evaluate(()=>{
         const parent=document.createElement("div");
@@ -1745,6 +1794,7 @@ async function assertArchiveHttpInspector(page,publication){
       assert.equal(await requestLink.isVisible(),true);
       assert.match(page.url(),/section=telemetry&backend=twexapi/);
       await backendTabs.getByRole("button",{name:"Overview",exact:true}).click();
+      await checkHistoryRefresh(".connector-live-polls .poll-history");
       await card.locator(".backend-comparison").evaluate(table=>{
         const group=table.closest(".connector-group");
         const columns=()=>[...group.querySelectorAll(".backend-comparison th")].map(th=>th.offsetWidth);
