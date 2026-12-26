@@ -1119,6 +1119,7 @@ html:has(.source-inspector[open]){overflow:hidden}
 .timeline-coverage{margin-block:12px;font-size:12px}
 .coverage-track{height:10px;background:var(--surface-2);border:1px solid var(--border);border-radius:4px;overflow:hidden;position:relative}
 .coverage-track>span{position:absolute;inset:0;background:var(--accent)}
+.coverage-track>.coverage-target{opacity:.32;border-left:2px solid var(--text)}
 .coverage-track>.coverage-gap{min-width:2px;background:repeating-linear-gradient(120deg,var(--muted) 0 3px,var(--surface-2) 3px 6px)}
 .coverage-dates{display:flex;justify-content:space-between;gap:8px;margin-top:5px;color:var(--muted);text-align:center}
 .coverage-dates>span:nth-child(2){color:var(--text)}

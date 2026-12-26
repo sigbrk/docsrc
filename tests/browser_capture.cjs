@@ -1311,7 +1311,7 @@ async function assertArchiveHttpInspector(page,publication){
     const context=await browser.newContext({acceptDownloads:true});
     const page=await context.newPage();
     await page.route("**/sources/profiles?platform=twitter",route=>route.fulfill({json:{pending:false,items:[
-      {platform:"twitter",locator:"https://x.com/fixture",display_name:"Fixture",statuses_count:123456},
+      {platform:"twitter",locator:"https://x.com/fixture",display_name:"Fixture",joined_at:"2020-01-01T12:00:00Z",statuses_count:123456},
       {platform:"twitter",locator:"https://x.com/other",display_name:"Other",statuses_count:0}
     ]}}));
     const errors=[];
@@ -1607,6 +1607,7 @@ async function assertArchiveHttpInspector(page,publication){
             oldest:"2026-01-02T12:00:00Z",newest:"2026-01-03T12:00:00Z"};
           source.window_summary={initial_backfill:true,begin:"2026-01-01T12:00:00Z",end:"2026-01-05T12:00:00Z",
             reached_at:timeline.newest,pages:149,counts:{saved:1}};
+          source.history_retry={...source.window_summary,blocked:true,replay_pause:timeline.signature};
           source.verify_since=timeline.newest;source.verify_until="2026-01-04T12:00:00Z";
           item.backend_telemetry.find(b=>b.id==="twexapi").recent=[{timeline,
             at:failure.at,source:source.author_url.toLowerCase(),lane:"live",phase:"timeline",duration_ms:780}];
@@ -1645,8 +1646,20 @@ async function assertArchiveHttpInspector(page,publication){
       await requestLink.click({timeout:4000});
       const sourceDialog=card.locator("dialog.source-inspector[open]");
       await sourceDialog.waitFor({timeout:4000});
-      await sourceDialog.getByText(/50% of time span reached/).waitFor({timeout:4000});
-      assert.deepEqual(await sourceDialog.locator(".coverage-gap").evaluate(el=>[el.style.left,el.style.right]),["50%","25%"]);
+      await sourceDialog.getByText(/Joined .*2020/).waitFor({timeout:4000});
+      await sourceDialog.getByText(/<1% of account lifespan/).waitFor({timeout:4000});
+      await sourceDialog.getByRole("button",{name:"Resume backfill"}).waitFor({timeout:4000});
+      await sourceDialog.getByText(/Repeated page #0123456789ab/).waitFor({timeout:4000});
+      assert.ok(await sourceDialog.locator(".coverage-gap").evaluate(el=>parseFloat(el.style.left)>50));
+      assert.ok(await sourceDialog.locator(".coverage-target").isVisible());
+      assert.ok(await page.locator("#operation-notices").getByText(/backfill paused/i).count());
+      assert.deepEqual(await page.evaluate(()=>{
+        const parent=document.createElement("div");
+        timelineCoverage(parent,{author_url:"https://x.com/other",verify_since:"2026-01-03",verify_until:"2026-01-04"},
+          "2026-01-01","2026-01-05","2026-01-03","Backfill");
+        const gap=parent.querySelector(".coverage-gap");
+        return [gap.style.left,gap.style.right];
+      }),["50%","25%"]);
       await page.keyboard.press("Escape");
       await sourceDialog.waitFor({state:"hidden",timeout:4000});
       await page.evaluate(()=>refreshConnectors());

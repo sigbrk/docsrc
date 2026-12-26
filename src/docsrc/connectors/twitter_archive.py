@@ -20,7 +20,7 @@ from docsrc.acquisition import twex
 from docsrc.acquisition.tweet_fetch import TweetRequestNeeded, check_api_retryable_status, live_check_http_url, live_http
 from docsrc.acquisition.tweet_identity import twitter_key_from_url, repost_text
 from docsrc.acquisition.x_article import ArticleBodyUnavailable
-from docsrc.acquisition.tweet_timeline import TimelinePaginationStalled, HOST, MAX_PAGE_BYTES, fetch_page, canonical_author, cursor_value
+from docsrc.acquisition.tweet_timeline import TimelinePaginationStalled, TimelineReplay, remember_page, HOST, MAX_PAGE_BYTES, fetch_page, canonical_author, cursor_value
 from docsrc.core.commands import IntakeRequest
 from docsrc.core.filesystem import artifact_limit
 from docsrc.core.models import AdmissionPolicy, DocumentIdentity, DocumentPacket, fingerprint, sha256
@@ -141,12 +141,15 @@ class TwitterHistory:
             try:
                 page=fetch_page(self.account.author_url,begin=begin,
                     end=end,count=min(self.config.page_size,self.definition.budget.items),
-                    cursor=current,page_number=state["pages"]+1,include_replies=not recovery or self.account.include_replies,include_thread=self.account.include_thread,
+                    cursor=current,page_number=state["pages"]+1,previous_pages=state.get("recent_pages",()),
+                    include_replies=not recovery or self.account.include_replies,include_thread=self.account.include_thread,
                     include_reposts=self.account.include_reposts,
                     media=self.account.media or self.config.default_media,image_max_bytes=self.account.image_max_bytes,
                     video_max_bytes=self.account.video_max_bytes,caption_language=self.account.caption_language,
                     get=self._route(provider,until,state.get("search_reposts",False),state.get("search_since")),max_page_bytes=min(MAX_PAGE_BYTES,self.definition.budget.bytes),
                     max_results=self.definition.budget.items,retry_not_found=False)
+            except TimelineReplay as error:
+                return ("replay",error.metrics)
             except twex.RetryFx as error:
                 return ("retry_fx",str(error))
             except HTTPError as error:
@@ -254,6 +257,7 @@ class TwitterHistory:
         if len(json.dumps(queue))>=min(8*1024*1024,self.definition.budget.bytes):
             return None
         checkpoint={k:tail[k] for k in ("cursor","seen","pages","exhausted")}
+        checkpoint["recent_pages"]=state.get("recent_pages",[])
         checkpoint.update(anchor=state["anchor"],pending=[],counts={"skipped":0},last_backend="twexapi")
         if state.get("shared_backfill"):
             checkpoint["shared_backfill"]=state["shared_backfill"]
@@ -507,11 +511,19 @@ class TwitterHistory:
 
     def accept(self,state,result):
         phase,value=result
+        if phase=="replay":
+            state["replay_pause"]=value["signature"]
+            if state.get("recovery"):
+                state["recovery"]["estimated_credits"]+=value["estimated_credits"]
+            return
         if phase=="prefetch_failed":
             state["prefetch_failed"]=value
             return
         if phase=="prefetch":
             checkpoint,page=value
+            if page[0]=="replay":
+                state["replay_pause"]=page[1]["signature"]
+                return
             if page[0]!="page":
                 state["prefetch_failed"]=page[1] or "page unavailable"
                 return
@@ -523,6 +535,7 @@ class TwitterHistory:
             if checkpoint.get("confirm_empty"):
                 state["prefetch_failed"]="empty page awaiting confirmation"
                 return
+            state["recent_pages"]=checkpoint.pop("recent_pages",[])
             state.setdefault("prefetched",[]).append(checkpoint)
             return
         if phase=="retry_paid":
@@ -610,6 +623,7 @@ class TwitterHistory:
             if admissions:
                 self.scheduler.freeze_recovery_page(self,state,admissions)
             state["counts"]["skipped"]+=skipped
+            remember_page(state,page.signature)
             state.update(pending=pending,cursor=page.next_cursor,seen=seen,pages=state["pages"]+1,
                          exhausted=page.next_cursor is None)
             state.pop("retry_page",None)

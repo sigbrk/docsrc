@@ -482,6 +482,76 @@ class TwexTest(unittest.TestCase):
         self.assertIn("history_retry",repaired)
         self.assertNotIn("history_retry",self.poll()["authors"][0])
 
+    def test_repeated_backfill_parks_cursor_without_stopping_live(self):
+        self.initial_outage()
+        self.balance=10000
+        cursors=[]
+        def read(url,*args,**kw):
+            if url!=twex.PAGE:
+                return self.read(url,*args,**kw)
+            cursors.append(kw["json_body"].get("next_cursor"))
+            more=len(cursors) in (1,2,5)
+            return json.dumps({"data":[dict(tweet(),full_text="RT @other: forwarded")],
+                               "has_next_page":more,"next_cursor":f"private-{len(cursors)}"}).encode()
+        with patch.object(twex.network,"fetch",read):
+            self.poll()
+            self.s=Scheduler(self.s.library,get=self.fx,clock=lambda:self.now)
+            item=self.poll()
+            retry=item["authors"][0]["history_retry"]
+            self.assertTrue(retry["replay_pause"])
+            self.assertTrue(retry["blocked"])
+            self.assertNotIn("private-",str(item))
+            live=self.poll()["authors"][0]
+            self.assertTrue(live["last_completed_end"])
+            self.assertTrue(live["history_retry"]["blocked"])
+            self.s.archives.control(LOCAL_OWNER,item["id"],"https://x.com/Fixture","archive_resume_backfill",
+                                    item["revision"],item["generation"],None,None)
+            self.poll()
+            self.poll()
+            self.poll()
+        self.assertEqual(cursors,[None,"private-1",None,None,"private-1","private-5"])
+
+    def test_free_replay_pause_and_live_poll_exclusion(self):
+        item=self.configure(backend="fxtwitter")
+        self.s.get=lambda *_:page(dict(node(42),text="RT @other: forwarded"),bottom="free1")
+        self.poll()
+        self.s.get=lambda *_:page(dict(node(42),text="RT @other: forwarded"),bottom="free2")
+        self.assertTrue(self.poll()["authors"][0]["history_retry"]["blocked"])
+        self.s.get=lambda *_:page(dict(node(42),text="RT @other: forwarded"),bottom="live")
+        self.assertEqual(self.poll()["coverage"],"continuation")
+        self.s.get=lambda *_:page(dict(node(42),text="RT @other: forwarded"),bottom="live2")
+        self.assertEqual(self.poll()["coverage"],"continuation")
+        self.s.get=lambda *_:page()
+        self.poll()
+        self.s.archives.control(LOCAL_OWNER,item["id"],"https://x.com/Fixture","archive_resume_backfill",
+                                item["revision"],item["generation"],None,None)
+        self.poll()
+        self.assertNotIn("history_retry",self.poll()["authors"][0])
+
+    def test_archive_replay_stops_before_another_page(self):
+        item=self.start_history()
+        self.step(0)
+        cursors=[]
+        def read(url,*args,**kw):
+            if url==twex.BALANCE:
+                return self.read(url,*args,**kw)
+            self.assertEqual(url,twex.PAGE)
+            cursors.append(kw["json_body"].get("next_cursor"))
+            return json.dumps({"data":[dict(tweet(),full_text="RT @other: forwarded")],
+                               "has_next_page":True,"next_cursor":f"private-{len(cursors)}"}).encode()
+        with patch.object(twex.network,"fetch",read):
+            self.step(5)
+            job=self.step(10)
+            self.assertEqual(job["status"],"paused")
+            self.assertTrue(job["replay_pause"])
+            self.step(15)
+            self.assertEqual(len(cursors),2)
+            self.s.archives.control(LOCAL_OWNER,item["id"],"https://x.com/Fixture","archive_resume",
+                                    item["revision"],item["generation"],job["revision"],job["job_id"])
+            self.step(20)
+            self.step(25)
+        self.assertEqual(cursors,[None,"private-1","private-1"])
+
     def test_existing_paid_replay_prefers_furthest_checkpoint(self):
         saved={"cursor":"twexapi:original","pages":20,"seen":[]}
         for depth,expected in [(4,"twexapi:original"),(21,"twexapi:current")]:
@@ -835,6 +905,22 @@ class TwexTest(unittest.TestCase):
         self.assertEqual(self.calls,[twex.BALANCE,twex.SEARCH])
         return job
 
+    def test_manual_range_replay_pause_counts_paid_duplicate(self):
+        self.start_range()
+        cursors=[]
+        def read(url,*args,**kw):
+            if url!=twex.SEARCH:
+                return self.read(url,*args,**kw)
+            cursors.append(kw["json_body"].get("next_cursor"))
+            return json.dumps({"data":[dict(tweet(),full_text="RT @other: forwarded")],
+                               "has_next_page":True,"next_cursor":f"search{len(cursors)}"}).encode()
+        with patch.object(twex.network,"fetch",read):
+            for t in range(0,300,60):
+                job=self.step(t)
+        self.assertEqual(cursors,[None,"search1"])
+        self.assertEqual(job["status"],"paused")
+        self.assertEqual(job["recovery"]["estimated_credits"],30)
+
     def test_manual_range_listing_and_live_poll_same_author(self):
         item=self.start_range()
         self.step(0)
@@ -1160,10 +1246,10 @@ class TwexTest(unittest.TestCase):
             if url!=twex.PAGE:
                 return self.read(url,*args,**kw)
             cursors.append(("paid",kw["json_body"].get("next_cursor")))
-            return json.dumps({"data":[tweet()],"has_next_page":True,"next_cursor":"paid"+str(len(cursors))}).encode()
+            return json.dumps({"data":[tweet("43" if cursors[-1][1] else "42")],"has_next_page":True,"next_cursor":"paid"+str(len(cursors))}).encode()
         def free(url,*_):
             cursors.append(("free",parse_qs(urlsplit(url).query).get("cursor",[None])[0]))
-            return page(node(42),bottom="free"+str(len(cursors)))
+            return page(node(43 if cursors[-1][1] else 42),bottom="free"+str(len(cursors)))
         self.s.get=free
         with patch.object(twex.network,"fetch",read):
             for n,backend in enumerate(("twexapi","fxtwitter","twexapi","fxtwitter"),1):
@@ -1278,6 +1364,26 @@ class TwexTest(unittest.TestCase):
             self.assertEqual(job["counts"]["saved"],5)
             self.assertEqual(pages,[None,"next1","next2","next3"])
             self.assertCountEqual(lookups,["82","81","80","79","78"])
+
+    def test_hybrid_replay_pauses_lookahead_with_pending_items(self):
+        item=self.s.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",settings={"backend":"twexapi",
+            "hybrid_threads":True,"accounts":[{"author_url":"https://x.com/Fixture","enabled":False,"media":"none"}]}))
+        item=self.s.control(LOCAL_OWNER,item["id"],item["revision"],enabled=True)
+        self.s.archives.control(LOCAL_OWNER,item["id"],"https://x.com/Fixture","archive_start",
+                                item["revision"],item["generation"],None,None)
+        cursors=[]
+        def read(url,*args,**kw):
+            if url!=twex.PAGE:
+                return self.read(url,*args,**kw)
+            cursors.append(kw["json_body"].get("next_cursor"))
+            return json.dumps({"data":[tweet()],"has_next_page":True,"next_cursor":"next"+str(len(cursors))}).encode()
+        with patch.object(twex.network,"fetch",read):
+            for _ in range(4):
+                job=self.archive_slice("twexapi")
+        self.assertEqual(cursors,[None,"next1"])
+        self.assertEqual(job["status"],"paused")
+        self.assertTrue(job["replay_pause"])
+        self.assertEqual(job["pending"],1)
 
     def test_hybrid_queue_survives_restart_and_preserves_both_cursors(self):
         item=self.s.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",settings={"backend":"twexapi",

@@ -3613,6 +3613,8 @@ function archiveStatus(parent,item,source,desired){
   const job=source.archive;
   const section=statSection(parent,"Historical archival");
   archiveControls(panelActions(section),item,source,desired);
+  if(job?.status==="paused"&&job.replay_pause)
+    quietText(section,replayWarning(job.replay_pause,"archive")).classList.add("warning-text");
   if(!job)return;
   if(job.has_paused_archive)quietText(section,"Full history is paused. Finish or cancel recovery to resume it.");
   const status=archiveProgressStatus(item,job);
@@ -3696,6 +3698,9 @@ function connectorFailureLine(parent,message,error,record=null){
   control.setAttribute("aria-haspopup","dialog");
   return control;
 }
+function replayWarning(signature,kind){
+  return "Repeated page #"+signature+". Resume "+kind+" to retry the saved cursor. The retry may cost credits.";
+}
 function syncConnectorProgressNotices(items){
   const seenArchives=new Set();
   if(visibleConnectors(items).some(item=>item.twexapi?.exhausted)){
@@ -3713,6 +3718,13 @@ function syncConnectorProgressNotices(items){
     }else if(showScheduled&&polling&&!connectorBusy.has(item.generation)&&!scheduled)scheduled=item;
     for(const source of item.authors||[]){
       const job=source.archive;
+      for(const [kind,signature] of [["backfill",source.history_retry?.replay_pause],
+          ["archive",job?.status==="paused"&&job.replay_pause]]){
+        if(!signature)continue;
+        const key="archive:replay:"+kind+":"+item.generation+":"+source.source_ref+":"+signature;
+        seenArchives.add(key);
+        progressNotice(key,connectorHandle(source)+" "+kind+" paused",{state:"blocked",detail:replayWarning(signature,kind)});
+      }
       if(!job)continue;
       const key="archive:"+item.generation+":"+source.author_url;
       seenArchives.add(key);
@@ -3736,6 +3748,7 @@ function archiveControls(tools,item,source,desired){
   const job=source.archive;
   const busy=archiveControlsBusy.has(item.generation+":"+source.author_url);
   const action=(label,name)=>{const b=button(tools,label,()=>archiveAction(item,source,name));b.disabled=!desired||busy;return b;};
+  if(source.history_retry?.replay_pause)action("Resume backfill","archive_resume_backfill");
   const idle=!job||["completed","cancelled"].includes(job.status);
   if(item.definition.kind==="twitter"&&(idle||!job.recovery)){
     const keyHint="Add a TwexAPI key in Settings → Credentials to recover a date range.";
@@ -4745,13 +4758,22 @@ function connectorCaptionQueue(parent,source,item){
 // A date frontier measures how far pagination has reached. Sparse days,
 // filtered posts and gaps make a post-completeness percentage unknowable.
 function timelineCoverage(parent,source,begin,end,reached,label){
-  const start=Date.parse(begin),stop=Date.parse(end),frontier=Date.parse(reached);
-  if(!(stop>start)||!Number.isFinite(frontier)||frontier>stop)return;
+  const target=Date.parse(begin),through=Date.parse(end),frontier=Date.parse(reached);
+  const joined=source.author_url?Date.parse(sourceProfile(twitterEndpoint(source)).joined_at):NaN;
+  const account=joined<through&&joined<=frontier;
+  const start=account?joined:target,stop=account?Math.max(Date.now(),through):through;
+  if(!(through>start)||!Number.isFinite(frontier)||frontier>through)return;
   const position=time=>Math.max(0,Math.min(100,100*(time-start)/(stop-start)));
-  const left=position(frontier);
+  const left=position(frontier),right=position(through);
   const group=append(parent,"div","");group.className="timeline-coverage";
   const bar=append(group,"div","");bar.className="coverage-track";
-  const span=append(bar,"span","");span.style.left=left+"%";
+  if(account&&target>start){
+    const window=append(bar,"span","");window.className="coverage-target";
+    window.style.left=position(target)+"%";window.style.right=(100-right)+"%";
+    window.title=label+" target · "+connectorDateRange(begin,end);
+  }
+  const span=append(bar,"span","");span.style.left=left+"%";span.style.right=(100-right)+"%";
+  span.title=label+" · "+connectorDateRange(reached,end);
   const gaps=[[source.verify_since,source.verify_until],...(source.verify_remaining||[])];
   let uncertain=false;
   for(const [from,to] of gaps){
@@ -4763,10 +4785,11 @@ function timelineCoverage(parent,source,begin,end,reached,label){
   }
   const day=value=>new Date(value).toLocaleDateString(undefined,{year:"numeric",month:"short",day:"numeric"});
   const dates=append(group,"div","");dates.className="coverage-dates";
-  append(dates,"span",day(begin));
-  const percent=left===0?"100":left>99&&left<100?"<1":Math.floor(100-left);
-  append(dates,"span",label+" · "+percent+"% of time span reached"+(uncertain?" · Stripes show unverified dates":""));
-  append(dates,"span",day(end));
+  append(dates,"span",(account?"Joined ":"")+day(start));
+  const width=right-left,percent=width>0&&width<1?"<1":Math.floor(width);
+  append(dates,"span",label+" · "+percent+(account?"% of account lifespan":"% of time span reached")+
+    (uncertain?" · Stripes show unverified dates":""));
+  append(dates,"span",account?"Today":day(stop));
   bar.setAttribute("role","img");
   bar.setAttribute("aria-label",label+" reached "+absoluteDate(reached)+" going back from "+absoluteDate(end)+
     (uncertain?" with unverified dates":""));
@@ -4782,7 +4805,7 @@ function connectorWindowStats(parent,source,key){
   if(!summary&&!pollDetails.length)return;
   const group=append(parent,"section","");group.className="connector-window-summary";group.dataset.scrollKey="connector-window:"+key;
   const heading=append(group,"h5","");
-  const label=summary?.history_retry&&source.history_retry?"Resuming backfill":summary?.reconcile?(source.window_begin?"Checking gap with TwexAPI":"Last gap check"):summary?(summary.initial_backfill?(source.window_begin?"Backfill window":"Last backfill"):
+  const label=source.history_retry?.replay_pause&&summary?.initial_backfill?"Paused backfill":summary?.history_retry&&source.history_retry?"Resuming backfill":summary?.reconcile?(source.window_begin?"Checking gap with TwexAPI":"Last gap check"):summary?(summary.initial_backfill?(source.window_begin?"Backfill window":"Last backfill"):
     source.window_begin?"Current window":"Last window"):"Polling details";
   append(heading,"span",label).className="window-title";
   function outcomes(counts){
@@ -4803,10 +4826,12 @@ function connectorWindowStats(parent,source,key){
   }
   const content=append(group,"div","");content.className="window-details";
   const retry=source.history_retry;
-  const range=retry||(summary?.initial_backfill||summary?.reconcile?summary:null);
+  const range=retry||(summary?.initial_backfill||summary?.reconcile?summary:source.backfill_range);
   if(source.timeline_checked&&range)
     timelineCoverage(content,source,range.begin,range.end,range.reached_at,range.reconcile?"Gap check":"Backfill");
-  if(retry){
+  if(retry?.replay_pause){
+    quietText(content,"Backfill paused · "+replayWarning(retry.replay_pause,"backfill")).classList.add("warning-text");
+  }else if(retry){
     const progress=retry.reached_at?" · Reached "+absoluteDate(retry.reached_at):"";
     quietText(content,"Historical backfill · "+connectorDateRange(retry.begin,retry.end)+progress+" · "+
       (retry.blocked?"Pagination stopped. Review the remaining dates under Historical archival.":
@@ -5281,7 +5306,10 @@ function livePollView(item,run,history=false){
     }
   }
   const ended=run.finished_at;
-  if(run.outcome==="complete"){
+  if(run.replay_pause){
+    tone="warn";state=archive?"Archive paused":"Backfill paused";
+    row("end",ended,state,replayWarning(run.replay_pause,archive?"archive":"backfill"),tone);
+  }else if(run.outcome==="complete"){
     tone="good";
     if(archive){
       state=run.archive_status==="completed"?"Archive complete":"Step complete";

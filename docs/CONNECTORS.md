@@ -426,12 +426,27 @@ on successive pages indicate the same IDs came back even if the order changed.
 This can be expected when checking the latest page of a quiet account. Empty
 pages have no fingerprint. Older request records lack these details.
 
-The source card measures backward progress by date. The right edge is the
-newer end of the window. Stripes mark unverified intervals. Full history uses
-the account join date when the cached FxTwitter profile provides it. The bar
-appears once a progress date and both endpoints are known. It measures time
-reached, so it can stay still on repost-only pages and cannot certify that
-every post was saved.
+During X backfill, full archival and manual date recovery, Docsrc remembers
+up to 1,024 recent page fingerprints per traversal across restarts. If the
+same backend returns a matching page with a continuation, Docsrc pauses
+that historical job and shows a dashboard notification. This includes
+repost-only pages and archive lookahead. A deliberate free first page
+after an FxTwitter cursor reset can overlap. Regular live polls stay active
+and use no replay guard. Empty and terminal pages follow normal pagination
+rules. The guard learns from pages settled after installation of this version.
+
+The provider may already have charged for the repeated page. Under
+**Historical archival**, use **Resume backfill**, **Resume archive** or
+**Resume recovery** to retry from the saved checkpoint. Retrying can cost
+credits. Previously buffered work stays queued.
+
+The source card measures backward progress by date. When the cached
+FxTwitter profile provides a join date, the bar spans account creation to
+today. Light shading marks the requested window, solid color shows the
+span reached and stripes mark unverified dates. Without a join date the
+bar uses the requested dates when available. A bar needs a known progress
+date and both endpoints. It can stay still on repost-only pages and cannot
+certify that every post was saved.
 
 Days left use hourly totals for the past seven days, with at least one day
 of exposure for new installations. **Current live polling** includes Adaptive.

@@ -35,7 +35,7 @@ def merge_head(state, latest, original):
     updates = {history_request_id(e): e for e in latest["pending"]}
     state["pending"] = [e if history_request_id(e) == original else updates[history_request_id(e)]
                         for e in state["pending"]]
-    for field in ("prefetched", "prefetch_failed"):
+    for field in ("prefetched", "prefetch_failed", "recent_pages", "replay_pause"):
         if field in latest:
             state[field] = latest[field]
 

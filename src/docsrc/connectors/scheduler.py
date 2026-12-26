@@ -60,7 +60,7 @@ from .twitter import PollTier, TwitterPage, TwitterSettings
 from .substack import SubstackCookieDiagnostics, subscriber_revision
 from . import archive
 from .substack_archive import SubstackArchiveCheckpointError, reconcile_live, reconcile_article_update
-from docsrc.acquisition.tweet_timeline import canonical_author, TimelinePaginationStalled, enrich_article_observation, enrich_reply_observation
+from docsrc.acquisition.tweet_timeline import canonical_author, TimelinePaginationStalled, TimelineReplay, remember_page, enrich_article_observation, enrich_reply_observation
 from docsrc.acquisition.tweet_fetch import check_api_retryable_status
 
 MAX_CONFIG_BYTES=512*1024
@@ -828,13 +828,15 @@ class Scheduler:
                 for source,account in zip(authors,config.accounts):
                     member=schedules[ws.member_key(account)]
                     source["timeline_checked"]=member.get("timeline_checked",{})
+                    if "backfill_range" in member:
+                        source["backfill_range"]=member["backfill_range"]
                     if config.adaptive(account):
                         source["routing"]=member.get("routing",{})
                     source["verify_since"]=member.get("verify_since")
                     source["verify_until"]=member.get("verify_until")
                     source["verify_remaining"]=member.get("verify_remaining",[])
                     if retry:=member.get("history_retry"):
-                        source["history_retry"]={k:retry.get(k) for k in ("begin","end","pages","reached_at","blocked")}
+                        source["history_retry"]={k:retry.get(k) for k in ("begin","end","pages","reached_at","blocked","replay_pause")}
                     if member.get("history_shortfall"):
                         source["history_shortfall"]=member["history_shortfall"]
                     resume=archive.history_resume(config,account,member)
@@ -1608,8 +1610,10 @@ class Scheduler:
                 accounting["window"]["spot_check"]=True
             if reconcile:
                 accounting["window"]["reconcile"]=True
-            elif (definition.kind=="twitter" and is_twex and (retry:=state.get("history_retry"))
-                  and retry.get("live_due") and not twex.status(self.library.installation.state).get("exhausted")):
+            elif (definition.kind=="twitter" and (retry:=state.get("history_retry"))
+                  and retry.get("live_due") and not retry.get("blocked")
+                  and ((is_twex and not twex.status(self.library.installation.state).get("exhausted"))
+                       or (retry.get("free_resume") and not config.uses_twex(account)))):
                 # Yield between history pages. The live watermark stays at the head.
                 begin,end=_parse(retry["begin"]),_parse(retry["end"])
                 row["cursor"]=_json(retry.get("cursor") or ts.reset_cursor(json.loads(row["cursor"])))
@@ -1965,6 +1969,7 @@ class Scheduler:
             if lease.definition.initial_mode=="backfill":
                 plan["backfill_page"]={"has_older":result.has_older,"oldest":plan["backfill_reached"]}
             plan["scanned"]=result.scanned
+            plan["page_signature"]=result.signature
             plan["late"]=late
             plan["twitter_sample"]={"capacity":result.capacity_sample,"hours":dict(hours),
                                     "recent":recent,"new":len(fresh)}
@@ -2248,6 +2253,9 @@ class Scheduler:
                 window["reached_at"]=min(window.get("reached_at",reached),reached)
             if lease.definition.kind=="twitter":
                 state=accounting["author_schedule"][lease.author_key]
+                if window.get("initial_backfill"):
+                    remember_page(state,plan.get("page_signature"))
+                    state["backfill_range"]={k:window.get(k) for k in ("begin","end","reached_at")}
                 provider=state.get("last_timeline_backend")
                 selected=ws.settings(lease.definition)
                 if selected.adaptive(selected.accounts[0]):
@@ -2355,7 +2363,7 @@ class Scheduler:
             cutoff=_parse(state["last_completed_end"]) if lease.reconcile or lease.history_retry else lease.end
             state["due_at"]=ws.next_due(config,account,state["interval_seconds"],cutoff,self.clock(),gap)
             if (retry:=state.get("history_retry")) and not lease.reconcile:
-                if root["window"].get("backend")=="twexapi" and not retry.get("blocked"):
+                if not retry.get("blocked") and (root["window"].get("backend")=="twexapi" or retry.get("free_resume")):
                     retry["live_due"]=state["due_at"]
                 else:
                     retry.pop("live_due",None)
@@ -2494,6 +2502,29 @@ class Scheduler:
                 raise
             record()
             return result
+
+    def _pause_backfill(self,lease,replay):
+        """Park the last committed historical cursor and release the live lane."""
+        with self.db:
+            self._fence(lease,deadline=False)
+            root=_poll_counts(self._row(lease.instance_id)["counts"])
+            state=root["author_schedule"][lease.author_key]
+            window=root["window"]
+            cursor=lease.cursor
+            saved=state.pop("twex_resume",None)
+            if saved and not ((cursor or {}).get("cursor") or "").startswith(twex.PREFIX):
+                cursor=saved["cursor"]
+            state["history_retry"]={k:window.get(k) for k in ("begin","end","pages","counts","reached_at")}
+            state["history_retry"].update(cursor=cursor,blocked=True,replay_pause=replay.signature,
+                free_resume=bool(cursor and cursor.get("cursor") and not cursor["cursor"].startswith(twex.PREFIX)))
+            if not state["last_completed_end"]:
+                state.update(shared_head=window["end"],backfill_end=window["end"])
+            self.db.execute("""UPDATE connector_runtime SET window_begin=NULL,window_end=NULL,
+                cursor=?,counts=?,due_at=?,lease_until=NULL WHERE instance_id=?""",
+                (_json(ts.reset_cursor(cursor)) if cursor else None,_json(root),_stamp(self.clock()),lease.instance_id))
+            self._checkpoint_author(lease)
+        lease.live.finish("failed",code="timeline_replay",detail=str(replay),phase="discovery",replay_pause=replay.signature)
+        return self._view(self._row(lease.instance_id))
 
     def _fail(self,lease: Lease,exc: Exception) -> dict:
         self._fence(lease,deadline=False)
@@ -2725,7 +2756,7 @@ class Scheduler:
                     if lease.reconcile and not enabled:
                         raise ValueError("TwexAPI unavailable for timeline reconciliation")
                     get=twex.route(self.library.installation.state,enabled,get,
-                                   require_twex=lease.history_retry or paid_retry,
+                                   require_twex=(lease.history_retry and config.uses_twex(account)) or paid_retry,
                                    prefer_fx=ready and (config.hybrid(account) or lease.free_timeline),
                                    search_since=int(lease.begin.timestamp()) if lease.reconcile else None,
                                    search_until=int(lease.end.timestamp())+1 if lease.reconcile else None,
@@ -2736,9 +2767,13 @@ class Scheduler:
                 context=PollContext(instance_id,lease.cursor,self.clock(),lease.deadline,lease.begin,lease.end,
                                     lease.definition.initial_mode,lease.definition.admission_default or AdmissionPolicy.STAGE,
                                     limits,get,policy,previous_error=accounts[author_key]["error_code"]
-                                    if lease.definition.kind=="twitter" else None)
+                                    if lease.definition.kind=="twitter" else None,
+                                    previous_pages=tuple(accounts[author_key].get("recent_pages",()))
+                                    if lease.definition.kind=="twitter" and lease.usage_lane=="history" and not lease.reconcile else ())
                 try:
                     result=yield self._discovery_io(lease,lambda: adapter.poll(config,context))
+                except TimelineReplay as replay:
+                    return self._pause_backfill(lease,replay)
                 except (OSError,ValueError) as error:
                     # Missing timelines and rejected cursors stay local. HTTP
                     # 429 has its own installation-wide Retry-After gate.

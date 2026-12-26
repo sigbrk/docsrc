@@ -126,6 +126,7 @@ class PollContext:
     fetch: Fetcher
     policy: SourcePolicy | None = None
     previous_error: str | None = None
+    previous_pages: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)

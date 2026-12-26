@@ -36,6 +36,7 @@ class TwitterPage(PollResult):
     capacity_sample: int | None
     has_older: bool = False
     scanned: int = 0
+    signature: str | None = None
 
 
 class TwitterAccount(SourceMetadata):
@@ -196,7 +197,8 @@ class TwitterConnector:
         account=config.accounts[0]
         requested=min(config.page_size,context.limits.items)
         page=fetch_page(account.author_url,begin=begin,end=context.end,
-            count=requested,cursor=current,page_number=pages+1,include_reposts=account.include_reposts,
+            count=requested,cursor=current,page_number=pages+1,previous_pages=context.previous_pages,
+            include_reposts=account.include_reposts,
             include_replies=account.include_replies,include_thread=account.include_thread,media=account.media or config.default_media,
             image_max_bytes=account.image_max_bytes,video_max_bytes=account.video_max_bytes,caption_language=account.caption_language,
             get=context.fetch,max_page_bytes=min(MAX_PAGE_BYTES,context.limits.bytes),
@@ -229,5 +231,5 @@ class TwitterConnector:
             page.next_cursor is not None or page.scanned>=requested) else None
         if page.next_cursor is not None and older<OLDER_PAGE_BOUNDARY:
             next_cursor={**state,"pages":pages,"cursor":page.next_cursor,"seen":history,"older_pages":older}
-            return TwitterPage(discoveries,next_cursor,"continuation",page.usable,sample,page.has_older,page.scanned)
-        return TwitterPage(discoveries,reset,"provider_window",page.usable,sample,page.has_older,page.scanned)
+            return TwitterPage(discoveries,next_cursor,"continuation",page.usable,sample,page.has_older,page.scanned,page.signature)
+        return TwitterPage(discoveries,reset,"provider_window",page.usable,sample,page.has_older,page.scanned,page.signature)

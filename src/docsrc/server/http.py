@@ -316,7 +316,7 @@ class ArchiveRangeInput(Strict):
 class ConnectorControlInput(Strict):
     archive_range: ArchiveRangeInput | None=None
     revision: int=Field(ge=1)
-    action: str=Field(pattern=r"^(pause|resume|poll|discard_pending|delete|remove_source|archive_start|archive_start_range|archive_start_full|archive_start_older|archive_pause|archive_resume|archive_skip|archive_cancel)$")
+    action: str=Field(pattern=r"^(pause|resume|poll|discard_pending|delete|remove_source|archive_start|archive_start_range|archive_start_full|archive_start_older|archive_pause|archive_resume|archive_resume_backfill|archive_skip|archive_cancel)$")
     digest: str | None=Field(default=None,pattern=r"^[0-9a-f]{64}$")
     generation: str | None=Field(default=None,pattern=r"^[0-9a-f]{32}$")
     author_url: str | None=Field(default=None,max_length=2048)

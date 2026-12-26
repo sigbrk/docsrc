@@ -396,12 +396,14 @@ class ArchiveManager:
             # Keep newer posts in live intake even if a full archive joins later.
             if not state["pages"]:
                 state["anchor"]=end
+            state["recent_pages"]=list(dict.fromkeys([*state.get("recent_pages",[]),*member.get("recent_pages",[])]))[-1024:]
             if retry:
                 member.pop("history_retry")
                 if member.get("window_begin") and window.get("history_retry"):
                     member.update(window_begin=None,window_end=None,cursor=encoded(ts.reset_cursor(json.loads(member["cursor"]))))
                 if retry.get("cursor"):
-                    positions["twexapi"]={"cursor":retry["cursor"]["cursor"],"oldest":retry.get("reached_at")}
+                    name="twitter" if retry.get("free_resume") else "twexapi"
+                    positions[name]={"cursor":retry["cursor"]["cursor"],"oldest":retry.get("reached_at")}
             if initial:
                 cursor=json.loads(member["cursor"]) if member.get("cursor") else None
                 if cursor and cursor.get("cursor"):
@@ -460,6 +462,7 @@ class ArchiveManager:
             json_extract(state,'$.anchor') AS started_at,
             json_extract(state,'$.oldest_at') AS oldest_at,
             json_extract(state,'$.resumed_from') AS resumed_from,
+            json_extract(state,'$.replay_pause') AS replay_pause,
             json_extract(state,'$.shared_backfill') AS shared_backfill,
             json_extract(state,'$.recovery') AS recovery,
             json_type(state,'$.paused_archive') IS NOT NULL AS has_paused_archive,
@@ -547,7 +550,19 @@ class ArchiveManager:
         if (archive_range is not None)!=(action=="archive_start_range") or (archive_range and definition.kind!="twitter"):
             raise ValueError("Date ranges require a new X archive.")
         with self.db:
-            if action == "archive_start" or (action in ("archive_start_full","archive_start_older","archive_start_range") and definition.kind=="twitter"):
+            if action=="archive_resume_backfill" and definition.kind=="twitter":
+                root=json.loads(connector["counts"])
+                member=root["author_schedule"][source_key]
+                retry=member.get("history_retry",{})
+                signature=retry.pop("replay_pause",None)
+                if not signature or self.live_busy(instance_id,source_key,self.clock()):
+                    raise Conflict("Wait for the current poll to finish or refresh the backfill.")
+                retry.pop("blocked",None)
+                member["recent_pages"]=[s for s in member.get("recent_pages",[]) if not s.endswith(":"+signature)]
+                member["due_at"]=now
+                self.db.execute("UPDATE connector_runtime SET counts=?,due_at=? WHERE instance_id=?",
+                                (encoded(root),now,instance_id))
+            elif action == "archive_start" or (action in ("archive_start_full","archive_start_older","archive_start_range") and definition.kind=="twitter"):
                 previous = json.loads(row["state"]) if row else {}
                 suspend = (action == "archive_start_range" and row and row["status"] == "paused"
                            and not previous.get("recovery") and "paused_archive" not in previous)
@@ -610,6 +625,8 @@ class ArchiveManager:
                 if action=="archive_resume" and definition.kind=="twitter":
                     account=next(a for a in config.accounts if ws.member_key(a)==source_key)
                     self._join_history(connector,definition,config,account,state)
+                    if signature:=state.pop("replay_pause",None):
+                        state["recent_pages"]=[s for s in state.get("recent_pages",[]) if not s.endswith(":"+signature)]
                     for field in ("balance_checked","retry_fx","fallback_scan","cursor_restarted"):
                         state.pop(field,None)
                 if action in {"archive_skip","archive_cancel"} and state.get("admission_plan"):
@@ -673,17 +690,20 @@ class ArchiveManager:
         else:
             pipeline.accept_lookup(adapter,latest,slot,result,live.last_failure)
         latest["last_step_at"]=stamp(self.clock())
+        status="paused" if latest.get("replay_pause") else current["status"]
         with self.db:
-            self.db.execute("""UPDATE connector_archives SET state=?
+            self.db.execute("""UPDATE connector_archives SET status=?,state=?
                 WHERE instance_id=? AND source_key=? AND job_id=? AND revision=?""",
-                (encoded(latest),row["instance_id"],row["source_key"],row["job_id"],row["revision"]))
+                (status,encoded(latest),row["instance_id"],row["source_key"],row["job_id"],row["revision"]))
         diagnostic={}
         if error:
             from .scheduler import _poll_error_code
             diagnostic=dict(code=_poll_error_code(error),phase="request",
                             detail="Archive lookahead failed. The pending item will retry in order.",
                             **(live.last_failure or {}))
-        live.finish("complete" if result else "failed",archive_status=current["status"],**diagnostic,
+        if slot==pipeline.PAGE and latest.get("replay_pause"):
+            diagnostic["replay_pause"]=latest["replay_pause"]
+        live.finish("complete" if result else "failed",archive_status=status,**diagnostic,
                     pending=len(latest["pending"]),pages=latest["pages"],counts=latest["counts"])
         return self.scheduler._view(self.scheduler._row(row["instance_id"]))
 
@@ -982,6 +1002,8 @@ class ArchiveManager:
                         pipeline.merge_head(state,latest,original)
                         if state.get("recovery"):
                             state["recovery"]["estimated_credits"]+=latest["recovery"]["estimated_credits"]-prior_credits
+                    if state.get("replay_pause"):
+                        status="paused"
                     state["last_step_at"]=stamp(self.clock())
                     with self.db:
                         if status=="completed" and recovery:
@@ -996,6 +1018,7 @@ class ArchiveManager:
                                 (status, due, encoded(state), row["instance_id"], row["source_key"], row["job_id"], row["revision"]))
                     live=live or start()
                     live.finish("failed" if failure else "complete",archive_status=status,
+                                replay_pause=state.get("replay_pause"),
                                 counts=dict(state["counts"]),pending=len(state["pending"]),pages=state["pages"],
                                 due_at=due if status=="running" else None,
                                 **({k:failure.get(k) for k in ("code","phase","detail","response_id")} if failure else {}))
@@ -1011,10 +1034,12 @@ class ArchiveManager:
 
     def matches(self, row, *, background=False):
         current = self.row(row["instance_id"], row["source_key"])
-        # A failed head may pause itself while a successful sibling returns.
-        # Operator controls always advance revision, fencing all old workers.
+        # A head or a prefetch may pause while a sibling is still in flight.
+        # Merge already requested work. Operator controls advance revision,
+        # fencing all old workers even if the job is paused again.
         if (not current or current["job_id"] != row["job_id"] or current["revision"] != row["revision"]
-                or current["status"]!="running" and not (background and current["status"]=="paused")):
+                or current["status"]!="running" and not (current["status"]=="paused" and
+                    (background or json.loads(current["state"]).get("replay_pause")))):
             return False
         connector = self.scheduler._row(row["instance_id"])
         return (connector["enabled"] and connector["generation"] == row["generation"]

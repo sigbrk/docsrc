@@ -314,6 +314,21 @@ class TimelineItem:
     is_repost: bool = False
 
 
+class TimelineReplay(ProviderResponseError):
+    """An identical historical page came back with more work advertised."""
+
+    def __init__(self, metrics):
+        self.metrics = metrics
+        self.signature = metrics["signature"]
+        super().__init__(f"Repeated timeline page #{self.signature}. Historical pagination paused.")
+
+
+def remember_page(state, signature):
+    if signature:
+        # Bounded per historical traversal, independent of opaque cursor TTL.
+        state["recent_pages"] = [*state.get("recent_pages", [])[-1023:], signature]
+
+
 class TimelinePaginationStalled(ProviderResponseError):
     """The provider returned a nonterminal page without a usable continuation."""
 
@@ -332,6 +347,7 @@ class TimelinePage:
     has_older: bool = False
     filtered_page: bool = False
     billable_rows: int = 0
+    signature: str | None = None
     # Provider order is not guaranteed (e.g. pinned posts), so do not claim
     # complete history or stop solely because an old date appeared.
 
@@ -373,7 +389,7 @@ def page_metrics(rows, include_reposts, *, credits=0):
 
 def fetch_page(author_url: str, *, begin: datetime, end: datetime,
                count: int=20, cursor: str | None=None, include_replies: bool=False, include_thread: bool=True,
-               include_reposts: bool=False, page_number: int=1,
+               include_reposts: bool=False, page_number: int=1, previous_pages=(),
                media: str="images", image_max_bytes: int=8*1024**2,
                video_max_bytes: int=25*1024**2, caption_language: str | None=None, get: Fetcher | None=None,
                max_page_bytes: int=MAX_PAGE_BYTES, max_results: int=MAX_PAGE_SIZE,
@@ -436,18 +452,23 @@ def fetch_page(author_url: str, *, begin: datetime, end: datetime,
     # cursor covers the entire returned page. Never truncate and skip posts.
     if not isinstance(results,list):
         raise ProviderResponseError("timeline results are not an array")
+    metrics = response.get("page_metrics") if isinstance(raw, TweetResponse) else None
+    metrics = metrics or page_metrics(results, include_reposts)
     if observe := getattr(request_observer.get(), "timeline_page", None):
-        metrics = response.get("page_metrics") if isinstance(raw, TweetResponse) else None
-        observe(raw.origin if isinstance(raw, TweetResponse) else endpoint, page_number,
-                metrics or page_metrics(results, include_reposts))
+        observe(raw.origin if isinstance(raw, TweetResponse) else endpoint, page_number, metrics)
     if len(results)>max_results:
         raise ProviderResponseError(f"timeline returned {len(results)} results; exceeds the {max_results}-result safety budget")
     pagination=response.get("cursor")
     if pagination is not None and not isinstance(pagination,dict):
         raise ProviderResponseError("invalid timeline pagination")
     bottom=cursor_value((pagination or {}).get("bottom"))
-    page_digest=sha256(raw)
     provider="twexapi" if isinstance(raw,TweetResponse) else "fxtwitter"
+    # A failover may legitimately cover the same IDs at the other service.
+    # Allow FxTwitter's deliberate free head retry after a rejected cursor.
+    signature=provider+":"+metrics["signature"] if metrics.get("signature") else None
+    if bottom and signature and signature in previous_pages and (cursor or provider=="twexapi"):
+        raise TimelineReplay(metrics)
+    page_digest=sha256(raw)
     entries=[]
     entry_nodes=[]
     other=outside=0
@@ -546,7 +567,7 @@ def fetch_page(author_url: str, *, begin: datetime, end: datetime,
         entries[index]=replace(item,request=request)
     page=TimelinePage(tuple(entries),bottom,len(results),other,outside,page_digest,
                       bool(dates) and all(date<begin for date in dates),len(usable),has_older,
-                      filtered_page=provider=="twexapi" and response.get("filtered_page") is True,
+                      signature=signature, filtered_page=provider=="twexapi" and response.get("filtered_page") is True,
                       billable_rows=response.get("billable_rows",0) if provider=="twexapi" else 0)
     if bottom is not None and bottom==cursor:
         return page.finish_at_repeated_cursor()
