@@ -85,6 +85,11 @@ function requireReconnect(message,reload=false) {
 }
 async function request(path,body,authorization) {
   const headers={"Content-Type":"application/json"};
+  if(path==="/api/v2/connectors/status"){
+    const focus=desk.inspectedSource();
+    const member=focus&&connectorItems.find(i=>i.generation===focus.generation)?.authors?.find(a=>a.author_url===focus.locator);
+    if(member?.source_ref)headers["X-Docsrc-Source"]=member.source_ref;
+  }
   if(authorization)headers.Authorization="Bearer "+authorization;
   if(csrf&&body!==undefined)headers["X-CSRF-Token"]=csrf;
   if(browserSession&&path!=="/api/v2/access")
@@ -1720,7 +1725,7 @@ function connectorFailureDialog(error,record){
   detailList(dialog,[...(error?.retry_at?[["Retry eligible",dateStamp(error.retry_at)]]:[]),
     ["Connector",connectorProviderName(record?.kind||error?.kind)],
     ...(source?[["Source",source]]:[]),
-    ["Operation",archival?"Historical archival":"Live polling"],
+    ["Operation",archival?"Historical archival":error?.task||"Live polling"],
     ...(time?[["Time",dateStamp(time)]]:[]),
     ...(archival&&error?.state?[["Archive status",humanLabel(error.state)]]:[]),
     ...(step?[["Step",step]]:[]),
@@ -1753,6 +1758,8 @@ function connectorFailureDialog(error,record){
       append(dialog,"h4","Provider message");
       append(dialog,"p",message).className="connector-provider-message";
     }
+    if(record.host==="api.fxtwitter.com"&&message==="PRIVATE_TWEET")
+      quietText(dialog,"FxTwitter could not serve this post. A thread lookup can include a parent by another author. This response does not establish whether the monitored account is private.");
     if(!message&&record.host==="api.fxtwitter.com"&&record.status===500)
       quietText(dialog,"No provider explanation is available. This response cannot confirm whether there are new posts.");
     if(record.body_json){
@@ -4699,6 +4706,7 @@ function connectorProgress(parent,item,source,progress,running,pending=false){
     detail:batch?progress.completed+" of "+progress.total+" processed":
       running?"Retrieving provider page…":pending?"Pending batch requires attention":"Preparing poll…"
   });
+  if(source)createRunHistory(parent,true);
   if(batch){
     countsRow(status,progress.counts,connectorCountLabels);
     if(!running&&progress.pending_items?.length){
@@ -5251,7 +5259,7 @@ function livePollView(item,run,history=false){
   const rows=[];
   function row(key,at,label,detail,tone="good",progress=null,error=null){
     rows.push({key,at,label,detail,tone,progress,error:error&&{kind,author_url:run.source,at,page:run.page,
-      scope:archive?"archive":"poll",state:run.archive_status,...error}});
+      scope:archive?"archive":"poll",task,state:run.archive_status,...error}});
   }
   const origin=archive?"Archive":run.origin==="manual"?"Manual":"Scheduled";
   const context=[origin,run.page?"Page "+run.page:""].filter(Boolean).join(" · ");
@@ -5270,8 +5278,11 @@ function livePollView(item,run,history=false){
   const task=route?.lookahead?(archive?"Archive lookahead":"Backfill lookahead"):({backfill:"Backfill",live:"Live poll",gap:"Gap check",
     recovery:"Date recovery",archive:"Archive step"})[route?.workload];
   const preference=threadPreference(route?.thread_policy);
+  const buffer=!run.outcome&&route?.workload==="backfill"&&watched?.backfill_queued_pages!=null&&
+    route.thread_policy==="free_first"&&item.definition.settings?.archive_buffer_pages;
+  const occupancy=buffer>1?watched.backfill_queued_pages+" of "+(buffer-1)+" pages buffered ahead":"";
   row("start",run.started_at,task||(archive?"Archive step":checking?"Scheduler check":run.outcome==="deferred"?"Poll requested":"Poll started"),
-      [history?context:"",page?.resumed?"Resuming a retained batch":"",
+      [history?context:"",occupancy,page?.resumed?"Resuming a retained batch":"",
         preference?"Threads · "+preference:"",duration].filter(Boolean).join(" · "));
   for(const step of steps){
     if(step.host){
@@ -5341,6 +5352,8 @@ function livePollView(item,run,history=false){
         run.restart?[pollCounts(counts),state].filter(Boolean).join(" · "):
         pollCounts(counts),active?"info":run.retained||run.restart?"warn":"good",
         {count:completed,total:page.total});
+    }else if(step.phase==="timeline_fallback"){
+      row(step.phase,step.at,"Thread unavailable","Using the buffered post as a partial capture.","warn");
     }else if(step.phase==="archive_render"){
       state="Preparing document";
       row(step.phase,step.at,"Acquisition","Preparing archive document",!run.outcome?"info":run.outcome==="complete"?"good":"warn");
@@ -5408,7 +5421,7 @@ function livePollView(item,run,history=false){
       "The operation ended without a confirmed result.";
     row("end",ended,state,detail,"warn",null,{detail,step:"Last checkpoint"});
   }
-  return {source,watched,context,state,tone,rows};
+  return {source,watched,context,state,tone,rows,duration,task};
 }
 
 function liveSchedulerText(item,active,stale){
@@ -5490,10 +5503,7 @@ function createLivePollCard(parent,item){
   append(viewport,"div","").className="poll-runs";
   const health=append(card,"div","");health.className="poll-health";
   append(health,"span","Scheduler");append(health,"span","");
-  const recent=append(card,"section","");recent.className="poll-history";
-  const summary=append(recent,"h5","");
-  append(summary,"strong","Recent polls");append(summary,"span","");
-  append(recent,"div","").tabIndex=0;
+  createRunHistory(card);
   return card;
 }
 function syncPollSource(element,item,view,openEditor=true){
@@ -5529,7 +5539,8 @@ function syncLivePollCard(card,item){
   const stale=connectorStatusStale;
   const [header,viewport,health,recent]=card.children;
   const [idle,body]=viewport.children;
-  idle.hidden=active.length>0;
+  const shown=active.length?active:all.slice(0,1);
+  idle.hidden=shown.length>0;
   if(!idle.hidden)pollText(idle,stale?"Current poll status unavailable.":"No poll in progress.");
   const time=header.querySelector("time");
   if(item.status_at&&time.dateTime!==item.status_at){
@@ -5542,7 +5553,7 @@ function syncLivePollCard(card,item){
   const pill=header.querySelector(".state-pill");
   pollText(pill,state);pill.dataset.tone=problem?"warn":active.length?"info":"neutral";
   const entries=new Map([...body.children].map(el=>[el.dataset.run,el]));
-  for(const run of active){
+  for(const run of shown){
     const view=livePollView(item,run);
     let entry=entries.get(run.id);
     if(!entry){
@@ -5554,7 +5565,7 @@ function syncLivePollCard(card,item){
     }
     entries.delete(run.id);
     const title=entry.firstElementChild.children;
-    pollText(title[0],stale?"Last seen":"Now");
+    pollText(title[0],run.outcome?"Last run":stale?"Last seen":"Now");
     syncPollSource(title[1],item,view);pollText(title[2],view.context);
     pollText(title[3],stale?"Unconfirmed":view.state);
     title[3].dataset.tone=stale?"neutral":view.tone;
@@ -5568,26 +5579,68 @@ function syncLivePollCard(card,item){
     !active.length&&item.enabled&&!connectorScheduler?.delayed?item.scheduler_error:null;
   pollDetail(health.lastElementChild,liveSchedulerText(item,active.length,stale),
     !stale&&schedulerError&&{kind:item.definition.kind,step:"Scheduler check",...schedulerError});
-  const history=all.filter(run=>run.outcome);
-  recent.lastElementChild.classList.toggle("no-polls",!history.length);
-  const summary=recent.firstElementChild.lastElementChild;
-  const interrupted=history.find(run=>run.restart);
-  summary.hidden=!interrupted;
-  if(interrupted)pollText(summary,"Interrupted before restart · "+shortDate(interrupted.updated_at));
+  syncRunHistory(recent,item,all.filter(run=>run.outcome));
+}
+
+function createRunHistory(parent,local=false){
+  const recent=append(parent,"section","");
+  recent.className="run-history "+(local?"source-history":"poll-history");
+  const heading=append(recent,"h5","");
+  append(heading,"strong","Recent polls");
+  append(heading,"span","");
+  const button=append(heading,"button","");
+  button.type="button";button.hidden=true;
+  const list=append(recent,"div","");
+  list.tabIndex=0;
+  list.setAttribute("aria-label","Recent poll history");
+  button.onclick=()=>{list.scrollTop=0;recent.refresh();};
+  list.onscroll=()=>{if(!list.scrollTop&&!button.hidden)recent.refresh();};
+  return recent;
+}
+
+function syncRunHistory(recent,item,history){
   const list=recent.lastElementChild;
+  const [,notice,button]=recent.firstElementChild.children;
+  recent.refresh=()=>syncRunHistory(recent,item,history);
   const previous=new Map([...list.children].map(el=>[el.dataset.run,el]));
+  // Keep the snapshot the reader is inspecting, even if the server has
+  // already evicted the oldest visible entry.
+  if(list.scrollTop>0&&previous.size){
+    const count=history.filter(run=>!previous.has(run.id)).length;
+    button.hidden=!count;
+    if(count)pollText(button,plural(count,"new run")+" ↑");
+    return;
+  }
+  button.hidden=true;
+  list.classList.toggle("no-polls",!history.length);
+  const interrupted=history.find(run=>run.restart);
+  notice.hidden=!interrupted;
+  if(interrupted)pollText(notice,"Interrupted before restart · "+shortDate(interrupted.updated_at));
   history.forEach((run,index)=>{
     const view=livePollView(item,run,true);
     let record=previous.get(run.id);
     if(!record){
-      record=append(list,"section","");record.dataset.run=run.id;
-      const summary=append(append(record,"div",""),"span",pollTime(run.started_at)+" · ");
-      syncPollSource(append(summary,"span",""),item,view);
-      summary.append(" · "+view.state);
+      record=append(list,"details","");
+      record.dataset.run=run.id;
+      record.open=index===0;
+      record.ontoggle=()=>{if(!record.open)record.autoOpen=false;};
+      record.autoOpen=record.open;
+      const summary=append(record,"summary",pollTime(run.started_at)+" · ");
+      if(recent.classList.contains("poll-history")){
+        syncPollSource(append(summary,"span",""),item,view);
+        summary.append(" · ");
+      }
+      const request=run.steps.find(s=>s.timeline)||run.steps.find(s=>s.host);
+      const provider=({"api.twexapi.io":"TwexAPI","api.fxtwitter.com":"FxTwitter"})[request?.host]||request?.host;
+      const credits=request?.timeline?.estimated_credits;
+      summary.append([view.task,view.context,provider,view.state,credits!=null?formatNumber(credits)+" est. credits":"",
+        view.duration].filter(Boolean).join(" · "));
+      summary.dataset.tone=view.tone;
       renderPollSteps(append(record,"ol",""),view.rows);
       record.lastElementChild.className="progress-ladder poll-steps";
-      list.insertBefore(record,list.children[index]);
     }
+    if(index&&record.autoOpen)record.open=false;
+    if(list.children[index]!==record)list.insertBefore(record,list.children[index]);
     previous.delete(run.id);
   });
   for(const record of previous.values())record.remove();
@@ -5595,23 +5648,36 @@ function syncLivePollCard(card,item){
 function syncLivePolls(items){
   const byGeneration=new Map(items.map(item=>[item.generation,item]));
   // Live changes bypass the main card render, including while an editor is open.
-  const active=new Map();
+  const active=new Map(),bySource=new Map();
   for(const list of field("connector-list").querySelectorAll(".source-steps")){
     const item=byGeneration.get(list.dataset.generation);
     if(!item)continue;
     if(!active.has(item))active.set(item,(item.live_polls||[]).filter(run=>!run.outcome)
-      .map(run=>({archive:run.origin==="archive",view:livePollView(item,run)})));
-    const match=active.get(item).find(({archive,view})=>archive===(list.dataset.operation==="archive")&&
-      (!list.dataset.source||view.watched?.author_url===list.dataset.source));
-    const last=!match&&list.fallbackStep?.key==="idle"&&item.live_polls?.find(run=>
-      run.outcome&&run.origin!=="archive"&&run.source&&sameConnectorSource(item.definition.kind,list.dataset.source,run.source));
-    const rows=match?.view.rows||(last?livePollView(item,last,true).rows:null);
-    const visible=rows?.length?rows:list.fallbackStep?[list.fallbackStep]:[];
-    list.hidden=!visible.length;
-    if(list.dataset.operation==="poll"){
-      const paused=!item.enabled||item.authors?.some(a=>a.author_url===list.dataset.source&&!a.enabled);
-      list.parentElement.classList.toggle("paused-summary",!!paused&&!rows?.length&&list.fallbackStep?.key==="idle");
+      .map(run=>({id:run.id,archive:run.origin==="archive",view:livePollView(item,run)})));
+    const archive=list.dataset.operation==="archive";
+    const matches=active.get(item).filter(entry=>entry.archive===archive&&
+      (!list.dataset.source||entry.view.watched?.author_url===list.dataset.source));
+    let visible=matches.flatMap(({id,view})=>view.rows.map(row=>({...row,key:id+"-"+row.key})));
+    if(!archive&&list.dataset.source){
+      if(!bySource.has(item)){
+        const groups=new Map(),runs=new Map();
+        for(const run of [...(item.source_runs||[]),...(item.live_polls||[])])
+          if(run.outcome)runs.set(run.id,run);
+        for(const run of [...runs.values()].sort((a,b)=>b.finished_at.localeCompare(a.finished_at))){
+          const key=requestMember(item,run)?.author_url;
+          if(!groups.has(key))groups.set(key,[]);
+          if(groups.get(key).length<(item.history_limit||10))groups.get(key).push(run);
+        }
+        bySource.set(item,groups);
+      }
+      const history=bySource.get(item).get(list.dataset.source)||[];
+      const panel=list.parentElement.nextElementSibling;
+      if(panel?.classList.contains("source-history"))syncRunHistory(panel,item,history);
+      const last=history.find(run=>run.origin!=="archive");
+      if(!visible.length&&last)visible=livePollView(item,last,true).rows;
     }
+    if(!visible.length&&list.fallbackStep)visible=[list.fallbackStep];
+    list.hidden=!visible.length;
     renderPollSteps(list,visible);
   }
   for(const card of field("connector-list").querySelectorAll(".connector-live-polls")){
@@ -5911,7 +5977,7 @@ function connectorDisplaySignature(items){
   // change every refresh even when nothing displayed changes. Avoid
   // replacing the interactive DOM for those invisible changes.
   const view=items.map(item=>{
-    const {status_at,provider_next_at,live_polls,...stable}=item;
+    const {status_at,provider_next_at,live_polls,source_runs,...stable}=item;
     const dueState=source=>connectorDue(item,source);
     const future=value=>value>status_at?value:null;
     return {...stable,backend_telemetry:item.backend_telemetry?.map(b=>({...b,next_at:future(b.next_at),

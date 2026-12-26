@@ -30,7 +30,7 @@ class LivePolls:
     Values published under the lock are replaced, never mutated in place.
     """
     def __init__(self, db=None, clock=lambda: datetime.now(timezone.utc), *, registry=None):
-        raw = os.getenv("DOCSRC_LIVE_POLL_HISTORY", "8")
+        raw = os.getenv("DOCSRC_LIVE_POLL_HISTORY", "10")
         if not raw.isascii() or not raw.isdecimal() or len(raw) > 3 or not 1 <= int(raw) <= 100:
             raise ValueError("DOCSRC_LIVE_POLL_HISTORY requires an integer from 1 to 100")
         self.limit = int(raw)
@@ -44,6 +44,26 @@ class LivePolls:
             registry = CONNECTORS
         self.backend_hosts = {k:getattr(adapter,"backend_hosts",{}) for k,adapter in registry.items()}
         self.history: OrderedDict[tuple[str, str], deque] = OrderedDict()
+        # Index the same immutable snapshots without growing the runtime
+        # row rewritten on every request. Only ship the inspected source.
+        self.sources: OrderedDict[tuple[str, str, str], deque] = OrderedDict()
+
+    def _remember(self, key, run):
+        if ref := run.get("source_ref"):
+            target = (*key, ref)
+            if target not in self.sources:
+                if len(self.sources) >= 1000:
+                    self.sources.popitem(last=False)
+                self.sources[target] = deque(maxlen=self.limit)
+            self.sources.move_to_end(target)
+            self.sources[target].appendleft(run)
+
+    def source_view(self, collection, generation, ref):
+        self.restore()
+        cutoff = http_failure_cutoff(self.clock())
+        with self.lock:
+            return [run for run in self.sources.get((collection,generation,ref), ())
+                    if run["finished_at"] > cutoff]
 
     def now(self):
         return self.clock().astimezone(timezone.utc).isoformat(timespec="microseconds")
@@ -81,12 +101,19 @@ class LivePolls:
                 if isinstance(run.get("finished_at"), str) and run["finished_at"] > cutoff:
                     recent.append(run)
             self.history[key] = self._bounded(recent)
+            for run in reversed(self.history[key]):
+                self._remember(key, run)
             if list(self.history[key]) != saved:
                 self.persist(key)
         self.loaded = True
 
     def expire(self):
         cutoff = http_failure_cutoff(self.clock())
+        with self.lock:
+            for key, runs in list(self.sources.items()):
+                self.sources[key] = deque((r for r in runs if r["finished_at"] > cutoff), maxlen=self.limit)
+                if not self.sources[key]:
+                    del self.sources[key]
         for key in list(self.history):
             with self.lock:
                 runs = self.history[key]
@@ -203,6 +230,7 @@ class LivePoll:
                 history[self.key] = deque(maxlen=self.owner.limit)
             history.move_to_end(self.key)
             finished = dict(self.snapshot(), outcome=outcome, finished_at=self.owner.now(), **fields)
+            self.owner._remember(self.key, finished)
             history[self.key] = self.owner._bounded([finished, *history[self.key]])
         self.owner.persist(self.key)
 

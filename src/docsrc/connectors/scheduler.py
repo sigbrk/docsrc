@@ -1284,13 +1284,23 @@ class Scheduler:
             raise Conflict("connector deletion is awaiting cleanup")
         if type(expected_revision) is not int or expected_revision!=row["config_revision"]:
             raise Conflict("connector revision changed")
-        due=_stamp(self.clock())
+        now=self.clock()
+        due=row["due_at"] if row["failure_count"] else _stamp(now)
+        resumed=None
         if json.loads(row["definition"])["kind"] in ws.WATCH_KINDS:
             _,config,accounts,_=self._watch_state(row)
+            if enabled and not row["enabled"]:
+                for account in config.accounts:
+                    if account.enabled:
+                        ws.resume_schedule(accounts[ws.member_key(account)],now)
+                resumed=accounts
             pending=self._pending_sources(instance_id)
             due=ws.schedule_due(config,accounts,self.clock(),pending=pending)
         with self.db:
             self._advance_control_revision(row)
+            if resumed is not None:
+                self.db.execute("""UPDATE connector_runtime SET counts=json_set(counts,'$.author_schedule',json(?))
+                                   WHERE instance_id=?""",(json.dumps(resumed),instance_id))
             self.db.execute("UPDATE connector_instances SET enabled=? WHERE id=?",
                             (int(enabled),instance_id))
             self.db.execute("""UPDATE connector_runtime SET lease_epoch=lease_epoch+1,lease_until=NULL,
@@ -2198,7 +2208,9 @@ class Scheduler:
                         try:
                             receipt=yield from acquire_steps(self.library,actor,command,before_commit=lambda:fence(),
                                 allow_staged_revisions=True,connector_generation=lease.generation,
-                                **({"tweet_transport":self._live_tweet_transport(lease,mutate)}
+                                **({"tweet_transport":self._live_tweet_transport(lease,mutate),
+                                    "progress":lambda phase: mutate(lambda:live.step("timeline_fallback",index=index))
+                                        if phase=="timeline_fallback" else None}
                                    if lease.definition.kind=="twitter" and isinstance(value,AcquisitionRequest) else {}))
                         except (CoreError, NoCaptionTrack) as exc:
                             if removed(entry):

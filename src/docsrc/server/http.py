@@ -1264,11 +1264,16 @@ class Handler(BaseHTTPRequestHandler):
         scheduler=Scheduler(lib,live_polls=getattr(app,"live_polls",None))
         def with_live_polls(item):
             runs=scheduler.live_polls.view(collection,item["generation"])
+            ref=self.headers.get("X-Docsrc-Source")
+            source_runs=[]
+            if ref and any(member.get("source_ref")==ref for member in item.get("authors") or ()):
+                source_runs=scheduler.live_polls.source_view(collection,item["generation"],ref)
             if item["definition"]["kind"]=="substack":
                 from docsrc.connectors.substack import SubstackCookieDiagnostics
                 diagnostics=SubstackCookieDiagnostics(lib.installation.state)
                 runs=[current for run in runs if (current:=diagnostics.current(run)) is not None]
-            return {**item,"live_polls":runs}
+                source_runs=[current for run in source_runs if (current:=diagnostics.current(run)) is not None]
+            return {**item,"live_polls":runs,"source_runs":source_runs,"history_limit":scheduler.live_polls.limit}
 
         def connector_items():
             return [with_live_polls(item) for item in scheduler.list(actor)]

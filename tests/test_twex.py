@@ -1239,6 +1239,16 @@ class TwexTest(unittest.TestCase):
         self.assertEqual(pages,[None,"next1"])
         self.assertEqual(self.db.execute("SELECT count(*) FROM documents").fetchone()[0],2)
 
+    def test_buffered_post_survives_unavailable_thread(self):
+        pages=self.buffered_backfill()
+        with patch("docsrc.acquisition.tweet.live_http",side_effect=OSError("offline")), \
+                patch.object(twex.network,"fetch",side_effect=OSError("offline")):
+            item=self.poll()
+        self.assertEqual(pages,[None,"next1","next2"])
+        self.assertEqual(self.db.execute("SELECT count(*) FROM documents").fetchone()[0],1)
+        runs=self.s.live_polls.view("reference",item["generation"])
+        self.assertIn("timeline_fallback",[step["phase"] for step in runs[0]["steps"]])
+
     def test_hybrid_backfill_buffer_survives_restart(self):
         pages=self.buffered_backfill()
         for n in range(1,4):

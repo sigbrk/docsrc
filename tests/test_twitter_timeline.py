@@ -873,6 +873,18 @@ class TimelineTest(unittest.TestCase):
             self.assertIn("tweet_preview",selected[0])
             self.assertNotIn("text",selected[0]["tweet_preview"])
 
+    def test_resume_makes_healthy_watch_due(self):
+        with open_installation(self.state) as (i,db):
+            scheduler=Scheduler(Library(i,db),clock=lambda:NOW,get=lambda *_:page(node(42)))
+            item=scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",
+                settings={"accounts":[{"author_url":"https://x.com/fixture","include_thread":False}]}))
+            item=scheduler.control(LOCAL_OWNER,item["id"],item["revision"],enabled=True)
+            scheduler.poll(LOCAL_OWNER,item["id"])
+            item=scheduler.control(LOCAL_OWNER,item["id"],item["revision"],enabled=False)
+            self.assertGreater(datetime.fromisoformat(item["authors"][0]["due_at"]),NOW)
+            item=scheduler.control(LOCAL_OWNER,item["id"],item["revision"],enabled=True)
+            self.assertEqual(datetime.fromisoformat(item["authors"][0]["due_at"]),NOW)
+
     def test_individually_paused_author_survives_connector_resume(self):
         with open_installation(self.state) as (i,db):
             lib=Library(i,db);owner=local_installation_actor(db)

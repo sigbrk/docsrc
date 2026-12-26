@@ -191,7 +191,7 @@ def tweet(locator: str, *, record: Artifact | None = None, include_thread: bool 
     if approved_reply:
         data = fetcher.from_approved_reply(locator, observed, reply_observations)
     elif observed is None or include_thread:
-        data = fetcher.fetch(locator)
+        data = fetcher.fetch(locator, timeline=observed if reply_observations is not None else None)
     else:
         data = fetcher.from_timeline(locator, observed)
     if fetcher.focal is not None and focal_article_id(fetcher.focal):
@@ -219,6 +219,9 @@ def tweet(locator: str, *, record: Artifact | None = None, include_thread: bool 
     elif record is not None and include_thread and capture["provider"]=="fxtwitter":
         body += "\n\n> Thread capture: available author thread context; completeness not verified."
     elif capture["provider"] == "fxtwitter-timeline":
+        if include_thread:
+            report("timeline_fallback")
+            body += "\n\n> Partial capture. Thread lookup failed."
         body += "\n\n> Timeline capture: focal post and available embedded context; thread completeness not verified."
     if capture["provider"] == "oembed":
         body = markdown_text(body) + "\n\n> Partial capture: oEmbed may omit media or truncate text."

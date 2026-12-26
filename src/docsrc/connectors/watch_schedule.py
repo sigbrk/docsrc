@@ -239,8 +239,17 @@ def update_configuration(old_definition: ScheduleDefinition,old_config: WatchSet
                 state["due_at"]=next_due(config,account,new_interval,coverage,anchor,getattr(config,"page_gap_seconds",1))
             elif account.priority and not previous.priority and not state["window_begin"] and not state["error_code"]:
                 state["due_at"]=min(state["due_at"],stamp(now))
+        if account.enabled and not previous.enabled:
+            resume_schedule(state,now)
         result[key]=state
     return result
+
+
+def resume_schedule(state: dict, now: datetime) -> None:
+    # Preserve initial staggering and retry deadlines. Provider gates are
+    # applied separately when the scheduler selects eligible work.
+    if state["last_attempt"] and not state["failure_count"] and not state["error_code"]:
+        state["due_at"]=min(state["due_at"],stamp(now))
 
 
 def activity_start(definition: ScheduleDefinition,account: WatchAccount,state: dict) -> datetime:

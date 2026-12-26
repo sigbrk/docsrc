@@ -105,6 +105,11 @@ class SchedulerTest(unittest.TestCase):
         self.assertEqual(latest["steps"],pending["steps"])
         self.assertNotIn("private",json.dumps(latest))
         self.assertNotIn("secret",json.dumps(latest))
+        for _ in range(3):
+            live.start("reference","first","rss","https://other.example","scheduled").finish("complete")
+        self.assertNotIn(latest,live.view("reference","first"))
+        self.assertEqual(live.source_view("reference","first",latest["source_ref"]),[latest])
+        self.assertFalse(live.source_view("other","first",latest["source_ref"]))
 
     def test_live_requests_keep_only_safe_labels_and_summarize_retries(self):
         live=LivePolls()

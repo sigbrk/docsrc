@@ -1157,6 +1157,10 @@ const desk=(()=>{
     const slot=document.createElement("div");
     slot.style.height=card.offsetHeight+"px";
     card.before(slot);panel.slotMarker=slot;
+    if(previous?.dataset.author===card.dataset.author){
+      const history=previous?.querySelector(".source-history");
+      if(history)card.querySelector(".source-history")?.replaceWith(history);
+    }
     if(previous)previous.replaceWith(card);
     else panel.append(card);
     if(focus){

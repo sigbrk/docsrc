@@ -516,7 +516,7 @@ class LiveTweetFetcher:
             provider="fxtwitter-timeline",responses=self.responses,media=self.media,media_inventory="available")
         return result
 
-    def fetch(self, url):
+    def fetch(self, url, *, timeline=None):
         sid = live_status_id(url)
         capture = dict(schema_version=1, fetched_at=self.clock(), requested_url=url, provider='fxtwitter',
                        responses=self.responses, media=self.media, media_inventory='available')
@@ -525,6 +525,10 @@ class LiveTweetFetcher:
         except TweetRequestNeeded:
             raise
         except Exception as exc:
+            # A connector may already hold the verified focal post. Prefer
+            # that evidence to a second, potentially truncated oEmbed copy.
+            if timeline is not None:
+                return self.from_timeline(url, timeline)
             if isinstance(exc, urllib.error.HTTPError) and exc.code == 429:
                 raise TweetUnavailable('FxTwitter rate limited; retry later') from exc
             failures = "; ".join(dict.fromkeys(self.provider_failures[-8:] + [failure_detail(exc)]))

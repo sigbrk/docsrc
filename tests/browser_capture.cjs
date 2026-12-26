@@ -1609,6 +1609,25 @@ async function assertArchiveHttpInspector(page,publication){
             viewport.scrollTop=50;
             if(!viewport.scrollTop)throw Error("Source ladder cannot scroll");
           }
+          const completed=n=>({...run,id:"finished-"+n,page:n,origin:"scheduled",finished_at:at,
+            updated_at:at,outcome:"complete",steps:[{phase:"discovery",workload:"backfill",at},
+              {phase:"timeline_fallback",at}]});
+          const history=author.querySelector(".source-history"),list=history.lastElementChild;
+          const recent=Array.from({length:10},(_,i)=>completed(10-i));
+          const idle={...active,source_runs:recent,live_polls:[]};
+          syncLivePolls([idle]);
+          if(!poll.textContent.includes("Thread unavailable")||list.children.length!==10||
+             getComputedStyle(poll.parentElement).overscrollBehaviorY!=="auto")throw Error("Missing retained poll");
+          const height=history.offsetHeight;
+          list.scrollTop=50;
+          const offset=list.scrollTop;
+          syncLivePolls([{...idle,source_runs:[completed(11),...recent.slice(0,9)]}]);
+          const jump=history.querySelector("button");
+          if(!offset||list.scrollTop!==offset||list.firstChild.dataset.run!=="finished-10"||jump.hidden)
+            throw Error("New history displaced the current reader");
+          jump.click();
+          if(list.scrollTop||list.firstChild.dataset.run!=="finished-11"||height!==history.offsetHeight)
+            throw Error("History failed to return to the newest poll");
         }finally{renderConnectors(old,true);}
       });
       await rangeAuthor.getByRole("button",{name:"Pause archive"}).click();

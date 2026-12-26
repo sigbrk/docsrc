@@ -245,12 +245,12 @@ button.connector-error-control[data-tone=neutral]{--danger:var(--muted);--danger
 .poll-steps time,.poll-steps>li>div,.poll-history>h5>span{color:var(--muted);font-weight:400}
 .poll-steps time{font-size:12px}
 .poll-steps>li:last-child>div{color:var(--text)}
-.connector-progress,.source-steps[data-operation=archive],.poll-viewport,#dashboard .poll-history>div{
-  box-sizing:border-box;overflow:auto;scrollbar-gutter:stable;overscroll-behavior:contain;
+.connector-progress,.source-steps[data-operation=archive],.poll-viewport,#dashboard .run-history>div{
+  box-sizing:border-box;overflow:auto;scrollbar-gutter:stable;overscroll-behavior:auto;overflow-anchor:none;
 }
 .connector-progress,.source-steps[data-operation=archive]{height:clamp(7rem,20vh,11rem);margin-block:12px}
 .connector-progress>.source-steps{margin:0}
-.connector-progress.paused-summary{height:auto}
+
 .watched-author>.source-routing{padding-top:12px;border-top:1px solid var(--border)}
 .source-results{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,195px),1fr));gap:16px;margin-top:10px}
 .source-results>.panel-stat-section{border:0;margin:0;padding:0}
@@ -275,12 +275,12 @@ button.connector-error-control[data-tone=neutral]{--danger:var(--muted);--danger
   .source-acceptance .acceptance-by-type,.source-acceptance .acceptance-notes{margin:0}
 }
 .poll-viewport{height:clamp(10rem,28vh,18rem)}
-.poll-history>.no-polls::before{content:"No recent polls.";color:var(--muted)}
+.run-history>.no-polls::before{content:"No recent polls.";color:var(--muted)}
 .poll-steps>li:has(.connector-error-control){cursor:pointer}
 .poll-steps .connector-error-control{max-width:100%;font-size:inherit;line-height:inherit;overflow-wrap:anywhere}
 .connector-provider-message{white-space:pre-wrap;overflow-wrap:anywhere;max-height:10em;overflow:auto}
 .poll-health{margin-top:10px}
-.poll-history{margin-top:12px;font-size:13px}
+.run-history{margin-top:12px;font-size:13px}
 @container metrics (max-width:600px){
   .poll-steps>li{grid-template-columns:16px 7em minmax(0,1fr);column-gap:8px}
   .poll-steps>li>div{grid-column:2/-1}
@@ -1210,8 +1210,13 @@ html:has(.source-inspector[open]){overflow:hidden}
 #dashboard .desk-grid td:first-child input{margin:0}
 #dashboard .desk-grid{--table-inset:8px}
 #dashboard .desk-grid :is(th,td){padding-block:6px}
-#dashboard .poll-history section{padding-block:9px;border-top:1px solid var(--border)}
-#dashboard .poll-history>div{height:clamp(12rem,38vh,26rem)}
+#dashboard .run-history details{padding-block:9px;border-top:1px solid var(--border)}
+#dashboard .run-history summary{cursor:pointer}
+#dashboard .run-history summary[data-tone=danger]{color:var(--danger)}
+#dashboard .run-history>h5{display:flex;align-items:center;gap:8px;height:2.5rem;margin:0;flex-wrap:nowrap}
+.run-history>h5 span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.run-history>h5 button{margin-left:auto;white-space:nowrap}
+#dashboard .run-history>div{height:clamp(12rem,38vh,26rem)}
 #dashboard .source-directory-group>h3{display:flex;align-items:center;gap:10px}
 .source-library-table td:first-child{min-width:12ch}
 .source-library-table td:last-child{width:1%;white-space:nowrap}
