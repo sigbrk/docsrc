@@ -1718,6 +1718,8 @@ async function assertArchiveHttpInspector(page,publication){
       let balance=0,showFallback=true,throttled=false,stagingFull=false,emptyPause=false;
       const failure={at:new Date().toISOString(),response_id:"a".repeat(32)};
       const throttle={...failure,response_id:"b".repeat(32),phase:"request",code:"rate_limited"};
+      const recoveries=[{begin:"2026-01-01T00:00:00Z",end:"2026-01-02T00:00:00Z",finished_at:failure.at,
+        status:"completed",include_replies:true,scanned:4,counts:{saved:4},estimated_credits:60}];
       await page.route("**/connectors/errors/"+throttle.response_id,route=>route.fulfill({json:{
         id:throttle.response_id,host:"api.twexapi.io",kind:"twitter",lane:"archive",status:429,
         body_text:"Rate limit exceeded. Retry after 12 seconds.",retry_after_seconds:12,at:failure.at}}));
@@ -1740,7 +1742,7 @@ async function assertArchiveHttpInspector(page,publication){
           item.backend_telemetry.find(b=>b.id==="twexapi").recent=[{timeline,
             at:failure.at,source:source.author_url.toLowerCase(),lane:"live",phase:"timeline",duration_ms:780}];
           source.archive={status:"running",counts:{saved:0,existing:0,skipped:0},pending:0,
-            fallback_reason:reason,fallback_error:failure,last_backend:"twexapi"};
+            fallback_reason:reason,fallback_error:failure,last_backend:"twexapi",recovery_history:recoveries};
           item.live_polls=[{id:"test-fallback",source:source.author_url,origin:"archive",outcome:"complete",pages:0,
             pending:0,buffered:true,queued_pages:2,started_at:failure.at,finished_at:failure.at,steps:[
               {phase:"archive_prepare",workload:"archive",lookahead:true,during_live_intake:true,thread_policy:"free_first",at:failure.at},
@@ -1795,6 +1797,29 @@ async function assertArchiveHttpInspector(page,publication){
       await sourceDialog.getByText(/Repeated page #0123456789ab/).waitFor({timeout:4000});
       assert.ok(await sourceDialog.locator(".coverage-gap").evaluate(el=>parseFloat(el.style.left)>50));
       assert.ok(await sourceDialog.locator(".coverage-target").isVisible());
+      const checkRecoveryRefresh=async parent=>{
+        const summary=parent.locator("summary").filter({hasText:"Recovery history"});
+        const history=parent.getByRole("region",{name:"Recovery history"});
+        await summary.click();
+        await history.waitFor({timeout:4000});
+        const finished=history.locator("tbody tr").first().locator("td").first();
+        assert.match(await finished.innerText(),/ · Completed$/);
+        assert.equal(await finished.locator("time").getAttribute("datetime",{timeout:2000}),failure.at);
+        const top=await parent.evaluate(el=>el.scrollTop);
+        recoveries.push({...recoveries[0],finished_at:new Date(Date.parse(failure.at)-60000*recoveries.length).toISOString()});
+        await page.evaluate(()=>refreshConnectors());
+        assert.equal(await summary.innerText(),"Recovery history · "+recoveries.length);
+        assert.ok(await history.isVisible(),"Recovery history closed on refresh");
+        assert.equal(await history.locator("tbody tr").count(),recoveries.length);
+        assert.equal(await parent.evaluate(el=>el.scrollTop),top);
+        assert.ok(await summary.evaluate(el=>el===document.activeElement));
+        await page.keyboard.press("Enter");
+        recoveries.pop();
+        await page.evaluate(()=>refreshConnectors());
+        assert.equal(await summary.innerText(),"Recovery history · "+recoveries.length);
+        assert.equal(await history.isVisible(),false);
+      };
+      await checkRecoveryRefresh(sourceDialog);
       const checkHistoryRefresh=selector=>page.evaluate(async selector=>{
         const previous=connectorItems,item=previous[0];
         const sample=item.live_polls[0];
@@ -2014,6 +2039,7 @@ async function assertArchiveHttpInspector(page,publication){
       await page.evaluate(()=>refreshConnectors());
       await waitingAuthor.getByText(/TwexAPI returned no posts.*saved cursor was kept/).waitFor({timeout:4000});
       await waitingAuthor.getByText(/Page 304.*0 posts returned.*More pages advertised.*5 est. credits/).waitFor({timeout:4000});
+      await checkRecoveryRefresh(waitingAuthor.filter({hasText:"@Fixture"}));
       emptyPause=false;
       throttled=true;
       await page.evaluate(()=>refreshConnectors());

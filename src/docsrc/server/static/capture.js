@@ -3799,7 +3799,7 @@ function archiveStatus(parent,item,source,desired){
     const history=collapsible(section,"Recovery history · "+job.recovery_history.length);
     history.dataset.scrollKey="recovery-history:"+item.generation+":"+source.author_url;
     tableRows(history,"Recovery history",["Finished","Dates","Mode","Scanned","Results","Est. credits"],
-      job.recovery_history.map(h=>[dateStamp(h.finished_at)+" · "+humanLabel(h.status),connectorDateRange(h.begin,h.end),
+      job.recovery_history.map(h=>[dateStamp(h.finished_at,""," · "+humanLabel(h.status)),connectorDateRange(h.begin,h.end),
         (h.normal_processing?"Normal":"Archive only")+(h.include_replies?" · Replies":"")+(h.include_reposts?" · Reposts":""),
         formatNumber(h.scanned),recoverySummary(h.counts),formatNumber(h.estimated_credits)]));
   }
@@ -6719,6 +6719,8 @@ function renderConnectorsContent(items,force=false){
   connectorSignature=signature;
   const panel=field("connector-list");
   const focusedTier=panel.querySelector(".connector-poll-tier:focus")?.dataset.author;
+  const focusedSummary=viewportKey(panel.querySelector(dashboardDisclosures+" > summary:focus")?.parentElement);
+  const openDisclosures=new Set([...panel.querySelectorAll(dashboardDisclosures+"[open]")].map(el=>el.dataset.scrollKey));
   const focusedChart=document.activeElement?.matches(".connector-activity-column")?document.activeElement.dataset:null;
   // Keep the live card attached across changes to the rest of a connector.
   // Its timeline, open history, text selection and keyboard focus survive.
@@ -7154,10 +7156,14 @@ function renderConnectorsContent(items,force=false){
       if(discard.disabled)discard.title="Wait for the current action to finish.";
     }
     button(controls,"Delete connector",()=>queueConnectorRemoval(item),"danger");
+    // Restore source disclosures before the inspector measures and scrolls the rebuilt card.
+    if(members&&openDisclosures.size)for(const details of members.querySelectorAll(dashboardDisclosures))
+      details.open=openDisclosures.has(details.dataset.scrollKey);
     desk.provider(row,item,members,filtered?.visible);
   }
   if(!items.length)emptyState(panel,"No connectors configured.");
   updateConnectorCreate();syncAuthorDraftControls();syncUndoRows();
+  if(focusedSummary)panel.querySelector(focusedSummary+" > summary")?.focus({preventScroll:true});
   if(focusedTier&&document.activeElement===document.body)
     panel.querySelector(`.connector-poll-tier[data-author=${JSON.stringify(focusedTier)}]`)?.focus({preventScroll:true});
 }
