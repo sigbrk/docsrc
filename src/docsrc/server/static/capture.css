@@ -1256,6 +1256,7 @@ time:is([data-relative="compact"],[data-relative="slot"]){white-space:nowrap;fon
   #dashboard .dashboard-page[data-reading]:not([data-reading=feed],[data-reading=focus]){height:calc(100dvh - 112px - env(safe-area-inset-bottom,0px) - var(--desk-offset,0px))}
   .reader-heading{gap:5px;padding:6px 10px 5px}
   #dashboard .reader-heading .dashboard-tabs{order:3;flex-basis:100%;margin:0}
+  #dashboard .reader-heading .dashboard-tabs>button{padding-inline:7px}
   #dashboard .reader-heading .desk-tools>*{min-height:40px}
   #dashboard .reader-heading select{max-width:84px}
   #dashboard .dashboard-page[data-reading] :is(.queue-toolbar,.staging-toolbar){padding:6px 10px}

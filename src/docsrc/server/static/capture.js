@@ -9842,7 +9842,9 @@ async function loadStageCard(card){
       const label=item.retrieval==="unacquired"?"Acquire content":"Retry acquisition";
       button(actions,label,()=>runStageAction(card,item,"acquire",label,requestId()),"primary");
     }else if(item.state==="filtered"){
-      button(actions,"Restore to inbox",()=>runStageAction(card,item,"restore","Restore to inbox",requestId()),"primary");
+      const primary=append(actions,"div","");primary.className="stage-action-group shortcut-actions";
+      const restore=button(primary,"Restore to inbox",()=>runStageAction(card,item,"restore","Restore to inbox",requestId()),"primary");
+      showActionShortcut(restore,"restoreInbox");
     }
     if(["inbox","filtered"].includes(item.state)&&!awaitingAcquisition(item)){
       const secondary=append(actions,"div","");secondary.className="stage-action-group stage-action-secondary shortcut-actions";
@@ -9851,7 +9853,8 @@ async function loadStageCard(card){
         showActionShortcut(aside,"setAside");
         aside.title="Keep privately in Staging → Set aside. Restore to Inbox later.";
       }
-      button(item.state==="filtered"?secondary:metadata,"Discard",()=>runStageAction(card,item,"discard","Discard",requestId()),"danger");
+      const discard=button(item.state==="filtered"?secondary:metadata,"Discard",()=>runStageAction(card,item,"discard","Discard",requestId()),"danger");
+      if(item.state==="filtered")showActionShortcut(discard,"setAside");
     }
     card.state="loaded";desk.ready(card.row);
     });

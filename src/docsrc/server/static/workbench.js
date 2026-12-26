@@ -24,7 +24,8 @@ const desk=(()=>{
     next:["Next item","ArrowDown"],previous:["Previous item","ArrowUp"],
     fullscreen:["Toggle fullscreen reader","Space","Enter"],exit:["Exit fullscreen or close navigation","Escape"],
     original:["Open original in a new tab","o"],select:["Select item","x"],save:["Save to Library","s"],
-    forward:["Forward item","Shift+f"],setAside:["Set aside in Staging or delete in Library","d"],
+    forward:["Forward item","Shift+f"],setAside:["Set aside in Staging, discard from Set aside, or delete in Library","d"],
+    restoreInbox:["Restore to Inbox from Set aside","i"],
     bookmark:["Toggle Library bookmark","b"],undo:["Undo latest available action","u"],help:["Show keyboard shortcuts","?"]
   };
   const defaults=()=>Object.fromEntries(Object.entries(shortcutActions).map(([action,[, ...keys]])=>[action,keys]));
