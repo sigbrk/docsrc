@@ -1195,6 +1195,33 @@ class TwexTest(unittest.TestCase):
         self.assertIsNone(source["archive"]["recovery"])
         self.assertEqual(source["archive"]["recovery_history"],job["recovery_history"])
 
+    def fill_staging(self):
+        from docsrc.core.staging import Staging
+        from test_staging import command,packet
+        stage=Staging(self.s.library)
+        stage.configure_limits(LOCAL_OWNER,"reference",max_items=1,max_bytes=1048576,overflow="oldest-first")
+        return stage,stage.stage(LOCAL_OWNER,command("inbox",packet("inbox")))
+
+    def test_full_staging_blocks_normal_recovery_before_paid_requests(self):
+        from test_staging import action
+        self.start_range(normal=True)
+        stage,existing=self.fill_staging()
+        for t in (0,1,30,60):
+            job=self.step(t)
+            self.assertEqual(job["wait"]["reason"],"staging_capacity",job)
+            self.assertEqual(job["pages"],0)
+        self.assertEqual(self.calls,[])
+        self.assertEqual(stage.capacity(LOCAL_OWNER)["evicted_count"],0)
+        stage.review(LOCAL_OWNER,action("free-slot",existing,"discard"))
+        self.assertEqual(self.complete_range()["counts"]["staged"],1)
+
+    def test_full_staging_does_not_block_archive_only(self):
+        self.start_range(normal=False)
+        stage,existing=self.fill_staging()
+        self.assertEqual(self.complete_range()["counts"]["saved"],1)
+        self.assertEqual(stage.show(LOCAL_OWNER,existing.candidate_id)["state"],"inbox")
+        self.assertEqual(stage.capacity(LOCAL_OWNER)["evicted_count"],0)
+
     def test_manual_range_normal_processing(self):
         self.start_range(normal=True)
         job=self.complete_range()

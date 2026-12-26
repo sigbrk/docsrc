@@ -18,12 +18,13 @@ def acquire(library: Library, actor: Actor, command: IntakeRequest) -> Receipt |
 
 
 def acquire_steps(library: Library, actor: Actor, command: IntakeRequest, *, before_commit=None, tweet_transport=None,
-                  allow_staged_revisions: bool=False, capture_at: str | None=None, progress=None,
+                  allow_staged_revisions: bool=False, allow_stage_eviction: bool=True,
+                  capture_at: str | None=None, progress=None,
                   connector_generation: str | None=None, archive_forward: tuple[str,str | None] | None=None):
     """Reserve on the writer, produce outside it, and revalidate before admission."""
     if command.admission in {AdmissionPolicy.STAGE, AdmissionPolicy.CLASSIFY}:
         from .staging import Staging
-        return Staging(library).stage(actor,command,
+        return Staging(library).stage(actor,command,allow_eviction=allow_stage_eviction,
             reject_saved=command.admission==AdmissionPolicy.STAGE and not allow_staged_revisions)
     if isinstance(command.input,DocumentPacket):
         return library.save(actor,command,capture_at=capture_at,archive_forward=archive_forward)

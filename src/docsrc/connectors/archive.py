@@ -17,6 +17,7 @@ from docsrc.core.commands import Actor, Conflict
 from docsrc.core import admission_classifier as classifier
 from docsrc.core.io_steps import IO
 from docsrc.core.retention import identity_digest
+from docsrc.core.staging import Staging, StagingCapacityExceeded
 from . import watch_schedule as ws, twitter_schedule as ts
 from .base import ArchiveOptions, PollBudgetExceeded, ScheduleDefinition, history_request_id
 from .http_diagnostics import current_http_reference, http_failure
@@ -69,6 +70,21 @@ def archive_settings(kind, options, now):
 def archive_account(account, options):
     return account.model_copy(update={k:options[k] for k in ("backend","hybrid_threads")
                                       if options.get(k) is not None})
+
+
+def needs_staging(state):
+    """Check the frozen work first, including migrated, date-split X archives."""
+    if state["pending"] and state["pending"][0].get("admission"):
+        return True
+    if not state["pending"] and state.get("exhausted") and not state.get("prefetched"):
+        return False
+    if (state.get("recovery") or state.get("options",{})).get("normal_processing"):
+        return True
+    shared=state.get("shared_backfill")
+    if shared and not state["pending"]:
+        reached=state.get("oldest_at") or state.get("resumed_from")
+        return not reached or datetime.fromisoformat(reached)>=datetime.fromisoformat(shared["begin"])
+    return False
 
 
 def checkpoint(kind, now, options):
@@ -572,6 +588,7 @@ class ArchiveManager:
             json_extract(state,'$.pending[0].id') AS pending_id,
             json_extract(state,'$.pending[0].request_id') AS pending_request_id,
             json_extract(state,'$.pending[0].admission.request_id') AS pending_admission_id,
+            json_extract(state,'$.waiting_for_staging') AS waiting_for_staging,
             coalesce(json_extract(state,'$.waiting_for_quota'),0) AS waiting_for_quota,
             coalesce(json_extract(state,'$.pages'),0) AS pages,
             coalesce(json_extract(state,'$.focal_only'),0) AS focal_only,
@@ -613,6 +630,8 @@ class ArchiveManager:
         if (row["status"]=="running" and row["last_error"] and not row["waiting_for_quota"]
                 and row["due_at"]>stamp(now)):
             blocking={"reason":"archive_retry","until":row["due_at"]}
+        if fields.pop("waiting_for_staging") and row["status"]=="running":
+            blocking={"reason":"staging_capacity","until":row["due_at"]}
         return {**fields, "counts":json.loads(row["counts"]),
                 "last_error":current_http_reference(json.loads(row["last_error"]),now) if row["last_error"] else None,
                 "waiting_for_quota":bool(row["waiting_for_quota"]),
@@ -808,6 +827,7 @@ class ArchiveManager:
                 if after in {"running","cancelled"}:
                     state.pop("last_error", None)
                     state.pop("waiting_for_quota",None)
+                    state.pop("waiting_for_staging",None)
                     state.pop("retry_failures",None)
                 if after == "cancelled" and "paused_archive" in state:
                     self._restore_paused(row, state, now)
@@ -872,6 +892,17 @@ class ArchiveManager:
         live.finish("complete" if result else "failed",archive_status=status,**diagnostic,
                     pending=len(latest["pending"]),pages=latest["pages"],counts=latest["counts"])
         return self.scheduler._view(self.scheduler._row(row["instance_id"]))
+
+    def _wait_for_staging(self,row,live):
+        # Update only the scheduling fields. Preserve paid pages, cursors,
+        # frozen decisions and any parallel work already checkpointed.
+        due=stamp(self.clock()+timedelta(seconds=30))
+        with self.db:
+            self.db.execute("""UPDATE connector_archives SET due_at=?,
+                state=json_set(json_remove(state,'$.waiting_for_quota'),'$.waiting_for_staging',1)
+                WHERE job_id=? AND revision=? AND status='running'""",(due,row["job_id"],row["revision"]))
+        if live:
+            live.finish("deferred",code="staging_capacity",wait_reason="staging_capacity",due_at=due)
 
     def run_step(self, actor, *, backend=None, mutate=lambda work:work(), contended=False, listings_only=False):
         if not actor.can_manage_identity or not actor.can_review:
@@ -1002,6 +1033,13 @@ class ArchiveManager:
                     self.scheduler._owner(actor, scope)
                     self.library.recover()
                     self.library.require_promotion_fence(scope)
+                    if needs_staging(state) and Staging(self.library).capacity(actor,scope)["backpressure"]:
+                        if not active:
+                            # Publish one ladder entry on transition, not on
+                            # every local check while the queue remains full.
+                            self._wait_for_staging(row,None if state.get("waiting_for_staging") else start())
+                        continue
+                    state.pop("waiting_for_staging",None)
                     if recovery:
                         publication=publication.model_copy(update={"backend":"twexapi",
                             "include_reposts":recovery["include_reposts"],"include_replies":recovery["include_replies"]})
@@ -1168,6 +1206,11 @@ class ArchiveManager:
                         return None
                     if not self.matches(row):
                         return None
+                    if isinstance(error,StagingCapacityExceeded) and Staging(self.library).capacity(actor,scope)["backpressure"]:
+                        # A live poll can fill the last slot while the classifier
+                        # runs. No new stage receipt was created in this case.
+                        self._wait_for_staging(row,live)
+                        continue
                     from .scheduler import _poll_error_code, _poll_error_detail
                     from docsrc.acquisition.network import NetworkFailure
                     # Local corpus/registry I/O problems require operator repair,

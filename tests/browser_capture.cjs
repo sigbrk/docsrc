@@ -1715,7 +1715,7 @@ async function assertArchiveHttpInspector(page,publication){
       assert.ok(ladder.some(r=>r.detail.startsWith("FxTwitter · GET api.fxtwitter.com")));
       assert.ok(ladder.some(r=>r.label==="HTTP 200"));
       assert.equal(new Set(ladder.map(r=>r.key)).size,ladder.length);
-      let balance=0,showFallback=true,throttled=false;
+      let balance=0,showFallback=true,throttled=false,stagingFull=false;
       const failure={at:new Date().toISOString(),response_id:"a".repeat(32)};
       const throttle={...failure,response_id:"b".repeat(32),phase:"request",code:"rate_limited"};
       await page.route("**/connectors/errors/"+throttle.response_id,route=>route.fulfill({json:{
@@ -1746,7 +1746,13 @@ async function assertArchiveHttpInspector(page,publication){
               {phase:"archive_prepare",workload:"archive",lookahead:true,during_live_intake:true,thread_policy:"free_first",at:failure.at},
               {phase:"timeline",host:"api.twexapi.io",at:failure.at,ended_at:failure.at,status:200,duration_ms:780,timeline},
               {at:failure.at,phase:"fallback",target:"twitter",detail:reason,failure}]}];
-          if(throttled){
+          if(stagingFull){
+            item.enabled=true;
+            const due_at=new Date(Date.now()+30000).toISOString();
+            source.archive={...source.archive,fallback_reason:null,due_at,wait:{reason:"staging_capacity",until:due_at}};
+            item.live_polls=[{...item.live_polls[0],id:"test-capacity",buffered:false,outcome:"deferred",due_at,
+              wait_reason:"staging_capacity",steps:[item.live_polls[0].steps[0]]}];
+          }else if(throttled){
             item.enabled=true;
             const due_at=new Date(Date.now()+12000).toISOString();
             source.archive={...source.archive,fallback_reason:null,last_error:throttle,due_at,
@@ -1948,6 +1954,11 @@ async function assertArchiveHttpInspector(page,publication){
       const plan=limits.getByLabel("Plan preset");
       assert.equal(await plan.inputValue(),"auto");
       await plan.selectOption("mini");
+      const allocation=limits.getByRole("slider",{name:"Archive allocation"});
+      await allocation.press("Home");
+      for(let i=0;i<9;i++)await allocation.press("ArrowRight");
+      assert.equal(await allocation.getAttribute("aria-valuetext"),"33%");
+      await limits.getByText(/About 1 in 3 request starts/).waitFor();
       await limits.getByRole("button",{name:"Save",exact:true}).click();
       await limits.waitFor({state:"hidden"});
       await card.getByText("2 · Manual",{exact:true}).waitFor();
@@ -1955,6 +1966,7 @@ async function assertArchiveHttpInspector(page,publication){
       await card.getByText(/^720\/h · 0.2\/s · Manual$/).waitFor();
       await editLimits.click();
       assert.equal(await plan.inputValue(),"mini");
+      assert.equal(await allocation.getAttribute("aria-valuetext"),"33%");
       await limits.getByRole("button",{name:"Use automatic limits"}).click();
       for(const label of ["Hourly request limit","Concurrent requests","Search request limit"]){
         const slider=limits.getByRole("slider",{name:label});
@@ -1983,6 +1995,10 @@ async function assertArchiveHttpInspector(page,publication){
       await checkFailure(card.locator(".poll-history").getByRole("button",{name:/TwexAPI HTTP 401/}));
       await providerView(card,"details");
       await checkFailure(card.getByRole("button",{name:"TwexAPI HTTP 401",exact:true}));
+      stagingFull=true;
+      await page.evaluate(()=>refreshConnectors());
+      await card.locator(".watched-author:visible").getByText(/Staging full .*Free space in Inbox or Set aside/).first().waitFor({timeout:4000});
+      stagingFull=false;
       throttled=true;
       await page.evaluate(()=>refreshConnectors());
       const checkThrottle=async control=>{

@@ -423,7 +423,10 @@ in-flight requests. Pages in a cursor chain still run in order.
 The search limit applies across live reconciliation and historical date ranges.
 Ordinary pages can use available capacity while search waits. History receives
 10% by default plus elapsed unused live slots. At Starter rates this gives
-72 allocated requests out of 720 per hour. Credits are billed separately by endpoint.
+72 allocated requests out of 720 per hour. Set **Archive allocation** to 33%
+for roughly one archive request in three when both queues can run. This
+counts request starts, including retries and lookups. The page buffer limits
+how far archival can read ahead. Credits are billed separately by endpoint.
 
 **Credits and top-ups.** While funded, fresh TwexAPI polls check
 [GET /balance](https://docs.twexapi.io/api-reference/balance-endpoints/get-balance-api-balance-get)
@@ -848,6 +851,13 @@ On an existing source card, open **Historical archival**. Choose **Archive histo
 - **Archive only** is the default. It saves locally without classification or delivery. **Apply normal source processing** uses source rules, including possible classification, staging and forwarding. X respects the source’s reply setting in this mode. The processing choice stays fixed for this job.
 - On X, inherit or override the timeline and post/thread lookup backends for this scan. The normal hybrid page buffer applies.
 - **Edit archive** extends an active or paused scan to an earlier date or all available history. A paused job stays paused. **Extend archive** saves an earlier cutoff for a completed scan that reached its previous cutoff. The extension stays paused until you choose **Resume archive**, which continues with the unprocessed portion of the boundary page. A provider that ran out of pages has no continuation. Starting a new scan can repeat paid page requests.
+
+With **Apply normal source processing**, a full Staging queue puts archival
+and date recovery on hold. The source card and progress ladder show **Staging
+full**. The scheduler checks for space every 30 seconds and resumes from the
+retained item. The archive keeps its cursor and buffered pages. It cannot
+evict other candidates to make room, even under the oldest-first policy.
+**Archive only** and live polling keep their usual behavior.
 
 The card shows separate live and archive progress. **Telemetry → Overview** combines the ladders. Pausing live monitoring for a source leaves its archive running. Pausing the connector stops both. Cancelling an archive discards its checkpoint and keeps accepted items. **Skip failed post & resume** records an omission when a pending item cannot be recovered.
 

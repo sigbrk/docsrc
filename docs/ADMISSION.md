@@ -132,7 +132,16 @@ The Inbox retry button is available only when the applied search matches at leas
 
 Staging and Classifier audit share a queue sort: newest first (default), displayed directional relevance ascending/descending, or confidence ascending/descending (the minimum of the actually reported independent judgment confidences). Relevance sorting leaves explicit uncertainty after scored judgments; unclassified items always come last in score-based sorts. Sort all matching metadata before pagination with stable chronological/identity tie-breakers, preserving the applied filters and selection. The staging sort uses the latest settled assessment displayed on its card; audit sorting preserves the original judgment despite owner feedback. No new inference or stored score is needed.
 
+In **Set aside**, press **I** to restore the current item to Inbox or **D** to
+discard it. The buttons show your configured keys. **D** in Inbox still moves
+the current item to Set aside. **U** undoes the latest reversible action.
+
 Private staging capacity counts retained Inbox, set-aside and in-progress candidates plus retained delivery copies from staging and connector intake. The Inbox badge is only the Inbox count. A forward that closes review moves that item out of the Inbox, and its temporary delivery copy still counts toward capacity until cleanup. A forwarded candidate that still needs review may retain both its staged evidence and a separate delivery copy. When the default oldest-first policy needs room, automatically filtered Set aside items go first, then eligible Inbox items. Within each group the oldest items go first. New automatic filters and separate connector delivery copies can never displace Inbox items. Items you set aside manually stay protected. Choose **Reject new candidates** to disable capacity eviction.
+
+Historical archives using normal processing always wait when Staging is full,
+including when adding a forwarding copy would displace a Set aside item.
+Review items, release retained copies or increase the limits to free space.
+Moving an item between Inbox and Set aside leaves total usage unchanged.
 
 Daily token usage charges settled calls their provider-reported input + output when both counts are known; pending, interrupted and incompletely reported calls retain conservative reservations (at least any reported usage). The next call must still fit its input estimate plus maximum output. The classifier panel shows the charged budget separately from reported input/output. The optional estimated cost budget remains conservative, based on the operator-configured price ceilings and reservations. The reset is midnight UTC. Interrupted inference indicates an unsettled call, not necessarily a provider or local budget limit.
 

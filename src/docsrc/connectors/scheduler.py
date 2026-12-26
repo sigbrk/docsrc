@@ -2179,6 +2179,9 @@ class Scheduler:
     def _admit_items(self,lease,actor,plan,load,mutate,fence,*,resumed=False,classify_load=None):
         """Use one admission and receipt path for live pages and opted-in recovery."""
         collection=lease.definition.collection
+        # Historical intake can wait without losing its cursor. Never let a
+        # late classifier result evict an item, even if space ran out mid-read.
+        allow_eviction=not isinstance(lease,RecoveryAdmission)
         counts=Counter(replayed=plan["replayed"])
         live=lease.live
         live.step("page",total=len(plan["items"]),replayed=plan["replayed"],resumed=resumed)
@@ -2253,7 +2256,7 @@ class Scheduler:
                     packets=(value,) if isinstance(value,DocumentPacket) else ()
                     receipt=None
                     if keep_review or not packets:
-                        receipt=staging.stage(actor,command)
+                        receipt=staging.stage(actor,command,allow_eviction=allow_eviction)
                         candidate_id=receipt.candidate_id
                         row=staging._row(collection,candidate_id)
                         # Never consume a manually submitted or explicitly
@@ -2280,10 +2283,10 @@ class Scheduler:
                         fence()
                         try:
                             classifier.admit_automatic_delivery(self.library,actor,collection,entry["request_id"],
-                                assessment,packets,candidate_id)
+                                assessment,packets,candidate_id,allow_eviction=allow_eviction)
                         except WaitingCapacity:
                             if candidate_id is None:
-                                receipt=staging.stage(actor,command)
+                                receipt=staging.stage(actor,command,allow_eviction=allow_eviction)
                                 candidate_id=receipt.candidate_id
                                 protect_waiting_candidate(self.db,collection,candidate_id)
                             disposition="staged"
@@ -2300,13 +2303,13 @@ class Scheduler:
                         disposition=receipt.status if receipt else "staged"
                 else:
                     if article_missing:
-                        receipt=Staging(self.library).stage(actor,command)
+                        receipt=Staging(self.library).stage(actor,command,allow_eviction=allow_eviction)
                     elif assessment is not None and assessment["outcome"]=="filter":
-                        receipt=Staging(self.library).stage(actor,command,initial_filtered=True)
+                        receipt=Staging(self.library).stage(actor,command,initial_filtered=True,allow_eviction=allow_eviction)
                     else:
                         try:
                             receipt=yield from acquire_steps(self.library,actor,command,before_commit=lambda:fence(),
-                                allow_staged_revisions=True,connector_generation=lease.generation,
+                                allow_staged_revisions=True,allow_stage_eviction=allow_eviction,connector_generation=lease.generation,
                                 **({"tweet_transport":self._live_tweet_transport(lease,mutate),
                                     "progress":lambda phase: mutate(lambda:live.step("timeline_fallback",index=index))
                                         if phase=="timeline_fallback" else None}

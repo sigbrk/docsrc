@@ -727,7 +727,7 @@ class Staging:
                    for table in tables)
 
     def stage(self, actor: Actor, command: IntakeRequest,*,initial_filtered: bool=False,
-              reject_saved: bool=False) -> StageReceipt:
+              reject_saved: bool=False, allow_eviction: bool=True) -> StageReceipt:
         actor.require(command.collection)
         require_collection_writable(self.db,command.collection)
         if not (actor.can_stage or actor.can_save):
@@ -797,7 +797,8 @@ class Staging:
             return self._receipt(existing, command.request_id)
         candidate_id = uuid4().hex
         payload_id,victims = self._write_payload(command.collection, candidate_id, plan, blobs,
-                                                 new_candidate=True,initial_filtered=initial_filtered)
+                                                 new_candidate=True,initial_filtered=initial_filtered,
+                                                 allow_eviction=allow_eviction)
         now = _now()
         with self.db:
             self.db.execute("UPDATE stage_payloads SET status='owned' WHERE id=? AND status='writing'", (payload_id,))

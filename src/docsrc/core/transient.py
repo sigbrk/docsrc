@@ -129,7 +129,7 @@ def recover(library,collection):
 
 def admit(library, actor: Actor, collection: str, packet: DocumentPacket, assessment: dict,
           *, now=None, candidate_id=None, request_id: str | None=None, record_forward=None,
-          transfer_request: str|None=None) -> dict:
+          transfer_request: str|None=None, allow_eviction: bool=True) -> dict:
     """Admission is invoked only by authorized automatic policy or owner review.
 
     Persist intent before creating files; publish immutable event and queue
@@ -138,7 +138,8 @@ def admit(library, actor: Actor, collection: str, packet: DocumentPacket, assess
     that transaction.
     """
     return _admit_packets(library,actor,collection,((packet,assessment),),now=now,
-        candidate_id=candidate_id,request_id=request_id,record_forward=record_forward,transfer_request=transfer_request)
+        candidate_id=candidate_id,request_id=request_id,record_forward=record_forward,
+        transfer_request=transfer_request,allow_eviction=allow_eviction)
 
 
 @dataclass(frozen=True)
@@ -230,7 +231,7 @@ def _record_existing_forward(db,collection,result,assessment,stamp,record_forwar
 
 
 def _admit_packets(library,actor,collection,items,*,now=None,candidate_id=None,request_id=None,
-                   record_forward=None,transfer_request=None,handoff: _ReviewHandoff|None=None):
+                   record_forward=None,transfer_request=None,handoff: _ReviewHandoff|None=None,allow_eviction=True):
     from . import delivery
     from .staging import Staging, StagingCapacityExceeded, FREE_RESERVE
 
@@ -293,7 +294,7 @@ def _admit_packets(library,actor,collection,items,*,now=None,candidate_id=None,r
                              usage["installation_bytes"]+added-usage["installation_max_bytes"])
             if count_needed or bytes_needed:
                 # Separate connector copies can reclaim eligible Set aside items.
-                if not slot_released and actor.id.startswith("connector-") and usage["overflow_policy"]=="oldest-first":
+                if allow_eviction and not slot_released and actor.id.startswith("connector-") and usage["overflow_policy"]=="oldest-first":
                     victims=staging._eviction_plan(collection,candidate_id or "",count_needed,bytes_needed,allow_inbox=False)
                 if not victims:
                     if count_needed:

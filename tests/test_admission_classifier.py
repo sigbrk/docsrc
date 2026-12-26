@@ -221,8 +221,7 @@ class AdmissionIntegrationTest(unittest.TestCase):
             item=scheduler.configure(LOCAL_OWNER,definition)
             poll=scheduler.poll_steps(LOCAL_OWNER,item["id"],author_url=author)
             try:
-                enrich=poll.send(next(poll).work())
-                inference=poll.send(enrich.work())
+                inference=poll.send(next(poll).work())
                 self.assertEqual(inference.connector_generation,item["generation"])
                 response=inference.work()
                 infer.assert_called_once()
@@ -564,6 +563,94 @@ class AdmissionIntegrationTest(unittest.TestCase):
             self.assertEqual(poll["acceptance"]["evicted"],1)
             self.assertEqual(scheduler.poll(LOCAL_OWNER,"reference-fixture")["counts"],{"replayed":1})
             self.assertEqual(stage.capacity(LOCAL_OWNER)["evicted_count"],1)
+
+    def start_normal_archive(self,scheduler):
+        item=scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",
+            settings={"accounts":[{"author_url":"https://x.com/fixture","enabled":False,
+                "media":"none","include_thread":False,"initial_archive":{"normal_processing":True}}]}))
+        scheduler.control(LOCAL_OWNER,item["id"],item["revision"],enabled=True)
+
+    def step_archive(self,scheduler):
+        self.now+=timedelta(seconds=31)
+        scheduler.run_due(LOCAL_OWNER)
+        return scheduler.list(LOCAL_OWNER)[0]["authors"][0]["archive"]
+
+    def test_archive_waits_if_inbox_fills_during_classification(self):
+        from test_staging import command,packet,action
+        from test_twitter_timeline import NOW,node,page
+        self.now=NOW
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            self.configured(lib)
+            stage=Staging(lib)
+            stage.configure_limits(LOCAL_OWNER,"reference",max_items=1,max_bytes=1048576,overflow="oldest-first")
+            calls=[]
+            def get(url,*_):
+                calls.append(url)
+                return page(node(42,text="New market trends in consumer products."),bottom="frozen")
+            scheduler=Scheduler(lib,get=get,clock=self.clock)
+            self.start_normal_archive(scheduler)
+            def step():
+                return self.step_archive(scheduler)
+            def checkpoint():
+                state=json.loads(db.execute("SELECT state FROM connector_archives").fetchone()[0])
+                return state["cursor"],state["pending"][0]["admission"]["request_id"]
+            self.assertEqual(step()["pending"],1)
+            frozen=checkpoint()
+            inbox=[]
+            write=Staging.stage
+            def fill_last_slot(staging,*args,**kwargs):
+                inbox.append(write(stage,LOCAL_OWNER,command("inbox",packet("inbox"))))
+                return write(staging,*args,**kwargs)
+            with patch.object(classifier,"infer",return_value=result(assessment(0,relevance="irrelevant"))) as infer:
+                with patch.object(Staging,"stage",fill_last_slot):
+                    waiting=step()
+                self.assertEqual(waiting["wait"]["reason"],"staging_capacity",waiting)
+                self.assertEqual(stage.capacity(LOCAL_OWNER)["evicted_count"],0)
+                self.assertEqual(stage.show(LOCAL_OWNER,inbox[0].candidate_id)["state"],"inbox")
+                self.assertFalse(db.execute("SELECT 1 FROM connector_items").fetchone())
+                self.assertEqual(checkpoint(),frozen)
+                scheduler=Scheduler(lib,get=get,clock=self.clock)
+                self.assertEqual(step()["wait"]["reason"],"staging_capacity")
+                self.assertEqual(checkpoint(),frozen)
+                stage.review(LOCAL_OWNER,action("free-slot",inbox[0],"discard"))
+                resumed=step()
+                self.assertEqual(resumed["counts"].get("filtered"),1,resumed)
+                self.assertEqual(resumed["pending"],0)
+                self.assertEqual(len(calls),1)
+                self.assertEqual(infer.call_count,1)
+                self.assertEqual(stage.capacity(LOCAL_OWNER)["set_aside_items"],1)
+                self.assertEqual(stage.capacity(LOCAL_OWNER)["evicted_count"],0)
+
+    def test_archive_delivery_copy_does_not_evict_a_filtered_post(self):
+        from test_twitter_timeline import NOW,node,page
+        self.now=NOW
+        review=assessment()
+        review["archival_value"]={"label":"durable","confidence":.2}
+        judgments=[result(assessment(relevance="irrelevant")),result(review)]
+        with open_installation(self.state) as (i,db),patch.object(classifier,"infer",side_effect=judgments) as infer:
+            lib=Library(i,db)
+            self.configured(lib)
+            stage=Staging(lib)
+            stage.configure_limits(LOCAL_OWNER,"reference",max_items=2,max_bytes=1048576,overflow="oldest-first")
+            payload=page(node(42,text="Market trends in consumer products."),
+                         node(43,text="Different economic indicators."))
+            scheduler=Scheduler(lib,get=lambda *_:payload,clock=self.clock)
+            self.start_normal_archive(scheduler)
+            def step():
+                return self.step_archive(scheduler)
+            self.assertEqual(step()["pending"],2)
+            self.assertEqual(step()["pending"],1)
+            waiting=step()
+            self.assertEqual(waiting["wait"]["reason"],"staging_capacity",waiting)
+            usage=stage.capacity(LOCAL_OWNER)
+            self.assertEqual((usage["set_aside_items"],usage["inbox_items"],usage["evicted_count"]),(1,1,0))
+            self.assertEqual(usage["transient_items"],0)
+            stage.configure_limits(LOCAL_OWNER,"reference",max_items=3,max_bytes=1048576)
+            self.assertEqual(step()["pending"],0)
+            usage=stage.capacity(LOCAL_OWNER)
+            self.assertEqual((usage["transient_items"],usage["evicted_count"]),(1,0))
+            self.assertEqual(infer.call_count,2)
 
     def _full_twitter_batch(self,lib):
         from test_twitter_timeline import NOW,node,page

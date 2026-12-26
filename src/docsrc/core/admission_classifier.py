@@ -1322,7 +1322,8 @@ def record_automatic_delivery(db,actor: Actor,collection: str,request_id: str,ve
 
 
 def admit_automatic_delivery(library,actor: Actor,collection: str,request_id: str,
-                            assessment: dict,packets: tuple[DocumentPacket,...],candidate_id: str|None) -> list[str]:
+                            assessment: dict,packets: tuple[DocumentPacket,...],candidate_id: str|None,
+                            *,allow_eviction: bool=True) -> list[str]:
     """Canonical automatic transient intake, with exact audit and custody receipts."""
     from dataclasses import asdict
     from . import transient
@@ -1333,7 +1334,8 @@ def admit_automatic_delivery(library,actor: Actor,collection: str,request_id: st
     for packet in packets:
         public=public_assessment(assessment,asdict(packet.metadata),packet.provenance.observed_at.isoformat())
         admitted=transient.admit(library,actor,collection,packet,public,candidate_id=candidate_id,
-                                 request_id=request_id,transfer_request=request_id if transfer else None)
+                                 request_id=request_id,transfer_request=request_id if transfer else None,
+                                 allow_eviction=allow_eviction)
         versions.append(admitted["version_id"])
         if admitted.get("transferred"):
             return versions

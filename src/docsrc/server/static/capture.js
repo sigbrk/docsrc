@@ -3460,10 +3460,19 @@ function editArchiveQuota(q,label,pollOnly=false){
     (twitter?" X history can also use unused live request slots.":""));
   const form=append(dialog,"form","");form.className="form-grid";
   const auto=q.rate.automatic,manual=q.rate.overrides;
-  const presets=Object.entries(auto.presets||{});
+  // Only limits are saved. Group plans with identical limits so reopening
+  // the editor never appears to select a different plan.
+  const presets=[];
+  const presetValues=plan=>[plan.requests_per_hour,plan.concurrency,...Object.keys(auto.endpoints||{}).map(name=>plan.endpoints[name])];
+  for(const [key,plan] of Object.entries(auto.presets||{})){
+    const values=presetValues(plan);
+    const match=presets.find(p=>p.values.every((v,i)=>v===values[i]));
+    if(match)match.label+=" / "+humanLabel(key);
+    else presets.push({key,label:humanLabel(key),values});
+  }
   const preset=presets.length?connectorControl(form,"Plan preset","",{choices:[
-    ["","Custom limits"],["auto","Automatic"],...presets.map(([key,value])=>
-      [key,humanLabel(key)+" · "+value.requests_per_hour/3600+" QPS"])]}):null;
+    ["","Custom limits"],["auto","Automatic"],...presets.map(({key,label,values})=>
+      [key,label+" · "+values[0]/3600+" QPS"])]}):null;
   if(preset)quietText(form,"Select the plan shown in your provider dashboard. A preset sets the hourly limit, search limit and concurrency. QPS counts request starts per second.");
   const rates=[null,1,5,10,20,30,60,120,240,360,480,720,960,1800,3600,7200,10800,14400,18000,28800,36000,54000,72000];
   function limitSlider(label,choices,current,display){
@@ -3483,18 +3492,18 @@ function editArchiveQuota(q,label,pollOnly=false){
     v=>v==null?"Auto · "+auto.concurrency:String(v));
   const endpoints=Object.entries(auto.endpoints||{}).map(([name,value])=>
     [name,rateSlider(humanLabel(name)+" request limit",manual.endpoints?.[name],value)]);
-  const share=pollOnly?{read:()=>0}:choiceSlider(form,"Archive allocation",[0,1,2,5,10,15,20,25,30,40,50,75,100],q.share_percent,v=>v+"%");
+  const share=pollOnly?{read:()=>0}:choiceSlider(form,"Archive allocation",[0,1,2,5,10,15,20,25,30,33,40,50,75,100],q.share_percent,v=>v+"%");
   const summary=quietText(form,"");
   const controls=[capacity,parallel,...endpoints.map(([,slider])=>slider)];
-  const presetValues=plan=>[plan.requests_per_hour,plan.concurrency,...endpoints.map(([name])=>plan.endpoints[name])];
   const update=()=>{
     if(preset)preset.value=controls.every(s=>s.read()==null)?"auto":
-      presets.find(([,plan])=>presetValues(plan).every((v,i)=>v===controls[i].read()))?.[0]||"";
+      presets.find(p=>p.values.every((v,i)=>v===controls[i].read()))?.key||"";
     const hourly=capacity.read()??auto.requests_per_hour;
     const effective=q.rate.dynamic?hourly:Math.min(hourly,q.provider_pacing_limit??hourly);
     const notes=[];
     if(!pollOnly)notes.push(formatNumber(Math.floor(effective*share.read()/100))+" allocated archive requests per hour");
     if(share.read()>=50)notes.push("Live and archive requests alternate when both are ready");
+    else if(share.read()>0)notes.push("About 1 in "+Number((100/share.read()).toFixed(1))+" request starts goes to archival when both are ready");
     if(effective<hourly)notes.push("Provider pacing limits capacity to "+formatNumber(effective)+"/h");
     if((q.rate.dynamic&&hourly>auto.requests_per_hour)||endpoints.some(([name,s])=>s.read()>auto.endpoints[name]))
       notes.push("Above the automatic rate. Check your plan to avoid throttling.");
@@ -3808,6 +3817,7 @@ function archiveWaitLabel(reason,backend,limit){
     provider_cooldown:"Provider rate-limit cooldown",
     provider_backoff:"Waiting after a provider error",
     archive_retry:"Waiting to retry",
+    staging_capacity:"Staging full · Free space in Inbox or Set aside to resume automatically",
     provider_pacing:"Waiting for provider request spacing",
     archive_pacing:"Archive request spacing"+spacing,
     live_poll:"Next slot reserved for a scheduled poll",
