@@ -241,9 +241,15 @@ then 24 hours before trying FxTwitter again on a due poll. A successful free
 poll resets the delay. Initial backfills and full archives prefer TwexAPI.
 The separate adaptive poll interval setting controls frequency.
 
-Adaptive also schedules paid profile checks every 1–24 hours according to
-observed activity. These checks revisit recent posts. Ordinary successful
-FxTwitter polls do not create paid search jobs. Posts can still be missed.
+**Adaptive paid verification** defaults to daily for every author. Change it
+in Connector settings or set `verification_hours` in `[settings]` (1–168 hours,
+default 24). **Off** (`0`) disables scheduled checks while keeping failure
+fallback, backfills and recovery available. A successful paid live poll resets
+the timer. Checks use the next eligible poll. When a free retry and a paid
+check are due together, FxTwitter goes first. A check samples recent profile
+posts, aiming for about one page of overlap on active accounts. An outstanding
+live window may require additional pages. Ordinary successful FxTwitter polls
+do not create paid search jobs. Posts can still be missed.
 Previously recorded gaps keep their recovery path. **Telemetry → Overview**
 shows per-author routes, free pages, fallbacks, checks and late discoveries.
 Estimated savings use 5 credits per free result before extra checks and retries.
@@ -334,7 +340,7 @@ provider guarantees a complete account history.
 **Archive recovery.** FxTwitter fallback preserves the last TwexAPI history
 cursor. After pending items settle, Docsrc can recheck fallback pages when
 credits return. If the fallback ends or denies access while credits are
-exhausted, the running job rechecks the balance using the configured backoff.
+exhausted, the running job waits for the shared balance check.
 Resume explicitly paused jobs after resolving their displayed error. A rejected
 archive cursor restarts pagination once under the original cutoff. Changing
 providers without a matching cursor also requires replay. Saved identities and
@@ -352,13 +358,13 @@ default TwexAPI archive cutoff is 720 combined requests per hour, with 10% (72)
 allocated to history plus elapsed unused live slots. Credits are billed separately
 by endpoint. Archive cutoffs limit historical work and leave live polling enabled.
 
-The X status card shows the last observed balance for this service process.
-Fresh polls check [GET /balance](https://docs.twexapi.io/api-reference/balance-endpoints/get-balance-api-balance-get)
+**Credits and top-ups.** While funded, fresh TwexAPI polls check
+[GET /balance](https://docs.twexapi.io/api-reference/balance-endpoints/get-balance-api-balance-get)
 when there is room for the check and two timeline attempts. History checks at
 job start. USD balances convert at 100,000 credits per USD. Zero balance or an
 explicit insufficient-credit error raises a dismissible dashboard notice and
-routes reads to FxTwitter. Top up in the TwexAPI dashboard. The next fresh poll
-checks again. A [403](https://docs.twexapi.io/guides/error-handling) can also mean
+suspends paid reads across the installation, including after a service restart.
+Eligible requests continue on FxTwitter. A [403](https://docs.twexapi.io/guides/error-handling) can also mean
 restricted access, so a generic denial falls back without a credit alert.
 For a TwexAPI 429, the scheduler keeps the cursor and retries the same page.
 The cooldown begins at 10 seconds and doubles on repeated throttling up to
@@ -366,6 +372,31 @@ five minutes. Longer provider retry hints take precedence within the seven-day
 safety limit. The archive panel and progress ladder link errors and fallback
 steps to the original request. Open the details for the status, redacted
 rate-limit message and any retry time. Older responses may lack these details.
+
+After topping up, use **Check balance now** in **Settings → Credentials** or
+**X / Twitter → Telemetry → TwexAPI**. Alternatively, the running X scheduler
+checks once every 24 hours while out of credits, subject to shared rate limits.
+A failed check leaves the suspension in place. A confirmed positive balance
+automatically releases it. Explicitly paused jobs stay paused.
+
+The TwexAPI telemetry tab estimates remaining credits from the last balance
+minus subsequent successful reads. Page capacity uses observed costs per
+timeline page, with a 20-result fallback until there is a sample. The lookup
+estimate adds the observed paid lookup cost per page. Each capacity estimate
+uses the entire balance independently. Billing assumptions are 5 credits per
+timeline result, 5 per thread or status lookup and 15 per dated search result,
+with a minimum of one result for successful empty pages.
+
+Days left use hourly totals for the past seven days, with at least one day
+of exposure for new installations. **Current live polling** includes Adaptive.
+**Adaptive authors only** isolates the paid cost of that subset.
+**Live if Adaptive pages were paid** adds the estimated cost of free Adaptive
+timeline results to current live spend. **All activity including archival**
+also covers backfills, recovery and lookups. A dash means there was no
+observed spend for that scenario. Actual charges, other clients and future
+activity can differ. Docsrc stores balance and aggregate counts in
+`twexapi-usage.json` in the state directory. Replacing or removing the key
+in Settings clears those estimates.
 
 
 One instance owns one collection. The dashboard explicitly displays the currently selected destination collection and provider type, without exposing the internal connector ID; switch collections before creating a connector for another destination. Only provider types not already configured in that collection are selectable when creating a connector. For Twitter, the dashboard exposes admission per account, resolving previously inherited admission to its effective value; the portable format still supports the connector default. RSS retains a per-feed fallback for unmatched authors and PubMed retains its connector-wide admission policy. Media and feed limits use the shared size sliders, with compact binary labels (e.g. 512K, 8M) and exact byte values in the tooltip, accessible value and stored definitions. Nonstandard saved values remain selectable; unset feed limits use the configured server default. Configure the existing scheduler, for example with a TOML definition:

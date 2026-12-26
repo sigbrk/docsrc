@@ -49,7 +49,7 @@ field("lan-warning").hidden=location.protocol!=="http:"||["127.0.0.1","localhost
 function scopedPath(path) {
   if(selectedCollection && path.startsWith("/api/v2/") &&
      !path.startsWith("/api/v2/session") && path!=="/api/v2/access" && path!=="/api/v2/models/codex" && path.split("?")[0]!=="/api/v2/collections" &&
-     path!=="/api/v2/settings/server-transfers" && path!=="/api/v2/settings/credentials" && path!=="/api/v2/settings/manual-media" &&
+     path!=="/api/v2/settings/server-transfers" && path!=="/api/v2/settings/credentials" && path!=="/api/v2/settings/twexapi/balance" && path!=="/api/v2/settings/manual-media" &&
      !path.startsWith("/api/v2/collections/")) {
     return "/api/v2/collections/"+selectedCollection+path.slice("/api/v2".length);
   }
@@ -2179,6 +2179,41 @@ field("staging-limits").onsubmit=report(async()=>{
     max_bytes:Number(field("max-bytes").value),overflow_policy:field("staging-overflow").value});
   await settings();announce("Staging limits saved.");
 });
+function balanceControls(parent,info={},credentials=false){
+  if(info.checked_at)quietText(parent,"Last balance check · "+absoluteDate(info.checked_at));
+  if(info.next_check)quietText(parent,"Paid requests suspended · Next balance check "+absoluteDate(info.next_check));
+  if(info.check_error)quietText(parent,info.check_error).classList.add("warning-text");
+  const check=button(panelActions(parent),"Check balance now",async()=>{
+    check.disabled=true;
+    try{
+      const result=await call("/api/v2/settings/twexapi/balance",{});
+      const message=result.exhausted?"TwexAPI credits exhausted. Paid requests remain suspended.":
+        "TwexAPI balance · "+formatNumber(result.credits)+" credits";
+      if(credentials)await loadProviderCredentials(message);
+      else await refreshConnectors();
+      announce(message);
+    }finally{check.disabled=false;}
+  },"quiet");
+  check.disabled=!twexReady;
+  const f=info.forecast;
+  if(!f)return;
+  if(credentials){
+    quietText(parent,"Estimated remaining · "+formatNumber(f.remaining)+" credits");
+    return;
+  }
+  append(parent,"h4","Estimated use of "+formatNumber(f.remaining)+" remaining credits");
+  connectorFacts(parent,[["Timeline pages only",formatNumber(f.pages)],
+    ["Pages with typical lookups",f.pages_with_lookups==null?"No page history":formatNumber(f.pages_with_lookups)],
+    ["Thread or status lookups",formatNumber(f.lookups)],["Dated search results",formatNumber(f.search_results)]]);
+  quietText(parent,"Each estimate uses the whole balance. "+(f.page_samples?
+    "Based on "+formatNumber(f.page_samples)+" paid timeline pages and observed lookup costs.":
+    "Assumes 20 results per timeline page until page history is available."));
+  const rows=[["paid_live","Live if Adaptive pages were paid"],["adaptive","Adaptive authors only"],
+    ["live","Current live polling"],["combined","All activity including archival"]];
+  tableRows(parent,"TwexAPI balance projections",["Usage","Credits / day","Days left"],rows.map(([key,label])=>
+    [label,formatNumber(f.daily[key]),f.days[key]==null?"—":f.days[key]>0&&f.days[key]<0.1?"<0.1":formatNumber(f.days[key])]));
+  quietText(parent,"Installation-wide estimates over "+f.days_sampled+(f.days_sampled===1?" day":" days")+", up to 7. The first row adds the estimated cost of free Adaptive pages. A dash means no paid use was observed. Other clients and billing adjustments are excluded.");
+}
 const providerCredentialPath="/api/v2/settings/credentials";
 let providerCredentialLoad=0;
 async function loadProviderCredentials(message=""){
@@ -2204,6 +2239,7 @@ async function loadProviderCredentials(message=""){
       const state=item.status||(item.blocked?"read only":saved?"saved":"not configured");
       badge(heading,state,state==="readable"?"good":state==="unreadable"?"danger":undefined);
       if(cookie&&item.location)quietText(row,item.location).style.overflowWrap="anywhere";
+      if(item.provider==="twexapi"&&data.twexapi_ready)balanceControls(row,data.twexapi,true);
       if(item.blocked){quietText(row,item.blocked);continue;}
       const actions=panelActions(row);
       const edit=(saved?"Replace ":"Add ")+label+(cookie?" cookies":" key");
@@ -3633,7 +3669,7 @@ function syncConnectorProgressNotices(items){
   const seenArchives=new Set();
   if(visibleConnectors(items).some(item=>item.twexapi?.exhausted)){
     progressNotice("twexapi-credits","TwexAPI credits exhausted",{state:"blocked",
-      detail:"X is using FxTwitter. Top up at twexapi.io/dashboard to resume TwexAPI on the next fresh poll."});
+      detail:"X is using FxTwitter. After topping up, use Check balance now in Settings → Credentials or wait for the daily check."});
   }else removeProgressNotice("twexapi-credits");
   const showScheduled=scheduledPollNotificationsEnabled();
   let scheduled=null;
@@ -5000,8 +5036,14 @@ function connectorMemberDetails(parent,item,source,progress,inProgress,pending,d
   connectorCollectionMetrics(parent,source);
   if(progress||inProgress||pending)connectorProgress(parent,item,source,progress,inProgress,pending);
   if(item.definition.kind==="youtube")connectorCaptionQueue(parent,source,item);
-  if(source.routing)quietText(parent,"Adaptive · "+(source.effective_backend==="twexapi"?"TwexAPI":"FxTwitter")+
-    (source.routing.until>item.status_at?" · Retry FxTwitter after "+absoluteDate(source.routing.until):""));
+  if(source.routing){
+    const r=source.routing;
+    const check=!r.check_at?"Paid verification off":item.twexapi?.exhausted?"Paid verification suspended":
+      r.check_at>item.status_at?"Paid verification eligible "+absoluteDate(r.check_at):"Paid verification due";
+    const retry=r.until>item.status_at?"Retry FxTwitter after "+absoluteDate(r.until):
+      r.until&&source.effective_backend==="twitter"?"FxTwitter retry first":"";
+    quietText(parent,["Adaptive",source.effective_backend==="twexapi"?"TwexAPI":"FxTwitter",retry,check].filter(Boolean).join(" · "));
+  }
   connectorWindowStats(parent,source,item.generation+":"+source.author_url);
   archiveStatus(parent,item,source,desired);
 }
@@ -5463,6 +5505,7 @@ function backendTelemetry(row,item,before){
     if(b.id==="twexapi"){
       const line=quietText(body,(t?.credits==null?"Balance unavailable":formatNumber(t.credits)+" credits")+" · ");
       const topUp=append(line,"a","Top up at TwexAPI");topUp.href="https://twexapi.io/dashboard";topUp.target="_blank";topUp.rel="noopener noreferrer";
+      balanceControls(body,t);
     }
     const end=Math.floor(Date.parse(item.status_at)/3600000);
     connectorActivity(body,{buckets:b.hourly.map((h,i)=>({start:new Date((end-23+i)*3600000).toISOString(),
@@ -7282,6 +7325,10 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
     const backendHelp="Adaptive uses FxTwitter for live polls, with paid TwexAPI fallback, periodic checks and historical pages. To enable TwexAPI, add a key in Settings → Credentials → API keys. Each backend has its own quota in Scheduler. TwexAPI returns up to 20 posts per page. A fresh poll checks credits when the request budget permits.";
     const backend=control(panel,"Default X backend",values.backend||"fxtwitter",{choices:backends});
     for(const option of backend.querySelectorAll("option[value=twexapi],option[value=adaptive]"))option.disabled=!twexReady;
+    const verification=choiceSlider(panel,"Adaptive paid verification",[0,1,3,6,12,24,48,72,168],
+      twitterSetting(values,"verification_hours"),v=>!v?"Off":v===24?"Daily":v===168?"Weekly":"Every "+v+" h");
+    numericFields.push({key:"verification_hours",...verification});
+    help(verification.input,"Sample recent posts on the next due poll. Off disables periodic checks. Failure fallback and historical requests can still use credits.");
     const hybrid=control(panel,"Prefer FxTwitter for thread lookups",values.hybrid_threads??false,{type:"checkbox"});
     help(hybrid,"Use free thread and status requests first with paid fallback. Historical archival can buffer up to three pages while waiting for FxTwitter. This can slow down archival.");
     numericFields.push({key:"archive_buffer_pages",...choiceSlider(panel,"Hybrid archive buffer · including current page",

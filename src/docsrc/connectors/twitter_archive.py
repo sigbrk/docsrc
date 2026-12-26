@@ -67,7 +67,7 @@ class TwitterHistory:
         limits=PollLimits(**self.definition.budget.model_dump())
         def read(url,size,host,**options):
             if host==twex.HOST:
-                return twex.fetch(self.lib.installation.state,url,size,host,include_reposts=self.account.include_reposts,**options)
+                return twex.fetch(self.lib.installation.state,url,size,host,include_reposts=self.account.include_reposts,lane="history",**options)
             return self.scheduler.get(url,size,host)
         get=scoped_fetch(frozenset({HOST,"publish.twitter.com",twex.HOST}),read,limits,
                          time.monotonic()+limits.seconds)
@@ -304,7 +304,7 @@ class TwitterHistory:
                     state.update(cursor=state.pop("verify_cursor"),seen=[],exhausted=False)
                     for key in ("fallback_scan","retry_fx","retry_page"):
                         state.pop(key,None)
-                elif state["exhausted"] and state.get("balance_checked"):
+                elif state["exhausted"] and (route=="exhausted" or state.get("balance_checked")):
                     state.pop("balance_checked")
                     if route=="exhausted":
                         state["waiting_for_credits"]=True
@@ -315,6 +315,7 @@ class TwitterHistory:
                 return None
             if (self.config.uses_twex(self.account) and not state.get("balance_checked")
                     and twex.configured(self.lib.installation.state)
+                    and not twex.status(self.lib.installation.state).get("exhausted")
                     and self.definition.budget.bytes>=twex.BALANCE_BYTES):
                 state.pop("fallback_reason",None)
                 def balance():

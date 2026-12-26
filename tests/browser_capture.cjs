@@ -1363,6 +1363,15 @@ async function assertArchiveHttpInspector(page,publication){
       assert.equal(await key.getAttribute("type"),"password");
       await key.fill("synthetic-initial");
       await save();
+      let checks=0;
+      await page.route("**/settings/twexapi/balance",route=>{
+        assert.equal(new URL(route.request().url()).pathname,"/api/v2/settings/twexapi/balance");
+        assert.equal(route.request().method(),"POST");checks++;
+        return route.fulfill({json:{credits:123}});
+      });
+      await action("Check balance now").click();
+      await page.locator("#provider-credential-status").filter({hasText:/123 credits/}).waitFor();
+      assert.equal(checks,1);
       await action("Replace TwexAPI key").click();
       assert.equal(await key.inputValue(),"");
       await key.fill("synthetic-rotated");
@@ -1425,6 +1434,8 @@ async function assertArchiveHttpInspector(page,publication){
       await page.evaluate(()=>refreshConnectors());
       await page.waitForFunction(()=>document.querySelector('option[value="twexapi"]:enabled'));
       await backend.selectOption("adaptive");
+      const verification=card.getByRole("slider",{name:"Adaptive paid verification",exact:true});
+      await verification.press("Home");
       await card.getByLabel("Prefer FxTwitter for thread lookups").check();
       await card.getByRole("button",{name:"Save connector",exact:true}).click();
       await card.getByLabel("Default X backend",{exact:true}).waitFor({state:"detached"});
@@ -1432,6 +1443,9 @@ async function assertArchiveHttpInspector(page,publication){
       await card.getByText(/TwexAPI · Balance unavailable/).waitFor();
       await card.getByRole("region",{name:"Adaptive polling · cumulative estimates"}).waitFor();
       assert.equal(await page.evaluate(()=>connectorItems.find(c=>c.definition.kind==="twitter").definition.settings.hybrid_threads),true);
+      assert.equal(await page.evaluate(()=>connectorItems.find(c=>c.definition.kind==="twitter").definition.settings.verification_hours),0);
+      await providerView(card,"details");
+      await card.getByText(/Paid verification off/).waitFor();
       await card.getByRole("button",{name:"Connector settings",exact:true}).click();
       await backend.selectOption("twexapi");
       await card.getByLabel("Prefer FxTwitter for thread lookups").uncheck();
@@ -1558,7 +1572,9 @@ async function assertArchiveHttpInspector(page,publication){
         endpoint:"/twitter/tweets-replies/page",body_note:"TwexAPI rejected authentication.",at:failure.at}}));
       await page.route("**/connectors/status",async route=>{
         const response=await route.fetch(),data=await response.json();
-        data.items[0].twexapi={credits:balance,checked_at:new Date().toISOString(),exhausted:!balance};
+        data.items[0].twexapi={credits:balance,checked_at:new Date().toISOString(),exhausted:!balance,
+          forecast:{remaining:balance,days_sampled:7,page_samples:30,pages:100,pages_with_lookups:80,
+            lookups:2000,search_results:666,daily:{combined:500},days:{combined:20}}};
         if(showFallback){
           const item=data.items[0],source=item.authors[0],reason="TwexAPI HTTP 401";
           source.archive={status:"running",counts:{saved:0,existing:0,skipped:0},pending:0,
@@ -1586,6 +1602,10 @@ async function assertArchiveHttpInspector(page,publication){
       balance=800;
       await page.evaluate(()=>refreshConnectors());
       await card.getByText(/800 credits as of/).waitFor();
+      await backendTabs.getByRole("button",{name:"TwexAPI",exact:true}).click();
+      await card.getByRole("region",{name:"TwexAPI balance projections"}).getByText("20",{exact:true}).waitFor();
+      await card.getByRole("button",{name:"Check balance now"}).waitFor();
+      await backendTabs.getByRole("button",{name:"Overview",exact:true}).click();
       const checkFailure=async control=>{
         await control.click({timeout:4000});
         const modal=page.getByRole("dialog",{name:"HTTP 401 response details"});

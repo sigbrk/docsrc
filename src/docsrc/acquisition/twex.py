@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 from math import ceil
-from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 import json
 from pathlib import Path
@@ -11,7 +10,8 @@ from contextlib import nullcontext
 from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlencode, urlsplit
 
-from . import network, pacing
+from . import network, pacing, twex_credits as usage
+from .twex_credits import status, update as _update, clear as clear_status
 from .tweet_identity import repost_text
 from .provider_read import request_observer
 from .cookies import CookieAccessError
@@ -28,9 +28,6 @@ LOOKUP = BASE + "/twitter/tweets/lookup"
 BALANCE = BASE + "/balance"
 BALANCE_BYTES = network.MAX_ERROR_JSON_BYTES
 PREFIX = "twexapi:"
-# Schedulers are short-lived. Share the last observation within this service
-# process, scoped to the installation that owns the credential.
-_status: dict[Path, dict] = {}
 
 
 # Starter allows one request every five seconds, including adjacent calls
@@ -45,23 +42,11 @@ def configured(state: Path) -> bool:
         return False
 
 
-def status(state: Path) -> dict:
-    return _status.get(state, {}).copy()
-
-
-def _update(state: Path, **values) -> None:
-    _status[state] = {**status(state), **values}
-
-
 def key(state: Path) -> str:
     token = api_key("twexapi", state)
     if not token:
         raise CookieAccessError("Set the TwexAPI key in Settings → Credentials.")
     return token
-
-
-def clear_status(state: Path) -> None:
-    _status.pop(state, None)
 
 
 def credits(data: object) -> int:
@@ -89,7 +74,7 @@ def _error(state: Path, code: int, detail: str) -> str:
         _update(state, exhausted=True, credits=None, problem=None)
         return "TwexAPI reported insufficient credits. Top up on the TwexAPI dashboard."
     if code == 401 or (code == 403 and "not authenticated" in detail.lower()):
-        _update(state, problem="key", exhausted=False)
+        _update(state, problem="key")
         if re.search(r"invalid auth_token|could not authenticate you", detail, re.I):
             return ("TwexAPI reported an X authentication failure on a public read. "
                     "This endpoint needs no X cookies. If balance checks succeed, contact TwexAPI with the Ray ID.")
@@ -104,7 +89,7 @@ def _error(state: Path, code: int, detail: str) -> str:
     return "TwexAPI could not complete this request."
 
 
-def fetch(state: Path, url: str, size: int, host: str, *, payload=None, include_reposts=False) -> bytes:
+def fetch(state: Path, url: str, size: int, host: str, *, payload=None, include_reposts=False, lane="live") -> bytes:
     if host != HOST or url not in (PAGE, SEARCH, THREAD, LOOKUP, BALANCE):
         raise ValueError("unexpected TwexAPI endpoint")
     try:
@@ -113,7 +98,13 @@ def fetch(state: Path, url: str, size: int, host: str, *, payload=None, include_
         _update(state, problem="key")
         raise network.ProviderResponseError("Check the TwexAPI key in Settings → Credentials.") from None
     with pacing.request(state, "twexapi", STARTER_GAP):
-        return _observed_fetch(state, url, size, token, payload, include_reposts)
+        if url != BALANCE and status(state).get("exhausted"):
+            raise network.ProviderResponseError("TwexAPI credits exhausted. Check balance after topping up.")
+        response = _observed_fetch(state, url, size, token, payload, include_reposts)
+        if url != BALANCE:
+            endpoint = "page" if url == PAGE else "search" if url == SEARCH else "lookup"
+            usage.record(state, lane, endpoint, response.parsed.get("billable_rows", 1))
+        return response
 
 
 def _observed_fetch(state, url, size, token, payload, include_reposts):
@@ -182,11 +173,12 @@ def _fetch(state, url, size, token, payload, include_reposts):
             raise error
         if url == BALANCE:
             amount = credits(obj["data"])
-            _update(state, credits=amount, checked_at=datetime.now(timezone.utc).isoformat(),
+            _update(state, credits=amount, checked_at=usage.now().isoformat(),
                     exhausted=amount == 0, problem=None)
             return raw
         result = normalize(url, obj, payload, include_reposts=include_reposts)
-        _update(state, problem=None, exhausted=False)
+        if status(state).get("problem"):
+            _update(state, problem=None)
         return TweetResponse(raw, url, result)
     except (ValueError, KeyError, AttributeError, TypeError, InvalidOperation, OverflowError, RecursionError):
         error = network.ProviderResponseError("Invalid TwexAPI response.")
@@ -285,7 +277,7 @@ def normalize(url: str, obj: dict, payload: dict | list, *, include_reposts=Fals
     return {"code": 200, "tweet": focal}
 
 
-def tweet_transport(state: Path, live_http, *, request_scope=None, prefer_fx=False):
+def tweet_transport(state: Path, live_http, *, request_scope=None, prefer_fx=False, lane="live"):
     """Use the same thread and status routing in scheduled and reviewed saves."""
     def transport(url, *, media=False, retries=2, limit=None):
         if media:
@@ -296,7 +288,7 @@ def tweet_transport(state: Path, live_http, *, request_scope=None, prefer_fx=Fal
                 return live_http(endpoint, retries=retries, limit=size,
                                  request_scope=request_scope)
             with request_scope(endpoint) if request_scope else nullcontext():
-                return fetch(state, endpoint, size, host, **options)
+                return fetch(state, endpoint, size, host, lane=lane, **options)
 
         return route(state, True, read, prefer_fx=prefer_fx)(url, limit, urlsplit(url).hostname)
     return transport
@@ -335,7 +327,7 @@ def route(state: Path, enabled: bool, get, *, history: bool = False, check_balan
                 if require_twex or search_since is not None:
                     raise network.ProviderResponseError("Unexpected FxTwitter cursor during TwexAPI gap check")
                 return get(url, size, host)
-            if enabled and check_balance and not cursor:
+            if enabled and check_balance and not cursor and not status(state).get("exhausted"):
                 refresh(get)
             endpoint = PAGE
             payload = {"screen_name": timeline[1]}
@@ -368,14 +360,15 @@ def route(state: Path, enabled: bool, get, *, history: bool = False, check_balan
             return get(url, size, host)
         # A reconciliation page must come from the dated search. A timeline
         # fallback could mark the very same missing posts as verified.
+        if timeline and (require_twex or search_since is not None) and status(state).get("exhausted"):
+            raise network.ProviderResponseError("TwexAPI credits exhausted. Check balance after topping up.")
         if timeline and require_twex and not enabled:
             raise network.ProviderResponseError("TwexAPI unavailable for historical pagination")
         if timeline and (require_twex or search_since is not None):
             if not enabled:
                 raise network.ProviderResponseError("TwexAPI unavailable for timeline reconciliation")
             return get(endpoint, size, HOST, payload=payload)
-        retry_balance = bool(timeline and not cursor and not history and not check_balance)
-        if enabled and (history or retry_balance or not status(state).get("exhausted")):
+        if enabled and not status(state).get("exhausted"):
             try:
                 return get(endpoint, size, HOST, payload=payload)
             except (OSError, network.ProviderResponseError) as error:
@@ -395,6 +388,8 @@ def route(state: Path, enabled: bool, get, *, history: bool = False, check_balan
                 if history:
                     raise RetryFx(reason) from None
         elif enabled:
+            if history:
+                raise RetryFx("TwexAPI credits exhausted")
             if observe := getattr(request_observer.get(), "fallback", None):
                 observe("TwexAPI credits exhausted", "twitter")
         return get(url, size, host)

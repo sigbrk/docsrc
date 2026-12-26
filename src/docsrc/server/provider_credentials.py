@@ -114,7 +114,7 @@ def inventory(state: Path) -> dict:
                         items.append(_describe(state, "substack", name[:-7]))
         except (OSError, CookieAccessError):
             pass  # The shared row also reports inaccessible parent directories.
-    return {"items": items, "twexapi_ready": twex.configured(state), "youtube_limit": transcripts.MAX_YOUTUBE_COOKIE_BYTES, "state_directory": str(state)}
+    return {"items": items, "twexapi": twex.usage.summary(state), "twexapi_ready": twex.configured(state), "youtube_limit": transcripts.MAX_YOUTUBE_COOKIE_BYTES, "state_directory": str(state)}
 
 
 def _validated(change: CredentialChange) -> bytes:

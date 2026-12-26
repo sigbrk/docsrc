@@ -166,7 +166,16 @@ class ServiceTest(unittest.TestCase):
         original=b"substack.sid=synthetic-existing\n"
         shared.write_bytes(original)
         shared.chmod(0o600)
-        self.start()
+        self.start(launcher="""import sys
+from pathlib import Path
+from docsrc.acquisition import twex
+from docsrc.server.runtime import serve
+def fixture(url,*args,**kwargs):
+    assert url==twex.BALANCE
+    return b'{"data":{"credits":1200}}'
+twex.network.fetch=fixture
+serve(Path(sys.argv[1]),0,authentication="required")
+""")
         headers=self.login()
         def inventory():
             items=self.owner_call("GET",endpoint)["items"]
@@ -184,6 +193,11 @@ class ServiceTest(unittest.TestCase):
         self.assertEqual(path.stat().st_mode & 0o777,0o600)
         self.assertEqual(path.parent.stat().st_mode & 0o777,0o700)
         self.assertEqual(twex.key(self.state),"synthetic-1")
+        balance="/api/v2/settings/twexapi/balance"
+        self.assertEqual(self.http("POST",balance,{},self.bearer())[0],403)
+        result=self.owner_call("POST",balance,{})
+        self.assertEqual(result["forecast"]["remaining"],1200)
+        self.assertEqual(self.owner_call("GET",endpoint)["twexapi"]["credits"],1200)
         self.assertFalse((self.state/"cookies"/"twexapi.io").exists())
         rev=inventory()["twexapi",""]["revision"]
         self.assertEqual(self.http("POST",endpoint,add,headers)[0],409)

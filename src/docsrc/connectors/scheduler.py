@@ -559,6 +559,7 @@ class Lease:
     reconcile: bool = False
     history_retry: bool = False
     free_timeline: bool = False
+    usage_lane: str = "live"
     live: LivePoll | None = None
 
 
@@ -664,11 +665,14 @@ class Scheduler:
         config=ws.settings(definition)
         accounts,selected=ws.states(row,config)
         if definition.kind=="twitter":
+            exhausted=twex.status(self.library.installation.state).get("exhausted")
             for account in config.accounts:
                 member=accounts[ws.member_key(account)]
                 ts.repair_backfill(member,config.recovery_history_limit)
                 ts.split_legacy_history(member,config.recovery_history_limit,pending=True)
                 ts.project_route(definition,config,account,member,self.clock())
+                if exhausted and config.adaptive(account):
+                    member["adaptive_paid"]=False
         return definition,config,accounts,selected
 
     def _pending_sources(self,instance_id: str) -> set[str]:
@@ -842,7 +846,7 @@ class Scheduler:
                         if legacy is None:
                             legacy=archive.legacy_backfills(self.db,row)
                         source["archive_search_before"]=legacy.get(ws.member_key(account))
-                    provider=ts.live_provider(config,account,member) if key_ready else "twitter"
+                    provider=ts.live_provider(config,account,member) if key_ready and not twex.status(self.library.installation.state).get("exhausted") else "twitter"
                     if provider not in timings:
                         timings[provider]=ts.provider_timing(self.db,now,provider)
                     source["effective_backend"]=provider
@@ -879,7 +883,7 @@ class Scheduler:
         if definition["kind"]=="twitter":
             settings=definition["settings"]
             if any((a.get("backend") or settings.get("backend")) in ("twexapi","adaptive") for a in settings["accounts"]):
-                view["twexapi"]=twex.status(self.library.installation.state)
+                view["twexapi"]=twex.usage.summary(self.library.installation.state)
                 if not key_ready:
                     view["twexapi"]["problem"]="key"
         adapter=self.registry.get(definition["kind"])
@@ -1535,9 +1539,7 @@ class Scheduler:
             if definition.kind=="twitter" and author_key not in self._pending_sources(instance_id):
                 # Reserve before yielding so a concurrent manual poll in
                 # another collection cannot race the first transport call.
-                selected=next(a for a in config.accounts if ws.member_key(a)==author_key)
-                provider=ts.live_provider(config,selected,accounts[author_key])
-                is_twex=provider=="twexapi" and twex.configured(self.library.installation.state)
+                is_twex=service=="twexapi"
                 accounting["twex_request_at" if is_twex else "provider_request_at"]=_stamp(now)
             state=accounts[author_key]
             if definition.kind=="twitter":
@@ -1576,10 +1578,10 @@ class Scheduler:
                 and end-begin>timedelta(days=90)):
             end=begin+timedelta(days=90)
         spot_check=(definition.kind=="twitter" and is_twex and not row["window_begin"] and row["last_completed_end"]
-                    and config.adaptive(account) and state.get("routing",{}).get("check_at","~")<=_stamp(now)
+                    and config.adaptive(account) and config.verification_hours and state.get("routing",{}).get("check_at","~")<=_stamp(now)
                     and not state.get("verify_due") and not state.get("history_retry"))
         if spot_check:
-            begin=min(begin,max(ws.initial_floor(definition,account,row["created_at"]),end-ts.check_interval(state)))
+            begin=min(begin,max(ws.initial_floor(definition,account,row["created_at"]),end-ts.check_lookback(state,config)))
         if definition.kind=="twitter" and not row["window_begin"] and state.get("shared_head"):
             begin=max(begin,_parse(state["shared_head"]))
         deadline=now+timedelta(seconds=definition.budget.seconds)
@@ -1631,6 +1633,8 @@ class Scheduler:
                      json.loads(row["cursor"]) if row["cursor"] is not None else None,definition,author_key,reason,
                      page=accounting["window"]["pages"]+1,reconcile=accounting["window"].get("reconcile",False),
                      history_retry=accounting["window"].get("history_retry",False),
+                     usage_lane=("history" if accounting["window"].get("initial_backfill") or accounting["window"].get("reconcile")
+                                 else "adaptive" if definition.kind=="twitter" and config.adaptive(account) else "live"),
                      free_timeline=definition.kind=="twitter" and config.adaptive(account) and not state.get("adaptive_paid"))
 
     @staticmethod
@@ -2313,7 +2317,7 @@ class Scheduler:
                 if not lease.reconcile and not lease.history_retry:
                     twitter_activity.learn(state,window,start,lease.end)
                     if config.adaptive(account):
-                        ts.adaptive_success(state,window,self.clock())
+                        ts.adaptive_success(state,window,self.clock(),config)
                 state["last_completed_end"]=row["last_completed_end"]
                 if not lease.reconcile and not lease.history_retry and "new_posts" in window:
                     twitter_health.record_efficiency(root,self.clock(),windows=1,empty=int(not window["new_posts"]))
@@ -2420,7 +2424,7 @@ class Scheduler:
         if config.uses_twex(config.accounts[0]) and twex.configured(self.library.installation.state):
             prefer_fx=config.hybrid(config.accounts[0]) or lease.free_timeline
             return lease.live.wrap(twex.tweet_transport(self.library.installation.state,live_http,
-                                                        request_scope=scope,prefer_fx=prefer_fx))
+                                                        request_scope=scope,prefer_fx=prefer_fx,lane=lease.usage_lane))
         def transport(url,*,media=False,retries=2,limit=None):
             return live_http(url,media=media,retries=retries,limit=limit,
                              **({} if media else {"request_scope":scope}))
@@ -2468,7 +2472,7 @@ class Scheduler:
             started=time.monotonic()
             try:
                 if host==twex.HOST and lease.definition.kind=="twitter":
-                    result=twex.fetch(self.library.installation.state,url,size,host,payload=payload,
+                    result=twex.fetch(self.library.installation.state,url,size,host,payload=payload,lane=lease.usage_lane,
                                       include_reposts=ws.settings(lease.definition).accounts[0].include_reposts)
                 else:
                     result=(self.subscriber_get if subscriber else self.get)(url,size,host)
@@ -2689,7 +2693,8 @@ class Scheduler:
                 if lease.definition.kind=="twitter":
                     account=config.accounts[0]
                     ready=config.uses_twex(account) and twex.configured(self.library.installation.state)
-                    enabled=ready and ts.live_provider(config,account,accounts[author_key])=="twexapi"
+                    enabled=(ready and not twex.status(self.library.installation.state).get("exhausted")
+                             and ts.live_provider(config,account,accounts[author_key])=="twexapi")
                     paid_retry=(enabled and config.adaptive(account) and not lease.history_retry
                                 and accounts[author_key].get("routing",{}).get("until","")>_stamp(self.clock())
                                 and not twex.status(self.library.installation.state).get("exhausted"))
@@ -2730,6 +2735,8 @@ class Scheduler:
                             and not twex.status(self.library.installation.state).get("exhausted")):
                         raise ProviderResponseError("FxTwitter returned an empty profile for an active author")
                     if queried:
+                        if lease.free_timeline and not enabled and lease.usage_lane=="adaptive" and isinstance(result,TwitterPage):
+                            twex.usage.record(self.library.installation.state,"adaptive","free",result.scanned)
                         self._record_timeline_outcome(lease,success=True)
                     result=yield from self._twitter_observations(lease,result,get)
                 if lease.definition.kind in ws.FEED_KINDS:
@@ -2854,7 +2861,50 @@ class Scheduler:
                         failures.append(self._scheduler_failure(actor,row,"configuration",exc))
         return failures
 
+    def check_balance_steps(self, actor: Actor, *, automatic=False):
+        """One installation-wide probe. Only an authoritative balance unlocks paid reads."""
+        if not actor.can_manage_identity or not actor.can_review:
+            raise CoreError("Connector management is not authorized.")
+        state=self.library.installation.state
+        now=self.clock()
+        prior=twex.status(state)
+        if automatic and (not prior.get("exhausted") or prior.get("next_check","")>_stamp(now)):
+            return
+        if not twex.configured(state):
+            if automatic:
+                return
+            raise ActionConflict("Add a TwexAPI key in Settings → Credentials.")
+        rate=rate_limits.limits(self.db,"twexapi",now)
+        if rate["blocked_until"] or (automatic and ts.provider_timing(self.db,now,"twexapi")[0]>_stamp(now)):
+            if automatic:
+                return
+            raise ActionConflict("TwexAPI is cooling down. Retry after "+rate["blocked_until"]+".")
+        if prior.get("exhausted"):
+            twex._update(state,next_check=_stamp(now+timedelta(days=1)))
+        archive.live_attempt(self.db,"twexapi",now)
+        try:
+            yield IO(lambda:twex.fetch(state,twex.BALANCE,twex.BALANCE_BYTES,twex.HOST),deadline=time.monotonic()+60)
+        except (OSError,ProviderResponseError) as error:
+            rate_limits.observe(self.db,"twexapi",self.clock(),None,error)
+            detail=getattr(error,"twex_note",None) or "Could not read the TwexAPI balance. Check the key and retry."
+            twex._update(state,check_error=detail)
+            if automatic:
+                return
+            raise ActionConflict(detail) from None
+        rate_limits.observe(self.db,"twexapi",self.clock(),None)
+        if prior.get("exhausted") and not twex.status(state).get("exhausted"):
+            # Only wake running archives explicitly waiting on credits.
+            with self.db:
+                self.db.execute("""UPDATE connector_archives SET due_at=? WHERE status='running'
+                    AND json_type(state,'$.verify_cursor') IS NOT NULL AND json_extract(state,'$.exhausted')=1
+                    AND NOT EXISTS (SELECT 1 FROM connector_instances i JOIN collection_transfers t
+                        ON t.collection=i.collection WHERE i.id=connector_archives.instance_id)""",(_stamp(self.clock()),))
+        return twex.usage.summary(state)
+
     def run_due_steps(self,actor: Actor,*,backend=None,limit: int=1,mutate: Callable=lambda work:work()):
+        if (backend in (None,"twexapi") and actor.can_manage_identity and actor.can_review
+                and twex.status(self.library.installation.state).get("exhausted")):
+            yield from self.check_balance_steps(actor,automatic=True)
         failures=self.settle_pending_configurations(actor) if backend is None else []
         def failed(row,phase,exc):
             failures.append(self._scheduler_failure(actor,row,phase,exc))

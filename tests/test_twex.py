@@ -62,6 +62,7 @@ class TwexTest(unittest.TestCase):
         initialize(self.state, Path(tmp.name)/"notes")
         install, self.db = self.enterContext(open_installation(self.state))
         self.now = NOW
+        self.enterContext(patch.object(twex.usage,"now",side_effect=lambda:self.now))
         self.calls = []
         self.balance = 500
         self.deny = None
@@ -131,6 +132,10 @@ class TwexTest(unittest.TestCase):
         self.assertEqual(len(self.calls),1)
         self.assertIn(twex.FX,self.calls[0])
 
+    def balance_check(self,automatic=False):
+        from docsrc.core.io_steps import run_inline
+        return run_inline(self.s.check_balance_steps(LOCAL_OWNER,automatic=automatic),provider_reads=True)
+
     def test_zero_and_top_up(self):
         self.configure("fxtwitter","twexapi")
         self.balance=0
@@ -139,8 +144,55 @@ class TwexTest(unittest.TestCase):
             free.assert_called_once()
             self.assertEqual(self.calls,[twex.BALANCE])
             self.balance=100
+            twex.usage._cache.clear()  # simulate restarting the service
+            self.assertTrue(self.poll()["twexapi"]["exhausted"])
+            self.assertEqual(self.calls,[twex.BALANCE])
+            self.assertEqual(self.balance_check()["credits"],100)
             self.assertFalse(self.poll()["twexapi"]["exhausted"])
             self.assertIn(twex.PAGE,self.calls)
+
+    def test_daily_check_is_shared_restart_safe_and_respects_rate_limits(self):
+        self.configure()
+        self.balance=0
+        self.balance_check()
+        self.now+=timedelta(hours=23)
+        twex.usage._cache.clear()
+        self.s.run_due(LOCAL_OWNER)
+        self.assertEqual(self.calls,[twex.BALANCE])
+        self.now+=timedelta(hours=1)
+        with patch.object(twex.network,"fetch",side_effect=HTTPError(twex.BALANCE,429,"",{},None)) as failed:
+            self.s.run_due(LOCAL_OWNER)
+            self.s.run_due(LOCAL_OWNER)
+            failed.assert_called_once()
+        self.assertTrue(twex.status(self.state)["exhausted"])
+        self.assertIn("rate limit",twex.status(self.state)["check_error"])
+        with self.assertRaises(archive.Conflict):
+            self.balance_check()
+        self.now+=timedelta(days=1)
+        self.balance=250
+        self.s.run_due(LOCAL_OWNER)
+        self.assertEqual(self.calls,[twex.BALANCE,twex.BALANCE])
+        self.assertFalse(twex.status(self.state)["exhausted"])
+        self.assertNotIn("check_error",twex.status(self.state))
+
+    def test_estimates_alternatives_and_rolling_expiration(self):
+        self.configure()
+        self.balance_check()
+        twex.usage.record(self.state,"live","page",20)
+        twex.usage.record(self.state,"history","lookup")
+        twex.usage.record(self.state,"adaptive","page",10)
+        twex.usage.record(self.state,"adaptive","free",10)
+        twex.usage.record(self.state,"history","search",3)
+        self.now+=timedelta(days=2)
+        twex.usage._cache.clear()
+        info=twex.usage.summary(self.state)["forecast"]
+        self.assertEqual(info["remaining"],300)
+        self.assertEqual(info["days"],dict(paid_live=3,adaptive=12,live=4,combined=3))
+        self.assertEqual((info["pages"],info["pages_with_lookups"],info["lookups"],info["search_results"]),(4,3,60,20))
+        self.now+=timedelta(days=6)
+        self.assertIsNone(twex.usage.summary(self.state)["forecast"]["days"]["combined"])
+        twex.clear_status(self.state)
+        self.assertEqual(twex.usage.summary(self.state),{})
 
     def test_partial_backfill_repairs_legacy_gap_and_preserves_cursor(self):
         item=self.s.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="backfill",
@@ -248,6 +300,7 @@ class TwexTest(unittest.TestCase):
             self.db.execute("UPDATE connector_runtime SET counts=?",(json.dumps(root),))
         self.s=Scheduler(self.s.library,get=self.fx,clock=lambda:self.now)
         self.balance=500
+        self.balance_check()
         return original
 
     def test_legacy_terminal_uses_profile_pages_and_keeps_live_watermark(self):
@@ -308,6 +361,8 @@ class TwexTest(unittest.TestCase):
             self.assertEqual(failed["last_completed_end"],fresh["last_completed_end"])
             self.assertIsNone(failed["window_begin"])
             self.assertIn("history_retry",failed)
+            if code==402:
+                self.balance_check()
             self.now+=timedelta(hours=1)
             fresh=self.poll()["authors"][0]
         with patch.object(twex.network,"fetch",return_value=b'{"data":[],"has_next_page":false}') as get:
@@ -348,6 +403,7 @@ class TwexTest(unittest.TestCase):
         self.assertIsNone(terminal["verify_since"])
         self.assertIn("history_retry",terminal)
         self.assertNotIn("private-page",str(terminal))
+        self.balance_check()
         live=self.poll()["authors"][0]
         with patch.object(twex.network,"fetch",return_value=b'{"data":[],"has_next_page":false}') as get:
             done=self.poll()["authors"][0]
@@ -368,6 +424,7 @@ class TwexTest(unittest.TestCase):
         self.assertEqual(first["counts"]["saved"],1)
         self.assertEqual(first["verify_since"],initial["last_completed_end"])
         self.balance=100
+        self.balance_check()
         normal=self.poll()["authors"][0]
         self.assertEqual(normal["verify_since"],first["verify_since"])
         self.assertIn("twexapi",normal["timeline_checked"])
@@ -399,6 +456,7 @@ class TwexTest(unittest.TestCase):
         gap=self.poll()["authors"][0]["verify_since"]
         self.assertTrue(gap)
         self.balance=100
+        self.balance_check()
         prior=self.poll()["authors"][0]["last_completed_end"]
         self.now+=timedelta(hours=1)
         with patch.object(twex.network,"fetch",side_effect=HTTPError(twex.SEARCH,402,"",{},None)):
@@ -418,6 +476,7 @@ class TwexTest(unittest.TestCase):
         fallback=self.poll()["authors"][0]
         gap=fallback["verify_since"]
         self.balance=100
+        self.balance_check()
         end=self.poll()["authors"][0]["last_completed_end"]
         def read(url,*args,**kw):
             if url!=twex.SEARCH:
@@ -491,6 +550,7 @@ class TwexTest(unittest.TestCase):
         self.assertTrue(job["verification_pending"])
         self.step(120)
         self.balance=100
+        self.balance_check()
         self.step(600)
         job=self.step(660)
         self.assertFalse(job["verification_pending"])
@@ -763,6 +823,40 @@ class TwexTest(unittest.TestCase):
         job=self.complete_range()
         self.assertEqual(job["counts"]["saved"],1)
         self.assertEqual(self.db.execute("SELECT disposition FROM connector_items").fetchone()[0],"saved")
+
+    def test_adaptive_daily_check_yields_to_free_retry(self):
+        self.s.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="from_now",
+            settings={"backend":"adaptive","accounts":[{"author_url":"https://x.com/Fixture",
+                "media":"none","include_thread":False}]}))
+        self.s.get=lambda *_:page(node(81,date=NOW+timedelta(minutes=2)))
+        first=self.poll()["authors"][0]
+        self.assertEqual(first["routing"]["check_at"],archive.stamp(self.now+timedelta(days=1)))
+        root=json.loads(self.db.execute("SELECT counts FROM connector_runtime").fetchone()[0])
+        member=root["author_schedule"]["https://x.com/fixture"]
+        member["rate_per_day"]=1000
+        for _ in range(4):
+            twitter_schedule.adaptive_failure(member,self.now)
+        with self.db:
+            self.db.execute("UPDATE connector_runtime SET counts=?",(json.dumps(root),))
+        self.now+=timedelta(hours=24)
+        resumed=self.poll()["authors"][0]
+        self.assertEqual(resumed["routing"]["failures"],0)
+        self.assertEqual(resumed["routing"]["fx_pages"],2)
+        self.assertFalse(self.calls)
+        self.assertEqual(self.poll()["authors"][0]["routing"]["checks"],1)
+        self.assertEqual(self.calls,[twex.BALANCE,twex.PAGE])
+
+    def test_adaptive_disable_checks_preserves_paid_fallback(self):
+        self.s.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="from_now",
+            settings={"backend":"adaptive","verification_hours":0,"accounts":[
+                {"author_url":"https://x.com/Fixture","media":"none","include_thread":False}]}))
+        self.poll()
+        self.now+=timedelta(days=8)
+        self.assertNotIn("check_at",self.poll()["authors"][0]["routing"])
+        self.assertNotIn(twex.BALANCE,self.calls)
+        with patch.object(self.s,"get",side_effect=HTTPError(twex.FX,403,"",{},None)):
+            self.assertEqual(self.poll()["authors"][0]["routing"]["fallbacks"],1)
+        self.assertEqual(self.calls[-2:],[twex.BALANCE,twex.PAGE])
 
     def test_adaptive_routes_free_first_then_paid_and_probes_again(self):
         self.s.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="from_now",

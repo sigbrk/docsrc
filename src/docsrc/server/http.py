@@ -651,6 +651,9 @@ class Handler(BaseHTTPRequestHandler):
             except (ValueError,TypeError):
                 pass  # The writer returns the usual authorization/validation error.
             return False
+        if route=="/api/v2/settings/twexapi/balance":
+            self._buffered_body=self._body()
+            return True
         if route=="/api/v2/connectors/author-origin-preview":
             self._buffered_body=self._body(MAX_REQUEST)
             return True
@@ -914,6 +917,10 @@ class Handler(BaseHTTPRequestHandler):
             return
         if principal.role!="owner":
             raise AuthorizationError("owner access required")
+        if path=="/api/v2/settings/twexapi/balance" and post and not scoped and not parsed.query:
+            self._model(EmptyInput)
+            self._json(200,(yield from Scheduler(lib).check_balance_steps(actor)))
+            return
         if path=="/api/v2/settings/credentials" and not scoped and not parsed.query:
             from . import provider_credentials
             state=lib.installation.state

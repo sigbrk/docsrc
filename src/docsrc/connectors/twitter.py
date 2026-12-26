@@ -85,6 +85,7 @@ class TwitterAccount(SourceMetadata):
 class TwitterSettings(Config):
     backend: Backend = "fxtwitter"
     hybrid_threads: bool = False
+    verification_hours: int = Field(default=24,ge=0,le=168,strict=True)
     archive_buffer_pages: int = Field(default=3,ge=1,le=3,strict=True)
 
     accounts: list[TwitterAccount] = Field(min_length=1,max_length=100)
@@ -152,7 +153,8 @@ class TwitterConnector:
         from .twitter_schedule import live_provider
         from docsrc.acquisition import twex
         # Resolve credentials once per selection pass, even on large lists.
-        ready=any(map(config.uses_twex,config.accounts)) and twex.configured(installation)
+        ready=(any(map(config.uses_twex,config.accounts)) and twex.configured(installation)
+               and not twex.status(installation).get("exhausted"))
         return lambda account,state: live_provider(config,account,state) if ready else "twitter"
 
     def hosts(self,config: TwitterSettings) -> frozenset[str]:

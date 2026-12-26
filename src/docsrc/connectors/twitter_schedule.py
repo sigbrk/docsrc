@@ -239,8 +239,12 @@ def project_route(definition,config,account,state,now):
     initial=not state.get("last_completed_end") and not state.get("shared_head") and effective_initial(definition,account)[0]=="backfill"
     if state.get("window_begin"):
         initial=window.get("initial_backfill") or window.get("reconcile")
+    # Replace any old activity-based deadline. Recompute on configuration edits.
+    schedule_check(routing,config,now)
+    retry_free=routing.get("until","~")<=stamp(now)
     state["adaptive_paid"]=bool(initial or routing.get("until","")>stamp(now)
-        or routing.get("check_at","~")<=stamp(now) or state.get("history_retry",{}).get("live_due")
+        or (not retry_free and routing.get("check_at","~")<=stamp(now))
+        or (state.get("history_retry") and not state["history_retry"].get("blocked"))
         or state.get("verify_due"))
 
 
@@ -252,22 +256,34 @@ def adaptive_failure(state,now):
     route["fallbacks"]=route.get("fallbacks",0)+1
 
 
-def check_interval(state):
-    # Target about one profile page between observations.
-    return timedelta(hours=max(1,min(24,360/max(1,state.get("rate_per_day") or 1))))
+def schedule_check(route,config,now):
+    if not config.verification_hours:
+        route.pop("check_at",None)
+        route.pop("check_start",None)
+        return
+    start=route.setdefault("check_start",stamp(now))
+    route["check_at"]=stamp(datetime.fromisoformat(start)+timedelta(hours=config.verification_hours))
 
 
-def adaptive_success(state,window,now):
+def check_lookback(state,config):
+    # Sample about one recent page. A daily check must not buy a prolific
+    # author's entire day. The ordinary live window still takes precedence.
+    hours=max(1,360/max(1,state.get("rate_per_day") or 1))
+    return timedelta(hours=min(config.verification_hours,24,hours))
+
+
+def adaptive_success(state,window,now,config):
     route=state.setdefault("routing",{})
     if window.get("backend")=="twexapi":
-        route["check_at"]=stamp(now+check_interval(state))
+        route["check_start"]=stamp(now)
+        schedule_check(route,config,now)
         if window.get("spot_check"):
             route["checks"]=route.get("checks",0)+1
             route["missed"]=route.get("missed",0)+window.get("late_discoveries",0)
     elif window.get("backend")=="twitter" and not window.get("initial_backfill") and not state.get("adaptive_paid"):
         route.pop("until",None)
         route["failures"]=0
-        route.setdefault("check_at",stamp(now+check_interval(state)))
+        schedule_check(route,config,now)
 
 
 def live_provider(config,account,state):
