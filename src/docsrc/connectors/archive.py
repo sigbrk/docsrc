@@ -18,7 +18,7 @@ from docsrc.core import admission_classifier as classifier
 from docsrc.core.io_steps import IO
 from docsrc.core.retention import identity_digest
 from . import watch_schedule as ws, twitter_schedule as ts
-from .base import PollBudgetExceeded, history_request_id
+from .base import PollBudgetExceeded, ScheduleDefinition, history_request_id
 from .http_diagnostics import current_http_reference, http_failure
 from .substack_archive import SubstackHistory, entry_identities
 from docsrc.acquisition import pacing as request_slots, twex
@@ -55,6 +55,9 @@ def prune_checkpoint(state, kind, source_key, excluded):
     parked_removed = False
     if "paused_archive" in state:
         parked_removed, _ = prune_checkpoint(state["paused_archive"]["state"], kind, source_key, excluded)
+    for page in state.get("prefetched",[]):
+        changed,_=prune_checkpoint(page,kind,source_key,excluded)
+        parked_removed |= changed
     focal = next(iter(state["pending"]), None)
     removed = []
     for queue in ("pending", "buffered"):
@@ -133,16 +136,19 @@ def _next_live_poll(db, before, provider):
             WHERE i.enabled=1 AND r.due_at<? AND json_extract(i.definition,'$.kind')='twitter'
             AND NOT EXISTS (SELECT 1 FROM collection_transfers t WHERE t.collection=i.collection)""",(before,)):
         settings=json.loads(row["definition"])["settings"]
-        if not any((a.get("backend") or settings.get("backend"))=="twexapi" for a in settings["accounts"]):
+        if not any((a.get("backend") or settings.get("backend")) in ("twexapi","adaptive") for a in settings["accounts"]):
             due=row["due_at"] if provider=="twitter" else None
         else:
             accounts=json.loads(row["counts"])["author_schedule"]
             due=None
             config=ts.TwitterSettings.model_validate(settings)
+            definition=ScheduleDefinition.model_validate_json(row["definition"])
             for account in config.accounts:
                 if not account.enabled:
                     continue
                 state=accounts[ws.member_key(account)]
+                if config.adaptive(account):
+                    ts.project_route(definition,config,account,state,datetime.fromisoformat(state["due_at"]))
                 if ts.live_provider(config,account,state)!=provider:
                     continue
                 due=min(due or state["due_at"],state["due_at"])
@@ -335,6 +341,86 @@ class ArchiveManager:
                     AND b.state IN ('writing','ready') AND json_extract(b.plan,'$.author')=?))""",
             (instance_id,source_key,source_key,stamp(now),source_key,stamp(now),source_key)).fetchone() is not None
 
+    def _join_history(self,connector,definition,config,account,state):
+        """Transfer the open backfill to the full scan before its first listing.
+
+        Only the owner of a settled page may move its continuation. Never
+        reassign a retained batch or mutate the checkpoint of a live lease.
+        """
+        if (state.get("joined") or state.get("search_until") or not account.enabled
+                or ws.effective_initial(definition,account)[0]!="backfill"):
+            return False
+        key=ws.member_key(account)
+        if self.live_busy(connector["id"],key,self.clock()):
+            return False
+        root=json.loads(connector["counts"])
+        member=root["author_schedule"][key]
+        ts.repair_backfill(member,config.recovery_history_limit)
+        ts.split_legacy_history(member,config.recovery_history_limit,pending=True)
+        window=member["counts"]["window"] or {}
+        if member.get("window_begin") and window.get("reconcile"):
+            return False
+        retry=member.get("history_retry")
+        initial=not member["last_completed_end"] and not member.get("shared_head")
+        provider="twexapi" if config.uses_twex(account) else "twitter"
+        positions=dict(member.get("backfill_positions",{}))
+        if saved:=state.get("cursor"):
+            owner="twexapi" if saved.startswith(twex.PREFIX) else "twitter"
+            state.setdefault("profile_cursors",{})[owner]=saved
+        # Old installations only have the last contiguous saved boundary.
+        boundary=history_resume(config,account,member)
+        if boundary and not state.get("restart_full"):
+            positions.setdefault(provider,boundary)
+        if retry or initial:
+            begin=retry["begin"] if retry else stamp(ws.initial_floor(definition,account,member["created_at"]))
+            end=retry["end"] if retry else member.get("window_end") or stamp(self.clock())
+            state["shared_backfill"]={"begin":begin,"end":end}
+            member["shared_range"]=state["shared_backfill"]
+            # Keep newer posts in live intake even if a full archive joins later.
+            if not state["pages"]:
+                state["anchor"]=end
+            if retry:
+                member.pop("history_retry")
+                if member.get("window_begin") and window.get("history_retry"):
+                    member.update(window_begin=None,window_end=None,cursor=encoded(ts.reset_cursor(json.loads(member["cursor"]))))
+                if retry.get("cursor"):
+                    positions["twexapi"]={"cursor":retry["cursor"]["cursor"],"oldest":retry.get("reached_at")}
+            if initial:
+                cursor=json.loads(member["cursor"]) if member.get("cursor") else None
+                if cursor and cursor.get("cursor"):
+                    name="twexapi" if cursor["cursor"].startswith(twex.PREFIX) else "twitter"
+                    positions[name]={"cursor":cursor["cursor"],"oldest":window.get("reached_at")}
+                if resume:=member.pop("twex_resume",None):
+                    positions["twexapi"]={"cursor":resume["cursor"]["cursor"],"oldest":resume.get("reached_at")}
+                member.update(shared_head=end,backfill_end=end,window_begin=None,window_end=None,
+                              cursor=encoded(ts.reset_cursor(cursor)) if cursor else None)
+                ts.recovered_range(member,begin,end,config.recovery_history_limit)
+            member["backfill_positions"]=positions
+            self.db.execute("UPDATE connector_runtime SET counts=? WHERE instance_id=?",
+                            (encoded(root),connector["id"]))
+        elif member.get("shared_range"):
+            # A cancelled scan can be started again with the original cutoff.
+            state["shared_backfill"]=member["shared_range"]
+        if not state.get("restart_full"):
+            for name,position in positions.items():
+                token=position.get("cursor")
+                oldest=position.get("oldest")
+                progress=state.get("oldest_at") or state.get("resumed_from")
+                if name in state.get("profile_cursors",{}) and (not oldest or not progress
+                        or datetime.fromisoformat(progress)<=datetime.fromisoformat(oldest)):
+                    continue
+                if token:
+                    state.setdefault("profile_cursors",{})[name]=token
+                if provider==name and (token or (position.get("exhausted") and oldest)):
+                    # The transferred Twex frontier supersedes an older
+                    # verification checkpoint left by an Fx fallback.
+                    if name=="twexapi":
+                        state.pop("verify_cursor",None)
+                        state.pop("fallback_scan",None)
+                    state.update(cursor=token,seen=[],exhausted=not token,resumed_from=oldest)
+        state["joined"]=True
+        return True
+
     def _restore_paused(self, row, state, now):
         """Finish a date range without advancing or restarting the suspended full archive."""
         parked = state["paused_archive"]
@@ -356,6 +442,7 @@ class ArchiveManager:
             json_extract(state,'$.anchor') AS started_at,
             json_extract(state,'$.oldest_at') AS oldest_at,
             json_extract(state,'$.resumed_from') AS resumed_from,
+            json_extract(state,'$.shared_backfill') AS shared_backfill,
             json_extract(state,'$.recovery') AS recovery,
             json_type(state,'$.paused_archive') IS NOT NULL AS has_paused_archive,
             json_extract(state,'$.recovery_history') AS recovery_history,
@@ -364,6 +451,9 @@ class ArchiveManager:
             json_extract(state,'$.counts') AS counts,
             json_extract(state,'$.last_error') AS last_error,
             json_array_length(state,'$.pending') AS pending,
+            coalesce(json_array_length(state,'$.prefetched'),0) AS queued_pages,
+            json_extract(state,'$.prefetch_failed') AS prefetch_failed,
+            coalesce(json_extract(state,'$.paid_retries'),0) AS paid_retries,
             json_extract(state,'$.pending[0].id') AS pending_id,
             json_extract(state,'$.pending[0].request_id') AS pending_request_id,
             json_extract(state,'$.pending[0].admission.request_id') AS pending_admission_id,
@@ -376,6 +466,7 @@ class ArchiveManager:
         if row is None:
             return None
         fields=dict(row)
+        fields["shared_backfill"]=json.loads(fields["shared_backfill"]) if fields["shared_backfill"] else None
         fields["recovery"]=json.loads(fields["recovery"]) if fields["recovery"] else None
         fields["recovery_history"]=json.loads(fields["recovery_history"] or "[]")
         pending_id=fields.pop("pending_id")
@@ -478,9 +569,12 @@ class ArchiveManager:
                         state.update(search_until=int(datetime.fromisoformat(oldest).timestamp())+1,
                                      search_reposts=account.include_reposts,
                                      resumed_from=oldest)
+                    if action=="archive_start_full":
+                        state["restart_full"]=True
                     if resume and action=="archive_start":
                         state.update(cursor=resume["cursor"],exhausted=resume["exhausted"],
                                      resumed_from=resume["oldest"])
+                    self._join_history(connector,definition,config,account,state)
                 self.db.execute("INSERT OR REPLACE INTO connector_archives VALUES (?,?,?,1,'running',?,?)",
                                 (instance_id, source_key, uuid4().hex, now, encoded(state)))
             else:
@@ -493,6 +587,8 @@ class ArchiveManager:
                     raise Conflict("Archive is not in the required state; refresh.")
                 state = json.loads(row["state"])
                 if action=="archive_resume" and definition.kind=="twitter":
+                    account=next(a for a in config.accounts if ws.member_key(a)==source_key)
+                    self._join_history(connector,definition,config,account,state)
                     for field in ("balance_checked","retry_fx","fallback_scan","cursor_restarted"):
                         state.pop(field,None)
                 if action in {"archive_skip","archive_cancel"} and state.get("admission_plan"):
@@ -515,6 +611,8 @@ class ArchiveManager:
                         finish_recovery(state,after,now,config.recovery_history_limit)
                     state["pending"] = []
                     state.pop("buffered", None)
+                    state.pop("prefetched",None)
+                    state.pop("prefetch_failed",None)
                 if after in {"running","cancelled"}:
                     state.pop("last_error", None)
                     state.pop("waiting_for_quota",None)
@@ -582,7 +680,9 @@ class ArchiveManager:
             publication = next((a for a in config.accounts if ws.member_key(a) == candidate["source_key"]), None)
             if publication is None:
                 continue
-            if candidate["due_at"]>current:
+            lookahead=(definition.kind=="twitter" and backend=="twexapi" and config.hybrid(publication)
+                       and candidate["quota_provider"]=="twitter")
+            if candidate["due_at"]>current and not lookahead:
                 provider=candidate["quota_provider"]
                 route=TwitterHistory.quota_route(config,publication,self.library.installation.state)
                 if candidate["quota_route"]==route and provider in ("twitter","twexapi"):
@@ -592,6 +692,11 @@ class ArchiveManager:
                         continue
             row={**dict(candidate),**dict(self.row(candidate["instance_id"],candidate["source_key"]))}
             state = json.loads(row["state"])
+            if definition.kind=="twitter" and not state.get("joined") and not state.get("search_until"):
+                with self.db:
+                    if self._join_history(connector,definition,config,publication,state):
+                        self.db.execute("UPDATE connector_archives SET state=? WHERE instance_id=? AND source_key=?",
+                                        (encoded(state),row["instance_id"],row["source_key"]))
             scope = row["collection"]
             worker = Actor("archive-" + row["job_id"], frozenset({scope}), can_save=True, can_manage_identity=True)
             live=None
@@ -612,13 +717,19 @@ class ArchiveManager:
                         publication=publication.model_copy(update={"backend":"twexapi",
                             "include_reposts":recovery["include_reposts"],"include_replies":recovery["include_replies"]})
                     adapter = HISTORY_ADAPTERS[definition.kind](self.scheduler, publication, definition, worker)
-                    task = adapter.prepare(state)
+                    ahead=adapter.prefetch(state) if definition.kind=="twitter" and backend=="twexapi" else None
+                    if lookahead and candidate["due_at"]>current and not ahead:
+                        continue
+                    task = ahead or adapter.prepare(state)
                     service=(task.quota_provider if task else None) or state.get("quota_provider") or definition.kind
                     if backend and backend!=service:
                         continue
+                    if ahead and quota_view(self.db,service,now)["available_at"]>current:
+                        continue
                     live=start()
                     fallback=current_http_reference(state.get("fallback_error"),self.clock())
-                    if state.get("fallback_reason") and service=="twitter":
+                    if state.get("fallback_reason") and (service=="twitter" or
+                            state["pending"] and state["pending"][0].get("next_request",{}).get("paid_retry")):
                         live.step("fallback",detail=state["fallback_reason"],target=service,failure=fallback)
                     if task is not None:
                         at=self.clock()
@@ -626,6 +737,8 @@ class ArchiveManager:
                         if task.provider_request:
                             rate=rate_limits.limits(self.db,provider,at)
                         if task.provider_request and not reserve(self.db, provider, at, row["instance_id"]):
+                            if ahead:
+                                continue
                             state["quota_provider"]=provider
                             state["waiting_for_quota"]=True
                             quota_info=quota_view(self.db,provider,at)
@@ -672,11 +785,12 @@ class ArchiveManager:
                         live.step("archive_process")
                         if recovery and task.provider_request and provider=="twexapi" and result[0]=="response":
                             recovery["estimated_credits"]+=5
-                        if recovery and recovery["normal_processing"] and result[0] in ("packet","focal_packet"):
+                        if (result[0] in ("packet","focal_packet") and state["pending"]
+                                and state["pending"][0].get("admission")):
                             yield from self.scheduler.admit_recovered(row,state,adapter,result,live,mutate)
                         else:
                             adapter.accept(state, result)
-                        if service=="twexapi" and task.provider_request:
+                        if task.provider_request and (service=="twexapi" or result[0]=="retry_paid"):
                             if live.last_failure and state.get("fallback_reason"):
                                 state["fallback_error"]=live.last_failure
                             else:

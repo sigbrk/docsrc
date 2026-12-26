@@ -153,6 +153,8 @@ def note_fallback(state,window,config,*,previous=None,continuation=False,failed=
     if not (config.uses_twex(config.accounts[0]) or state.get("timeline_checked",{}).get("twexapi")
             or window.get("backend")=="mixed" or state.get("verify_since")):
         return
+    if config.adaptive(config.accounts[0]) and not window.get("initial_backfill"):
+        return  # Best effort. Routine FX polls do not trigger paid gap searches.
     begin,end=window["begin"],window["end"]
     if window.get("initial_backfill"):
         if failed:
@@ -227,10 +229,53 @@ def complete_scan(state,window):
         state["verify_due"]=backend=="twexapi"
 
 
+def project_route(definition,config,account,state,now):
+    """Make scheduler selection and transport use the same per-author decision."""
+    if not config.adaptive(account):
+        state.pop("adaptive_paid",None)
+        return
+    routing=state.setdefault("routing",{})
+    window=state["counts"]["window"] or {}
+    initial=not state.get("last_completed_end") and not state.get("shared_head") and effective_initial(definition,account)[0]=="backfill"
+    if state.get("window_begin"):
+        initial=window.get("initial_backfill") or window.get("reconcile")
+    state["adaptive_paid"]=bool(initial or routing.get("until","")>stamp(now)
+        or routing.get("check_at","~")<=stamp(now) or state.get("history_retry",{}).get("live_due")
+        or state.get("verify_due"))
+
+
+def adaptive_failure(state,now):
+    route=state.setdefault("routing",{})
+    route["failures"]=min(4,route.get("failures",0)+1)
+    delay=(15,60,360,1440)[route["failures"]-1]
+    route["until"]=stamp(now+timedelta(minutes=delay))
+    route["fallbacks"]=route.get("fallbacks",0)+1
+
+
+def check_interval(state):
+    # Target about one profile page between observations.
+    return timedelta(hours=max(1,min(24,360/max(1,state.get("rate_per_day") or 1))))
+
+
+def adaptive_success(state,window,now):
+    route=state.setdefault("routing",{})
+    if window.get("backend")=="twexapi":
+        route["check_at"]=stamp(now+check_interval(state))
+        if window.get("spot_check"):
+            route["checks"]=route.get("checks",0)+1
+            route["missed"]=route.get("missed",0)+window.get("late_discoveries",0)
+    elif window.get("backend")=="twitter" and not window.get("initial_backfill") and not state.get("adaptive_paid"):
+        route.pop("until",None)
+        route["failures"]=0
+        route.setdefault("check_at",stamp(now+check_interval(state)))
+
+
 def live_provider(config,account,state):
     if state.get("fallback_pending"):
         return "twitter"
     cursor=(json.loads(state["cursor"]) or {}).get("cursor") if state.get("cursor") else None
+    if config.adaptive(account) and not cursor and not state.get("adaptive_paid"):
+        return "twitter"
     if config.uses_twex(account) and (not cursor or cursor.startswith(TWEX_PREFIX)):
         return "twexapi"
     return "twitter"

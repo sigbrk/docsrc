@@ -226,12 +226,42 @@ API word counts are only corroborating evidence. Until a live paid session is te
 ### X backend and TwexAPI credits
 
 Under **Connectors → X / Twitter → Connector settings**, choose **Default X backend**.
-FxTwitter remains the default. TwexAPI becomes selectable when Docsrc can read a key. To use a different provider for one watched author,
+FxTwitter remains the default. Adaptive and TwexAPI become selectable when Docsrc can read a key. To use a different provider for one watched author,
 choose **Edit → Author X backend**. Choose **Inherit** to follow future connector
-changes. In a definition, set `backend = "twexapi"` or `backend = "fxtwitter"`
+changes. In a definition, set `backend` to `"adaptive"`, `"twexapi"` or `"fxtwitter"`
 in `[settings]` or on an individual `[[settings.accounts]]` entry. Omit the
 account field to inherit. These choices apply to scheduled and manual connector
 polls and Archive history. Standalone URL imports and profile previews remain unchanged.
+
+**Adaptive · FxTwitter first** is a best-effort cost option. Live polls try
+FxTwitter first. A provider error or an empty first page for a previously
+active author schedules a TwexAPI retry when credits are available. After
+successive failures the author uses TwexAPI for 15 minutes, 1 hour, 6 hours,
+then 24 hours before trying FxTwitter again on a due poll. A successful free
+poll resets the delay. Initial backfills and full archives prefer TwexAPI.
+The separate adaptive poll interval setting controls frequency.
+
+Adaptive also schedules paid profile checks every 1–24 hours according to
+observed activity. These checks revisit recent posts. Ordinary successful
+FxTwitter polls do not create paid search jobs. Posts can still be missed.
+Previously recorded gaps keep their recovery path. **Telemetry → Overview**
+shows per-author routes, free pages, fallbacks, checks and late discoveries.
+Estimated savings use 5 credits per free result before extra checks and retries.
+These counts cannot predict the bill or distinguish every edit from a missed post.
+
+**Prefer FxTwitter for thread lookups** (`hybrid_threads = true`) is optional
+with either paid backend. **Thread lookup backend** overrides it per author.
+Supported thread and status requests try FxTwitter first and can retry on
+TwexAPI. Slow or unavailable FxTwitter responses can delay processing.
+During full archival, Docsrc can use spare TwexAPI slots to buffer two more
+profile pages behind the active page. Each page respects the connector byte
+budget. **Hybrid archive buffer** (`archive_buffer_pages`) sets the total
+from 1 to 3 pages, including the active page. Choose 1 to disable lookahead
+while keeping free lookups. Lookahead stops when buffered data reaches
+8 MiB or the connector byte budget, whichever is smaller. Fetching ahead spends
+credits before documents are saved. Pause and restart retain this private
+queue. Cancel discards it. The archive advances through the pages in order,
+and the card shows the buffered page count and paid lookup retries.
 
 Create a key in the [TwexAPI dashboard](https://twexapi.io/dashboard). Choose
 **Settings → Credentials → Add TwexAPI key** and paste the key without the
@@ -260,10 +290,24 @@ profile pages after a successful fresh TwexAPI poll. It reuses a saved TwexAPI
 cursor where possible. Missing or expired cursors can require paging from the
 head and known results still cost credits. A rejected cursor restarts once.
 Backfill pages yield to live polling and use the source's normal admission
-policy. They never advance the live checkpoint. The separate **Historical
-archival** job keeps its own controls, cursor and processing policy.
+policy. They never advance the live checkpoint.
 
-An **Unverified interval** during live polling marks potential omissions
+Starting or resuming **Full history** for a monitored author extends an
+unfinished backfill into a single backward scan. It takes over after any
+retained live batch settles. Normal source processing, including configured
+forwarding, applies to eligible posts within the backfill dates. Older posts
+and replies excluded from live intake are saved locally only. The cutoff
+applies per post, including on mixed pages. Pausing or cancelling the job
+also pauses or cancels this historical backfill. New live posts continue
+independently. Manual date recovery has its own checkpoint.
+
+Docsrc stores each provider’s profile position separately. Switching back
+can resume that provider’s last page boundary. With no usable cursor, replay
+can cost credits even when known posts need no further work. A dated search
+returns a search cursor. TwexAPI documents no way to exchange that cursor
+or a tweet ID for a profile position.
+
+In TwexAPI mode, an **Unverified interval** during live polling marks potential omissions
 while FxTwitter handled discovery. After a fresh TwexAPI scan, Docsrc can
 automatically run a paid dated search for those gaps. It does not extend the
 search across the new successful poll. Separate gaps can also be selected
@@ -673,7 +717,7 @@ Only one archive can run per source. If full history is running, choose **Pause 
 
 **Recovery history** retains the latest 20 completed or cancelled date ranges per author, including mode, filters, posting dates, counts and estimated credits. Adjust **Range recoveries retained per author** in connector settings (1–100). The dialog warns about overlap with completed runs. Paused jobs retain their own checkpoint until resumed or cancelled.
 
-For X sources started with a backfill duration, **Continue from saved backfill** reuses the same backend’s cursor after fully saved pages. The first page with older posts, excluded replies or unresolved items is scanned again to avoid gaps. The archive dialog shows the oldest covered post. Clear the option to rescan from the newest post. Existing running and paused archives retain their own checkpoints.
+For X sources started with a backfill duration, **Continue from saved backfill** reuses the same backend’s saved position. A page crossing the cutoff can be read again when extending a previously completed backfill. Clear the option to rescan from the newest post. Existing running and paused full archives adopt any outstanding backfill when they next run. Already retained archive items keep their original processing policy.
 
 Earlier versions discarded the backfill cursor. For those TwexAPI sources, **Search before the oldest saved post** uses [dated search](https://docs.twexapi.io/guides/backfill-historical-tweets) with the source handle and a timestamp. Dated search adds `-filter:retweets` unless **Include reposts** is enabled when the archive starts. The query stays fixed across continuation pages. The boundary second overlaps to avoid skipping posts. Search can miss results and [costs 15 credits per result](https://docs.twexapi.io/guides/pricing), compared with 5 for timeline reads, so it requires an explicit choice.
 

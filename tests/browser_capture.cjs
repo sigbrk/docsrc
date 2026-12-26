@@ -1418,16 +1418,26 @@ async function assertArchiveHttpInspector(page,publication){
       const backend=card.getByLabel("Default X backend",{exact:true});
       const option=backend.locator('option[value="twexapi"]');
       assert.equal(await option.evaluate(el=>el.disabled),true);
+      assert.equal(await backend.locator('option[value="adaptive"]').evaluate(el=>el.disabled),true);
       assert.equal(await backend.locator('option[value="fxtwitter"]').evaluate(el=>el.disabled),false);
       fs.mkdirSync(path.join(state,"api-keys"),{mode:0o700});
       fs.writeFileSync(path.join(state,"api-keys","twexapi.key"),"synthetic-key",{mode:0o600});
       await page.evaluate(()=>refreshConnectors());
       await page.waitForFunction(()=>document.querySelector('option[value="twexapi"]:enabled'));
-      await backend.selectOption("twexapi");
+      await backend.selectOption("adaptive");
+      await card.getByLabel("Prefer FxTwitter for thread lookups").check();
       await card.getByRole("button",{name:"Save connector",exact:true}).click();
       await card.getByLabel("Default X backend",{exact:true}).waitFor({state:"detached"});
       await providerView(card,"telemetry");
       await card.getByText(/TwexAPI · Balance unavailable/).waitFor();
+      await card.getByRole("region",{name:"Adaptive polling · cumulative estimates"}).waitFor();
+      assert.equal(await page.evaluate(()=>connectorItems.find(c=>c.definition.kind==="twitter").definition.settings.hybrid_threads),true);
+      await card.getByRole("button",{name:"Connector settings",exact:true}).click();
+      await backend.selectOption("twexapi");
+      await card.getByLabel("Prefer FxTwitter for thread lookups").uncheck();
+      await card.getByRole("button",{name:"Save connector",exact:true}).click();
+      await backend.waitFor({state:"detached"});
+      await providerView(card,"telemetry");
       for(const [key,checked] of [["archive_resume_at",true],["archive_search_before",false]]){
         await page.evaluate(key=>confirmArchive({definition:{kind:"twitter"},enabled:true},
           {[key]:new Date().toISOString()},{}),key);

@@ -1553,9 +1553,10 @@ class Staging:
         if settings:
             config=TwitterSettings.model_validate_json(settings[0])
             handle=twitter_key_from_url(locator)
-            if handle and any(config.uses_twex(a) and twitter_key_from_url(a.author_url)==handle
-                              for a in config.accounts):
-                return twex.tweet_transport(self.library.installation.state,live_http)
+            account=next((a for a in config.accounts if handle and twitter_key_from_url(a.author_url)==handle),None)
+            if account and config.uses_twex(account):
+                return twex.tweet_transport(self.library.installation.state,live_http,
+                                            prefer_fx=config.hybrid(account))
         return None
 
     def reply_context_steps(self,actor: Actor,candidate_id: str,revision: int,collection: str="reference"):

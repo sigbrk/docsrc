@@ -124,12 +124,12 @@ class TwitterHistory:
         if state.get("fallback_scan") and current and not current.startswith(twex.PREFIX):
             provider="twitter"
             state["fallback_reason"]=state["fallback_scan"] if isinstance(state["fallback_scan"],str) else "FxTwitter continuation"
-        if current and current.startswith(twex.PREFIX)!=(provider=="twexapi"):
+        if not current or current.startswith(twex.PREFIX)!=(provider=="twexapi"):
             # Provider cursors are opaque. Replay under the same anchor and
             # page cap. The existing identity ledger skips previously saved posts.
             # Don't discard the original cursor while merely waiting for
             # the other provider. Credits may return before the retry runs.
-            current=None
+            current=None if state.get("search_until") else state.get("profile_cursors",{}).get(provider)
         until=state.get("search_until")
         end=datetime.fromtimestamp(until,timezone.utc) if until else datetime.fromisoformat(state["anchor"])
         begin=datetime(1970,1,1,tzinfo=timezone.utc)
@@ -209,7 +209,8 @@ class TwitterHistory:
     @staticmethod
     def remember_twex(state):
         saved=state.get("cursor")
-        state.setdefault("verify_cursor",saved if saved and saved.startswith(twex.PREFIX) else None)
+        state.setdefault("verify_cursor",saved if saved and saved.startswith(twex.PREFIX)
+                         else state.get("profile_cursors",{}).get("twexapi"))
 
     def recover_page(self,state,error):
         if state["pending"]:
@@ -222,18 +223,67 @@ class TwitterHistory:
             state.update(exhausted=True,balance_checked=True)
             return "FxTwitter unavailable. Waiting for TwexAPI credits."
         cursor=state.get("cursor")
-        if not cursor or cursor.startswith(twex.PREFIX)!=paid or state.get("cursor_restarted"):
+        provider="twexapi" if paid else "twitter"
+        if cursor and cursor.startswith(twex.PREFIX)!=paid and not state.get("search_until"):
+            cursor=state.get("profile_cursors",{}).get(provider)
+        if not cursor or state.get("cursor_restarted"):
             return None
         if isinstance(error,TimelinePaginationStalled) or isinstance(error,HTTPError) and error.code in (400,404,410,422):
             # Keep the original anchor, settled identities and page budget.
+            state.get("profile_cursors",{}).pop(provider,None)
             state.update(cursor=None,seen=[],cursor_restarted=True)
             state.pop("retry_page",None)
             return "Continuation rejected. Replaying from the original history boundary."
         return None
 
+    def prefetch(self,state):
+        """Use spare Twex slots for at most two pages behind the active page."""
+        queue=state.get("prefetched",[])
+        if (not self.config.hybrid(self.account) or not self.account.include_thread
+                or not state["pending"] or state.get("search_until") or "verify_cursor" in state
+                or state.get("retry_fx") or state.get("prefetch_failed") or len(queue)+1>=self.config.archive_buffer_pages
+                or self.quota_route(self.config,self.account,self.lib.installation.state)!="twexapi"):
+            return None
+        tail=queue[-1] if queue else state
+        if (tail.get("exhausted") or not (tail.get("cursor") or "").startswith(twex.PREFIX)
+                or tail["pages"]>=self.config.archive_max_pages):
+            return None
+        # Keep the active request's byte budget independent of lookahead.
+        if len(json.dumps(queue))>=min(8*1024*1024,self.definition.budget.bytes):
+            return None
+        checkpoint={k:tail[k] for k in ("cursor","seen","pages","exhausted")}
+        checkpoint.update(anchor=state["anchor"],pending=[],counts={"skipped":0},last_backend="twexapi")
+        if state.get("shared_backfill"):
+            checkpoint["shared_backfill"]=state["shared_backfill"]
+        task=self._page(checkpoint)
+        def work():
+            try:
+                return "prefetch",(checkpoint,task.work())
+            except (OSError,ValueError) as error:
+                # Keep processing previously paid entries even when lookahead fails.
+                reason=(f"HTTP {error.code}" if isinstance(error,HTTPError) else
+                        "network error" if isinstance(error,OSError) else "invalid timeline response")
+                return "prefetch_failed",reason
+        return HistoricalStep(work,quota_provider="twexapi")
+
     def prepare(self,state):
+        if not state["pending"] and state.get("prefetched"):
+            page=state["prefetched"].pop(0)
+            state["counts"]["skipped"]+=page["counts"]["skipped"]
+            state.pop("admission_plan",None)
+            for key in ("pending","cursor","seen","pages","exhausted","admission_plan"):
+                if key in page:
+                    state[key]=page[key]
+            state.setdefault("profile_cursors",{})["twexapi"]=state["cursor"]
+            return None
+        if not state["pending"]:
+            state.pop("prefetch_failed",None)
         selected="twexapi" if self.config.uses_twex(self.account) else "twitter"
         if state.get("selected_backend")!=selected:
+            if not state.get("search_until") and state.get("cursor"):
+                current=state["cursor"]
+                provider="twexapi" if current.startswith(twex.PREFIX) else "twitter"
+                state.setdefault("profile_cursors",{})[provider]=current
             state["selected_backend"]=selected
             state.pop("fallback_scan",None)
             state.pop("fallback_error",None)
@@ -309,6 +359,12 @@ class TwitterHistory:
             live_check_http_url(url)
             host=urlsplit(url).hostname
             provider=self._provider(state)
+            hybrid=self.config.hybrid(self.account) and twex.supports_lookup(url)
+            try_free=hybrid and not need.get("paid_retry") and provider=="twexapi"
+            if try_free:
+                provider="twitter"
+            elif need.get("paid_retry") and provider=="twexapi":
+                state["fallback_reason"]="FxTwitter lookup failed. Retrying with TwexAPI."
             if provider=="twexapi" and not twex.supports_lookup(url):
                 provider="twitter"
                 state["fallback_reason"]="Lookup requires FxTwitter"
@@ -316,12 +372,20 @@ class TwitterHistory:
                 try:
                     return ("response",(url,self._route(provider)(url,cap,host)))
                 except twex.RetryFx as error:
+                    if need.get("paid_retry"):
+                        raise TwitterArchiveError("Both thread providers failed. Resume to retry or disable threads to keep focal posts.") from error
                     return ("retry_fx",str(error))
                 except HTTPError as error:
+                    if try_free:
+                        return ("retry_paid",error.code)
                     # Terminal responses are replayed through the same Fx
                     # fallback logic; transient errors keep the request pending.
                     if error.code in (400,401,403,404,410,422):
                         return ("unavailable",(url,error.code))
+                    raise
+                except (OSError,ValueError):
+                    if try_free:
+                        return ("retry_paid",None)
                     raise
             return HistoricalStep(get,quota_provider=provider)
 
@@ -388,6 +452,29 @@ class TwitterHistory:
 
     def accept(self,state,result):
         phase,value=result
+        if phase=="prefetch_failed":
+            state["prefetch_failed"]=value
+            return
+        if phase=="prefetch":
+            checkpoint,page=value
+            if page[0]!="page":
+                state["prefetch_failed"]=page[1] or "page unavailable"
+                return
+            try:
+                self.accept(checkpoint,page)
+            except (TimelinePaginationStalled,PollBudgetExceeded,TwitterArchiveError) as error:
+                state["prefetch_failed"]=str(error)
+                return
+            if checkpoint.get("confirm_empty"):
+                state["prefetch_failed"]="empty page awaiting confirmation"
+                return
+            state.setdefault("prefetched",[]).append(checkpoint)
+            return
+        if phase=="retry_paid":
+            state["pending"][0]["next_request"]["paid_retry"]=True
+            state["paid_retries"]=state.get("paid_retries",0)+1
+            state["fallback_reason"]="FxTwitter lookup failed. Retrying with TwexAPI."
+            return
         if phase=="balance":
             state["balance_checked"]=True
             if twex.status(self.lib.installation.state).get("problem")=="key":
@@ -405,6 +492,13 @@ class TwitterHistory:
             return
         if phase=="page":
             page,current=value
+            if not state.get("search_until"):
+                provider="twexapi" if state.get("last_backend")=="twexapi" else "twitter"
+                if state.get("cursor") and state["cursor"]!=current:
+                    prior="twexapi" if state["cursor"].startswith(twex.PREFIX) else "twitter"
+                    state.setdefault("profile_cursors",{})[prior]=state["cursor"]
+                    state["seen"]=[]
+                state.setdefault("profile_cursors",{})[provider]=page.next_cursor
             seen=[*state["seen"],fingerprint(current)] if current else [fingerprint(None)]
             if page.next_cursor is not None and fingerprint(page.next_cursor) in seen:
                 page=page.finish_at_repeated_cursor()
@@ -427,6 +521,10 @@ class TwitterHistory:
             admissions=[]
             retained=skipped=0
             recovery=state.get("recovery")
+            shared=state.get("shared_backfill")
+            if shared:
+                begin,end=(datetime.fromisoformat(shared[k]) for k in ("begin","end"))
+                state.pop("admission_plan",None)
             if recovery:
                 recovery["scanned"]+=page.billable_rows
                 recovery["estimated_credits"]+=15*page.billable_rows
@@ -447,9 +545,11 @@ class TwitterHistory:
                     "identity_digest":identity_digest(item.identity),"request":plan,
                     "blobs":{k:_encode_blob(v) for k,v in blobs.items()}}
                 entry["request_id"]=history_request_id(entry,state["pages"]+1,ordinal)
-                if recovery:
+                normal=(shared and self.account.enabled and begin<=item.published_at<end
+                        and (not item.is_reply or self.account.include_replies))
+                if recovery or normal:
                     entry["item_key"]=fingerprint([item.identity.external_id,item.revision])
-                    if recovery["normal_processing"]:
+                    if normal or (recovery and recovery["normal_processing"]):
                         admissions.append((item,entry))
                 pending.append(entry)
             if admissions:

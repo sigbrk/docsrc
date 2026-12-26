@@ -285,7 +285,7 @@ def normalize(url: str, obj: dict, payload: dict | list, *, include_reposts=Fals
     return {"code": 200, "tweet": focal}
 
 
-def tweet_transport(state: Path, live_http, *, request_scope=None):
+def tweet_transport(state: Path, live_http, *, request_scope=None, prefer_fx=False):
     """Use the same thread and status routing in scheduled and reviewed saves."""
     def transport(url, *, media=False, retries=2, limit=None):
         if media:
@@ -298,7 +298,7 @@ def tweet_transport(state: Path, live_http, *, request_scope=None):
             with request_scope(endpoint) if request_scope else nullcontext():
                 return fetch(state, endpoint, size, host, **options)
 
-        return route(state, True, read)(url, limit, urlsplit(url).hostname)
+        return route(state, True, read, prefer_fx=prefer_fx)(url, limit, urlsplit(url).hostname)
     return transport
 
 
@@ -320,7 +320,7 @@ def supports_lookup(url: str) -> bool:
 
 
 def route(state: Path, enabled: bool, get, *, history: bool = False, check_balance: bool = False,
-          require_twex: bool = False, search_until: int | None = None, search_since: int | None = None, include_reposts: bool = False):
+          require_twex: bool = False, prefer_fx: bool = False, search_until: int | None = None, search_since: int | None = None, include_reposts: bool = False):
     """Route shared fetcher requests. A continuation always belongs to one provider."""
     def request(url: str, size: int, host: str) -> bytes:
         parts = urlsplit(url)
@@ -355,6 +355,15 @@ def route(state: Path, enabled: bool, get, *, history: bool = False, check_balan
         elif lookup:
             endpoint = THREAD if lookup[1] == "2/thread" else LOOKUP
             payload = {"tweet_id": lookup[2]} if endpoint == THREAD else [lookup[2]]
+            if prefer_fx:
+                try:
+                    return get(url, size, host)
+                except (OSError, network.ProviderResponseError):
+                    if status(state).get("exhausted"):
+                        raise
+                    if observe := getattr(request_observer.get(), "fallback", None):
+                        observe("FxTwitter lookup failed", "twexapi")
+                    return get(endpoint, size, HOST, payload=payload)
         else:
             return get(url, size, host)
         # A reconciliation page must come from the dated search. A timeline

@@ -3248,7 +3248,7 @@ let connectorArchiveQuotas=[];
 let twexReady=false;
 function setTwexReady(ready){
   twexReady=!!ready;
-  for(const option of document.querySelectorAll("option[value='twexapi']"))option.disabled=!twexReady;
+  for(const option of document.querySelectorAll("option[value='twexapi'],option[value='adaptive']"))option.disabled=!twexReady;
   for(const recover of document.querySelectorAll("[data-recover-paused]"))recover.disabled=!twexReady;
 }
 let readCollectionDraft=null;
@@ -3509,7 +3509,9 @@ function confirmArchive(item,source,desired,dated=false){
     if(source.archive?.status==="paused")quietText(dialog,"Full history will stay paused at its saved position.");
   }else{
     const full=append(dialog,"div","");
-    append(full,"p",twitter?"Save available historical posts and replies locally, without classification or delivery.":"Save available historical articles locally, without classification or delivery.");
+    if(twitter&&source.enabled&&source.initial_mode==="backfill"&&(!source.last_completed_end||source.history_retry||source.archive?.shared_backfill)){
+      append(full,"p","Continue the backfill and full archive in one scan. Within the backfill window, normal source rules apply and may forward posts. Older posts and excluded replies are saved locally only.");
+    }else append(full,"p",twitter?"Save available historical posts and replies locally, without classification or delivery.":"Save available historical articles locally, without classification or delivery.");
     if(twitter)quietText(full,"Uses the author's thread and media settings. Includes the author's own replies regardless of live reply policy. "+
       (desired?.include_reposts?"Reposts are included.":"Reposts are excluded."));
     else quietText(dialog,desired.acquisition==="subscriber"?"Uses the configured subscriber session for gated articles.":"Subscriber-only articles will be skipped. Enable subscriber retrieval in publication settings to include them.");
@@ -3562,11 +3564,15 @@ function archiveStatus(parent,item,source,desired){
       ["Processing",run.normal_processing?"Normal source processing":"Archive only"],
       ["Search",formatNumber(run.scanned)+" results · "+formatNumber(job.pages)+" pages"],
       ["Estimated credits",formatNumber(run.estimated_credits)]]:[]),
+    ...(job.shared_backfill?[["Normal processing",connectorDateRange(job.shared_backfill.begin,job.shared_backfill.end)],["Older posts","Archive only"]]:[]),
+    ...(job.prefetch_failed?[["Buffer paused",job.prefetch_failed+". Retrying after the current pages."]]:[]),
+    ...(job.queued_pages?[["Pages buffered",formatNumber(job.queued_pages)+" ahead"]]:[]),
+    ...(job.paid_retries?[["Paid lookup retries",formatNumber(job.paid_retries)]]:[]),
     ...(job.last_backend?[["Last request",job.last_backend==="twexapi"?"TwexAPI":"FxTwitter"]]:[]),
-    ...(job.fallback_reason?[["FxTwitter fallback",connectorFailureLine(document.createDocumentFragment(),job.fallback_reason,
+    ...(job.fallback_reason?[["Backend fallback",connectorFailureLine(document.createDocumentFragment(),job.fallback_reason,
       {kind:item.definition.kind,scope:"archive",state:job.status,author_url:source.author_url,
        detail:job.fallback_reason,warning:true,...job.fallback_error})]]:[]),
-    run?["Results",recoverySummary(job.counts)]:["Archived",formatNumber(job.counts.saved)+" saved · "+formatNumber(job.counts.existing)+" already saved · "+formatNumber(job.counts.skipped)+" skipped"],
+    (run||job.shared_backfill)?["Results",recoverySummary(job.counts)]:["Archived",formatNumber(job.counts.saved)+" saved · "+formatNumber(job.counts.existing)+" already saved · "+formatNumber(job.counts.skipped)+" skipped"],
     ...(job.verification_pending?[["History verification","TwexAPI will recheck FxTwitter pages when available"]]:[]),
     ...(job.cursor_restarted?[["Pagination","Restarted after a rejected cursor · saved posts are reused"]]:[]),
     ...(job.resumed_from?[["Backfill boundary",dateStamp(job.resumed_from)]]:[]),
@@ -3690,6 +3696,9 @@ function archiveControls(tools,item,source,desired){
     start.onclick=report(()=>confirmArchive(item,source,desired));
   }else{
     const target=job.recovery?"recovery":"archive";
+    if(job.shared_backfill)quietText(parent,"Pause and cancel also affect the historical backfill. Live polling continues independently.");
+    else if(item.definition.kind==="twitter"&&!job.recovery&&source.enabled&&source.initial_mode==="backfill"&&(!source.last_completed_end||source.history_retry))
+      quietText(parent,"Full history will share the backfill. Normal source rules apply inside its window and may forward posts.");
     action((job.status==="running"?"Pause ":"Resume ")+target,job.status==="running"?"archive_pause":"archive_resume");
     if(job.can_skip){
       const skip=action("Skip failed post & resume","archive_skip");
@@ -4991,6 +5000,8 @@ function connectorMemberDetails(parent,item,source,progress,inProgress,pending,d
   connectorCollectionMetrics(parent,source);
   if(progress||inProgress||pending)connectorProgress(parent,item,source,progress,inProgress,pending);
   if(item.definition.kind==="youtube")connectorCaptionQueue(parent,source,item);
+  if(source.routing)quietText(parent,"Adaptive · "+(source.effective_backend==="twexapi"?"TwexAPI":"FxTwitter")+
+    (source.routing.until>item.status_at?" · Retry FxTwitter after "+absoluteDate(source.routing.until):""));
   connectorWindowStats(parent,source,item.generation+":"+source.author_url);
   archiveStatus(parent,item,source,desired);
 }
@@ -5429,6 +5440,12 @@ function backendTelemetry(row,item,before){
         services.map(s=>[s.label,state(s),s.rate?s.rate.configured_per_hour+" / "+s.rate.effective_per_hour:"—",s.counts.requests||0,rate(s.counts),
           s.quota?s.quota.live_attempts+" / "+s.quota.archive_attempts:"—",
           s.next_at>item.status_at?dateStamp(s.next_at):"Now",item[s.id]?.credits??"—"]));
+      const routed=(item.authors||[]).filter(a=>a.routing);
+      if(routed.length)tableRows(body,"Adaptive polling · cumulative estimates",
+        ["Author","Next route","Free pages","Est. credits avoided","Fallbacks","Checks","Late discoveries"],
+        routed.map(a=>[a.author_url.split("/").pop(),a.effective_backend==="twexapi"?"TwexAPI":"FxTwitter",
+          a.routing.fx_pages||0,a.routing.estimated_saved||0,a.routing.fallbacks||0,a.routing.checks||0,a.routing.missed||0]));
+      if(routed.length)quietText(body,"Gross estimate at 5 credits per FxTwitter result. Checks and retries cost extra. Late discoveries may include edits.");
       const total=key=>services.reduce((sum,s)=>sum+(s.counts[key]||0),0);
       const n=total("fallbacks");
       quietText(body,"Fallback requests · "+n+" in 24h"+(n?" · "+(n-total("fallback_failed"))+" succeeded":""));
@@ -7261,13 +7278,17 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
     numericFields.push({key:"recovery_history_limit",...choiceSlider(panel,"Range recoveries retained per author",
       [1,5,10,20,50,100],twitterSetting(values,"recovery_history_limit"),v=>formatNumber(v))});
     const mediaOptions=[["none","None"],["images","Images"],["videos","Videos"],["all","All"]];
-    const backends=[["fxtwitter","FxTwitter"],["twexapi","TwexAPI with FxTwitter fallback"]];
-    const backendHelp="For polling and historical archives. To enable TwexAPI, add a key in Settings → Credentials → API keys. Each backend has its own quota in Scheduler. TwexAPI returns up to 20 posts per page. A fresh poll checks credits when the request budget permits.";
+    const backends=[["fxtwitter","FxTwitter"],["adaptive","Adaptive · FxTwitter first"],["twexapi","TwexAPI with FxTwitter fallback"]];
+    const backendHelp="Adaptive uses FxTwitter for live polls, with paid TwexAPI fallback, periodic checks and historical pages. To enable TwexAPI, add a key in Settings → Credentials → API keys. Each backend has its own quota in Scheduler. TwexAPI returns up to 20 posts per page. A fresh poll checks credits when the request budget permits.";
     const backend=control(panel,"Default X backend",values.backend||"fxtwitter",{choices:backends});
-    backend.querySelector("option[value=twexapi]").disabled=!twexReady;
+    for(const option of backend.querySelectorAll("option[value=twexapi],option[value=adaptive]"))option.disabled=!twexReady;
+    const hybrid=control(panel,"Prefer FxTwitter for thread lookups",values.hybrid_threads??false,{type:"checkbox"});
+    help(hybrid,"Use free thread and status requests first with paid fallback. Historical archival can buffer up to three pages while waiting for FxTwitter. This can slow down archival.");
+    numericFields.push({key:"archive_buffer_pages",...choiceSlider(panel,"Hybrid archive buffer · including current page",
+      [1,2,3],twitterSetting(values,"archive_buffer_pages"),v=>v===1?"1 · No lookahead":v+" pages")});
     help(backend,backendHelp);
     const defaultMedia=control(panel,"Default download media",values.default_media||"images",{choices:mediaOptions});
-    if(focused)for(const input of [adaptive,backend,defaultMedia,...numericFields.map(x=>x.input)]){
+    if(focused)for(const input of [adaptive,backend,hybrid,defaultMedia,...numericFields.map(x=>x.input)]){
       input.parentElement.hidden=true;input.disabled=true;
     }
     const rows=append(panel,"div","");rows.className="provider-rows";const entries=[];
@@ -7302,7 +7323,9 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
       const interval=control(row,"Author poll override (minutes)",value.poll_interval_seconds==null?"":value.poll_interval_seconds/60,
         {type:"number",min:5,max:10080});interval.step="any";interval.placeholder="Automatic";
       const authorBackend=control(row,"Author X backend",value.backend??"",{choices:[["","Inherit default"],...backends]});
-      authorBackend.querySelector("option[value=twexapi]").disabled=!twexReady;
+      for(const option of authorBackend.querySelectorAll("option[value=twexapi],option[value=adaptive]"))option.disabled=!twexReady;
+      const threadRoute=control(row,"Thread lookup backend",value.hybrid_threads==null?"":String(value.hybrid_threads),
+        {choices:[["","Inherit default"],["true","FxTwitter first · buffer archive pages"],["false","Follow timeline backend"]]});
       help(authorBackend,backendHelp);
       const media=control(row,"Download media",value.media??"",{choices:[["","Inherit default"],...mediaOptions]});
       const captionLanguage=control(row,"Video caption language",value.caption_language??"",{maxLength:32});
@@ -7357,7 +7380,7 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
       const readCriteria=()=>archiveAll||replies.value==="disabled"?preferredCriteria:replies.value;
       const policy=classifierPolicyEditor(row,value.policy??legacySourcePolicy(value.admission),policyParent,
         {prefix:"Account",inheritanceScope,exampleSource:()=>({kind:"twitter",author:url.value}),onEffectiveArchive:syncReplies});
-      const entry={row,address:url,authorBackend,media,captionLanguage,image,video,thread,reposts,replies,readCriteria,policy,source,readOrigin,initial,days,interval,tier,updateMedia,existing,value};entries.push(entry);
+      const entry={row,address:url,authorBackend,threadRoute,media,captionLanguage,image,video,thread,reposts,replies,readCriteria,policy,source,readOrigin,initial,days,interval,tier,updateMedia,existing,value};entries.push(entry);
       if(existing){
         // FxTwitter lookup can be case-sensitive. Permit spelling-case
         // corrections inline, without a separate unlock button or identity change.
@@ -7390,7 +7413,7 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
         initial_mode:e.existing?(e.value.initial_mode??null):e.initial.value,
         backfill_days:e.existing?(e.value.backfill_days??null):e.initial.value==="backfill"?Number(e.days.value):null,
         poll_interval_seconds:e.interval.value?Math.round(Number(e.interval.value)*60):null,
-        backend:e.authorBackend.value||null,media:e.media.value||null,caption_language:e.captionLanguage.value.trim()||null,image_max_bytes:e.image.read(),video_max_bytes:e.video.read(),
+        backend:e.authorBackend.value||null,hybrid_threads:e.threadRoute.value===""?null:e.threadRoute.value==="true",media:e.media.value||null,caption_language:e.captionLanguage.value.trim()||null,image_max_bytes:e.image.read(),video_max_bytes:e.video.read(),
         include_thread:e.thread.checked,include_reposts:e.reposts.checked,include_replies:e.replies.value!=="disabled",
         reply_criteria:e.readCriteria(),
         admission:null,policy:e.policy()}));
@@ -7398,7 +7421,7 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
         values.accounts.map(a=>a.author_url===authorMode?accounts[0]:a)};
       if(accounts.filter(a=>xPollTier(a)==="high").length>readLimit())throw Error("Move authors out of the High tier before saving a lower limit.");
       return {adaptive_polling:adaptive.checked,...Object.fromEntries(numericFields.map(x=>[x.key,x.read()])),
-        backend:backend.value,default_media:defaultMedia.value,accounts};
+        backend:backend.value,hybrid_threads:hybrid.checked,default_media:defaultMedia.value,accounts};
     };
   }
   quietText(panel,"This provider has no dashboard editor.");

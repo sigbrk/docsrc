@@ -25,7 +25,7 @@ DEFAULT_PRIORITY_INTERVAL_SECONDS = 600
 DEFAULT_PAGE_GAP_SECONDS = 15
 DEFAULT_BACKOFF_INITIAL_SECONDS = 30
 DEFAULT_BACKOFF_MAX_SECONDS = 300
-Backend = Literal["fxtwitter", "twexapi"]
+Backend = Literal["fxtwitter", "twexapi", "adaptive"]
 PollTier = Literal["high", "standard", "low"]
 POLL_TIERS = ("high", "standard", "low")
 
@@ -35,10 +35,12 @@ class TwitterPage(PollResult):
     usable: int
     capacity_sample: int | None
     has_older: bool = False
+    scanned: int = 0
 
 
 class TwitterAccount(SourceMetadata):
     backend: Backend | None = None
+    hybrid_threads: bool | None = None
     author_url: str = Field(max_length=2048)
     media: Literal["none","images","videos","all"] | None = None
     image_max_bytes: int = Field(default=8*1024**2,ge=1,le=25*1024**2)
@@ -82,6 +84,8 @@ class TwitterAccount(SourceMetadata):
 
 class TwitterSettings(Config):
     backend: Backend = "fxtwitter"
+    hybrid_threads: bool = False
+    archive_buffer_pages: int = Field(default=3,ge=1,le=3,strict=True)
 
     accounts: list[TwitterAccount] = Field(min_length=1,max_length=100)
     adaptive_polling: bool = True
@@ -102,7 +106,13 @@ class TwitterSettings(Config):
     archive_max_pages: int = Field(default=MAX_SCAN_PAGES,ge=1,le=10000)
 
     def uses_twex(self, account: TwitterAccount) -> bool:
-        return (account.backend or self.backend) == "twexapi"
+        return (account.backend or self.backend) in ("twexapi","adaptive")
+
+    def adaptive(self,account: TwitterAccount) -> bool:
+        return (account.backend or self.backend)=="adaptive"
+
+    def hybrid(self,account: TwitterAccount) -> bool:
+        return self.uses_twex(account) and (self.hybrid_threads if account.hybrid_threads is None else account.hybrid_threads)
 
     @property
     def priority_count(self) -> int:
@@ -217,5 +227,5 @@ class TwitterConnector:
             page.next_cursor is not None or page.scanned>=requested) else None
         if page.next_cursor is not None and older<OLDER_PAGE_BOUNDARY:
             next_cursor={**state,"pages":pages,"cursor":page.next_cursor,"seen":history,"older_pages":older}
-            return TwitterPage(discoveries,next_cursor,"continuation",page.usable,sample,page.has_older)
-        return TwitterPage(discoveries,reset,"provider_window",page.usable,sample,page.has_older)
+            return TwitterPage(discoveries,next_cursor,"continuation",page.usable,sample,page.has_older,page.scanned)
+        return TwitterPage(discoveries,reset,"provider_window",page.usable,sample,page.has_older,page.scanned)
