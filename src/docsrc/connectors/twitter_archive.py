@@ -133,6 +133,9 @@ class TwitterHistory:
             # Don't discard the original cursor while merely waiting for
             # the other provider. Credits may return before the retry runs.
             current=None if state.get("search_until") else state.get("profile_cursors",{}).get(provider)
+        # An empty page is not a safe resume position. Try its proposed
+        # continuation once without replacing either backend's checkpoint.
+        probe=state.get("empty_probe") if provider=="twexapi" else None
         until=state.get("search_until")
         end=datetime.fromtimestamp(until,timezone.utc) if until else datetime.fromisoformat(state["anchor"])
         begin=datetime(1970,1,1,tzinfo=timezone.utc)
@@ -142,7 +145,7 @@ class TwitterHistory:
             try:
                 page=fetch_page(self.account.author_url,begin=begin,
                     end=end,count=min(self.config.page_size,self.definition.budget.items),
-                    cursor=current,page_number=state["pages"]+1,previous_pages=state.get("recent_pages",()),
+                    cursor=probe or current,page_number=state["pages"]+1,previous_pages=state.get("recent_pages",()),
                     include_replies=not recovery or self.account.include_replies,include_thread=self.account.include_thread,
                     include_reposts=self.account.include_reposts,
                     media=self.account.media or self.config.default_media,image_max_bytes=self.account.image_max_bytes,
@@ -157,7 +160,7 @@ class TwitterHistory:
                 # The live adapter retries this provider's transient timeline
                 # 404 once. History retries on a separate charged slice.
                 denied_head=not state.get("cursor") and not current and not until and provider=="twitter" and error.code in (401,403)
-                if (error.code==404 or denied_head) and not state.get("retry_page"):
+                if not probe and (error.code==404 or denied_head) and not state.get("retry_page"):
                     return ("retry_page",None)
                 raise
             return ("page",(page,current))
@@ -230,6 +233,9 @@ class TwitterHistory:
             self.remember_twex(state)
             state.update(exhausted=True,balance_checked=True)
             return "FxTwitter unavailable. Waiting for TwexAPI credits."
+        if paid and state.get("empty_probe"):
+            # Rejecting a speculative continuation must not rewind a paid scan to the head.
+            return None
         cursor=state.get("cursor")
         provider="twexapi" if paid else "twitter"
         if cursor and cursor.startswith(twex.PREFIX)!=paid and not state.get("search_until"):
@@ -255,7 +261,7 @@ class TwitterHistory:
         if (any(before_target(state,entry) for entry in tail["pending"])
                 or tail.get("page_newest") and before_target(state,{"date":tail["page_newest"]})):
             return None
-        if (tail.get("exhausted") or not (tail.get("cursor") or "").startswith(twex.PREFIX)
+        if (tail.get("exhausted") or tail.get("empty_probe") or not (tail.get("cursor") or "").startswith(twex.PREFIX)
                 or tail["pages"]>=self.config.archive_max_pages):
             return None
         # Keep the active request's byte budget independent of lookahead.
@@ -326,7 +332,7 @@ class TwitterHistory:
             state.pop("admission_plan",None)
             state["page_newest"]=page.get("page_newest")
             state["last_page"]=page.get("last_page")
-            for key in ("pending","cursor","seen","pages","exhausted","admission_plan"):
+            for key in ("pending","cursor","seen","pages","exhausted","admission_plan","empty_probe"):
                 if key in page:
                     state[key]=page[key]
             state.setdefault("profile_cursors",{})["twexapi"]=state["cursor"]
@@ -549,6 +555,9 @@ class TwitterHistory:
             except (TimelinePaginationStalled,PollBudgetExceeded,TwitterArchiveError) as error:
                 state["prefetch_failed"]=str(error)
                 return
+            if checkpoint.get("replay_pause"):
+                state["replay_pause"]=checkpoint["replay_pause"]
+                return
             if checkpoint.get("confirm_empty"):
                 state["prefetch_failed"]="empty page awaiting confirmation"
                 return
@@ -566,6 +575,7 @@ class TwitterHistory:
                 state["fallback_reason"]="TwexAPI balance authentication failed"
             return
         if phase=="retry_fx":
+            state.pop("empty_probe",None)
             if not state["pending"] and not twex.status(self.lib.installation.state).get("exhausted"):
                 state["fallback_scan"]=value
             state["fallback_reason"]=value
@@ -584,9 +594,29 @@ class TwitterHistory:
             summary=dict(page.metrics,number=state["pages"]+1,
                 outside_window=page.skipped_outside_window,other_authors=page.skipped_other_author,
                 selected=0) if page.metrics else None
-            if (not current and not state.get("search_until") and not page.scanned
+            probe=state.pop("empty_probe",None)
+            if state.get("last_backend")!="twexapi":
+                probe=None
+            if (not current and not probe and not state.get("search_until") and not page.scanned
                     and not page.filtered_page and not state.get("confirm_empty")):
                 state["check_profile"]=True
+            # Raw rows matter here. A page made entirely of filtered RTs
+            # carries real timeline evidence and can safely advance.
+            if summary and not summary["returned"] and (probe or summary.get("has_more")):
+                if state.get("recovery"):
+                    state["recovery"]["estimated_credits"]+=summary["estimated_credits"]
+                # Older checkpoints already advanced on an empty Twex page.
+                # Its retained raw count is enough to bound the next attempt.
+                prior=state.get("last_page") or {}
+                previous_empty=(current and current.startswith(twex.PREFIX) and prior.get("returned")==0
+                                and prior.get("estimated_credits") and "has_more" not in prior)
+                confirming=state.pop("confirm_empty",False)
+                if (probe or confirming or previous_empty or not page.next_cursor
+                        or fingerprint(page.next_cursor) in state["seen"]):
+                    state["replay_pause"]="empty_pages"
+                    return
+                state.update(empty_probe=page.next_cursor,last_page=summary,pages=state["pages"]+1)
+                return
             if not state.get("search_until"):
                 provider="twexapi" if state.get("last_backend")=="twexapi" else "twitter"
                 if state.get("cursor") and state["cursor"]!=current:
@@ -595,6 +625,8 @@ class TwitterHistory:
                     state["seen"]=[]
                 state.setdefault("profile_cursors",{})[provider]=page.next_cursor
             seen=[*state["seen"],fingerprint(current)] if current else [fingerprint(None)]
+            if probe:
+                seen.append(fingerprint(probe))
             if page.next_cursor is not None and fingerprint(page.next_cursor) in seen:
                 page=page.finish_at_repeated_cursor()
             fallback=state.get("last_backend")=="fxtwitter" and self.config.uses_twex(self.account)

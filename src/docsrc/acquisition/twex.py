@@ -308,7 +308,10 @@ def normalize(url: str, obj: dict, payload: dict | list, *, include_reposts=Fals
         if type(more) is not bool or (more and not cursor):
             raise ValueError
         cost = usage.estimate("page" if url == PAGE else "search", len(rows))
-        return {"code": 200, "results": nodes, "page_metrics": page_metrics(rows, include_reposts, credits=cost),
+        metrics=page_metrics(rows,include_reposts,credits=cost)
+        if not rows:
+            metrics["has_more"]=more
+        return {"code": 200, "results": nodes, "page_metrics": metrics,
                 "filtered_page": bool(rows) and not nodes, "billable_rows": len(rows),
                 "cursor": {"bottom": cursor_value(PREFIX + cursor) if more else None}}
     sid = payload["tweet_id"] if url == THREAD else payload[0]

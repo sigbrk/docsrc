@@ -472,8 +472,15 @@ same backend returns a matching page with a continuation, Docsrc pauses
 that historical job and shows a dashboard notification. This includes
 repost-only pages and archive lookahead. A deliberate free first page
 after an FxTwitter cursor reset can overlap. Regular live polls stay active
-and use no replay guard. Empty and terminal pages follow normal pagination
-rules. The guard learns from pages settled after installation of this version.
+and use no replay guard.
+
+When a TwexAPI archive or date recovery receives zero raw rows with another
+page advertised, Docsrc keeps the saved cursor and checks that continuation
+once. Another empty response or an empty page pointing back to the same
+cursor pauses the job and raises a notification. A page of filtered reposts
+has raw rows and counts as progress. The request log shows whether an empty
+response advertised another page. A normal empty end of a timeline still
+uses the existing confirmation check.
 
 The provider may already have charged for the repeated page. Under
 **Historical archival**, use **Resume backfill**, **Resume archive** or

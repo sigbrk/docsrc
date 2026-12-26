@@ -3849,6 +3849,8 @@ function connectorFailureLine(parent,message,error,record=null){
   return control;
 }
 function replayWarning(signature,kind){
+  if(signature==="empty_pages")
+    return "TwexAPI returned no posts and could not confirm the next page. The saved cursor was kept. Resume later to retry it. Retrying may cost credits.";
   return "Repeated page #"+signature+". Resume "+kind+" to retry the saved cursor. The retry may cost credits.";
 }
 function syncConnectorProgressNotices(items){
@@ -5395,6 +5397,7 @@ function timelineDetails(page){
     connectorDateRange(page.oldest,page.newest)):"";
   return ["Page "+page.number+(page.signature?" · #"+page.signature:""),
     plural(page.returned,"post")+" returned",page.filtered_reposts+" RTs filtered",
+    page.has_more===true?"More pages advertised":page.has_more===false?"No next page":"",
     range,formatNumber(page.estimated_credits)+" est. credits"].filter(Boolean).join(" · ");
 }
 function requestMember(item,run){

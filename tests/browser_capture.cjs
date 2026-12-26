@@ -1715,7 +1715,7 @@ async function assertArchiveHttpInspector(page,publication){
       assert.ok(ladder.some(r=>r.detail.startsWith("FxTwitter · GET api.fxtwitter.com")));
       assert.ok(ladder.some(r=>r.label==="HTTP 200"));
       assert.equal(new Set(ladder.map(r=>r.key)).size,ladder.length);
-      let balance=0,showFallback=true,throttled=false,stagingFull=false;
+      let balance=0,showFallback=true,throttled=false,stagingFull=false,emptyPause=false;
       const failure={at:new Date().toISOString(),response_id:"a".repeat(32)};
       const throttle={...failure,response_id:"b".repeat(32),phase:"request",code:"rate_limited"};
       await page.route("**/connectors/errors/"+throttle.response_id,route=>route.fulfill({json:{
@@ -1754,6 +1754,11 @@ async function assertArchiveHttpInspector(page,publication){
                 capacity:{items:50,max_items:50,inbox_items:12,set_aside_items:38,capacity_reasons:["items"]}}};
             item.live_polls=[{...item.live_polls[0],id:"test-capacity",buffered:false,outcome:"deferred",due_at,
               wait_reason:"staging_capacity",steps:[item.live_polls[0].steps[0]]}];
+          }else if(emptyPause){
+            item.enabled=true;
+            source.archive={...source.archive,fallback_reason:null,status:"paused",replay_pause:"empty_pages",
+              last_page:{number:304,returned:0,filtered_reposts:0,selected:0,estimated_credits:5,has_more:true}};
+            item.live_polls=[];
           }else if(throttled){
             item.enabled=true;
             const due_at=new Date(Date.now()+12000).toISOString();
@@ -2005,6 +2010,11 @@ async function assertArchiveHttpInspector(page,publication){
       await waitingAuthor.getByText(/50 \/ 50 retained items.*12 Inbox.*38 set aside.*30 seconds/).waitFor({timeout:4000});
       await waitingAuthor.getByText(/Page 149.*24 RTs filtered.*1 outside the archive dates.*0 selected/).waitFor({timeout:4000});
       stagingFull=false;
+      emptyPause=true;
+      await page.evaluate(()=>refreshConnectors());
+      await waitingAuthor.getByText(/TwexAPI returned no posts.*saved cursor was kept/).waitFor({timeout:4000});
+      await waitingAuthor.getByText(/Page 304.*0 posts returned.*More pages advertised.*5 est. credits/).waitFor({timeout:4000});
+      emptyPause=false;
       throttled=true;
       await page.evaluate(()=>refreshConnectors());
       const checkThrottle=async control=>{

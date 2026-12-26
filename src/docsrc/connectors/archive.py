@@ -821,7 +821,11 @@ class ArchiveManager:
                     account=next(a for a in config.accounts if ws.member_key(a)==source_key)
                     account=archive_account(account,state.get("options",{}))
                     self._join_history(connector,definition,config,account,state)
-                    if signature:=state.pop("replay_pause",None):
+                    if state.get("last_error"):
+                        # Retry a rejected speculative cursor from the durable position.
+                        state.pop("empty_probe",None)
+                    signature=state.pop("replay_pause",None)
+                    if signature and signature!="empty_pages":
                         state["recent_pages"]=[s for s in state.get("recent_pages",[]) if not s.endswith(":"+signature)]
                     for field in ("balance_checked","retry_fx","fallback_scan","cursor_restarted"):
                         state.pop(field,None)
