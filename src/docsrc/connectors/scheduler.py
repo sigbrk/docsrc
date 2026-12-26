@@ -172,6 +172,35 @@ def _coverage_lag(completed: str|None,now: datetime) -> int|None:
     return max(0,int((now-_parse(completed)).total_seconds())) if completed else None
 
 
+def _live_monitoring(state: dict, window: dict|None, now: datetime, target: int, *,
+                     enabled: bool, backfill: bool) -> dict:
+    """Project freshness independently of page settlement and publication time."""
+    window=window or {}
+    completed=state["last_completed_end"]
+    started=state["created_at"]
+    # Older installations only have the completed window watermark. A long
+    # initial import may have completed slices entirely before monitoring began.
+    checked=max((t for t in (state.get("live_checked_at"),completed) if t and t>=started),default=None)
+    initial=not checked and not state.get("shared_head") and (backfill or window.get("initial_backfill"))
+    anchor=checked or state.get("shared_head") or started
+    active=enabled and not state.get("protected")
+    late=max(0,_coverage_lag(anchor,now)-target) if active and not initial else 0
+    status=("protected" if state.get("protected") else "paused" if not enabled else
+            "initial_backfill" if initial else "overdue" if late else "current" if checked else "awaiting")
+    # due_at is the next unit of work. It may be a continuation, an intake
+    # retry or a gap search instead of the next live check.
+    due=state["due_at"]
+    if not active or initial:
+        due=None
+    elif (saved:=state.get("history_retry",{}).get("live_due")):
+        due=saved
+    elif state.get("window_begin") or state.get("verify_due"):
+        due=None
+    return {"live_checked_at":checked,"live_due_at":due,"live_status":status,
+            "coverage_target_seconds":target,"coverage_anchor":None if initial else anchor,
+            "overdue_seconds":late}
+
+
 def _intake_progress(totals: dict,progress: dict|None,waiting_captions: int=0) -> dict:
     # Count durable item revisions, not unknown upstream posts or replays.
     settled=sum(totals.values())
@@ -760,7 +789,6 @@ class Scheduler:
                     progress.update(account=account.author_url,account_number=index+1,
                                     accounts=len(config.accounts),page=cursor.get("pages",0)+1)
                 mode,days=ws.effective_initial(model,account)
-                anchor=datetime.fromisoformat(state["last_completed_end"] or state["created_at"])
                 target=account.poll_interval_seconds or (ws.interval(model,config,account,state)
                     if account.priority else getattr(config,"max_interval_seconds",model.interval_seconds))
                 if definition["kind"]=="twitter" and not account.poll_interval_seconds:
@@ -773,7 +801,6 @@ class Scheduler:
                     capacity,goal=twitter_activity.target(model,config,account,state)
                     batching={"capacity":capacity,"learned":"page_capacity" in state,
                               "target_posts":round(goal,2)}
-                late=max(0,int((now-anchor).total_seconds())-target) if account.enabled and row["enabled"] and not state.get("protected") else 0
                 author_progress=progress if active and selected==key else pages.get(key)
                 author_totals=attribution.get(key,{})
                 historical_saved=author_archived[key]
@@ -821,8 +848,11 @@ class Scheduler:
                     "progress":author_progress,
                     **({"archive":self.archives.view(row["id"],key,source_archive_wait),"historical_saved":historical_saved}
                        if definition["kind"] in archive.PROVIDERS else {}),
-                    "pending_batch":key in pages,"batch_digest":digests.get(key),"overdue_seconds":late,
-                    "coverage_target_seconds":target,"coverage_anchor":state["last_completed_end"] or state["created_at"]})
+                    "pending_batch":key in pages,"batch_digest":digests.get(key),
+                    **({"backfill_range":state["backfill_range"]} if "backfill_range" in state else {}),
+                    **_live_monitoring(state,state["counts"]["window"],now,target,
+                        enabled=account.enabled and row["enabled"],
+                        backfill=mode=="backfill" or getattr(account,"backfill_uploads",None) is not None)})
             extra.update(authors=authors,classifier_revision=policy_revision,
                          removed_author_intake={k:v for k,v in removed.items() if v>0})
             if definition["kind"]=="twitter":
@@ -839,8 +869,6 @@ class Scheduler:
                     source["timeline_checked"]=member.get("timeline_checked",{})
                     source["protected"]=member.get("protected",False)
                     source["thread_policy"]=config.lookup_policy(account)
-                    if "backfill_range" in member:
-                        source["backfill_range"]=member["backfill_range"]
                     if config.adaptive(account):
                         source["routing"]=member.get("routing",{})
                     source["verify_since"]=member.get("verify_since")
@@ -891,6 +919,11 @@ class Scheduler:
                 "window_begin":row["window_begin"],"window_end":row["window_end"],
                 "pending_batch":ready,
                 "batch_digest":digests.get(focus),**extra}
+        if definition["kind"] not in ws.WATCH_KINDS:
+            view.update(_live_monitoring({**dict(row),**accounting},accounting["window"],now,
+                definition["interval_seconds"],enabled=view["enabled"],backfill=definition["initial_mode"]=="backfill"))
+            if "backfill_range" in accounting:
+                view["backfill_range"]=accounting["backfill_range"]
         if definition["kind"]=="substack":
             SubstackCookieDiagnostics(self.library.installation.state).apply(view)
         if definition["kind"]=="twitter":
@@ -966,15 +999,10 @@ class Scheduler:
         for record in self.db.execute("SELECT id FROM connector_instances WHERE collection=? ORDER BY id",(collection,)):
             row=self._row(record["id"])
             item=self._view(row)
-            now=_parse(item["status_at"])
             sources=item.get("authors")
             watched=sources if sources is not None else [item]
-            active=[source for source in watched if item["enabled"] and source.get("enabled",True)]
-            def overdue(source: dict) -> int:
-                if "overdue_seconds" in source:
-                    return source["overdue_seconds"]
-                return max(0,int((now-_parse(source["due_at"])).total_seconds())) if source.get("due_at") else 0
-            late=[source for source in active if overdue(source)>0]
+            active=[s for s in watched if s["live_status"] not in ("paused","protected")]
+            late=[s for s in active if s["overdue_seconds"]>0]
             errors=[source for source in active if source.get("error_code")]
             scheduler_error=item["scheduler_error"]
             batch_error=next((s["error_code"] for s in errors if s["pending_batch"]),None)
@@ -984,13 +1012,16 @@ class Scheduler:
                 **({"poll_health":item["poll_health"]} if "poll_health" in item else {}),
                 "monitored":len(watched),"active":len(active),"last_success":latest("last_success"),
                 "last_attempt":latest("last_attempt"),
+                "live_checked_at":max((s["live_checked_at"] for s in active if s["live_checked_at"]),default=None),
+                "live_due_at":min((s["live_due_at"] for s in active if s["live_due_at"]),default=None),
+                "initial_backfills":sum(s["live_status"]=="initial_backfill" for s in active),
                 "due_at":scheduler_error["retry_at"] if scheduler_error else min((s["due_at"] for s in active if s.get("due_at")),default=None),
                 "failed_sources":len(errors),"failure_count":max((s.get("failure_count",0) for s in errors),default=0),
                 "error_codes":sorted({s["error_code"] for s in errors}),
                 "error_code":(scheduler_error or {}).get("code") or batch_error or next((s["error_code"] for s in errors),None),
-                "overdue_sources":len(late),"worst_overdue_seconds":max(map(overdue,late),default=0),
+                "overdue_sources":len(late),"worst_overdue_seconds":max((s["overdue_seconds"] for s in late),default=0),
                 "persistent_overdue_sources":(item["poll_health"]["persistent_overdue"] if "poll_health" in item
-                    else sum(overdue(s)>=max(900,s.get("coverage_target_seconds") or 0) for s in late)),
+                    else sum(s["overdue_seconds"]>=max(900,s.get("coverage_target_seconds") or 0) for s in late)),
                 "pending_batch":item["pending_batch"],"phase":item["progress"]["phase"],
                 "provider_pause_until":item.get("provider_pause_until"),
                 "provider_backoff_until":item.get("provider_backoff_until"),
@@ -2046,6 +2077,13 @@ class Scheduler:
             self._fence(lease)
             accounting=_poll_counts(self._row(lease.instance_id)["counts"])
             target=accounting["author_schedule"][lease.author_key] if lease.author_key else accounting
+            # Record the validated head even for an empty poll or blocked
+            # intake. Oldest-first adapters reach the head on their last page.
+            # Use the scan cutoff so retrying a frozen window cannot move it.
+            if (not after and lease.usage_lane!="history" and
+                    (result.coverage!="continuation" or
+                     lease.page==1 and getattr(self.registry[lease.definition.kind],"newest_first",False))):
+                target["live_checked_at"]=_stamp(lease.end)
             discovery=target.setdefault("discovery",{})
             if latest:
                 discovery["latest_published_at"]=max(discovery.get("latest_published_at") or latest,latest)
@@ -2424,11 +2462,13 @@ class Scheduler:
             previous_reached=window.get("reached_at")
             if (window.get("initial_backfill") or lease.reconcile) and (reached:=plan.get("backfill_reached")):
                 window["reached_at"]=min(window.get("reached_at",reached),reached)
+            if window.get("initial_backfill"):
+                target=accounting["author_schedule"][lease.author_key] if lease.author_key else accounting
+                target["backfill_range"]={k:window.get(k) for k in ("begin","end","reached_at")}
             if lease.definition.kind=="twitter":
                 state=accounting["author_schedule"][lease.author_key]
                 if window.get("initial_backfill"):
                     remember_page(state,plan.get("page_signature"))
-                    state["backfill_range"]={k:window.get(k) for k in ("begin","end","reached_at")}
                 provider=state.get("last_timeline_backend")
                 selected=ws.settings(lease.definition)
                 if selected.adaptive(selected.accounts[0]):

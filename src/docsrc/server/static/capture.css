@@ -1161,6 +1161,10 @@ html:has(.source-inspector[open]){overflow:hidden}
 #connector-list .connector-header-card>p{margin:0;order:3;flex-basis:100%}
 #connector-list .connector-header-card:has(form){display:block}
 #connector-list .connector-backends>.desk-tabs{margin-bottom:12px}
+time:is([data-relative="compact"],[data-relative="slot"]){white-space:nowrap;font-variant-numeric:tabular-nums}
+#connector-list :is(.connector-backends,.connector-poll-status,.watched-author) .connector-facts dd{min-height:2lh}
+#connector-list .connector-backends .backend-requests{height:24rem}
+#connector-list .connector-backends .backend-requests th:first-child{width:8rem}
 #connector-list .connector-backends .table-scroll{scrollbar-gutter:stable;margin-block:8px;max-height:24rem;overflow:auto;overflow-anchor:none}
 #connector-list .connector-backends .table-scroll table{table-layout:fixed;min-width:54rem;--table-inset:6px}
 #connector-list .connector-backends th button.table-sort{max-width:100%;overflow-wrap:normal;padding-inline:3px;letter-spacing:0}
@@ -1209,7 +1213,7 @@ html:has(.source-inspector[open]){overflow:hidden}
 #connector-list .author-filter-bar button{font-size:11.5px;min-height:29px;padding:4px 6px}
 #connector-list .author-filter-bar .author-filter-count{font-size:11px}
 #connector-list .monitor-alert{color:var(--warn);border-left:2px solid;padding:4px 12px}
-.monitor-table,.monitor-table .desk-grid{min-width:0;max-width:100%}
+.monitor-table,.monitor-table .desk-grid{min-width:0;max-width:100%;font-variant-numeric:tabular-nums}
 .monitor-table .desk-tools{margin-bottom:10px}
 #dashboard .desk-grid td{font-size:12px;overflow:hidden;text-overflow:ellipsis;max-width:30ch}
 #dashboard .desk-grid td button{max-width:100%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--info)}
@@ -1289,7 +1293,7 @@ html:has(.source-inspector[open]){overflow:hidden}
 #dashboard .monitor-table .desk-grid :is(td,th,td button,.state-pill,th button){
   min-width:0;max-width:100%;white-space:normal;overflow-wrap:anywhere;text-overflow:clip
 }
-#dashboard .monitor-table .desk-grid td{width:auto;vertical-align:top}
+#dashboard .monitor-table .desk-grid td{width:auto;vertical-align:top;height:calc(2lh + 12px)}
 #dashboard .monitor-table .desk-grid td button{text-align:left}
 #dashboard .monitor-table .desk-grid th button{overflow-wrap:normal}
 #dashboard .source-inspector{scrollbar-gutter:stable}

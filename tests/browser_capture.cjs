@@ -768,7 +768,7 @@ async function assertConnectorPanels(group){
 
 async function assertConnectorFilters(group,plural){
   const filters=group.getByRole("group",{name:"Filter monitored "+plural});
-  for(const name of ["Archive only","Forward only","High signal","High noise","Behind coverage","Poll failed","Awaiting review","No coverage yet"]){
+  for(const name of ["Archive only","Forward only","High signal","High noise","Live poll overdue","Poll failed","Awaiting review","No coverage yet"]){
     await filters.getByRole("button",{name,exact:true}).waitFor();
   }
   const all=filters.getByRole("button",{name:"All "+plural,exact:true});
@@ -1814,6 +1814,9 @@ async function assertArchiveHttpInspector(page,publication){
           if(node.scrollLeft!==120)throw Error("Backend comparison scroll "+[node.scrollLeft,node.clientWidth,node.scrollWidth]);
         }
         const copy=structuredClone(connectorItems);
+        const clock=Date.now();
+        if(compactTime(clock+3000000,clock,true)!=="in 50 min"||compactTime(clock-5000,clock)!=="5 sec ago"||
+            compactTime(clock-1000,clock,true)!=="Now")throw Error("Wrong relative time");
         for(const service of copy[0].backend_telemetry){
           service.next_at="2099-12-31T23:59:00Z";service.active=false;
           service.counts.requests=900000;
@@ -1823,7 +1826,28 @@ async function assertArchiveHttpInspector(page,publication){
         if(height!==after.offsetHeight||JSON.stringify(columns())!==JSON.stringify(before))
           throw Error("Backend comparison moved on refresh");
         assertScroll(after);
+        const stamp=after.querySelector("time");
+        if(!stamp.title||!stamp.textContent.startsWith("in ")||stamp.offsetHeight>parseFloat(getComputedStyle(stamp).lineHeight)*1.5)
+          throw Error("Unstable next slot timestamp");
         group.style.maxWidth="";
+        const panel=document.createElement("div");
+        group.querySelector(".connector-backends").append(panel);
+        const b=copy[0].backend_telemetry.find(s=>s.id==="twexapi");
+        const layout=()=>{
+          panel.replaceChildren();
+          backendRates(panel,b,copy[0]);
+          return JSON.stringify([...panel.querySelectorAll("dt")].map(dt=>[dt.innerText,dt.offsetLeft,dt.offsetTop]));
+        };
+        try{
+          Object.assign(b.rate,{level:0,endpoint_next_at:{}});
+          b.next_at=copy[0].status_at;
+          const ready=layout();
+          if(!panel.innerText.includes("—"))throw Error("Missing placeholder");
+          Object.assign(b.rate,{level:2,successes:2,recovery_successes:10,endpoint_next_at:{search:"2099-01-01T00:00:00Z"}});
+          b.rate.automatic.reported_per_minute=999;
+          b.next_at="2099-01-01T00:00:00Z";
+          if(ready!==layout())throw Error("Rate fields shifted during backoff");
+        }finally{panel.remove();}
       });
       await page.goBack();
       await requestLink.waitFor({timeout:5000});
@@ -1844,6 +1868,10 @@ async function assertArchiveHttpInspector(page,publication){
           item.authors[0].provider_next_at=backend.next_at;
           item.authors[0].due_at="2000-01-01T00:00:00Z";
           item.authors[0].last_success="2000-01-01T00:00:00Z";
+          item.enabled=item.authors[0].enabled=true;
+          const checked=new Date(Date.now()-3500).toISOString(),post=new Date(Date.now()-172800000).toISOString();
+          Object.assign(item.authors[0],{live_checked_at:checked,live_due_at:item.authors[0].due_at,
+            live_status:"current",overdue_seconds:0,discovery:{latest_published_at:post}});
           const view=livePollView(item,{origin:"manual",outcome:"deferred",started_at:item.status_at,
             finished_at:item.status_at,code:"provider_pacing",deferred_backend:"twitter",
             wait_reason:"hourly_cutoff",request_count:240,request_limit:240,steps:[]});
@@ -1856,7 +1884,20 @@ async function assertArchiveHttpInspector(page,publication){
              !group.querySelector(".watched-author .protected-lock"))throw Error("Missing protected source state");
           if(!before||before!==Array.from(updated.rows[0].cells,c=>c.offsetWidth).join())
             throw Error("Changing source status moved columns");
-          const text=updated.querySelector("td button");
+          for(const at of [checked,post]){
+            if(!updated.querySelector('time[datetime="'+at+'"]')||
+              !group.querySelector('.watched-author > .connector-facts time[datetime="'+at+'"]'))
+              throw Error("Table and source card disagree on live check or publication");
+          }
+          const geometry=t=>Array.from(t.rows,r=>[r.offsetTop,r.offsetHeight,r.cells.length]).join();
+          const layout=geometry(updated);
+          const due=new Date(Date.now()+3000500).toISOString();
+          Object.assign(item.authors[0],{due_at:due,live_due_at:due,discovery:{},live_checked_at:null});
+          renderConnectors(items,true);
+          const scheduled=group.querySelector(".monitor-table table");
+          if(!scheduled.querySelector('time[datetime="'+due+'"]')||layout!==geometry(scheduled))
+            throw Error("Source table shifted with blank cells or next poll. "+layout+" vs "+geometry(scheduled));
+          const text=scheduled.querySelector("td button");
           text.textContent="verylongsource".repeat(10);
           if(text.scrollWidth>text.clientWidth+1||getComputedStyle(text).whiteSpace==="nowrap")
             throw Error("Long source label did not wrap");
@@ -3665,7 +3706,7 @@ async function assertArchiveHttpInspector(page,publication){
       assert.equal(await summary.count(),1);
       assert.ok((await summary.locator("h5").textContent()).includes("2 pages · 3 processed"));
       assert.ok((await summary.locator(".window-details").textContent()).includes("3 saved · 0 already processed"));
-      assert.ok(!(await summary.textContent()).includes("Last completed page:"));
+      assert.ok((await summary.textContent()).includes("Last completed page:"));
       assert.equal(await busyAuthor.locator(".count-strip").count(),1);
       assert.equal(await twitterRow.locator(":scope > .connector-collection-metrics").getByText("Collection reliability",{exact:true}).count(),1);
       assert.equal(await twitterRow.getByText("Collection watch-list totals",{exact:true}).count(),0);
@@ -3679,11 +3720,12 @@ async function assertArchiveHttpInspector(page,publication){
       const coverageSnapshot=(phase)=>{
         const complete=phase===2,continuation=phase===1;
         const stats={coverage:continuation?"continuation":"provider_window",last_success:phase?checkedThrough:previousCutoff,
+          live_checked_at:phase?checkedThrough:previousCutoff,live_status:phase?"current":"overdue",
           last_completed_end:complete?checkedThrough:previousCutoff,coverage_lag_seconds:complete?0:7200,
           window_begin:continuation?previousCutoff:null,window_end:continuation?checkedThrough:null};
         const snapshot=pollResult(3);
         return {...snapshot,...stats,enabled:true,status_at:new Date(currentTime+phase*1000).toISOString(),
-          authors:snapshot.authors.map((a,index)=>index?a:{...a,...stats,enabled:true,overdue_seconds:complete?0:3600})};
+          authors:snapshot.authors.map((a,index)=>index?a:{...a,...stats,enabled:true,overdue_seconds:phase?0:3600})};
       };
       let coveragePolls=0,releaseCoverageReads;
       const holdCoverageReads=new Promise(resolve=>{releaseCoverageReads=resolve;});
@@ -3699,16 +3741,18 @@ async function assertArchiveHttpInspector(page,publication){
         return route.fulfill({json:coverageSnapshot(++coveragePolls)});
       });
       try{
-        await busyAuthor.getByText(/Through .*2h 0m behind/).waitFor();
+        const check=busyAuthor.locator(":scope > .connector-facts dd").first();
+        await check.filter({hasText:"1h 0m overdue"}).waitFor();
         const pollNow=busyAuthor.getByRole("button",{name:"Poll now",exact:true});
         await pollNow.click();
         const pollNotice=page.locator("#status");
-        await pollNotice.filter({hasText:"Page processed. Coverage advances when the current window finishes."}).waitFor();
-        await busyAuthor.getByText("Catching up",{exact:true}).waitFor();
-        assert.equal(await busyAuthor.getByText(/Through .*2h 0m behind/).count(),1);
+        await pollNotice.filter({hasText:"Page processed. More pages remain in this window."}).waitFor();
+        await busyAuthor.getByText("Continuing",{exact:true}).waitFor();
+        assert.equal(await check.locator("time").getAttribute("datetime"),checkedThrough);
+        assert.doesNotMatch(await check.innerText(),/overdue/);
         await pollNow.click();
         await pollNotice.filter({hasText:"Polling window finished through"}).waitFor();
-        await busyAuthor.getByText(/Through .*<1 min behind/).waitFor();
+        assert.equal(await check.locator("time").getAttribute("datetime"),checkedThrough);
         assert.equal(coveragePolls,2);
       }finally{releaseCoverageReads();}
       // The header must surface a background failure even if a different
@@ -3732,7 +3776,8 @@ async function assertArchiveHttpInspector(page,publication){
         acceptance:{accepted:4,discovered:6,unattributed:0,saved_only:1,saved_and_forwarded:2,forwarded_only:1,discarded:0,pending_review:0,set_aside:0,evicted:0},
         authors:corrected.authors.map((a,index)=>({...a,enabled:true,last_attempt:stamp,
           due_at:index?new Date(Date.parse(stamp)+1800000).toISOString():new Date(Date.parse(stamp)-5400000).toISOString(),
-          coverage_lag_seconds:index?60:600,
+          coverage_lag_seconds:index?60:600,live_status:index?"current":"overdue",live_checked_at:index?stamp:previousCutoff,
+          live_due_at:index?new Date(Date.parse(stamp)+1800000).toISOString():new Date(Date.parse(stamp)-5400000).toISOString(),
           intake_progress:{discovered:index?0:3,settled:index?0:3,pending:0},
           acceptance:index?{accepted:0,discovered:0,unattributed:0,saved_only:0,saved_and_forwarded:0,forwarded_only:0,discarded:0,pending_review:0,set_aside:0,evicted:0}:{accepted:2,discovered:3,unattributed:0,saved_only:0,saved_and_forwarded:1,forwarded_only:1,discarded:0,pending_review:1,set_aside:0,evicted:0},
           last_completed_end:stamp,discovery:index?{}:{latest_published_at:stamp,last_new_at:stamp},
@@ -3752,7 +3797,7 @@ async function assertArchiveHttpInspector(page,publication){
       const summaryLabels=networkStatus.locator(":scope > .connector-facts dt");
       const recoveryFields=await summaryLabels.allTextContents();
       assert.ok(recoveryFields.includes("Last attempt"));
-      assert.ok(recoveryFields.includes("Coverage overdue"));
+      assert.ok(recoveryFields.includes("Live poll overdue"));
       assert.match(await networkStatus.locator(".timeline-reliability").innerText(),/70.0% successful · 68.0% previous 7 days/);
       const efficiency=await networkStatus.locator(".timeline-reliability").innerText();
       assert.match(efficiency,/71.4\/day over the previous 7 days/);
@@ -3807,13 +3852,13 @@ async function assertArchiveHttpInspector(page,publication){
       assert.equal(await metrics.locator(".connector-accepted-metric").count(),1);
       assert.equal(await busyAuthor.locator(".connector-accepted-metric").count(),1);
       assert.ok((await busyAuthor.locator(".connector-accepted-metric").textContent()).includes("1 awaiting review"));
-      assert.equal(await busyAuthor.getByText("Latest discovered post",{exact:true}).count(),1);
-      assert.ok((await busyAuthor.textContent()).includes("10 min behind"));
-      assert.ok((await busyAuthor.textContent()).includes("Due · 1h 30m overdue"));
+      assert.equal(await busyAuthor.getByText("Latest post",{exact:true}).count(),1);
+      assert.doesNotMatch(await busyAuthor.textContent(),/10 min behind|1h 30m overdue/);
+      assert.match(await busyAuthor.textContent(),/10h 7m overdue/);
       assert.equal(await busyAuthor.getByText("Last new discovery",{exact:true}).count(),0);
       assert.ok((await networkStatus.textContent()).includes("500 ms avg · 900 ms max"));
       assert.ok((await networkStatus.textContent()).includes("1 of 2 authors with unresolved poll errors"));
-      assert.ok((await networkStatus.textContent()).includes("Coverage overdue"));
+      assert.ok((await networkStatus.textContent()).includes("Live poll overdue"));
       assert.ok((await networkStatus.textContent()).includes("3 consecutive failures (@Fixture)"));
       assert.equal(await networkStatus.locator(".connector-last-error").count(),0);
       assert.ok(!(await networkStatus.textContent()).includes("Scheduled retry"));
@@ -3870,7 +3915,7 @@ async function assertArchiveHttpInspector(page,publication){
         authors:health.authors.map(a=>({...a,enabled:a.error_code?false:a.enabled}))};
       await networkStatus.getByText("Healthy",{exact:true}).waitFor();
       assert.deepEqual(await summaryLabels.allTextContents(),recoveryFields);
-      assert.equal(await networkFact("Coverage overdue").textContent(),"0 of 1 author");
+      assert.equal(await networkFact("Live poll overdue").textContent(),"0 of 1 author");
       assert.ok((await networkStatus.textContent()).includes("Retrying after"));
       assert.equal(await networkStatus.getAttribute("data-persistent-error"),"false",
         "A paused failing author does not accent the connector");
@@ -3885,7 +3930,7 @@ async function assertArchiveHttpInspector(page,publication){
         authors:health.authors.map(a=>({...a,error_code:null,
         failure_count:0,last_success:stamp,overdue_seconds:0}))};
       await networkStatus.getByText("Healthy",{exact:true}).waitFor();
-      assert.equal(await networkFact("Coverage overdue").textContent(),"0 of 2 authors");
+      assert.equal(await networkFact("Live poll overdue").textContent(),"0 of 2 authors");
       assert.equal(await hasErrorBorder(),false,"Successful recovery clears the card accent despite recorded errors");
       assert.equal(await busyAuthor.locator(".connector-author-error").count(),0);
       await failedColumn.click();

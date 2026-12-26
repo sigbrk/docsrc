@@ -257,7 +257,7 @@ with sync_playwright() as pw:
       Object.assign(a,{acceptance:n,intake_totals:{saved:0,staged:10,filtered:1,transient:4},
         intake_progress:{discovered:15,settled:15,pending:0},
         monitoring_reason:"Synthetic monitoring reason: evaluation of research discussion.",
-        last_success:"2026-12-15T10:00:00Z",last_completed_end:"2026-12-15T10:00:00Z",coverage_lag_seconds:240,
+        live_checked_at:"2026-12-15T10:00:00Z",last_success:"2026-12-15T10:00:00Z",last_completed_end:"2026-12-15T10:00:00Z",coverage_lag_seconds:240,
         discovery:{latest_published_at:"2026-12-15T09:00:00Z"},
         classification:{outcomes:{archive:4,review:10,filter:1}},
         window_summary:{begin:"2026-12-15T09:00:00Z",end:"2026-12-15T10:00:00Z",pages:2,counts:{staged:10,replayed:2}}});
@@ -275,8 +275,9 @@ with sync_playwright() as pw:
     filter_bar.get_by_role("button",name="No coverage yet",exact=True).click()
     empty_card=page.locator('[data-author="https://x.com/Fixture1"]')
     assert empty_card.is_visible()
-    assert empty_card.locator(":scope > .connector-facts dd").first.inner_text()=="No posts discovered"
-    assert "last completed poll window" in empty_card.locator(":scope > .connector-facts > div").first.get_attribute("title")
+    assert empty_card.locator(":scope > .connector-facts dd").nth(2).inner_text()=="No posts discovered"
+    assert empty_card.locator(":scope > .connector-facts dd").first.locator("time").count()==1
+    assert "including empty checks" in empty_card.locator(":scope > .connector-facts > div").first.get_attribute("title")
     assert not empty_card.locator(":scope > .connector-facts dd").first.evaluate("el=>el.classList.contains('good-text')")
     assert page.locator('[data-author="https://x.com/Fixture2"]').is_visible() # never polled
     assert not page.locator('[data-author="https://x.com/Fixture0"]').count() # real post coverage
@@ -356,13 +357,13 @@ with sync_playwright() as pw:
       renderConnectors(connectorItems);
     }""")
     idle=live.get_by_role("status").filter(has_text="No poll in progress.")
-    assert idle.is_visible()
-    assert live.locator(".poll-runs [data-run]").count()==0
+    assert not idle.is_visible()
+    assert live.locator(".poll-runs [data-run=empty]").is_visible()
     history=live.locator(".poll-history")
     assert history.locator("[data-run]").count()==4
     assert "More pages to fetch" in history.locator("[data-run=empty] [data-step=end]").inner_text()
     for run,label in (("empty","No new posts"),("seen","No new posts"),("one","1 new post"),("two","2 new posts")):
-        assert history.locator(f"[data-run={run}] > div").inner_text().endswith(label)
+        assert label in history.locator(f"[data-run={run}] > summary").inner_text()
     failure_id="d"*32
     page.route("**/connectors/errors/"+failure_id,lambda route:route.fulfill(json={
         "kind":"twitter","host":"api.fxtwitter.com","endpoint":"/2/profile/{handle}/statuses",
@@ -391,9 +392,9 @@ with sync_playwright() as pw:
     assert network.get_attribute("data-persistent-error")=="false"
     scheduler_status=live.locator(".poll-health")
     assert "Next poll in 30 s" in scheduler_status.inner_text()
-    assert history.locator("[data-run=retry] > div").inner_text().endswith("Temporary failure")
+    assert "Temporary failure" in history.locator("[data-run=retry] > summary").inner_text()
     assert "No new posts" not in live.inner_text()
-    warning=live.locator("[data-run=retry] button")
+    warning=history.locator("[data-run=retry] button")
     assert warning.count()==1 and warning.get_attribute("data-tone")=="neutral"
     warning.evaluate("el=>window.retryButton=el")
     page.evaluate("""()=>{
@@ -419,7 +420,7 @@ with sync_playwright() as pw:
       item.live_polls[0].failure_count=item.authors[1].failure_count=3;
       renderConnectors(connectorItems,true);
     }""")
-    assert history.locator("[data-run=retry] > div").inner_text().endswith("Temporary failure")
+    assert "Temporary failure" in history.locator("[data-run=retry] > summary").inner_text()
     assert network.get_attribute("data-persistent-error")=="false"
     assert "Healthy" in network.inner_text()
     assert page.evaluate("""()=>{
@@ -450,7 +451,7 @@ with sync_playwright() as pw:
     assert "GET api.fxtwitter.com" in live.inner_text()
     assert "Timeout in 1 min 30 s" in live.inner_text()
     # The request already explains this failure, so history needs just one link.
-    problem=live.locator(".poll-history [data-step=timeline-result] button")
+    problem=live.locator(".poll-history [data-step='timeline-api.fxtwitter.com-result'] button")
     assert live.locator(".poll-history [data-step=error]").count()==0
     assert "FxTwitter API 500" in problem.inner_text()
     problem.click()
@@ -462,7 +463,8 @@ with sync_playwright() as pw:
     assert "GET api.fxtwitter.com/2/profile/{handle}/statuses" in dialog.inner_text()
     dialog.get_by_role("button",name="Close",exact=True).click()
     live.evaluate("""card=>{
-      window.liveNodes={card,request:card.querySelector('[data-step=timeline]'),focus:document.activeElement};
+      card.querySelector('[aria-label="Recent poll history"]').focus();
+      window.liveNodes={card,request:card.querySelector('[data-step="timeline-api.fxtwitter.com"]'),focus:document.activeElement};
       const run=connectorItems[0].live_polls[0],at=run.started_at;
       Object.assign(run.steps[1],{ended_at:at,status:200,duration_ms:178});
       run.steps.push({phase:"page",total:8,replayed:4,at},
@@ -472,8 +474,8 @@ with sync_playwright() as pw:
     }""")
     for text in ("HTTP 200","178 ms","4 already seen","8 assessed","Staging item 6","5 of 8 processed","3 saved"):
         assert text in live.inner_text(),live.inner_text()
-    assert live.locator("progress").evaluate("el=>el.value===5&&el.max===8")
-    assert live.locator(".poll-runs [data-step=timeline]").evaluate("el=>el===liveNodes.request")
+    assert "5 of 8 processed" in live.locator(".poll-runs [data-step=intake]").inner_text()
+    assert live.locator(".poll-runs [data-step='timeline-api.fxtwitter.com']").evaluate("el=>el===liveNodes.request")
     page.evaluate("""()=>{
       const run=connectorItems[0].live_polls[0],at=run.started_at;
       Object.assign(run,{outcome:"failed",code:"admission_blocked",phase:"admission",detail:"Inbox full.",
@@ -482,13 +484,13 @@ with sync_playwright() as pw:
       renderConnectors(connectorItems,true);
     }""")
     assert live.evaluate("""card=>card===liveNodes.card && document.activeElement===liveNodes.focus""")
-    assert idle.is_visible()
-    assert live.locator(".poll-runs [data-run]").count()==0
+    assert not idle.is_visible()
+    assert live.locator(".poll-runs [data-run=active]").is_visible()
     assert history.locator("[data-run]").first.get_attribute("data-run")=="active"
     assert history.locator("[data-run=active]").count()==1
     for text in ("Inbox full.","Item 6 blocked","3 pending","Batch retained"):
         assert text in live.inner_text(),live.inner_text()
-    live.get_by_role("button",name="Inbox full.",exact=True).click()
+    history.get_by_role("button",name="Inbox full.",exact=True).click()
     dialog=page.get_by_role("dialog",name="Polling error details")
     for detail in ("Inbox full.","Retry eligible","6 of 8","Staging","docsrc.core.staging._capacity_plan:396",
                    "No HTTP error recorded for this item"):
@@ -514,13 +516,14 @@ with sync_playwright() as pw:
     }""")
     history_summary=live.locator(".poll-history > h5")
     assert "Interrupted before restart" in history_summary.inner_text()
-    interrupted=live.locator("[data-run=interrupted]")
+    interrupted=history.locator("[data-run=interrupted]")
+    interrupted.locator("summary").click()
     assert "No response recorded" in interrupted.inner_text() and "0 ms total" not in interrupted.inner_text()
     live.locator(".poll-health button").click()
     assert "Scheduler check" in dialog.inner_text()
     dialog.get_by_role("button",name="Close",exact=True).click()
     page.evaluate("renderConnectorScheduler(null,true)")
-    assert live.get_by_text("Current poll status unavailable.",exact=True).is_visible()
+    assert live.locator(".poll-runs [data-run=active]").is_visible()
     assert "Updates unavailable" in live.inner_text() and "Inbox full." in live.inner_text()
     page.evaluate("""()=>{
       renderConnectorScheduler({last_completed_check:connectorItems[0].status_at});
@@ -533,10 +536,11 @@ with sync_playwright() as pw:
             live.screenshot(path=os.path.join(os.environ["CAPTURE_TEST_SCREENSHOTS"],f"live-poll-{width}.png"))
     page.set_viewport_size({"width":1280,"height":820})
     page.evaluate("""()=>{
+      document.querySelector(".poll-history [aria-label='Recent poll history']").scrollTop=0;
       window.pollFixture=connectorItems[0].live_polls;
       connectorItems[0].live_polls=[];renderConnectors(connectorItems);
     }""")
-    assert idle.is_visible() and not history.is_visible()
+    assert idle.is_visible() and history.locator(".no-polls").is_visible()
     # Current slot displays three newest distinct errors without growing
     # to fit older entries, and retains a reachable scroll region.
     page.evaluate("""()=>{
@@ -563,15 +567,16 @@ with sync_playwright() as pw:
         assert page.locator("#connector-scheduler-status .connector-facts dt").all_text_contents()==["Last check","Last completed"]
     connector.locator('[data-provider-view="details"]').click()
     author_card=page.locator(".watched-author").first
-    assert author_card.locator(".connector-accepted-metric strong").inner_text()=="4 / 15 (27%)"
+    assert author_card.locator(".connector-accepted-metric .source-ratio").inner_text()=="4 / 15 (27%)"
     assert author_card.locator(".acceptance-by-type b").all_text_contents()==["3 / 5 (60%)","1 / 10 (10%)"]
     assert connector.locator(":scope > .connector-collection-metrics .connector-accepted-metric strong").inner_text()=="4 / 15 (27%)"
     assert author_card.locator(".panel-heading .author-edit-trigger").inner_text()=="Edit"
     assert "Batch target ≈8 posts" in author_card.locator(".connector-author-policy").inner_text()
     assert "Batch target" not in page.locator('[data-author="https://x.com/Fixture1"] .connector-author-policy').inner_text()
-    assert author_card.locator(":scope > .connector-facts dt").all_text_contents()==["Coverage","Next poll","Last successful page","Latest discovered post"]
-    assert author_card.locator(":scope > .connector-facts dd").first.inner_text().endswith("4 min behind")
-    assert author_card.locator(".panel-stat-section>h4").all_text_contents()==["Collection reliability","Classification decisions"]
+    assert author_card.locator(":scope > .connector-facts dt").all_text_contents()==["Last live check","Next live poll","Latest post","Historical coverage"]
+    assert author_card.locator(":scope > .connector-facts dd").first.locator("time").get_attribute("datetime")=="2026-12-15T10:00:00.000Z"
+    headings=author_card.locator(".panel-stat-section>h4").all_text_contents()
+    assert headings==["Collection reliability","Intake outcomes","Classification decisions","Historical archival"],headings
     window=author_card.locator(".connector-window-summary")
     assert window.locator("h5").inner_text().startswith("Last window")
     assert window.locator(".window-details").is_visible()
@@ -706,10 +711,10 @@ with sync_playwright() as pw:
     editor=target.locator(".connector-inline-editor")
     editor.wait_for()
     checks=editor.locator(".provider-checks label")
-    assert checks.count()==3
+    assert checks.count()==4
     # The new select is taller than a checkbox. Compare the aligned control
     # centers rather than the old equal-height checkbox label tops.
-    bounds=[checks.nth(i).bounding_box() for i in range(3)]
+    bounds=[checks.nth(i).bounding_box() for i in range(4)]
     centers=[b["y"]+b["height"]/2 for b in bounds]
     assert max(centers)-min(centers)<=2
     assert editor.get_by_label("Replies",exact=True).input_value()=="normal"

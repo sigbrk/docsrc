@@ -1103,9 +1103,11 @@ const desk=(()=>{
     if(!providers.has(item.generation)){
       const key="provider-"+item.generation;
       const saved=preference(key)||{};
+      const column=name=>name==="Last success"?"Last live check":name==="Next poll"?"Next live poll":name;
       providers.set(item.generation,{key,selected:new Set(),mode:["telemetry","details"].includes(saved.mode)?saved.mode:"sources",
-        backend:saved.backend||"overview",sort:saved.sort||[],hide:saved.hide||["Review","Added","Failures","Routing"],
-        widths:saved.widths||{},left:0,busy:false});
+        backend:saved.backend||"overview",sort:(saved.sort||[]).map(([key,dir])=>[column(key),dir]),
+        hide:(saved.hide||["Review","Added","Failures","Routing"]).map(column),
+        widths:Object.fromEntries(Object.entries(saved.widths||{}).map(([name,n])=>[column(name),n])),left:0,busy:false});
       if(saved.filter&&!connectorSourceFilters.has(item.generation))connectorSourceFilters.set(item.generation,saved.filter);
       if(saved.order)connectorWatchOrder.set(item.generation,saved.order);
     }
@@ -1216,9 +1218,11 @@ const desk=(()=>{
     const columns=[
       ["Source",s=>isFeedKind(kind)?rssFeedName(s.endpoint):connectorHandle(s)||s.endpoint],
       ["Status",s=>s.queued_addition?"Queued":s.protected?"Protected":s.error_code?"Failed":s.pending_batch?"Pending":!s.enabled||!item.enabled?"Paused":
-        s.backend_active||item.progress?.account===s.author_url&&["discovering","admitting"].includes(item.progress.phase)?"Polling":s.overdue_seconds>0?"Overdue":"Enabled"],
-      ["Last success",s=>s.last_success],
-      ["Next poll",s=>s.due_at],
+        s.backend_active||item.progress?.account===s.author_url&&["discovering","admitting"].includes(item.progress.phase)?"Polling":s.overdue_seconds>0?"Live poll overdue":s.live_status==="initial_backfill"?"Initial backfill":"Enabled"],
+      ["Last live check",s=>s.live_checked_at],
+      ["Next live poll",s=>s.live_due_at],
+      ["Latest post",s=>s.discovery?.latest_published_at],
+      ["Historical coverage",historySummary],
       ["Discovered",s=>s.intake_progress?.discovered??s.acceptance?.discovered],
       ["Accepted",s=>s.acceptance?.discovered?s.acceptance.accepted/s.acceptance.discovered:null],
       ["Review",s=>s.acceptance?.pending_review],
@@ -1262,7 +1266,7 @@ const desk=(()=>{
     const visible=columns.filter(([name])=>!state.hide.includes(name));
     // Derive widths from the column definition, never the current values.
     const widths={"Source":185,"Status":125,"Backend":145,"Last used":145,"Tier":105,
-      "Last success":150,"Next poll":165,"Added":150,"Routing":150};
+      "Last live check":150,"Next live poll":165,"Latest post":150,"Historical coverage":190,"Added":150,"Routing":150};
     const cols=document.createElement("colgroup");
     table.prepend(cols);
     let total=44;
@@ -1311,13 +1315,15 @@ const desk=(()=>{
         }else if(name==="Status"){
           const label=!configured?"Removal queued":configured.enabled!==source.enabled?configured.enabled?"Resume queued":"Pause queued":value;
           tr.statusLabel=label;
-          const pill=badge(cell,label,label==="Failed"?"danger":label==="Enabled"?"good":["Overdue","Protected"].includes(label)?"warn":"neutral");
+          const pill=badge(cell,label,label==="Failed"?"danger":label==="Enabled"?"good":["Live poll overdue","Protected"].includes(label)?"warn":"neutral");
           if(source.error_code)pill.title=connectorDiagnostic(source.error_code,source.last_poll_error?.detail);
-        }else if(name==="Next poll"){
-          const [label,when,tone]=connectorDue(item,source,item.progress?.account===source.author_url&&["discovering","admitting"].includes(item.progress.phase));
-          cell.textContent=when;cell.title=label;
-          if(tone==="warn")cell.classList.add("warning-text");
-        }else if(["Last success","Added"].includes(name))cell.append(value?dateStamp(value):"—");
+        }else if(name==="Next live poll"){
+          cell.append(nextLivePoll(item,source,source.backend_active||item.progress?.account===source.author_url&&["discovering","admitting"].includes(item.progress.phase)));
+        }else if(name==="Last live check"){
+          cell.append(liveCheckValue(source));cell.title=liveCheckHelp(source);
+          if(source.overdue_seconds>0)cell.classList.add("warning-text");
+        }else if(name==="Latest post")cell.append(latestPostValue(source));
+        else if(name==="Added")cell.append(value?compactStamp(value):"—");
         else if(name==="Accepted"&&value!=null)cell.textContent=Math.round(value*100)+"%";
         else cell.textContent=value??"—";
       }
@@ -1329,7 +1335,7 @@ const desk=(()=>{
         const value=getters.get(name)?.(row.source);
         if(name==="Tier")return -xPollTiers.findIndex(([tier])=>tier===value);
         if(name==="Status")return row.statusLabel??value;
-        if(["Last success","Next poll","Added"].includes(name))return Date.parse(value);
+        if(["Last live check","Next live poll","Latest post","Added"].includes(name))return Date.parse(value);
         return value;
       },
       onChange:order=>{

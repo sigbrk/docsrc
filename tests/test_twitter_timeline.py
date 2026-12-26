@@ -1598,6 +1598,17 @@ class TimelineTest(unittest.TestCase):
             self.assertEqual(first["authors"][0]["intake_totals"],{})
             self.assertIsNone(first["authors"][1]["rate_per_day"])
             self.assertEqual(first["authors"][1]["window_summary"]["pages"],1)
+            current[0]+=timedelta(hours=6)
+            snapshot,=scheduler.list(owner)
+            busy=snapshot["authors"][1]
+            self.assertEqual(busy["live_status"],"initial_backfill")
+            self.assertIsNone(busy["live_checked_at"])
+            self.assertTrue(busy["discovery"]["latest_published_at"])
+            self.assertEqual(busy["overdue_seconds"],0)
+            self.assertEqual(snapshot["poll_health"]["initial_backfills"],1)
+            self.assertIsNone(snapshot["poll_health"]["live_checked_at"])
+            self.assertEqual(snapshot["poll_health"]["on_schedule"],0)
+            current[0]=NOW
             self.assertEqual(scheduler.poll(owner,"reference-twitter",author_url="https://x.com/quiet")["deferred_reason"],"provider_pacing")
             current[0]+=timedelta(seconds=DEFAULT_PAGE_GAP_SECONDS)
             final=scheduler.poll(owner,"reference-twitter",author_url="https://x.com/busy")

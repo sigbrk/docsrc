@@ -363,12 +363,15 @@ class SchedulerTest(unittest.TestCase):
     def test_frozen_batch_backpressure_and_restart_without_retrieval(self):
         adapter=FixtureAdapter(lambda c,x:PollResult((discovery(x,"one"),discovery(x,"two")),
                                                       {"opaque":{"page":1}},"continuation"))
+        adapter.newest_first=True
         with open_installation(self.state) as (i,db):
             lib=Library(i,db);scheduler=self.scheduler(lib,adapter)
             scheduler.configure(LOCAL_OWNER,self.fixture())
             Staging(lib).configure_limits(LOCAL_OWNER,"reference",max_items=1,max_bytes=1024*1024,overflow="reject")
             result=scheduler.poll(LOCAL_OWNER,"reference-fixture")
             self.assertEqual(result["error_code"],"admission_blocked")
+            self.assertEqual(result["live_checked_at"],result["window_end"])
+            self.assertIsNone(result["last_completed_end"])
             self.assertIn("staging capacity exceeded",result["last_poll_error"]["detail"])
             self.assertIn("1 of 1 items",result["last_poll_error"]["detail"])
             self.assertEqual(result["last_poll_error"]["intake_action"],"stage")
@@ -397,7 +400,10 @@ class SchedulerTest(unittest.TestCase):
             def must_not_fetch(*_):
                 raise AssertionError("frozen batch must resume without another provider poll")
             resumed=self.scheduler(lib,FixtureAdapter(must_not_fetch))
+            self.now+=timedelta(minutes=1)
+            checked=result["live_checked_at"]
             result=resumed.poll(LOCAL_OWNER,"reference-fixture")
+            self.assertEqual(result["live_checked_at"],checked)
             self.assertIsNone(result["error_code"])
             self.assertEqual(result["coverage"],"continuation")
             self.assertEqual(result["counts"],{"replayed":0,"staged":2})
@@ -419,6 +425,44 @@ class SchedulerTest(unittest.TestCase):
             self.assertEqual(final["window_summary"]["pages"],2)
             self.assertEqual(final["intake_totals"],{"staged":2,"saved":1})
             self.assertEqual(db.execute("SELECT count(*) FROM connector_batches").fetchone()[0],0)
+
+    def test_live_check_ignores_initial_history_and_survives_restart(self):
+        adapter=FixtureAdapter(lambda *_:PollResult((),{"page":1},"continuation"))
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            scheduler=self.scheduler(lib,adapter)
+            definition=self.fixture().model_copy(update={"initial_mode":"backfill","backfill_days":1})
+            item=scheduler.configure(LOCAL_OWNER,definition)
+            scheduler.control(LOCAL_OWNER,item["id"],item["revision"],enabled=True)
+            scheduler.poll(LOCAL_OWNER,item["id"])
+            self.now+=timedelta(hours=5)
+            scheduler=self.scheduler(lib,adapter)
+            source,=scheduler.list(LOCAL_OWNER)
+            self.assertEqual(source["live_status"],"initial_backfill")
+            self.assertIsNone(source["live_checked_at"])
+            self.assertIsNone(source["live_due_at"])
+            self.assertEqual(source["overdue_seconds"],0)
+            adapter.run=lambda *_:PollResult((),{"page":2},"provider_window")
+            completed=scheduler.poll(LOCAL_OWNER,item["id"])
+            # Settling yesterday's snapshot does not imply a check just now.
+            self.assertEqual(completed["live_checked_at"],source["window_end"])
+            self.assertNotEqual(completed["live_checked_at"],completed["last_success"])
+            self.now+=timedelta(minutes=1)
+            checked=scheduler.poll(LOCAL_OWNER,item["id"])
+            self.assertEqual(checked["live_status"],"current")
+            self.assertEqual(checked["live_due_at"],checked["due_at"])
+            self.assertFalse(checked["discovery"].get("latest_published_at"))
+            self.now+=timedelta(seconds=definition.interval_seconds+60)
+            scheduler=self.scheduler(lib,adapter)
+            source,=scheduler.list(LOCAL_OWNER)
+            overview,=scheduler.overview(LOCAL_OWNER,"reference",start=None,end=int(self.now.timestamp()),step=3600)
+            self.assertEqual(source["overdue_seconds"],60)
+            self.assertEqual(overview["overdue_sources"],1)
+            self.assertEqual(overview["worst_overdue_seconds"],60)
+            self.assertEqual(overview["live_checked_at"],checked["live_checked_at"])
+            paused=scheduler.control(LOCAL_OWNER,item["id"],source["revision"],enabled=False)
+            self.assertEqual(paused["overdue_seconds"],0)
+            self.assertEqual(paused["live_status"],"paused")
 
     def test_empty_final_page_keeps_backfill_totals_and_next_window_resets(self):
         adapter=FixtureAdapter(lambda c,x:PollResult((discovery(x),),{"page":1},"continuation"))

@@ -30,7 +30,8 @@ class OverviewTest(unittest.TestCase):
             lib=Library(installation,db)
             handler=Handler.__new__(Handler)
             handler.server=SimpleNamespace(authorities={"localhost:12345"},
-                app=SimpleNamespace(library=lib,connector_heartbeat=SchedulerHeartbeat(),semantic_scheduler=None))
+                app=SimpleNamespace(library=lib,connector_heartbeat=SchedulerHeartbeat(),semantic_scheduler=None,
+                                    tool_health=SimpleNamespace(view=lambda:{"issues":[]})))
             handler.command="GET"
             handler.headers=Message()
             handler.headers["Host"]="localhost:12345"

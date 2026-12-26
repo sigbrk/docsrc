@@ -13,12 +13,14 @@ def routine_error(code: str | None) -> bool:
 
 def coverage(authors: list[dict], now: datetime, *, enabled: bool, scheduler_error: bool,
              rate_limited: bool) -> dict:
-    """Use completed windows for freshness and validated pages for forward progress."""
+    """Measure live silence separately from historical page throughput."""
     active=[a for a in authors if enabled and a["enabled"] and not a.get("protected")]
     latest=max((a["timeline_success"] for a in active if a["timeline_success"]),default=None)
-    since=latest or min((a["monitoring_started_at"] for a in active),default=None)
+    live=[a for a in active if a.get("live_status")!="initial_backfill"]
+    checked=max((a["live_checked_at"] for a in live if a.get("live_checked_at")),default=None)
+    since=checked or min((a["monitoring_started_at"] for a in live),default=None)
     silent=(now-datetime.fromisoformat(since)).total_seconds() if since else 0
-    typical=median(a["interval_seconds"] for a in active) if active else 0
+    typical=median(a["interval_seconds"] for a in live) if live else 0
     late=persistent=stuck=retrying=0
     blocked=None
     unresolved=False
@@ -54,15 +56,16 @@ def coverage(authors: list[dict], now: datetime, *, enabled: bool, scheduler_err
         state="paused"
     elif blocked:
         state="blocked"
-    elif stuck*5>=len(active):
+    elif live and stuck*5>=len(live):
         state="stalled"
-    elif persistent*5>=len(active):
+    elif live and persistent*5>=len(live):
         state="degraded"
     elif rate_limited or late or unresolved:
         state="recovering"
     else:
         state="healthy"
-    return {"state":state,"blocked_by":blocked,"on_schedule":len(active)-late,
+    return {"state":state,"blocked_by":blocked,"on_schedule":len(live)-late,
+            "initial_backfills":len(active)-len(live),"live_checked_at":checked,
             "active":len(active),"persistent_overdue":persistent,"retrying":retrying,
             "last_success":latest}
 

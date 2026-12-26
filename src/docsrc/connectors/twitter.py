@@ -152,6 +152,7 @@ class TwitterSettings(Config):
 
 
 class TwitterConnector:
+    newest_first=True
     kind="twitter"
     label="X / Twitter author timelines"
     backends={"twitter":"FxTwitter","twexapi":"TwexAPI"}

@@ -37,6 +37,8 @@ class CoverageTest(unittest.TestCase):
         self.assertEqual(state([fast,*others]),"stalled")
         # An hourly cadence elsewhere keeps a brief quiet period normal.
         others[0]["timeline_success"]=schedule.stamp(NOW-timedelta(minutes=20))
+        self.assertEqual(state([fast,*others]),"stalled")  # Historical progress only.
+        others[0]["live_checked_at"]=others[0]["timeline_success"]
         self.assertEqual(state([fast,*others]),"degraded")
         self.assertEqual(state([author(10800,7200)]),"recovering")
         self.assertEqual(state([author(10800,10800)]),"degraded")
@@ -116,10 +118,10 @@ class SchedulerHealthTest(unittest.TestCase):
             raise HTTPError(url,500,"unavailable",None,None)
         with open_installation(self.state) as (i,db):
             scheduler=Scheduler(Library(i,db),get=outage,clock=lambda:now)
-            item=scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="backfill",backfill_days=1,
+            item=scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="from_now",
                 settings={"accounts":[{"author_url":"https://x.com/fixture","poll_interval_seconds":3600}]}))
             scheduler.control(LOCAL_OWNER,item["id"],item["revision"],enabled=True)
-            for minute in (0,5,15,35):
+            for minute in (1,6,16,36):
                 now=NOW+timedelta(minutes=minute)
                 failed=scheduler.poll(LOCAL_OWNER,item["id"])
                 self.assertEqual(failed["poll_health"]["state"],"healthy")

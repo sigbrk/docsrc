@@ -120,6 +120,9 @@ class TwexTest(unittest.TestCase):
         with patch.object(twex.network,"fetch",empty):
             source=self.poll()["authors"][0]
         self.assertTrue(source["protected"])
+        self.assertEqual(source["live_status"],"protected")
+        self.assertIsNone(source["live_due_at"])
+        self.assertEqual(source["overdue_seconds"],0)
         self.assertIsNone(source["last_completed_end"])
         self.assertEqual(self.calls,[twex.BALANCE,twex.PAGE,"https://api.fxtwitter.com/2/profile/Fixture"])
         self.s=Scheduler(self.s.library,get=profile,clock=lambda:self.now)
@@ -730,6 +733,9 @@ class TwexTest(unittest.TestCase):
         self.assertEqual(get.call_args.kwargs["json_body"]["next_cursor"],"private-page")
         self.assertNotIn("history_retry",done)
         self.assertEqual(done["last_completed_end"],live["last_completed_end"])
+        self.assertEqual(done["live_checked_at"],live["live_checked_at"])
+        self.assertNotEqual(done["last_success"],live["last_success"])
+        self.assertNotEqual(live["live_due_at"],live["due_at"])
 
     def test_reconcile_partial_fallback_after_restart(self):
         self.s.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="backfill",
@@ -759,10 +765,12 @@ class TwexTest(unittest.TestCase):
             self.assertTrue(one["window_summary"]["reconcile"])
             self.assertEqual(one["verify_since"],first["verify_since"])
             self.assertEqual(one["last_completed_end"],normal["last_completed_end"])
+            self.assertEqual(one["live_checked_at"],normal["live_checked_at"])
             self.s=Scheduler(self.s.library,get=self.fx,clock=lambda:self.now)
             two=self.poll()["authors"][0]
         self.assertIsNone(two["verify_since"])
         self.assertEqual(two["last_completed_end"],normal["last_completed_end"])
+        self.assertEqual(two["live_checked_at"],normal["live_checked_at"])
         self.assertEqual(two["window_summary"]["counts"]["saved"],1)
         self.assertIn("since_time:",bodies[0]["searchTerms"][0])
         self.assertEqual(bodies[1],{**bodies[0],"next_cursor":"dated"})

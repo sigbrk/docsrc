@@ -202,9 +202,11 @@ class RedditSchedulerTest(unittest.TestCase):
                 self.assertEqual(first["coverage"], "continuation", first.get("error_detail"))
                 self.assertEqual(first["counts"]["staged"], 1)
                 self.assertIsNone(first["authors"][0]["last_completed_end"])
+                self.assertIsNone(first["authors"][0]["live_checked_at"])
                 scheduler = Scheduler(lib, get=provider, clock=lambda: clock)
                 second = scheduler.poll(LOCAL_OWNER, cid, author_url=author)
                 self.assertEqual(second["coverage"], "provider_window", second.get("error_detail"))
+                self.assertEqual(second["authors"][0]["live_checked_at"],first["window_end"])
                 staged = Staging(lib).list(LOCAL_OWNER)["items"]
                 self.assertEqual(len(staged), 2)
                 self.assertTrue(all(item["preference_sources"] == [{
