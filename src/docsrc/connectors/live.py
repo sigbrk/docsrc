@@ -172,6 +172,7 @@ class LivePoll:
         self.steps: dict[str | tuple, dict] = {}
         self.services = owner.backend_hosts.get(kind, {})
         self.last_failure = None
+        self.throttle = None
         self.range_listing = False
 
     def fallback(self, reason, target):
@@ -262,6 +263,8 @@ class LivePoll:
         try:
             yield
         except HTTPError as exc:
+            if exc.code==429:
+                self.throttle=exc
             response = self._diagnostic(exc)
             self._response(entry, started, response=response, status=200 if getattr(exc,"api_status",None) else exc.code,
                            **({"api_status":exc.code} if getattr(exc,"api_status",None) else {}),
@@ -294,6 +297,8 @@ class LivePoll:
     def api_error(self, error: HTTPError):
         # The transport succeeded. Annotate that exact request with the
         # provider's embedded status without inventing a second HTTP call.
+        if error.code==429:
+            self.throttle=error
         response = self._diagnostic(error)
         with self.owner.lock:
             if self.id not in self.owner.active:

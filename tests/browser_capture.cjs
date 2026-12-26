@@ -2925,17 +2925,17 @@ async function assertArchiveHttpInspector(page,publication){
     const schedulerStatus=page.locator("#connector-scheduler-status");
     await schedulerStatus.getByText("Scheduler",{exact:true}).waitFor();
     const quotaTable=schedulerStatus.locator(".scheduler-quota-table");
-    const xQuota=quotaTable.getByRole("row").filter({has:page.getByRole("button",{name:"X / Twitter",exact:true})});
+    const xQuota=quotaTable.getByRole("row").filter({has:page.getByRole("button",{name:"FxTwitter",exact:true})});
     assert.equal(await xQuota.locator("svg.source-platform-icon").count(),1);
-    await xQuota.getByText("12 requests per hour (10%)",{exact:true}).waitFor();
-    await xQuota.getByText("120 combined requests per hour",{exact:true}).waitFor();
+    await xQuota.getByText("720 requests per hour (10%)",{exact:true}).waitFor();
+    await xQuota.getByText(/7\D?200 combined requests per hour/).waitFor();
     await quotaTable.getByRole("columnheader",{name:"Live requests this hour",exact:true}).waitFor();
     assert.equal(await xQuota.getByText("Live requests this hour",{exact:true}).count(),0);
     await xQuota.getByRole("button",{name:"Edit archive quota",exact:true}).click();
-    const xQuotaDialog=page.getByRole("dialog",{name:"X / Twitter archive quota"});
-    await xQuotaDialog.getByText(/Live monitoring continues within provider limits/).waitFor();
+    const xQuotaDialog=page.getByRole("dialog",{name:"FxTwitter archive quota"});
+    await xQuotaDialog.getByText(/Live and archive requests share this hourly limit/).waitFor();
     await xQuotaDialog.getByRole("button",{name:"Cancel",exact:true}).click();
-    await xQuota.getByRole("button",{name:"X / Twitter",exact:true}).click();
+    await xQuota.getByRole("button",{name:"FxTwitter",exact:true}).click();
     assert.equal(await twitterTab.getAttribute("aria-selected"),"true");
     const overviewPath="**/collections/reference/overview?days=all";
     await page.route(overviewPath,async route=>{

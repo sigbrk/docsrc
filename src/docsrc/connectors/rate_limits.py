@@ -27,6 +27,7 @@ class Policy:
     max_retry: int = 300
     multiplier: int = 2
     recovery_successes: int = 4
+    legacy_hourly: int | None = None
     detect: Callable | None = None
     endpoint_group: Callable | None = None
     reset_hint: Callable[[HTTPError, datetime], int] | None = None
@@ -34,7 +35,8 @@ class Policy:
 
 DEFAULT = Policy()
 POLICIES = {
-    "twitter": Policy(120, 10, initial_retry=300, max_retry=1800),
+    "twitter": Policy(7200, 10, interval=.5, concurrency=4, initial_retry=300, max_retry=1800,
+                      legacy_hourly=120),
     "twexapi": Policy(3600 // twex.STARTER_GAP, 10, detect=twex.detected_rates, endpoint_group=twex.endpoint_group),
     "substack": Policy(120, 10, initial_retry=300, max_retry=1800),
     "reddit": Policy(reset_hint=retry_reset_seconds),
@@ -72,7 +74,7 @@ def configuration(db, provider, manual=None, *, stored=None):
                 row = db.execute("SELECT requests_per_hour FROM archive_provider_quota WHERE provider=?",
                                  (provider,)).fetchone()
                 stored = row[0] if row else rule.requests_per_hour
-            if stored != rule.requests_per_hour:
+            if stored not in (rule.requests_per_hour, rule.legacy_hourly):
                 manual = dict(manual, requests_per_hour=stored)
     rate = backend_rates.resolve(state, provider, defaults, manual)
     rate["dynamic"] = bool(rule.detect)
@@ -102,7 +104,7 @@ def quota(db, provider, now, *, config=None):
     data = dict(row) if row else dict(provider=provider, requests_per_hour=defaults.requests_per_hour,
         share_percent=defaults.share_percent, window_hour=hour, archive_attempts=0, live_attempts=0,
         next_archive_at=None, pause_until=None)
-    if defaults.detect:
+    if defaults.detect or defaults.legacy_hourly:
         config = config or configuration(db, provider, stored=data["requests_per_hour"])
         _convert(data, config["requests_per_hour"])
     if data["window_hour"] < hour:
@@ -159,7 +161,7 @@ def _record(db, provider, instance_id, state):
 
 def note_start(db, provider, instance_id, now, endpoint):
     """Persist start spacing across lanes, restarts and plan changes."""
-    if instance_id and (policy(provider).detect or endpoint):
+    if instance_id and (policy(provider).detect or policy(provider).interval or endpoint):
         state = _state(db,provider)
         state["started"] = stamp(now)
         if endpoint:

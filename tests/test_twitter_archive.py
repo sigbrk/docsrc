@@ -30,6 +30,7 @@ class TwitterHistoryTest(unittest.TestCase):
         self.parent=node(40,author="other",date=NOW-timedelta(hours=2))
         self.old=node(39,date=NOW-timedelta(days=90))
         self.block=False
+        self.enterContext(patch("docsrc.acquisition.pacing.sleep"))
 
     def get(self,url,size,host):
         p=urlsplit(url)
@@ -136,6 +137,62 @@ class TwitterHistoryTest(unittest.TestCase):
             self.assertEqual(jobs[fixture]["pages"],1)
             self.assertTrue(result["pending_batch"])
 
+    def test_crash_with_pending_lookup_keeps_cursor_and_completed_sibling(self):
+        import os
+        import subprocess
+        import sys
+        with open_installation(self.root) as (i,db):
+            s=self.scheduler(Library(i,db))
+            self.action(s,self.configure(s),"archive_start")
+            s.get=lambda *_:page(node(42),node(41),bottom="next+/=")
+            self.step(s)
+            self.step(s)
+        # Suspend the first lookup, durably complete its sibling and lose
+        # the process with no generator cleanup or graceful shutdown.
+        child="""
+import os,sys
+from pathlib import Path
+from datetime import timedelta
+import json
+from docsrc.connectors.scheduler import Scheduler
+from docsrc.core.commands import LOCAL_OWNER
+from docsrc.core.installation import open_installation
+from docsrc.core.io_steps import run_inline
+from docsrc.core.library import Library
+from test_twitter_timeline import NOW,node
+def thread(url,*args):
+    assert url.endswith('/2/thread/41'),url
+    return json.dumps({'code':200,'status':node(41),'thread':[node(41)]}).encode()
+with open_installation(Path(sys.argv[1])) as (install,db):
+    now=NOW+timedelta(seconds=1)
+    scheduler=Scheduler(Library(install,db),clock=lambda:now,get=thread)
+    def step():
+        return scheduler.archives.run_step(LOCAL_OWNER,backend='twitter')
+    interrupted=step()
+    next(interrupted)
+    for _ in range(2):
+        now+=timedelta(seconds=1)
+        run_inline(step())
+    os._exit(0)
+"""
+        base=Path(__file__).resolve().parent
+        subprocess.run([sys.executable,"-c",child,str(self.root)],check=True,timeout=15,cwd=self.root.parent,
+                       env={**os.environ,"PYTHONPATH":os.pathsep.join(map(str,[base,base.parent/"src"]))})
+        with open_installation(self.root) as (i,db):
+            state=json.loads(db.execute("SELECT state FROM connector_archives").fetchone()[0])
+            self.assertEqual(state["cursor"],"next+/=")
+            self.assertTrue(state["pending"][1]["responses"])
+            self.assertIn("next_request",state["pending"][0])
+            s=self.scheduler(Library(i,db))
+            for _ in range(18):
+                job=self.step(s,minutes=1)
+                if job["status"]=="completed":
+                    break
+            self.assertEqual(job["counts"]["saved"],3,job)
+            self.assertNotIn("/2/thread/41",self.calls)
+            self.assertEqual(self.calls.count("/2/thread/42"),1)
+            self.assertEqual(self.calls.count("/2/profile/Fixture/statuses"),1)
+
     def test_resumable_thread_budget_and_independent_cursor(self):
         with open_installation(self.root) as (i,db):
             lib=Library(i,db);s=self.scheduler(lib)
@@ -149,10 +206,10 @@ class TwitterHistoryTest(unittest.TestCase):
             self.step(s)  # local render requests thread
             job=self.step(s)  # quota denies immediate thread query
             self.assertTrue(job["waiting_for_quota"])
-            self.assertEqual(job["due_at"],archive.stamp(self.now+timedelta(seconds=30)))
-            self.step(s,seconds=29)
+            self.assertEqual(job["due_at"],archive.stamp(self.now+timedelta(seconds=.5)))
+            self.step(s,seconds=.49)
             self.assertEqual(len(self.calls),1)
-            self.step(s,seconds=1) # thread 404
+            self.step(s,seconds=.01) # thread 404
             self.assertEqual(self.calls[-1],"/2/thread/42")
             self.step(s)  # fallback status requested
             self.assertTrue(self.step(s)["waiting_for_quota"])
@@ -187,6 +244,23 @@ class TwitterHistoryTest(unittest.TestCase):
             self.assertEqual(db.execute("SELECT count(*) FROM consumer_deliveries WHERE subscription_id=?",
                                         (subscription["id"],)).fetchone()[0],0)
             self.assertNotIn("Synthetic post",db.execute("SELECT state FROM connector_archives").fetchone()[0])
+
+    def test_legacy_fx_default_preserves_attempts_and_manual_override(self):
+        with open_installation(self.root) as (_,db):
+            data=archive.quota(db,"twitter",NOW)
+            data.update(requests_per_hour=120,archive_attempts=1,
+                        next_archive_at=archive.stamp(NOW+timedelta(seconds=300)))
+            archive.store_quota(db,data)
+            upgraded=archive.quota_view(db,"twitter",NOW,endpoint="lookup")
+            self.assertEqual(upgraded["requests_per_hour"],7200)
+            self.assertEqual(upgraded["archive_attempts"],1)
+            self.assertEqual(upgraded["available_at"],archive.stamp(NOW+timedelta(seconds=.5)))
+            archive.set_quota(db,"twitter",NOW,120,10,concurrency=1)
+        with open_installation(self.root) as (_,db):
+            manual=archive.quota_view(db,"twitter",NOW,endpoint="lookup")
+            self.assertEqual(manual["requests_per_hour"],120)
+            self.assertEqual(manual["rate"]["concurrency"],1)
+            self.assertEqual(manual["available_at"],archive.stamp(NOW+timedelta(seconds=30)))
 
     def test_archive_borrows_only_elapsed_unused_live_slots(self):
         with open_installation(self.root) as (i,db):
@@ -326,7 +400,7 @@ class TwitterHistoryTest(unittest.TestCase):
             item=self.action(s,item,"archive_start")
             self.assertEqual(item["authors"][0]["archive"]["wait"]["reason"],"live_poll_due")
             self.assertIsNone(item["authors"][0]["archive"]["wait"]["until"])
-            self.assertEqual(item["provider_schedule"]["regular_budget_per_hour"],108)
+            self.assertEqual(item["provider_schedule"]["regular_budget_per_hour"],192)
             s.run_due(LOCAL_OWNER)
             self.assertEqual(calls[0],(NOW,"high0",False))
             # An already overdue Low author gets the next live slot despite
@@ -409,9 +483,9 @@ class TwitterHistoryTest(unittest.TestCase):
         with open_installation(self.root) as (i,db):
             s=self.scheduler(Library(i,db))
             item=self.action(s,self.configure(s,page_gap_seconds=300),"archive_start")
-            self.assertEqual(archive.quota_view(db,"twitter",self.now)["archive_limit"],1)
+            self.assertEqual(archive.quota_view(db,"twitter",self.now)["archive_limit"],720)
             archive.set_quota(db,"twitter",self.now,120,50)
-            self.assertEqual(archive.quota_view(db,"twitter",self.now)["archive_limit"],6)
+            self.assertEqual(archive.quota_view(db,"twitter",self.now)["archive_limit"],60)
             self.step(s);self.step(s)
             self.block=True
             job=self.step(s,10)
@@ -433,14 +507,16 @@ class TwitterHistoryTest(unittest.TestCase):
             self.step(s)
             job=self.step(s)
             self.assertTrue(job["waiting_for_quota"],job)
-            self.assertEqual(archive.quota_view(db,"twitter",self.now)["archive_limit"],1)
+            self.assertEqual(archive.quota_view(db,"twitter",self.now)["archive_limit"],720)
             item=s.list(LOCAL_OWNER)[0]
             definition=ScheduleDefinition.model_validate(item["definition"])
             definition.settings["page_gap_seconds"]=30
             item=s.configure(LOCAL_OWNER,definition,expected_revision=item["revision"])
             job=item["authors"][0]["archive"]
             self.assertEqual(job["due_at"],archive.stamp(self.now))
-            self.assertEqual(archive.quota_view(db,"twitter",self.now)["next_archive_at"],
+            # The prior page retained its reservation. The aggregate lookup
+            # budget is unaffected by changes to the discovery gap.
+            self.assertEqual(archive.quota_view(db,"twitter",self.now)["available_at"],
                              archive.stamp(self.now+timedelta(minutes=5)))
             job=self.step(s,5)
             self.assertEqual(job["pending"],1)
@@ -450,8 +526,8 @@ class TwitterHistoryTest(unittest.TestCase):
             definition=ScheduleDefinition.model_validate(item["definition"])
             definition.settings["page_gap_seconds"]=180
             s.configure(LOCAL_OWNER,definition,expected_revision=item["revision"])
-            self.assertEqual(archive.quota_view(db,"twitter",self.now)["next_archive_at"],
-                             archive.stamp(self.now+timedelta(minutes=30)))
+            self.assertEqual(archive.quota_view(db,"twitter",self.now)["available_at"],
+                             archive.stamp(self.now+timedelta(minutes=3)))
 
     def test_embedded_temporary_api_status_retries_without_focal_fallback(self):
         with open_installation(self.root) as (i,db):

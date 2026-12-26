@@ -3448,7 +3448,8 @@ function editArchiveQuota(q,label,pollOnly=false){
   };
   for(const control of [...controls,share])control.input?.addEventListener("input",update);
   update();
-  quietText(form,"Concurrency applies across independent sources. Each source follows its pages in order. Cooldowns still apply."+
+  quietText(form,(twitter?"Concurrency applies across sources and independent X archive lookups. Pages stay in order. ":
+    "Concurrency applies across sources. ")+"Cooldowns still apply."+
     (endpoints.length?" Endpoint limits also count toward the hourly limit.":""));
   const reset=button(form,"Use automatic limits",()=>{
     for(const control of controls){control.input.value="0";control.input.dispatchEvent(new Event("input"));}
@@ -7362,7 +7363,7 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
     numericFields.push({key:"verification_hours",...verification});
     help(verification.input,"Sample recent posts on the next due poll. Off disables periodic checks. Failure fallback and historical requests can still use credits.");
     const hybrid=control(panel,"Prefer FxTwitter for thread lookups",values.hybrid_threads??false,{type:"checkbox"});
-    help(hybrid,"Use free thread and status requests first with paid fallback. Historical archival can buffer up to three pages while waiting for FxTwitter. This can slow down archival.");
+    help(hybrid,"Try free thread and status requests first with paid fallback. Lookups can run in parallel while TwexAPI fetches the next page. The archive keeps up to three pages on disk.");
     numericFields.push({key:"archive_buffer_pages",...choiceSlider(panel,"Hybrid archive buffer · including current page",
       [1,2,3],twitterSetting(values,"archive_buffer_pages"),v=>v===1?"1 · No lookahead":v+" pages")});
     help(backend,backendHelp);

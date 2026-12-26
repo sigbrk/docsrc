@@ -157,7 +157,7 @@ class TwexTest(unittest.TestCase):
         self.assertEqual(lower["rate"]["concurrency"],2)
         self.assertEqual(lower["rate"]["endpoints"]["search"],7200)
         self.assertEqual(balance("unknown",6000)["requests_per_hour"],720)
-        self.assertEqual(archive.quota(self.db,"twitter",self.now)["requests_per_hour"],120)
+        self.assertEqual(archive.quota(self.db,"twitter",self.now)["requests_per_hour"],7200)
 
     def test_manual_limits_survive_restart_and_reset_under_cooldown(self):
         from docsrc.acquisition import backend_rates
@@ -680,6 +680,7 @@ class TwexTest(unittest.TestCase):
         self.assertEqual(self.calls,[twex.BALANCE,twex.PAGE])
 
     def test_single_author_fx_fallback_explains_18_second_wait(self):
+        archive.set_quota(self.db,"twitter",self.now,120,10)
         item=self.start_history()
         self.deny=HTTPError(twex.PAGE,403,"private detail",{},None)
         for t in (0,5,6,7,11,18):
@@ -1098,6 +1099,14 @@ class TwexTest(unittest.TestCase):
         self.assertNotIn("paid1",str(job))
 
     def test_hybrid_paid_retry_once(self):
+        self.hybrid_paid_retry(503)
+
+    def test_hybrid_paid_retry_preserves_free_provider_cooldown(self):
+        self.hybrid_paid_retry(429)
+        self.assertGreater(archive.quota(self.db,"twitter",self.now)["pause_until"],archive.stamp(self.now))
+        self.assertIsNone(archive.quota(self.db,"twexapi",self.now)["pause_until"])
+
+    def hybrid_paid_retry(self,code):
         item=self.s.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",settings={"backend":"adaptive",
             "accounts":[{"author_url":"https://x.com/Fixture","enabled":False,"media":"none","hybrid_threads":True}]}))
         item=self.s.control(LOCAL_OWNER,item["id"],item["revision"],enabled=True)
@@ -1105,7 +1114,9 @@ class TwexTest(unittest.TestCase):
                                 item["revision"],item["generation"],None,None)
         def unavailable(url,*_):
             self.calls.append("free")
-            raise HTTPError(url,503,"unavailable",{},None)
+            if code==429:
+                return b'{"code":429,"message":"rate limited"}'
+            raise HTTPError(url,code,"unavailable",{},None)
         self.s.get=unavailable
         for _ in range(10):
             job=self.archive_slice()
@@ -1114,6 +1125,80 @@ class TwexTest(unittest.TestCase):
         self.assertEqual(job["status"],"completed",job)
         self.assertEqual(job["paid_retries"],1)
         self.assertEqual(self.calls,[twex.BALANCE,twex.PAGE,"free",twex.THREAD])
+
+    def test_lookup_and_page_commits_survive_out_of_order_completion_and_restart(self):
+        from docsrc.server.runtime import WriterDispatch
+        from threading import Event
+        import time
+        item=self.s.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",settings={"backend":"twexapi",
+            "hybrid_threads":True,"accounts":[{"author_url":"https://x.com/Fixture","enabled":False,"media":"none"}]}))
+        item=self.s.control(LOCAL_OWNER,item["id"],item["revision"],enabled=True)
+        self.s.archives.control(LOCAL_OWNER,item["id"],"https://x.com/Fixture","archive_start",
+                                item["revision"],item["generation"],None,None)
+        pages,lookups=[],[]
+        started,release=Event(),Event()
+        def read(url,*args,**kw):
+            if url!=twex.PAGE:
+                return self.read(url,*args,**kw)
+            pages.append(kw["json_body"].get("next_cursor"))
+            n=len(pages)
+            return json.dumps({"data":[tweet("82"),tweet("81")] if n==1 else [tweet(str(82-n))],
+                               "has_next_page":n<4,"next_cursor":"next"+str(n)}).encode()
+        def thread(url,*_):
+            sid=url.split("/")[-1].split("?")[0]
+            lookups.append(sid)
+            if len(lookups)==1:
+                started.set()
+                self.assertTrue(release.wait(8))
+            return json.dumps({"code":200,"status":node(sid),"thread":[node(sid)]}).encode()
+        def state():
+            return json.loads(self.db.execute("SELECT state FROM connector_archives").fetchone()[0])
+        dispatch=WriterDispatch(self.db)
+        def launch(provider,lane):
+            self.now+=timedelta(seconds=6)
+            return dispatch.submit(lambda:self.s.archives.run_step(LOCAL_OWNER,backend=provider,mutate=dispatch.mutate),
+                                   network=True,lane="backend:"+lane)
+        def pump(done):
+            until=time.monotonic()+4
+            while not done():
+                self.assertLess(time.monotonic(),until)
+                if not dispatch.run_one():
+                    time.sleep(.001)
+        self.s.get=thread
+        with patch.object(twex.network,"fetch",read):
+            for _ in range(3):
+                self.archive_slice() # balance, first page, first request plan
+            self.assertEqual(len(state()["pending"]),2)
+            try:
+                first=launch("twitter","twitter")
+                pump(lambda:started.is_set() or first.done())
+                if first.done():
+                    self.fail(first.result())
+                for service,lane in [("twitter","twitter:1"),("twexapi","twexapi"),
+                                     ("twitter","twitter:1"),("twexapi","twexapi")]:
+                    other=launch(service,lane)
+                    pump(other.done)
+                    other.result()
+                self.assertFalse(first.done())
+                self.assertEqual(len(lookups),2)
+                self.assertEqual(state()["cursor"],"twexapi:next1")
+                self.assertEqual([p["cursor"] for p in state()["prefetched"]],["twexapi:next2","twexapi:next3"])
+                self.assertTrue(state()["pending"][1]["responses"])
+            finally:
+                release.set()
+                # Close without another ordinary scheduler turn.
+                dispatch.close()
+            first.result()
+            self.assertTrue(all(e["responses"] for e in state()["pending"]))
+            self.s=Scheduler(self.s.library,get=thread,clock=lambda:self.now)
+            for _ in range(35):
+                job=self.archive_slice()
+                if job["status"]!="running":
+                    break
+            self.assertEqual(job["status"],"completed",job)
+            self.assertEqual(job["counts"]["saved"],5)
+            self.assertEqual(pages,[None,"next1","next2","next3"])
+            self.assertCountEqual(lookups,["82","81","80","79","78"])
 
     def test_hybrid_queue_survives_restart_and_preserves_both_cursors(self):
         item=self.s.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",settings={"backend":"twexapi",
@@ -1580,6 +1665,7 @@ class TwexTest(unittest.TestCase):
         self.assertEqual(self.calls,[twex.BALANCE,twex.PAGE,twex.PAGE,twex.PAGE])
 
     def test_archive_fallback_links_original_request(self):
+        archive.set_quota(self.db,"twitter",self.now,120,10)
         item=self.start_history()
         self.step(0)
         self.deny=HTTPError(twex.PAGE,401,"",{},None)
@@ -1603,7 +1689,7 @@ class TwexTest(unittest.TestCase):
         self.assertFalse(item["twexapi"]["exhausted"])
         rates={b["id"]:b["rate"] for b in item["backend_telemetry"]}
         self.assertEqual(rates["twexapi"]["effective_per_hour"],0)
-        self.assertEqual(rates["twitter"]["effective_per_hour"],120)
+        self.assertEqual(rates["twitter"]["effective_per_hour"],7200)
         self.assertEqual(self.calls,[twex.BALANCE,twex.PAGE])
         self.assertIsNone(twitter_schedule.provider_timing(self.db,self.now)[1])
         self.assertIsNotNone(twitter_schedule.provider_timing(self.db,self.now,"twexapi")[1])

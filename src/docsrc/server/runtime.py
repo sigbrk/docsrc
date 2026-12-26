@@ -78,6 +78,8 @@ class WriterDispatch:
         self.owner=get_ident()
         self.db=db
         self.active={}
+        self.checkpoints=set()
+        self.stopping=False
         # One spare for an adapter stalled outside the HTTP transport.
         # Provider GETs are killed and reaped in their own lane.
         self.draining=None
@@ -119,6 +121,8 @@ class WriterDispatch:
                     pending=steps.throw(exc)
                 else:
                     pending=steps.send(value)
+            if self.stopping:
+                raise Conflict("service stopping")
             if lane is None or lane in self.active or not isinstance(pending,IO):
                 raise RuntimeError("unexpected I/O suspension")
             if self.db is not None and self.db.in_transaction:
@@ -131,6 +135,8 @@ class WriterDispatch:
             else:
                 future=self.executor.submit(context.run,pending.work)
             self.active[lane]=(steps,reply,future,reads,pending.connector_generation)
+            if pending.archive_checkpoint:
+                self.checkpoints.add(lane)
         except StopIteration as done:
             reply.set_result(done.value)
         except BaseException as exc:
@@ -193,6 +199,7 @@ class WriterDispatch:
                         completed.set_exception(TimeoutError("provider read exceeded poll budget"))
                 if completed.done():
                     del self.active[lane]
+                    self.checkpoints.discard(lane)
                     self._advance(steps,reply,lane=lane,completed=completed)
                     return True
                 continue
@@ -204,7 +211,32 @@ class WriterDispatch:
             return True
         return False
 
+    def _flush_checkpoints(self):
+        """Finish returned archive reads without starting any more jobs.
+
+        A worker may still be waiting on the writer to record its HTTP
+        outcome. Give those continuations a bounded grace period. Unfinished
+        reads leave the old durable cursor and pending entry untouched.
+        """
+        self.stopping=True
+        until=time.monotonic()+1
+        while self.checkpoints:
+            for lane in list(self.checkpoints):
+                steps,reply,future,_,_=self.active[lane]
+                if future.done():
+                    del self.active[lane]
+                    self.checkpoints.remove(lane)
+                    self._advance(steps,reply,lane=lane,completed=future)
+            if not self.checkpoints or time.monotonic()>=until:
+                break
+            try:
+                work,reply=self.bookkeeping.get(timeout=.01)
+            except Empty:
+                continue
+            self._start(work,reply)
+
     def close(self):
+        self._flush_checkpoints()
         with self.guard:
             self.closed=True
             for queue in (self.queue,self.bookkeeping,*self.network_queues.values()):
@@ -220,6 +252,7 @@ class WriterDispatch:
             steps.close()
             reply.set_exception(Conflict("service stopping; inspect interrupted operation"))
         self.active.clear()
+        self.checkpoints.clear()
         # Do not release the installation lock while a producer is still
         # running. Workers cannot commit after the writer closes its queue.
         self.executor.shutdown(wait=True,cancel_futures=True)

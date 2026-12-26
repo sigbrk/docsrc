@@ -1,7 +1,7 @@
 """Resumable X history, using the existing timeline and tweet producers.
 
-Only a verified page's per-status evidence and the current item's exact API
-responses are retained in the bounded private registry checkpoint. Replay is
+Verified per-status evidence and a bounded window of exact API responses
+are retained in the bounded private registry checkpoint. Replay is
 local; a missing API response suspends the shared producer before another
 request. Media/caption acquisition happens only once the API inputs are ready.
 """
@@ -48,6 +48,8 @@ class TwitterArchiveError(ValueError):
 
 
 class TwitterHistory:
+    prefetch_backend="twexapi"
+
     def __init__(self, scheduler, account, definition, actor):
         self.scheduler=scheduler
         self.lib=scheduler.library
@@ -266,7 +268,44 @@ class TwitterHistory:
                 return "prefetch_failed",reason
         return HistoricalStep(work,quota_provider="twexapi")
 
-    def prepare(self,state):
+    def prepare_lookup(self,state,entry,backend):
+        # Reuse the producer to discover the exact next URL and request budget.
+        # A probe cannot acquire media, save a post or mutate the main queue.
+        if entry.get("repost") and not self.account.include_reposts:
+            return None
+        isolated={**state,"pending":[entry.copy()],"counts":state["counts"].copy()}
+        for key in ("retry_fx","fallback_reason","quota_route"):
+            isolated.pop(key,None)
+        provider=self._provider(isolated)
+        if self.config.hybrid(self.account) and not entry.get("next_request",{}).get("paid_retry"):
+            provider="twitter"
+        if not entry.get("next_request") and backend!=provider:
+            return None
+        try:
+            task=self.prepare(isolated,probe=True)
+        except (PollBudgetExceeded,TwitterArchiveError,ValueError):
+            # Let ordered processing expose this item's repair or skip action.
+            return None
+        if task and (task.quota_provider or provider)==backend:
+            return task
+        return None
+
+    def accept_lookup(self,state,entry,result,failure):
+        phase,value=result
+        if phase=="response" and state.get("recovery") and isinstance(value[1],twex.TweetResponse):
+            state["recovery"]["estimated_credits"]+=5
+        if phase in ("response","unavailable","need"):
+            # Reuse the same validation and evidence format as the head.
+            isolated={**state,"pending":[entry],"counts":state["counts"].copy()}
+            self.accept(isolated,result)
+            if not isolated["pending"]:
+                entry["lookup_done"]=True
+        else:
+            entry["lookup_done"]=True
+            if phase in ("retry_paid","retry_fx"):
+                entry["lookup_fallback"]=[phase,value,failure]
+
+    def prepare(self,state,*,probe=False):
         if not state["pending"] and state.get("prefetched"):
             page=state["prefetched"].pop(0)
             state["counts"]["skipped"]+=page["counts"]["skipped"]
@@ -328,6 +367,12 @@ class TwitterHistory:
         if self._existing(state):
             return None
         entry=state["pending"][0]
+        if fallback:=entry.pop("lookup_fallback",None):
+            phase,value,failure=fallback
+            self.accept(state,(phase,value))
+            if failure:
+                state["fallback_error"]=failure
+            return None
         # Old checkpoints may still contain reposts selected before filtering.
         if entry.get("repost") and not self.account.include_reposts:
             self._settle(state,"skipped")
@@ -388,7 +433,7 @@ class TwitterHistory:
                     if try_free:
                         return ("retry_paid",None)
                     raise
-            return HistoricalStep(get,quota_provider=provider)
+            return HistoricalStep(get,quota_provider=provider,endpoint="lookup" if provider=="twitter" else None)
 
         def render():
             request=replace(decode_request_bytes(entry["request"],{k:_decode_blob(v) for k,v in entry["blobs"].items()}),
@@ -416,6 +461,8 @@ class TwitterHistory:
             # No media/CDN or caption request spends an FxTwitter API slot.
             def transport(url,*,media=False,retries=2,limit=None):
                 if media:
+                    if probe:
+                        raise TweetRequestNeeded("",0)
                     return live_http(url,media=True,retries=retries,limit=limit)
                 live_check_http_url(url)
                 response=responses.get(url)
@@ -428,6 +475,8 @@ class TwitterHistory:
             try:
                 packet=produce(request,tweet_transport=transport,tweet_replay=True)
             except TweetRequestNeeded as need:
+                if probe and (not need.url or urlsplit(need.url).hostname=="publish.twitter.com"):
+                    return ("ready",None)
                 if request.tweet_thread and urlsplit(need.url).hostname=="publish.twitter.com":
                     # FxTwitter could not supply the focal/thread response.
                     # Unlike arbitrary URL acquisition, history already has
@@ -448,8 +497,13 @@ class TwitterHistory:
                     or packet.metadata.published_at is None
                     or datetime.fromisoformat(packet.metadata.published_at)!=datetime.fromisoformat(entry["date"]).replace(microsecond=0)):
                 return ("invalid",None)
+            if probe:
+                return ("ready",None)
             return ("focal_packet" if focal_only else "packet",packet)
-        return HistoricalStep(render,provider_request=False)
+        # The render that discovers the first URL must be runnable even if
+        # TwexAPI is occupied with the next page.
+        lane="twitter" if self.config.hybrid(self.account) and self.account.include_thread else None
+        return HistoricalStep(render,provider_request=False,quota_provider=lane)
 
     def accept(self,state,result):
         phase,value=result

@@ -18,6 +18,8 @@ class IO:
     # Timed-out HTTP reads are reaped before reusing the worker.
     deadline: float | None = None
     connector_generation: str | None = None
+    # This read can commit a durable cursor/evidence checkpoint before shutdown.
+    archive_checkpoint: bool = False
 
 
 def run_inline(steps, *, provider_reads: bool = False):
