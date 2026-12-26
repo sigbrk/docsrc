@@ -1759,6 +1759,7 @@ async function assertArchiveHttpInspector(page,publication){
           }else if(emptyPause){
             item.enabled=true;
             source.archive={...source.archive,fallback_reason:null,status:"paused",replay_pause:"empty_pages",
+              search_before:"2026-01-05T12:00:01.000000+00:00",shared_backfill:source.window_summary,
               last_page:{number:304,returned:0,filtered_reposts:0,selected:0,estimated_credits:5,has_more:true}};
             item.live_polls=[];
           }else if(throttled){
@@ -2040,6 +2041,31 @@ async function assertArchiveHttpInspector(page,publication){
       await waitingAuthor.getByText(/TwexAPI returned no posts.*saved cursor was kept/).waitFor({timeout:4000});
       await waitingAuthor.getByText(/Page 304.*0 posts returned.*More pages advertised.*5 est. credits/).waitFor({timeout:4000});
       await checkRecoveryRefresh(waitingAuthor.filter({hasText:"@Fixture"}));
+      const searchButton=waitingAuthor.getByRole("button",{name:"Continue with search…"});
+      const searchActions=[];
+      const searchPath="**/connectors/reference-twitter/actions";
+      const captureSearch=async route=>{
+        searchActions.push(route.request().postDataJSON());
+        await route.fulfill({json:{}});
+      };
+      await page.route(searchPath,captureSearch);
+      await searchButton.click({timeout:4000});
+      await rangeDialog.getByText(/15 credits per result/).waitFor({timeout:4000});
+      await rangeDialog.getByText(/Normal source processing applies within/).waitFor({timeout:4000});
+      const startSearch=rangeDialog.getByRole("button",{name:"Start paid search"});
+      await rangeDialog.getByLabel("Search back to").fill("2026-01-07");
+      assert.ok(await startSearch.isDisabled());
+      await rangeDialog.getByLabel("Search back to").fill("2026-01-03");
+      assert.equal(searchActions.length,0);
+      await startSearch.click();
+      await waitUntil(()=>searchActions.length===1,"confirmed continuation");
+      const action=searchActions[0];
+      assert.equal(action.action,"archive_start_range");
+      assert.equal(action.archive_range.continue_history,true);
+      assert.equal(action.archive_range.normal_processing,false);
+      assert.equal(action.archive_range.end,"2026-01-05T12:00:01.000000+00:00");
+      assert.ok(action.archive_range.include_replies);
+      await page.unroute(searchPath,captureSearch);
       emptyPause=false;
       throttled=true;
       await page.evaluate(()=>refreshConnectors());

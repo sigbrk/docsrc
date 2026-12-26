@@ -653,6 +653,190 @@ class TwexTest(unittest.TestCase):
         self.poll()
         self.assertNotIn("history_retry",self.poll()["authors"][0])
 
+    def stalled_archive(self,*,normal=False):
+        item=self.s.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",admission_default="stage",
+            settings={"backend":"twexapi","accounts":[{"author_url":"https://x.com/Fixture",
+            "media":"none","include_thread":False,"initial_archive":{"normal_processing":normal}}]}))
+        item=self.s.control(LOCAL_OWNER,item["id"],item["revision"],enabled=True)
+        self.poll()
+        # The legacy job advanced through empty pages without processing a single status.
+        reached=archive.stamp(NOW-timedelta(days=9,seconds=1))
+        member='$.author_schedule."https://x.com/fixture"'
+        with self.db:
+            self.db.execute("""UPDATE connector_runtime SET counts=json_set(counts,?,
+                json_object('oldest',?,'cursor','twexapi:original'))""",(member+".backfill_positions.twexapi",reached))
+            self.db.execute("""UPDATE connector_archives SET status='paused',state=json_set(state,
+                '$.pages',304,'$.resumed_from',?,'$.replay_pause','empty_pages',
+                '$.cursor','twexapi:drifted','$.profile_cursors',json_object('twexapi','twexapi:drifted','twitter','free'),
+                '$.last_page',json_object('number',304,'returned',0,'estimated_credits',5,'filtered_reposts',0))""",
+                (reached,))
+        self.stalled=item
+        return self.s.list(LOCAL_OWNER)[0]["authors"][0]["archive"]
+
+    def stalled_control(self,job,action,params=None):
+        item=self.stalled
+        return self.s.archives.control(LOCAL_OWNER,item["id"],"https://x.com/Fixture",action,item["revision"],
+            item["generation"],job["revision"],job["job_id"],archive_range=params)["authors"][0]["archive"]
+
+    def test_repair_stalled_archive_from_matching_backfill(self):
+        paused=self.stalled_archive()
+        self.assertEqual(paused["search_before"],archive.stamp(NOW-timedelta(days=9)))
+        job=self.stalled_control(paused,"archive_resume")
+        self.assertTrue(job["restored_backfill"])
+        self.archive_slice()
+        with patch.object(twex.network,"fetch",return_value=json.dumps(
+                {"data":[tweet()],"has_next_page":True,"next_cursor":"advanced"}).encode()) as paid:
+            job=self.archive_slice()
+        self.assertEqual(paid.call_args.kwargs["json_body"]["next_cursor"],"original")
+        self.assertEqual(job["pending"],1)
+        self.assertEqual(job["pages"],305)
+        self.assertNotIn("twexapi:",str(job))
+        self.assertEqual(json.loads(self.s.archives.row(self.stalled["id"],"https://x.com/fixture")["state"])
+                         ["profile_cursors"],{"twexapi":"twexapi:advanced","twitter":"free"})
+
+    def test_stalled_archive_does_not_rewind_a_mismatched_backfill(self):
+        job=self.stalled_archive()
+        with self.db:
+            self.db.execute("""UPDATE connector_archives SET state=json_set(state,
+                '$.resumed_from','2025-12-17T00:00:00+00:00')""")
+        retry=self.stalled_control(job,"archive_resume")
+        self.assertFalse(retry["restored_backfill"])
+        self.archive_slice()
+        with patch.object(twex.network,"fetch",return_value=b'{"data":[],"has_next_page":false}') as paid:
+            paused=self.archive_slice()
+        self.assertEqual(paid.call_args.kwargs["json_body"]["next_cursor"],"drifted")
+        self.assertEqual(paused["status"],"paused")
+        self.assertTrue(paused["search_before"])
+
+    def test_stalled_archive_search_respects_bounded_target_and_extension(self):
+        job=self.stalled_archive()
+        target=archive.stamp(NOW-timedelta(days=10))
+        options={"begin":target,"normal_processing":False}
+        with self.db:
+            self.db.execute("""UPDATE connector_archives SET state=json_set(state,'$.options',json(?))""",
+                            (json.dumps(options),))
+        params=dict(continue_history=True,begin=target,end=job["search_before"],
+                    normal_processing=False,include_replies=True,include_reposts=False)
+        with self.assertRaises(archive.Conflict):
+            self.stalled_control(job,"archive_start_range",{**params,"begin":archive.stamp(NOW-timedelta(days=11))})
+        self.stalled_control(job,"archive_start_range",params)
+        self.archive_slice()
+        with patch.object(twex.network,"fetch",return_value=b'{"data":[],"has_next_page":true,"next_cursor":"bogus"}') as paid:
+            for _ in range(5):
+                restored=self.archive_slice()
+            self.assertEqual(paid.call_count,2)
+        self.assertEqual(restored["status"],"completed")
+        self.assertTrue(restored["target_reached"])
+        self.assertEqual(restored["recovery_history"][0]["estimated_credits"],30)
+        item=self.stalled
+        extended=self.s.archives.control(LOCAL_OWNER,item["id"],"https://x.com/Fixture","archive_update",
+            item["revision"],item["generation"],restored["revision"],restored["job_id"],
+            archive_options={"normal_processing":False})["authors"][0]["archive"]
+        self.assertEqual(extended["status"],"paused")
+        self.assertEqual(extended["search_before"],target)
+
+    def test_rejected_deep_cursor_cannot_restart_paid_history(self):
+        job=self.stalled_archive()
+        self.stalled_control(job,"archive_resume")
+        self.archive_slice()
+        with patch.object(twex.network,"fetch",side_effect=HTTPError(twex.PAGE,410,"",{},None)) as paid:
+            for _ in range(3):
+                job=self.archive_slice()
+            paid.assert_called_once()
+        self.assertEqual(job["status"],"paused")
+        self.assertEqual(job["replay_pause"],"cursor_rejected")
+        self.assertFalse(job["cursor_restarted"])
+        self.assertTrue(job["search_before"])
+
+    def test_stalled_archive_continues_day_by_day_across_restart(self):
+        job=self.stalled_archive()
+        end=NOW-timedelta(days=9)
+        begin=end-timedelta(days=3)
+        split=archive.stamp(end-timedelta(days=1))
+        with self.db:
+            self.db.execute("""UPDATE connector_archives SET state=json_set(state,'$.shared_backfill',
+                json_object('begin',?,'end',?))""",(split,archive.stamp(NOW)))
+        def live_position():
+            member=json.loads(self.s._row(self.stalled["id"])["counts"])["author_schedule"]["https://x.com/fixture"]
+            return {k:member.get(k) for k in ("cursor","last_completed_end","window_end","verify_since","verify_until")}
+        live=live_position()
+        params=dict(continue_history=True,begin=archive.stamp(begin),end=job["search_before"],
+                    normal_processing=False,include_replies=True,include_reposts=False)
+        for change in (dict(end=archive.stamp(NOW)),dict(normal_processing=True),dict(include_reposts=True)):
+            with self.assertRaises(archive.Conflict):
+                self.stalled_control(job,"archive_start_range",{**params,**change})
+        active=self.stalled_control(job,"archive_start_range",params)
+        self.assertEqual(active["recovery"]["window_begin"],(end-timedelta(days=1)).isoformat())
+        self.assertTrue(active["recovery"]["by_date"])
+        requests=[]
+        def read(url,*args,**kw):
+            if url==twex.BALANCE:
+                return self.read(url,*args,**kw)
+            self.assertEqual(url,twex.SEARCH)
+            request=kw["json_body"]
+            requests.append((request["searchTerms"][0],request.get("next_cursor")))
+            n=len(requests)
+            if n==1:
+                return json.dumps({"data":[dict(tweet(),created_at=archive.stamp(end-timedelta(hours=3)))],
+                    "has_next_page":True,"next_cursor":"day-one"}).encode()
+            if n==2:
+                return json.dumps({"data":[dict(tweet("43"),created_at=archive.stamp(end-timedelta(hours=5)))],
+                    "has_next_page":False}).encode()
+            if n in (3,4):
+                return b'{"data":[],"has_next_page":true,"next_cursor":"bogus"}'
+            return json.dumps({"data":[dict(tweet("44"),created_at=archive.stamp(begin))],
+                "has_next_page":False}).encode()
+        with patch.object(twex.network,"fetch",read):
+            for _ in range(30):
+                restored=self.archive_slice()
+                if restored["status"]!="running":
+                    break
+                self.s=Scheduler(self.s.library,get=self.fx,clock=lambda:self.now)
+        self.assertEqual(restored["job_id"],job["job_id"])
+        self.assertEqual(restored["status"],"paused",restored)
+        self.assertEqual(restored["searched_to"],archive.stamp(begin))
+        self.assertEqual(restored["search_before"],archive.stamp(begin))
+        self.assertEqual(restored["counts"]["saved"],1)
+        self.assertEqual(restored["counts"]["staged"],2)
+        self.assertEqual(restored["oldest_at"],begin.isoformat())
+        summary=restored["recovery_history"][0]
+        self.assertEqual(summary["estimated_credits"],75)
+        self.assertEqual(summary["empty_ends"],1)
+        self.assertEqual(live_position(),live)
+        self.assertNotIn("drifted",str(restored))
+        self.assertEqual(json.loads(self.s.archives.row(self.stalled["id"],"https://x.com/fixture")["state"])
+                         ["profile_cursors"],{"twexapi":"twexapi:drifted","twitter":"free"})
+        def query(day):
+            upper=int(end.timestamp())-day*86400
+            return f"from:Fixture until_time:{upper} since_time:{upper-86400} -filter:retweets"
+        self.assertEqual(requests,[(query(0),None),(query(0),"day-one"),(query(1),None),(query(1),None),(query(2),None)])
+
+    def test_continuation_avoids_completed_day_and_cancel_restores_original(self):
+        job=self.stalled_archive(normal=True)
+        end=NOW-timedelta(days=9)
+        begin=end-timedelta(days=2)
+        previous={"status":"completed","begin":archive.stamp(begin+timedelta(hours=4)),
+            "end":archive.stamp(end-timedelta(hours=20)),"include_replies":True,"include_reposts":False,
+            "counts":{"saved":4},"scanned":4}
+        with self.db:
+            self.db.execute("UPDATE connector_archives SET state=json_set(state,'$.recovery_history',json_array(json(?)))",
+                            (json.dumps(previous),))
+        params=dict(continue_history=True,begin=archive.stamp(begin),end=job["search_before"],
+                    normal_processing=True,include_replies=True,include_reposts=False)
+        active=self.stalled_control(job,"archive_start_range",params)
+        self.assertEqual(active["recovery"]["window_begin"],(end-timedelta(hours=20)).isoformat())
+        self.archive_slice()
+        with patch.object(twex.network,"fetch",return_value=b'{"data":[],"has_next_page":false}') as paid:
+            for _ in range(3):
+                active=self.archive_slice()
+            self.assertEqual(paid.call_count,2)
+        self.assertEqual(active["recovery"]["window_end"],(begin+timedelta(hours=4)).isoformat())
+        self.assertEqual(active["recovery"]["reused_intervals"],1)
+        restored=self.stalled_control(active,"archive_cancel")
+        self.assertEqual(restored["job_id"],job["job_id"])
+        self.assertEqual(restored["search_before"],job["search_before"])
+        self.assertIsNone(restored["searched_to"])
+
     def test_paid_empty_continuations_stop_at_saved_cursor_across_restart(self):
         item=self.start_history()
         self.step(0)
@@ -674,7 +858,8 @@ class TwexTest(unittest.TestCase):
             self.s=Scheduler(self.s.library,get=self.fx,clock=lambda:self.now)
             for t in range(10,75,5):
                 job=self.step(t)
-            self.assertEqual(calls,["paid-position","opaque-1"])
+            self.assertEqual(calls,["paid-position","paid-position"])
+            self.assertEqual(job["pages"],290)
             self.assertEqual(job["status"],"paused")
             self.assertEqual(job["replay_pause"],"empty_pages")
             self.assertEqual(state()["cursor"],"twexapi:paid-position")
@@ -751,7 +936,7 @@ class TwexTest(unittest.TestCase):
             self.assertEqual(job["recovery_history"],[])
             self.assertEqual(fetch.call_count,2)
 
-    def test_isolated_empty_continuation_can_reach_real_posts(self):
+    def test_isolated_empty_page_retries_the_same_request(self):
         self.start_history()
         self.step(0)
         with patch.object(twex.network,"fetch",side_effect=[
@@ -760,7 +945,7 @@ class TwexTest(unittest.TestCase):
             self.step(5)
             self.step(50)  # first-page privacy check
             job=self.step(100)
-            self.assertEqual(fetch.call_args.kwargs["json_body"]["next_cursor"],"probe")
+            self.assertNotIn("next_cursor",fetch.call_args.kwargs["json_body"])
             self.assertEqual(job["pending"],1,job)
             self.assertIsNone(job["replay_pause"])
 
@@ -1954,7 +2139,7 @@ class TwexTest(unittest.TestCase):
             self.s=Scheduler(self.s.library,get=thread,clock=lambda:self.now)
             for _ in range(10):
                 job=self.archive_slice()
-            self.assertEqual(cursors,[None,"next1","next2"])
+            self.assertEqual(cursors,[None,"next1","next1"])
             self.assertEqual(job["status"],"paused")
             self.assertEqual(job["counts"]["saved"],1)
             self.assertEqual(job["replay_pause"],"empty_pages")

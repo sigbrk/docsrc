@@ -27,7 +27,7 @@ from docsrc.acquisition import backend_rates, pacing as request_slots, twex
 from .registry import backend_lanes
 from . import archive_pipeline as pipeline, rate_limits
 from .rate_limits import quota, store_quota, retry_after_seconds, cooldown, live_gate
-from .twitter_archive import TwitterHistory, TwitterArchiveError
+from .twitter_archive import TwitterHistory, TwitterArchiveError, search_window
 from docsrc.acquisition.tweet_timeline import TimelinePaginationStalled
 
 HISTORY_ADAPTERS = {"substack": SubstackHistory, "twitter": TwitterHistory}
@@ -179,6 +179,38 @@ def history_resume(config,account,member):
     if boundary.get("backend")!=("twexapi" if config.uses_twex(account) else "twitter"):
         return None
     return boundary
+
+
+def repair_empty_history(state, member):
+    """Only old empty pages could overwrite an inherited, still unused position."""
+    last=state.get("last_page") or {}
+    if (state.get("replay_pause")!="empty_pages" or state.get("search_until") or state.get("oldest_at")
+            or state.get("pending") or state.get("prefetched") or state.get("restored_backfill") or state.get("searched_to")
+            or last.get("returned")!=0 or "has_more" in last or not state.get("resumed_from")
+            or not (state.get("cursor") or "").startswith(twex.PREFIX)):
+        return
+    saved=member.get("backfill_positions",{}).get("twexapi") or member.get("history_boundary") or {}
+    token=saved.get("cursor")
+    if (token and token.startswith(twex.PREFIX) and saved.get("oldest")==state["resumed_from"]
+            and token!=state["cursor"]):
+        state.update(cursor=token,seen=[],restored_backfill=True,exhausted=False)
+        state.setdefault("profile_cursors",{})["twexapi"]=token
+        state.pop("empty_probe",None)
+
+
+def search_boundary(job):
+    """Exclusive end for an explicitly requested continuation of a stalled timeline."""
+    if (not job.get("replay_pause") or job.get("recovery") or job.get("dated") or job.get("search_until")
+            or job.get("pending") or job.get("queued_pages") or job.get("prefetched")):
+        return None
+    if job.get("searched_to"):
+        return job["searched_to"]
+    # Include the last processed second. Multiple statuses can share a timestamp.
+    anchor=datetime.fromisoformat(job.get("anchor") or job["started_at"])
+    reached=job.get("oldest_at") or job.get("resumed_from")
+    if reached:
+        anchor=min(anchor,datetime.fromisoformat(reached).replace(microsecond=0)+timedelta(seconds=1))
+    return stamp(anchor)
 
 
 def legacy_backfills(db,connector):
@@ -571,6 +603,19 @@ class ArchiveManager:
         parked = state["paused_archive"]
         checkpoint = parked["state"]
         checkpoint["recovery_history"] = state["recovery_history"]
+        run=state["recovery"]
+        if run.get("continue_history") and state.get("finished"):
+            # Keep the opaque timeline positions untouched. A later search
+            # starts before this interval even if it contained no posts.
+            checkpoint["searched_to"]=run["begin"]
+            for key,count in state["counts"].items():
+                checkpoint["counts"][key]=checkpoint["counts"].get(key,0)+count
+            if state.get("oldest_at"):
+                checkpoint["oldest_at"]=min(filter(None,(checkpoint.get("oldest_at"),state["oldest_at"])),
+                                            key=datetime.fromisoformat)
+            if checkpoint.get("options",{}).get("begin")==run["begin"]:
+                checkpoint.update(target_reached=True,finished=True)
+                parked["status"]="completed"
         self.db.execute("""UPDATE connector_archives SET job_id=?,revision=?,status=?,due_at=?,state=?
             WHERE instance_id=? AND source_key=? AND job_id=? AND revision=?""",
             (parked["job_id"], parked["revision"] + 1, parked.get("status","paused"), now, encoded(checkpoint),
@@ -589,6 +634,8 @@ class ArchiveManager:
             json_extract(state,'$.oldest_at') AS oldest_at,
             json_extract(state,'$.last_page') AS last_page,
             json_extract(state,'$.resumed_from') AS resumed_from,
+            json_extract(state,'$.searched_to') AS searched_to,
+            json_extract(state,'$.restored_backfill') AS restored_backfill,
             json_extract(state,'$.replay_pause') AS replay_pause,
             json_extract(state,'$.options') AS options,
             json_extract(state,'$.target_reached') AS target_reached,
@@ -625,6 +672,8 @@ class ArchiveManager:
         fields["shared_backfill"]=json.loads(fields["shared_backfill"]) if fields["shared_backfill"] else None
         fields["recovery"]=json.loads(fields["recovery"]) if fields["recovery"] else None
         fields["recovery_history"]=json.loads(fields["recovery_history"] or "[]")
+        if row["status"]=="paused" and fields["replay_pause"]:
+            fields["search_before"]=search_boundary(fields)
         pending_id=fields.pop("pending_id")
         pending_request_id=fields.pop("pending_request_id")
         pending_admission_id=fields.pop("pending_admission_id")
@@ -789,6 +838,22 @@ class ArchiveManager:
                         state.update(quota_provider="twexapi",search_until=ceil(datetime.fromisoformat(end).timestamp()),
                             search_since=int(datetime.fromisoformat(begin).timestamp()),search_reposts=archive_range["include_reposts"],
                             recovery={**archive_range,"begin":begin,"end":end,"scanned":0,"estimated_credits":0})
+                        if archive_range.get("continue_history"):
+                            if not suspend or row["status"]!="paused" or end!=search_boundary(previous):
+                                raise Conflict("The stalled archive position changed. Refresh the source and try again.")
+                            original=previous.get("options",{})
+                            if original.get("begin") and begin<original["begin"]:
+                                raise Conflict("Choose a date inside this archive or extend the archive first.")
+                            if (archive_range.get("normal_processing",False)!=original.get("normal_processing",False)
+                                    or archive_range["include_reposts"]!=account.include_reposts
+                                    or not archive_range["include_replies"]):
+                                raise Conflict("The source or archive settings changed. Refresh before continuing.")
+                            state["options"]["hybrid_threads"]=original.get("hybrid_threads")
+                            if previous.get("shared_backfill"):
+                                state["shared_backfill"]=previous["shared_backfill"]
+                                state["recovery"]["by_date"]=not original.get("normal_processing",False)
+                            state["recovery"].update(empty_ends=0,reused_intervals=0,source_replies=account.include_replies)
+                            search_window(state,datetime.fromisoformat(end))
                     if action=="archive_start_older":
                         member=members[source_key]
                         oldest=legacy_backfills(self.db,connector).get(source_key)
@@ -821,11 +886,12 @@ class ArchiveManager:
                     account=next(a for a in config.accounts if ws.member_key(a)==source_key)
                     account=archive_account(account,state.get("options",{}))
                     self._join_history(connector,definition,config,account,state)
+                    if config.uses_twex(account):
+                        repair_empty_history(state,members[source_key])
                     if state.get("last_error"):
-                        # Retry a rejected speculative cursor from the durable position.
                         state.pop("empty_probe",None)
                     signature=state.pop("replay_pause",None)
-                    if signature and signature!="empty_pages":
+                    if signature and signature not in ("empty_pages","cursor_rejected"):
                         state["recent_pages"]=[s for s in state.get("recent_pages",[]) if not s.endswith(":"+signature)]
                     for field in ("balance_checked","retry_fx","fallback_scan","cursor_restarted"):
                         state.pop(field,None)
@@ -874,7 +940,7 @@ class ArchiveManager:
     def _apply_coverage(self,row,state,config):
         run=state["recovery"]
         account=next(a for a in config.accounts if ws.member_key(a)==row["source_key"])
-        if (state.get("skipped_failed") or (account.include_replies and not run["include_replies"])
+        if (run.get("continue_history") or state.get("skipped_failed") or (account.include_replies and not run["include_replies"])
                 or (account.include_reposts and not run["include_reposts"])):
             return
         root=json.loads(self.scheduler._row(row["instance_id"])["counts"])

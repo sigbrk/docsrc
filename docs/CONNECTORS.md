@@ -474,18 +474,45 @@ repost-only pages and archive lookahead. A deliberate free first page
 after an FxTwitter cursor reset can overlap. Regular live polls stay active
 and use no replay guard.
 
-When a TwexAPI archive or date recovery receives zero raw rows with another
-page advertised, Docsrc keeps the saved cursor and checks that continuation
-once. Another empty response or an empty page pointing back to the same
-cursor pauses the job and raises a notification. A page of filtered reposts
-has raw rows and counts as progress. The request log shows whether an empty
-response advertised another page. A normal empty end of a timeline still
-uses the existing confirmation check.
+[TwexAPI can advertise more pages after its final result](https://docs.twexapi.io/api-reference/overview).
+When this happens on an empty archive page, Docsrc keeps the saved cursor
+and retries the same request once. Another empty response or an empty
+page pointing back to the same cursor pauses the job. A page containing
+only filtered reposts has raw rows and can advance the cursor.
+Each request still appears in telemetry, including estimated charges.
+A normal empty end of a timeline uses the existing confirmation check.
 
 The provider may already have charged for the repeated page. Under
-**Historical archival**, use **Resume backfill**, **Resume archive** or
-**Resume recovery** to retry from the saved checkpoint. Retrying can cost
-credits. Previously buffered work stays queued.
+**Historical archival**, use **Retry timeline** on a stalled X archive or
+**Resume recovery** for a paused date range. Retrying can cost credits.
+Previously buffered work stays queued. On older archives that advanced
+through empty pages without processing anything, **Retry timeline** can
+restore the original TwexAPI backfill cursor once if the saved dates match.
+A rejected deep cursor pauses the job to avoid a paid restart at page one.
+
+**Continue with search…** lets you go further back when timeline pagination
+stalls. Choose **Search back to**, review the dates and processing rules, then
+choose **Start paid search**. Docsrc searches backwards from the last processed
+post or inherited backfill position, including the boundary second. If neither
+exists, the archive start time is the upper bound. The selected date limits the
+run. The existing archive cutoff, when set, is the earliest allowed date.
+Docsrc keeps each backend’s timeline cursor and the separate live checkpoint.
+
+[TwexAPI recommends short search windows](https://docs.twexapi.io/guides/backfill-historical-tweets).
+Docsrc pages through one day at a time, reuses compatible completed recoveries
+whose results are all saved or known, and retries an empty request once at
+the same cursor. Two empty responses end that window. Search is best effort
+and may miss posts. Each result costs 15 credits, including duplicates. Each
+empty request costs up to 15 credits. Additional paid lookups cost extra.
+
+The search keeps the archive’s processing rules, including the original normal
+processing dates on converted backfills. **Recovery history** shows the search
+results, empty windows and estimated cost. On completion the original archive
+shows the date searched through and the combined item counts. It stays paused
+unless the archive cutoff was reached. **Continue with search…** picks up at
+that date. **Retry timeline** returns to the original timeline position and can
+overlap the searched dates. Cancelling the search retains saved posts and
+restores the previous archive position.
 
 The source card measures backward progress by date. When the cached
 FxTwitter profile provides a join date, the bar spans account creation to

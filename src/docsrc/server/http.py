@@ -306,6 +306,7 @@ class ConnectorConfigInput(Strict):
 
 
 class ArchiveRangeInput(Strict):
+    continue_history: bool=Field(default=False,strict=True)
     begin: str=Field(min_length=10,max_length=48)
     end: str=Field(min_length=10,max_length=48)
     normal_processing: bool=Field(default=False,strict=True)
