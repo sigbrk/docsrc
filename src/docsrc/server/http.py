@@ -19,6 +19,7 @@ from urllib.parse import parse_qs,urlsplit
 
 from pydantic import BaseModel,ConfigDict,Field,UUID4,ValidationError
 
+from docsrc.acquisition.backend_rates import MAX_HOURLY, MAX_WORKERS
 from docsrc.acquisition.tweet_fetch import TweetUnavailable
 from docsrc.acquisition.x_article import ArticleBodyUnavailable
 from docsrc.core.catalog import Catalog,Selection
@@ -333,7 +334,9 @@ class PollTierInput(Strict):
 
 class ArchiveQuotaInput(Strict):
     provider: str=Field(pattern=r"^[a-z][a-z0-9_]{0,62}$")
-    requests_per_hour: int=Field(ge=1,le=3600)
+    requests_per_hour: int | None=Field(ge=1,le=MAX_HOURLY)
+    concurrency: int | None=Field(default=None,ge=1,le=MAX_WORKERS)
+    endpoints: dict[str,int | None] | None=None
     share_percent: int=Field(ge=0,le=100)
 
 
@@ -1298,7 +1301,8 @@ class Handler(BaseHTTPRequestHandler):
             from docsrc.connectors import archive
             scheduler._owner(actor,collection)
             m=self._model(ArchiveQuotaInput)
-            self._json(200,archive.set_quota(lib.db,m.provider,scheduler.clock(),m.requests_per_hour,m.share_percent))
+            self._json(200,archive.set_quota(lib.db,m.provider,scheduler.clock(),m.requests_per_hour,m.share_percent,
+                                               concurrency=m.concurrency,endpoints=m.endpoints))
             return
         if path=="/api/v2/connectors" and not post:
             from docsrc.core.source_directory import source_choices

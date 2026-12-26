@@ -24,6 +24,8 @@ from uuid import uuid4
 from docsrc.core.commands import CoreError,Conflict
 from docsrc.acquisition.model_download import model_download_consent
 from docsrc.connectors.registry import backend_lanes
+from docsrc.connectors import rate_limits
+from docsrc.acquisition.backend_rates import MAX_WORKERS
 from docsrc.acquisition.provider_read import ProviderReads
 from docsrc.core.collections import local_installation_actor
 from docsrc.connectors.scheduler import Scheduler,LeaseLost,recover_batches,recover_interrupted_polls
@@ -46,6 +48,10 @@ from .source_profiles import SourceProfileCache
 logger = logging.getLogger(__name__)
 
 
+def backend_lane(service, index):
+    return "backend:"+service+(f":{index}" if index else "")
+
+
 class WriterDispatch:
     """Bounded I/O lanes sharing one mutation thread.
 
@@ -57,7 +63,7 @@ class WriterDispatch:
         self.queue=Queue()
         services=backend_lanes()
         self.network_queues={lane:Queue() for lane in ("interactive","manual-media","poll","classification","recurring","capture","reply")}
-        self.network_queues.update({"backend:"+b:Queue() for b in services})
+        self.network_queues.update({backend_lane(b,i):Queue() for b in services for i in range(MAX_WORKERS)})
         # Manual sweeps submit one request per service. Let the next free
         # slot take the next poll, with the same bounded input queue.
         width=max(list(services.values()).count(kind) for kind in set(services.values()))
@@ -402,15 +408,23 @@ def serve(state: Path,port: int=8765, *, lan: str | None=None, authentication: s
                 app.connector_heartbeat.begin()
                 scheduler.settle_pending_configurations(local_installation_actor(db))
 
-            def backend_job(backend,kind):
+            def backend_job(backend,kind,lane):
                 if not db.execute("""SELECT 1 FROM connector_instances WHERE json_extract(definition,'$.kind')=? LIMIT 1""",(kind,)).fetchone():
-                    app.connector_heartbeat.inactive(backend)
+                    app.connector_heartbeat.inactive(lane)
                     return
-                app.connector_heartbeat.begin(backend)
+                app.connector_heartbeat.begin(lane)
                 failed=True
                 try:
-                    yield from scheduler.run_due_steps(local_installation_actor(db),backend=backend,limit=1,mutate=dispatch.mutate)
+                    results=yield from scheduler.run_due_steps(local_installation_actor(db),backend=backend,limit=1,mutate=dispatch.mutate)
                     failed=False
+                    if results:
+                        return 0
+                    # A short gate may have prevented dispatch even with more
+                    # work due. Wake at that deadline instead of rounding to 1s.
+                    instant=scheduler.clock()
+                    gate=rate_limits.live_gate(db,backend,instant)
+                    delay=(datetime.fromisoformat(gate)-instant).total_seconds()
+                    return min(1,delay) if delay>0 else 1
                 except LeaseLost:
                     # An owner can pause while discovery/inference is on
                     # the I/O worker. The stale continuation is expected to
@@ -421,7 +435,7 @@ def serve(state: Path,port: int=8765, *, lan: str | None=None, authentication: s
                 finally:
                     if not failed:
                         report_lane("connector "+backend,None)
-                    app.connector_heartbeat.finish(failed,backend)
+                    app.connector_heartbeat.finish(failed,lane)
 
             with selectors.DefaultSelector() as selector:
                 selector.register(local,selectors.EVENT_READ)
@@ -430,8 +444,13 @@ def serve(state: Path,port: int=8765, *, lan: str | None=None, authentication: s
                 # on an unrelated provider without delaying the next poll.
                 jobs={"recurring":recurring,"capture":lambda:acquire_pending_capture_steps(lib),
                       "classification":inbox_classifications.tick}
+                backend_slots={}
                 for service,kind in scheduler.lanes.items():
-                    jobs["backend:"+service]=lambda b=service,k=kind:backend_job(b,k)
+                    for index in range(MAX_WORKERS):
+                        lane=backend_lane(service,index)
+                        backend_slots[lane]=(service,index)
+                        jobs[lane]=lambda b=service,k=kind,l=lane:backend_job(b,k,l)
+                next_limits=0
                 next_run=dict.fromkeys(jobs,0.0)
                 running={}
                 next_transfer_cleanup=0.0
@@ -457,6 +476,9 @@ def serve(state: Path,port: int=8765, *, lan: str | None=None, authentication: s
                             report_lane("transfer cleanup",transfer_cleanup_job.exception())
                         transfer_cleanup_job=transfer_cleanup.submit(expire_workspaces,installation.state,installation.id)
                         next_transfer_cleanup=now+60
+                    if now>=next_limits:
+                        rates={b:rate_limits.configuration(db,b) for b in scheduler.lanes}
+                        next_limits=now+1
                     for lane,work in jobs.items():
                         job=running.get(lane)
                         if job is not None:
@@ -467,7 +489,17 @@ def serve(state: Path,port: int=8765, *, lan: str | None=None, authentication: s
                                 if lane=="recurring":
                                     app.connector_heartbeat.finish(error is not None)
                                 next_run[lane]=now+1
+                                if lane in backend_slots and not error and job.result() is not None:
+                                    next_run[lane]=now+job.result()
                         elif now>=next_run[lane]:
+                            if lane in backend_slots:
+                                service,index=backend_slots[lane]
+                                rate=rates[service]
+                                if index>=rate["concurrency"]:
+                                    app.connector_heartbeat.inactive(lane)
+                                    continue
+                                if index and backend_lane(service,index-1) not in dispatch.active:
+                                    continue
                             if lane=="classification" and not inbox_classifications.has_work():
                                 continue
                             try:

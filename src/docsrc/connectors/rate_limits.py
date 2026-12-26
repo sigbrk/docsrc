@@ -9,9 +9,10 @@ from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 import json
 from math import ceil
+from pathlib import Path
 from urllib.error import HTTPError
 
-from docsrc.acquisition.twex import STARTER_GAP
+from docsrc.acquisition import backend_rates, twex
 from .reddit import retry_reset_seconds
 from .watch_schedule import stamp
 
@@ -26,13 +27,15 @@ class Policy:
     max_retry: int = 300
     multiplier: int = 2
     recovery_successes: int = 4
+    detect: Callable | None = None
+    endpoint_group: Callable | None = None
     reset_hint: Callable[[HTTPError, datetime], int] | None = None
 
 
 DEFAULT = Policy()
 POLICIES = {
     "twitter": Policy(120, 10, initial_retry=300, max_retry=1800),
-    "twexapi": Policy(3600 // STARTER_GAP, 10, interval=STARTER_GAP),
+    "twexapi": Policy(3600 // twex.STARTER_GAP, 10, detect=twex.detected_rates, endpoint_group=twex.endpoint_group),
     "substack": Policy(120, 10, initial_retry=300, max_retry=1800),
     "reddit": Policy(reset_hint=retry_reset_seconds),
     "pubmed": Policy(interval=0.35),
@@ -47,19 +50,76 @@ class Deferred(Exception):
     """An existing gate blocked a request before any provider I/O."""
 
 
-def quota(db, provider, now):
+def defer(now, delay):
+    raise Deferred(stamp(now + timedelta(seconds=delay)))
+
+
+def state_path(db):
+    path = db.execute("PRAGMA database_list").fetchone()[2]
+    return Path(path).parent if path else None
+
+
+def configuration(db, provider, manual=None, *, stored=None):
+    state = state_path(db)
+    rule = policy(provider)
+    defaults = (rule.detect(state) if rule.detect else
+                dict(requests_per_hour=rule.requests_per_hour, concurrency=rule.concurrency))
+    if manual is None:
+        manual = backend_rates.overrides(state, provider)
+        if "requests_per_hour" not in manual:
+            # Preserve custom hourly caps made before the overrides file existed.
+            if stored is None:
+                row = db.execute("SELECT requests_per_hour FROM archive_provider_quota WHERE provider=?",
+                                 (provider,)).fetchone()
+                stored = row[0] if row else rule.requests_per_hour
+            if stored != rule.requests_per_hour:
+                manual = dict(manual, requests_per_hour=stored)
+    rate = backend_rates.resolve(state, provider, defaults, manual)
+    rate["dynamic"] = bool(rule.detect)
+    rate["interval_seconds"] = max(rule.interval, 3600 / rate["requests_per_hour"] if rule.detect else 0)
+    return rate
+
+
+def repace(data, old_limit, limit):
+    # Keep the last charge fixed when switching rates, even through a disabled share.
+    if old_limit != limit and data["next_archive_at"]:
+        last = datetime.fromisoformat(data["next_archive_at"])
+        if old_limit:
+            last -= timedelta(seconds=3600 / old_limit)
+        data["next_archive_at"] = stamp(last + timedelta(seconds=3600 / limit) if limit else last)
+
+
+def _convert(data, hourly):
+    share = data["share_percent"]
+    repace(data, data["requests_per_hour"] * share // 100, hourly * share // 100)
+    data["requests_per_hour"] = hourly
+
+
+def quota(db, provider, now, *, config=None):
     row = db.execute("SELECT * FROM archive_provider_quota WHERE provider=?", (provider,)).fetchone()
     hour = int(now.timestamp() // 3600)
     defaults = policy(provider)
     data = dict(row) if row else dict(provider=provider, requests_per_hour=defaults.requests_per_hour,
         share_percent=defaults.share_percent, window_hour=hour, archive_attempts=0, live_attempts=0,
         next_archive_at=None, pause_until=None)
+    if defaults.detect:
+        config = config or configuration(db, provider, stored=data["requests_per_hour"])
+        _convert(data, config["requests_per_hour"])
     if data["window_hour"] < hour:
         data.update(window_hour=hour, archive_attempts=0, live_attempts=0)
     return data
 
 
-def store_quota(db, value):
+def store_quota(db, value, *, settings_change=False):
+    rule = policy(value["provider"])
+    if rule.detect:
+        # Automatic plans keep deadlines in stable default units on disk.
+        # Changing the plan never resets counters or reinterprets an old wait.
+        stored = db.execute("SELECT requests_per_hour FROM archive_provider_quota WHERE provider=?",
+                            (value["provider"],)).fetchone()
+        if settings_change or not stored or stored[0] == rule.requests_per_hour:
+            value = dict(value)
+            _convert(value, rule.requests_per_hour)
     db.execute("""INSERT INTO archive_provider_quota VALUES
         (:provider,:requests_per_hour,:share_percent,:window_hour,:archive_attempts,:live_attempts,:next_archive_at,:pause_until)
         ON CONFLICT(provider) DO UPDATE SET requests_per_hour=excluded.requests_per_hour,
@@ -91,6 +151,22 @@ def _state(db, provider):
     return json.loads(row[0]) if row else dict(level=0, successes=0, sequence=0)
 
 
+def _record(db, provider, instance_id, state):
+    state["sequence"] += 1
+    db.execute("""UPDATE connector_runtime SET counts=json_set(counts,?,json(?))
+        WHERE instance_id=?""", ('$.rate_limits."' + provider + '"',json.dumps(state),instance_id))
+
+
+def note_start(db, provider, instance_id, now, endpoint):
+    """Persist start spacing across lanes, restarts and plan changes."""
+    if instance_id and (policy(provider).detect or endpoint):
+        state = _state(db,provider)
+        state["started"] = stamp(now)
+        if endpoint:
+            state.setdefault("endpoint_starts", {})[endpoint] = stamp(now)
+        _record(db, provider, instance_id, state)
+
+
 def retry_delay(provider, error, now, level):
     rule = policy(provider)
     delay = min(rule.max_retry, rule.initial_retry * rule.multiplier ** min(8, max(0,level-1)))
@@ -98,11 +174,11 @@ def retry_delay(provider, error, now, level):
     return min(7*86400, max(delay, hint, retry_after_seconds(error, now), getattr(error,"retry_seconds",0)))
 
 
-def _interval(rule, data, level):
+def _interval(rule, data, level, interval):
     if not level:
-        return rule.interval
-    base = max(rule.interval, 3600 / data["requests_per_hour"])
-    return max(rule.interval, min(rule.max_retry, base * rule.multiplier ** level))
+        return interval
+    base = max(interval, 3600 / data["requests_per_hour"])
+    return max(interval, min(rule.max_retry, base * rule.multiplier ** level))
 
 
 def observe(db, provider, now, instance_id, error=None):
@@ -110,7 +186,7 @@ def observe(db, provider, now, instance_id, error=None):
     rule = policy(provider)
     state = _state(db, provider)
     limited = isinstance(error, HTTPError) and error.code == 429
-    if not limited and not state["level"] and not rule.interval:
+    if not limited and not state["level"] and not rule.interval and not rule.detect:
         return
     data = quota(db, provider, now)
     if limited:
@@ -125,21 +201,21 @@ def observe(db, provider, now, instance_id, error=None):
         state["successes"] += 1
         if state["successes"] >= rule.recovery_successes:
             state.update(level=state["level"]-1, successes=0)
-    state.update(sequence=state["sequence"]+1, finished=stamp(now))
+    state["finished"] = stamp(now)
     with db:
         if limited:
             store_quota(db, data)
         if instance_id:
-            db.execute("""UPDATE connector_runtime SET counts=json_set(counts,?,json(?))
-                WHERE instance_id=?""", ('$.rate_limits."' + provider + '"',json.dumps(state),instance_id))
+            _record(db, provider, instance_id, state)
 
 
 def limits(db, provider, now):
-    data = quota(db,provider,now)
+    config = configuration(db, provider)
+    data = quota(db,provider,now,config=config)
     state = _state(db,provider)
     rule = policy(provider)
     current = stamp(now)
-    interval = _interval(rule,data,state["level"])
+    interval = _interval(rule,data,state["level"],config["interval_seconds"])
     pause = data["pause_until"]
     blocked = pause if pause and pause > current else None
     reason = "cooldown" if blocked else None
@@ -148,13 +224,19 @@ def limits(db, provider, now):
         if not blocked or reset>blocked:
             blocked,reason=reset,"hourly_cutoff"
     gate = blocked or current
-    if interval and state.get("finished"):
+    if interval and state.get("started"):
+        gate=max(gate,stamp(datetime.fromisoformat(state["started"])+timedelta(seconds=interval)))
+    if interval and state.get("finished") and (config["concurrency"] == 1 or state["level"]):
         gate=max(gate,stamp(datetime.fromisoformat(state["finished"])+timedelta(seconds=interval)))
+    endpoint_next_at = {name: stamp(datetime.fromisoformat(start)+timedelta(seconds=3600/hourly))
+                        for name,hourly in config["endpoints"].items()
+                        if (start:=state.get("endpoint_starts",{}).get(name))}
     configured = data["requests_per_hour"]
     effective = min(configured,3600/interval) if interval else configured
     return dict(configured_per_hour=configured, effective_per_hour=0 if blocked else round(effective,2),
-                interval_seconds=interval, configured_interval_seconds=rule.interval, concurrency=rule.concurrency,
-                attempts=data["live_attempts"]+data["archive_attempts"],
+                interval_seconds=interval, configured_interval_seconds=config["interval_seconds"], concurrency=config["concurrency"],
+                automatic=config["automatic"], overrides=config["overrides"], endpoints=config["endpoints"],
+                endpoint_next_at=endpoint_next_at, attempts=data["live_attempts"]+data["archive_attempts"],
                 reason=reason or ("adaptive_backoff" if state["level"] else None),
                 level=state["level"], successes=state["successes"], recovery_successes=rule.recovery_successes,
                 next_at=gate, blocked_until=blocked, pause_until=pause if pause and pause>current else None)

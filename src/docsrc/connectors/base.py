@@ -26,6 +26,7 @@ class HistoricalStep:
     work: Callable[[], object]
     provider_request: bool = True
     quota_provider: str | None = None
+    endpoint: str | None = None
 
 
 def history_request_id(entry: dict, page: int | None = None, ordinal: int = 0) -> str:

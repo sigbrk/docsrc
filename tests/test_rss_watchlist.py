@@ -50,6 +50,55 @@ class RSSWatchlistTest(unittest.TestCase):
     def definition(self, *feeds, **options):
         return ScheduleDefinition(kind="rss", settings={"feeds":list(feeds)}, **options)
 
+    def test_dynamic_policy_is_independent_of_connector_kind(self):
+        initialize(self.state,self.notes)
+        plan=dict(requests_per_hour=18000,concurrency=3,endpoints={"detail":7200})
+        rule=rate_limits.Policy(detect=lambda state:dict(plan),endpoint_group=lambda url:"detail")
+        with open_installation(self.state) as (_,db), patch.dict(rate_limits.POLICIES,rss=rule):
+            archive.live_attempt(db,"rss",self.now)
+            rate=rate_limits.limits(db,"rss",self.now)
+            self.assertEqual(rate["interval_seconds"],.2)
+            self.assertEqual(rate["concurrency"],3)
+            self.assertEqual(rate["endpoints"]["detail"],7200)
+            plan.update(requests_per_hour=7200,concurrency=2)
+            changed=rate_limits.limits(db,"rss",self.now)
+            self.assertEqual(changed["interval_seconds"],.5)
+            self.assertEqual(changed["concurrency"],2)
+            self.assertEqual(changed["attempts"],1)
+            self.assertEqual(rate_limits.limits(db,"reddit",self.now)["concurrency"],1)
+
+    def test_concurrent_watch_sources_share_a_resizable_backend(self):
+        from docsrc.core.io_steps import run_inline
+        initialize(self.state,self.notes)
+        with open_installation(self.state) as (i,db):
+            scheduler=self.scheduler(Library(i,db))
+            cfg=scheduler.configure(LOCAL_OWNER,self.definition({"endpoint":A},{"endpoint":B}))
+            scheduler.control(LOCAL_OWNER,cfg["id"],cfg["revision"],enabled=True)
+            archive.set_quota(db,"rss",self.now,120,0,concurrency=2)
+            first=scheduler.run_due_steps(LOCAL_OWNER,backend="rss")
+            pending=next(first)
+            self.assertEqual(scheduler.due(backend="rss"),[cfg["id"]])
+            archive.set_quota(db,"rss",self.now,120,0,concurrency=1)
+            self.assertEqual(scheduler.due(backend="rss"),[])
+            archive.set_quota(db,"rss",self.now,120,0,concurrency=2)
+            run_inline(scheduler.run_due_steps(LOCAL_OWNER,backend="rss"),provider_reads=True)
+            self.assertEqual(self.calls,[B])
+            # Resume the first lease after the second has fully checkpointed.
+            def complete():
+                value=yield pending
+                try:
+                    step=first.send(value)
+                    while True:
+                        step=first.send((yield step))
+                except StopIteration:
+                    return
+            run_inline(complete(),provider_reads=True)
+            result=scheduler.list(LOCAL_OWNER)[0]
+            self.assertEqual(self.calls,[B,A])
+            self.assertTrue(all(a["last_success"] for a in result["authors"]))
+            self.assertIsNone(result["lease_until"])
+            self.assertEqual(archive.quota(db,"rss",self.now)["live_attempts"],2)
+
     def test_independent_baselines_intervals_and_failures_across_restart(self):
         initialize(self.state,self.notes)
         definition=self.definition({"endpoint":A,"poll_interval_seconds":300},{"endpoint":B,"poll_interval_seconds":1800})

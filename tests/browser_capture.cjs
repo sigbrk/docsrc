@@ -1605,6 +1605,22 @@ async function assertArchiveHttpInspector(page,publication){
       await backendTabs.getByRole("button",{name:"TwexAPI",exact:true}).click();
       await card.getByRole("region",{name:"TwexAPI balance projections"}).getByText("20",{exact:true}).waitFor();
       await card.getByRole("button",{name:"Check balance now"}).waitFor();
+      const limits=page.getByRole("dialog",{name:"TwexAPI archive quota"});
+      const editLimits=card.getByRole("button",{name:"Edit request limit"});
+      await editLimits.click();
+      for(const label of ["Hourly request limit","Concurrent requests","Search request limit"]){
+        const slider=limits.getByRole("slider",{name:label});
+        assert.match(await slider.getAttribute("aria-valuetext"),/^Auto/);
+        await slider.press("End");
+      }
+      await limits.getByRole("button",{name:"Save",exact:true}).click();
+      await limits.waitFor({state:"hidden"});
+      await card.getByText("4 · Manual",{exact:true}).waitFor();
+      await editLimits.click();
+      await limits.getByRole("button",{name:"Use automatic limits"}).click();
+      await limits.getByRole("button",{name:"Save",exact:true}).click();
+      await limits.waitFor({state:"hidden"});
+      await card.getByText("1 · Auto",{exact:true}).waitFor();
       await backendTabs.getByRole("button",{name:"Overview",exact:true}).click();
       const checkFailure=async control=>{
         await control.click({timeout:4000});

@@ -154,7 +154,7 @@ class TwitterHistory:
                     return ("retry_page",None)
                 raise
             return ("page",(page,current))
-        return HistoricalStep(get,quota_provider=provider)
+        return HistoricalStep(get,quota_provider=provider,endpoint="search" if until and provider=="twexapi" else None)
 
     @staticmethod
     def pending_request(entry):

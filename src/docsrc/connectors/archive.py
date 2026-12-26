@@ -21,7 +21,7 @@ from . import watch_schedule as ws, twitter_schedule as ts
 from .base import PollBudgetExceeded, ScheduleDefinition, history_request_id
 from .http_diagnostics import current_http_reference, http_failure
 from .substack_archive import SubstackHistory, entry_identities
-from docsrc.acquisition import pacing as request_slots, twex
+from docsrc.acquisition import backend_rates, pacing as request_slots, twex
 from .registry import backend_lanes
 from . import rate_limits
 from .rate_limits import quota, store_quota, retry_after_seconds, cooldown, live_gate
@@ -128,7 +128,7 @@ def legacy_backfills(db,connector):
     return {"https://x.com/"+row["author_key"]:row["oldest"] for row in rows if row["oldest"]}
 
 
-def _next_live_poll(db, before, provider):
+def _next_live_poll(db, before, provider, *, parallel=False):
     """Reserve headroom only for live authors using this backend."""
     earliest=None
     for row in db.execute("""SELECT i.definition,r.counts,r.due_at FROM connector_runtime r
@@ -136,15 +136,19 @@ def _next_live_poll(db, before, provider):
             WHERE i.enabled=1 AND r.due_at<? AND json_extract(i.definition,'$.kind')='twitter'
             AND NOT EXISTS (SELECT 1 FROM collection_transfers t WHERE t.collection=i.collection)""",(before,)):
         settings=json.loads(row["definition"])["settings"]
-        if not any((a.get("backend") or settings.get("backend")) in ("twexapi","adaptive") for a in settings["accounts"]):
+        if not parallel and not any((a.get("backend") or settings.get("backend")) in ("twexapi","adaptive") for a in settings["accounts"]):
             due=row["due_at"] if provider=="twitter" else None
         else:
-            accounts=json.loads(row["counts"])["author_schedule"]
+            root=json.loads(row["counts"])
+            accounts=root["author_schedule"]
+            # Already running polls own a slot. Keep the other slots free
+            # for new work while still prioritizing queued live sources.
+            active=root.get("backend_leases",{}) if parallel else {}
             due=None
             config=ts.TwitterSettings.model_validate(settings)
             definition=ScheduleDefinition.model_validate_json(row["definition"])
             for account in config.accounts:
-                if not account.enabled:
+                if not account.enabled or ws.member_key(account) in active:
                     continue
                 state=accounts[ws.member_key(account)]
                 if config.adaptive(account):
@@ -157,10 +161,11 @@ def _next_live_poll(db, before, provider):
     return earliest
 
 
-def quota_view(db, provider, now):
-    data = quota(db, provider, now)
+def quota_view(db, provider, now, *, endpoint=None):
+    config = rate_limits.configuration(db,provider)
+    data = quota(db, provider, now, config=config)
     pacing = ts.provider_pacing(db,provider) if provider in ("twitter","twexapi") else None
-    pacing_capacity = int(pacing.page_budget) if pacing else 3600
+    pacing_capacity = int(pacing.page_budget) if pacing else backend_rates.MAX_HOURLY
     capacity = min(data["requests_per_hour"], pacing_capacity)
     limit = capacity * data["share_percent"] // 100
     next_archive = data["next_archive_at"]
@@ -171,6 +176,10 @@ def quota_view(db, provider, now):
         next_archive = stamp(last + timedelta(seconds=3600 / capacity))
     current=stamp(now)
     delays=[(current,None)]
+    if endpoint:
+        gate=rate_limits.limits(db,provider,now)["endpoint_next_at"].get(endpoint)
+        if gate and gate>current:
+            delays.append((gate,"provider_pacing"))
     if next_archive and next_archive>current:
         delays.append((next_archive,"archive_pacing"))
     if data["pause_until"] and data["pause_until"]>current:
@@ -188,7 +197,7 @@ def quota_view(db, provider, now):
         # Leave the next slot to any scheduled live poll due before our
         # request would release the shared provider gate.
         gap = timedelta(seconds=pacing.page_gap_seconds)
-        live_due = _next_live_poll(db,stamp(now + gap),provider)
+        live_due = _next_live_poll(db,stamp(now + gap),provider,parallel=config["concurrency"]>1)
         if live_due:
             reason="live_poll_due" if live_due<=current else "live_poll"
             delays.append((stamp(max(now,datetime.fromisoformat(live_due))+gap),reason))
@@ -208,20 +217,9 @@ def quota_view(db, provider, now):
     available,reason=max(delays,key=lambda delay:(delay[0],delay[1]=="hourly_cutoff"))
     if not limit:
         reason="allocation_too_small" if data["share_percent"] else "allocation_disabled"
-    return {**data, "archive_limit": limit, "effective_requests_per_hour": capacity,
+    return {**data, "rate": config, "archive_limit": limit, "effective_requests_per_hour": capacity,
             "provider_pacing_limit": pacing_capacity, "available_at": available, "wait_reason":reason}
 
-
-def repaced(data, old_limit, limit):
-    # Retain the last charged instant, including across a disabled allocation.
-    # With zero allocation, next_archive_at holds that instant rather than a
-    # deadline. Older disabled rows may hold a future deadline: retain it
-    # conservatively, as we do for a clock that moves backwards.
-    if old_limit != limit and data["next_archive_at"]:
-        last = datetime.fromisoformat(data["next_archive_at"])
-        if old_limit:
-            last -= timedelta(seconds=3600 / old_limit)
-        data["next_archive_at"] = stamp(last + timedelta(seconds=3600 / limit) if limit else last)
 
 
 def wake_waiters(db, provider, now):
@@ -242,43 +240,53 @@ def pacing_changed(db, provider, old_limit, now):
     if current["archive_limit"]!=old_limit:
         data=quota(db,provider,now)
         if data["next_archive_at"]:
-            repaced(data,old_limit,current["archive_limit"])
+            rate_limits.repace(data,old_limit,current["archive_limit"])
             store_quota(db,data)
         wake_waiters(db,provider,now)
 
 
-def set_quota(db, provider, now, requests_per_hour, share_percent):
-    if (provider not in backend_lanes() or (provider not in QUOTA_PROVIDERS and share_percent) or type(requests_per_hour) is not int
-            or not 1 <= requests_per_hour <= 3600 or type(share_percent) is not int
-            or not 0 <= share_percent <= 100):
-        raise ValueError("Invalid archive capacity or share.")
+def set_quota(db, provider, now, requests_per_hour, share_percent, *, concurrency=None, endpoints=None):
+    def valid(value, maximum):
+        return value is None or type(value) is int and 1 <= value <= maximum
+    if (provider not in backend_lanes() or (provider not in QUOTA_PROVIDERS and share_percent)
+            or not valid(requests_per_hour, backend_rates.MAX_HOURLY)
+            or not valid(concurrency, backend_rates.MAX_WORKERS)
+            or type(share_percent) is not int or not 0 <= share_percent <= 100):
+        raise ValueError("Invalid request capacity, concurrency or archive share.")
     old = quota_view(db, provider, now)
-    capacity = min(requests_per_hour, old["provider_pacing_limit"])
+    allowed = old["rate"]["automatic"].get("endpoints", {})
+    if endpoints is not None and (not isinstance(endpoints, dict) or any(
+            k not in allowed or not valid(v, backend_rates.MAX_HOURLY) for k,v in endpoints.items())):
+        raise ValueError("Invalid endpoint limit.")
+    manual = dict(requests_per_hour=requests_per_hour, concurrency=concurrency, endpoints=endpoints or {})
+    config = rate_limits.configuration(db, provider, manual)
+    hourly = config["requests_per_hour"]
+    capacity = hourly if config["dynamic"] else min(hourly, old["provider_pacing_limit"])
     limit = capacity * share_percent // 100
     if share_percent and not limit:
         raise ValueError("Archive allocation is below one request per hour at the current provider pacing limit. Increase capacity or share, or set share to zero.")
     data = quota(db, provider, now)
-    repaced(data,old["archive_limit"],limit)
-    data.update(requests_per_hour=requests_per_hour, share_percent=share_percent)
+    rate_limits.repace(data,old["archive_limit"],limit)
+    data.update(requests_per_hour=hourly, share_percent=share_percent)
     with db:
-        store_quota(db, data)
-        # Re-evaluate waiters against new settings, without accelerating
-        # error retries or discarding completed request accounting.
+        store_quota(db, data, settings_change=True)
         wake_waiters(db,provider,now)
+        backend_rates.save(rate_limits.state_path(db), provider, manual)
     return quota_view(db, provider, now)
 
 
-def live_attempt(db, provider, now, instance_id=None):
+def live_attempt(db, provider, now, instance_id=None, endpoint=None):
     data = quota(db, provider, now)
     data["live_attempts"] += 1
     with db:
         store_quota(db, data)
+        rate_limits.note_start(db,provider,instance_id,now,endpoint)
         if provider in ("twitter","twexapi") and instance_id is not None:
             ts.note_request(db,instance_id,now,live=True,provider=provider)
 
 
-def reserve(db, provider, now, instance_id=None):
-    data = quota_view(db, provider, now)
+def reserve(db, provider, now, instance_id=None, endpoint=None):
+    data = quota_view(db, provider, now, endpoint=endpoint)
     limit = data["archive_limit"]
     if not limit or data["available_at"] > stamp(now):
         return False
@@ -286,6 +294,7 @@ def reserve(db, provider, now, instance_id=None):
     data["next_archive_at"] = stamp(now + timedelta(seconds=3600 / limit))
     with db:
         store_quota(db, data)
+        rate_limits.note_start(db,provider,instance_id,now,endpoint)
         if provider in ("twitter","twexapi") and instance_id is not None:
             ts.note_request(db, instance_id, now, provider=provider)
     return True
@@ -318,12 +327,12 @@ class ArchiveManager:
             (SELECT collection FROM connector_instances WHERE id=?) AND actor=? AND id=?""",
             (instance_id,"archive-"+job_id,history_request_id(entry))).fetchone() is not None
 
-    def wait(self, instance_id, provider, now):
+    def wait(self, instance_id, provider, now, endpoint=None):
         active=self.db.execute("""SELECT 1 FROM connector_archives WHERE instance_id=?
             AND status='running' LIMIT 1""",(instance_id,)).fetchone()
         if not active:
             return None
-        quota=quota_view(self.db,provider,now)
+        quota=quota_view(self.db,provider,now,endpoint=endpoint)
         reason=quota["wait_reason"]
         if reason:
             # An overdue live poll must go first. Its dispatch and runtime
@@ -439,6 +448,7 @@ class ArchiveManager:
             json_extract(state,'$.fallback_reason') AS fallback_reason,
             json_extract(state,'$.fallback_error') AS fallback_error,
             json_extract(state,'$.quota_provider') AS quota_provider,
+            json_extract(state,'$.quota_endpoint') AS quota_endpoint,
             json_extract(state,'$.anchor') AS started_at,
             json_extract(state,'$.oldest_at') AS oldest_at,
             json_extract(state,'$.resumed_from') AS resumed_from,
@@ -476,11 +486,14 @@ class ArchiveManager:
             wait=None
         now=self.clock()
         provider=fields.pop("quota_provider")
+        endpoint=fields.pop("quota_endpoint")
+        if not fields["waiting_for_quota"]:
+            endpoint=None
         if fields["fallback_error"]:
             fields["fallback_error"]=current_http_reference(json.loads(fields["fallback_error"]),now)
-        if (provider=="twexapi" and row["status"]=="running"
+        if ((provider=="twexapi" or endpoint) and row["status"]=="running"
                 and (not wait or wait["reason"] not in {"live_batch","live_poll_active"})):
-            wait=self.wait(instance_id,"twexapi",now)
+            wait=self.wait(instance_id,provider,now,endpoint)
         # A live lease or batch for this source prevents its archive step. Other waits apply to
         # the first listing or a step that has already tried to reserve quota.
         blocking=wait if wait and row["status"]=="running" and (
@@ -653,6 +666,7 @@ class ArchiveManager:
         rows = self.db.execute("""SELECT a.instance_id,a.source_key,i.collection,i.generation,i.config_revision,json_extract(i.definition,'$.kind') AS kind,
             a.due_at, json_extract(a.state,'$.quota_provider') AS quota_provider,
             json_extract(a.state,'$.quota_route') AS quota_route,
+            json_extract(a.state,'$.quota_endpoint') AS quota_endpoint,
             (json_type(a.state,'$.recovery')='object' AND json_array_length(a.state,'$.pending')=0
              AND json_extract(a.state,'$.exhausted')=0) AS range_listing
             FROM connector_archives a JOIN connector_instances i ON i.id=a.instance_id
@@ -686,9 +700,10 @@ class ArchiveManager:
                 provider=candidate["quota_provider"]
                 route=TwitterHistory.quota_route(config,publication,self.library.installation.state)
                 if candidate["quota_route"]==route and provider in ("twitter","twexapi"):
-                    if provider not in gates:
-                        gates[provider]=quota_view(self.db,provider,now)["available_at"]
-                    if gates[provider]>current:
+                    endpoint=candidate["quota_endpoint"]
+                    if (provider,endpoint) not in gates:
+                        gates[provider,endpoint]=quota_view(self.db,provider,now,endpoint=endpoint)["available_at"]
+                    if gates[provider,endpoint]>current:
                         continue
             row={**dict(candidate),**dict(self.row(candidate["instance_id"],candidate["source_key"]))}
             state = json.loads(row["state"])
@@ -734,14 +749,13 @@ class ArchiveManager:
                     if task is not None:
                         at=self.clock()
                         provider=service
-                        if task.provider_request:
-                            rate=rate_limits.limits(self.db,provider,at)
-                        if task.provider_request and not reserve(self.db, provider, at, row["instance_id"]):
+                        if task.provider_request and not reserve(self.db, provider, at, row["instance_id"],task.endpoint):
                             if ahead:
                                 continue
                             state["quota_provider"]=provider
                             state["waiting_for_quota"]=True
-                            quota_info=quota_view(self.db,provider,at)
+                            state["quota_endpoint"]=task.endpoint
+                            quota_info=quota_view(self.db,provider,at,endpoint=task.endpoint)
                             available=quota_info["available_at"]
                             if definition.kind=="twitter":
                                 state["quota_route"]=adapter.quota_route(config,publication,self.library.installation.state)
@@ -764,11 +778,32 @@ class ArchiveManager:
                             live.step("archive_request" if task.provider_request else "archive_render")
                             work=task.work
                             if task.provider_request:
+                                def check():
+                                    instant=self.clock()
+                                    rate=rate_limits.limits(self.db,provider,instant)
+                                    # This slice already owns its hourly reservation.
+                                    # Recheck a cooldown learned while queued, including
+                                    # when a different worker consumed the last slot.
+                                    if rate["pause_until"]:
+                                        raise rate_limits.Deferred(rate["pause_until"])
+                                    # The writer already waited out any adaptive gap
+                                    # before reserving. Only space actual worker starts.
+                                    return dict(rate,interval_seconds=rate["configured_interval_seconds"])
                                 def work():
                                     with request_slots.request(self.library.installation.state,provider,
-                                                               rate_limits.worker_gap(rate,at),rate["concurrency"]):
+                                                               lambda:mutate(check),endpoint=task.endpoint,
+                                                               on_defer=lambda delay:rate_limits.defer(self.clock(),delay)):
+                                        mutate(check)
                                         return task.work()
                             result = yield IO(live.wrap(work),deadline=deadline,connector_generation=row["generation"])
+                        except rate_limits.Deferred as wait:
+                            if self.matches(row):
+                                with self.db:
+                                    self.db.execute("UPDATE connector_archives SET due_at=? WHERE instance_id=? AND source_key=?",
+                                                    (wait.args[0],row["instance_id"],row["source_key"]))
+                                live.finish("deferred",code="archive_quota",due_at=wait.args[0],
+                                            quota_provider=provider,wait_reason="provider_cooldown")
+                            continue
                         except Exception as error:
                             provider_failure=task.provider_request
                             if provider_failure and self.matches(row):
@@ -800,6 +835,7 @@ class ArchiveManager:
                     state.pop("last_error", None)
                     state.pop("waiting_for_quota", None)
                     state.pop("quota_route",None)
+                    state.pop("quota_endpoint",None)
                     state.pop("retry_failures",None)
                     status = "completed" if state.get("finished") else "running"
                     due = stamp(self.clock())

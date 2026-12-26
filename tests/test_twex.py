@@ -8,7 +8,7 @@ from unittest.mock import patch
 from urllib.error import HTTPError
 
 from docsrc.acquisition import twex, pacing
-from docsrc.connectors import archive, twitter_schedule
+from docsrc.connectors import archive, rate_limits, twitter_schedule
 from docsrc.connectors.base import ScheduleDefinition
 from docsrc.connectors.scheduler import Scheduler
 from docsrc.core.commands import LOCAL_OWNER
@@ -135,6 +135,77 @@ class TwexTest(unittest.TestCase):
     def balance_check(self,automatic=False):
         from docsrc.core.io_steps import run_inline
         return run_inline(self.s.check_balance_steps(LOCAL_OWNER,automatic=automatic),provider_reads=True)
+
+    def test_balance_changes_pacing_without_resetting_usage(self):
+        self.configure()
+        self.assertTrue(archive.reserve(self.db,"twexapi",self.now))
+        def balance(tier,rpm):
+            data={"tier":tier,"rate_limit_per_minute":rpm,"credits":10000}
+            with patch.object(twex.network,"fetch",return_value=json.dumps({"data":data}).encode()):
+                self.balance_check()
+            return archive.quota_view(self.db,"twexapi",self.now)
+        faster=balance("Standard",6000)
+        self.assertEqual(faster["requests_per_hour"],18000)
+        self.assertEqual(faster["archive_limit"],1800)
+        self.assertEqual(faster["available_at"],archive.stamp(self.now+timedelta(seconds=.2)))
+        self.assertEqual(faster["rate"]["concurrency"],4)
+        self.assertEqual(faster["rate"]["endpoints"],{"search":7200})
+        self.assertEqual(faster["live_attempts"],1)
+        self.assertEqual(faster["archive_attempts"],1)
+        lower=balance("Business",120)
+        self.assertEqual(lower["requests_per_hour"],7200)
+        self.assertEqual(lower["rate"]["concurrency"],2)
+        self.assertEqual(lower["rate"]["endpoints"]["search"],7200)
+        self.assertEqual(balance("unknown",6000)["requests_per_hour"],720)
+        self.assertEqual(archive.quota(self.db,"twitter",self.now)["requests_per_hour"],120)
+
+    def test_manual_limits_survive_restart_and_reset_under_cooldown(self):
+        from docsrc.acquisition import backend_rates
+        item=self.configure()
+        archive.set_quota(self.db,"twexapi",self.now,36000,20,concurrency=3,endpoints={"search":3600})
+        twex._update(self.state,tier="lite")
+        backend_rates._cache.pop(self.state,None)
+        twex.usage._cache.pop(self.state,None)
+        rate=rate_limits.limits(self.db,"twexapi",self.now)
+        self.assertEqual((rate["configured_per_hour"],rate["interval_seconds"],rate["concurrency"]),(36000,.1,3))
+        self.assertEqual(rate["endpoints"],{"search":3600})
+        self.assertEqual(twex._rates(self.state)["interval_seconds"],.1)
+        self.assertTrue(archive.reserve(self.db,"twexapi",self.now))
+        error=HTTPError(twex.PAGE,429,"limited",{"Retry-After":"180"},None)
+        rate_limits.observe(self.db,"twexapi",self.now,item["id"],error)
+        view=archive.set_quota(self.db,"twexapi",self.now,None,20)
+        self.assertEqual(view["archive_attempts"],1)
+        self.assertEqual(view["requests_per_hour"],10800)
+        rate=rate_limits.limits(self.db,"twexapi",self.now)
+        self.assertEqual(rate["endpoints"],{"search":1800})
+        self.assertEqual(rate["blocked_until"],archive.stamp(self.now+timedelta(seconds=180)))
+        self.assertEqual(rate["effective_per_hour"],0)
+        self.assertEqual(rate["level"],1)
+        for args in [dict(concurrency=5),dict(endpoints={"bad":100}),dict(endpoints={"search":0})]:
+            with self.assertRaises(ValueError):
+                archive.set_quota(self.db,"twexapi",self.now,None,20,**args)
+
+    def test_search_reservation_allows_regular_traffic_and_repacing(self):
+        item=self.configure(enabled=False)
+        twex._update(self.state,tier="standard")
+        self.assertTrue(archive.reserve(self.db,"twexapi",self.now,item["id"],"search"))
+        self.now+=timedelta(seconds=.21)
+        self.assertFalse(archive.reserve(self.db,"twexapi",self.now,item["id"],"search"))
+        self.assertTrue(archive.reserve(self.db,"twexapi",self.now,item["id"]))
+        self.now+=timedelta(seconds=.21)
+        gate=archive.quota_view(self.db,"twexapi",self.now,endpoint="search")
+        self.assertEqual(gate["available_at"],archive.stamp(NOW+timedelta(seconds=.5)))
+        self.assertEqual(gate["archive_attempts"],2)
+        twex._update(self.state,tier="business")
+        self.assertTrue(archive.reserve(self.db,"twexapi",self.now,item["id"],"search"))
+
+    def test_shared_endpoint_spacing_across_requests(self):
+        rate={"interval_seconds":.1,"concurrency":2,"endpoints":{"search":3600}}
+        with patch.object(pacing.time,"monotonic",side_effect=[0,0,.2,.2,.3,1,1]), patch.object(pacing,"sleep") as wait:
+            for endpoint in ("search",None,"search"):
+                with pacing.request(self.state,"example",rate,endpoint=endpoint):
+                    pass
+            wait.assert_called_once_with(.7)
 
     def test_zero_and_top_up(self):
         self.configure("fxtwitter","twexapi")
@@ -1353,18 +1424,29 @@ class TwexTest(unittest.TestCase):
     def test_parallel_manual_polls(self):
         self.parallel(history=False,manual=True)
 
-    def parallel(self,history,mixed=False,manual=False):
+    def test_parallel_same_backend_live(self):
+        self.parallel(history=False,same=True)
+
+    def test_parallel_same_backend_mixed(self):
+        self.parallel(history=False,mixed=True,same=True)
+
+    def test_parallel_same_backend_archive(self):
+        self.parallel(history=True,same=True)
+
+    def parallel(self,history,mixed=False,manual=False,same=False):
+        if same:
+            twex._update(self.state,tier="standard")
         from docsrc.server.runtime import WriterDispatch
         from threading import Event
         import time
         item=self.s.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="backfill",
             backfill_days=1,admission_default="stage",settings={"backend":"twexapi","accounts":[
                 {"author_url":"https://x.com/Fixture","media":"none","include_thread":False},
-                {"author_url":"https://x.com/Other","backend":"fxtwitter","media":"none"}]}))
+                {"author_url":"https://x.com/Other","backend":"twexapi" if same else "fxtwitter","media":"none"}]}))
         if history or mixed:
             definition=ScheduleDefinition.model_validate(item["definition"])
             for account in definition.settings["accounts"]:
-                account["enabled"]=bool(mixed and account["backend"]!="fxtwitter")
+                account["enabled"]=bool(mixed and account["author_url"].lower().endswith("/fixture"))
             item=self.s.configure(LOCAL_OWNER,definition,expected_revision=item["revision"])
         item=self.s.control(LOCAL_OWNER,item["id"],item["revision"],enabled=True)
         if history or mixed:
@@ -1378,8 +1460,14 @@ class TwexTest(unittest.TestCase):
         self.addCleanup(dispatch.close)
         started,release=Event(),Event()
         def blocked(*args,**kw):
-            started.set()
-            self.assertTrue(release.wait(10))
+            if not started.is_set():
+                started.set()
+                self.assertTrue(release.wait(10))
+            if same:
+                if args[0]==twex.BALANCE:
+                    return b'{"data":{"credits":500,"tier":"standard"}}'
+                if kw["json_body"].get("screen_name")=="Other":
+                    return b'{"data":[],"has_next_page":false}'
             return self.read(*args,**kw)
         def pump(done):
             deadline=time.monotonic()+5
@@ -1387,13 +1475,13 @@ class TwexTest(unittest.TestCase):
                 self.assertLess(time.monotonic(),deadline)
                 if not dispatch.run_one():
                     time.sleep(.001)
-        def launch(backend):
+        def launch(backend,index=0):
             if manual:
                 source=item["authors"][int(backend=="twitter")]["author_url"]
                 return dispatch.submit(lambda:self.s.poll_steps(LOCAL_OWNER,item["id"],author_url=source,mutate=dispatch.mutate),
                                        network=True,lane="poll")
             return dispatch.submit(lambda:self.s.run_due_steps(LOCAL_OWNER,backend=backend,mutate=dispatch.mutate),
-                                   network=True,lane="backend:"+backend)
+                                   network=True,lane="backend:"+backend+(f":{index}" if index else ""))
         self.s.get=lambda *args:page()
         with patch.object(twex.network,"fetch",blocked):
             first=launch("twexapi")
@@ -1401,12 +1489,17 @@ class TwexTest(unittest.TestCase):
                 pump(lambda:started.is_set() or first.done())
                 if first.done():
                     self.fail(first.result())
-                second=launch("twitter")
+                if same:
+                    self.now+=timedelta(seconds=.25)
+                second=launch("twexapi",1) if same else launch("twitter")
                 pump(second.done)
                 second.result()
                 self.assertFalse(first.done())
                 other=self.s.list(LOCAL_OWNER)[0]["authors"][1]
-                self.assertTrue(other["archive"]["pages"] if history or mixed else other["last_success"])
+                if same and (history or mixed):
+                    self.assertEqual(other["archive"]["last_backend"],"twexapi")
+                else:
+                    self.assertTrue(other["archive"]["pages"] if history or mixed else other["last_success"])
             finally:
                 release.set()
                 pump(first.done)
@@ -1414,13 +1507,15 @@ class TwexTest(unittest.TestCase):
         result=self.s.list(LOCAL_OWNER)[0]
         if mixed:
             self.assertTrue(result["authors"][0]["last_success"])
-            self.assertEqual(archive.quota(self.db,"twitter",self.now)["archive_attempts"],1)
+            self.assertEqual(archive.quota(self.db,"twexapi" if same else "twitter",self.now)["archive_attempts"],1)
+        elif history and same:
+            self.assertEqual(archive.quota(self.db,"twexapi",self.now)["archive_attempts"],2)
         elif history:
             for backend in ("twitter","twexapi"):
                 self.assertEqual(archive.quota(self.db,backend,self.now)["archive_attempts"],1)
         else:
             self.assertTrue(all(a["last_success"] for a in result["authors"]),result["last_poll_error"])
-            self.assertEqual([a["last_backend"] for a in result["authors"]],["twexapi","twitter"])
+            self.assertEqual([a["last_backend"] for a in result["authors"]],["twexapi","twexapi" if same else "twitter"])
         self.assertIsNone(result["lease_until"])
 
     def test_mixed_live_schedule_selects_author_outside_cooldown(self):

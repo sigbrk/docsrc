@@ -3411,6 +3411,9 @@ function renderConnectorSchedulerContent(status,stale=false){
     target?.focus({preventScroll:true});
   }
 }
+function rateText(hourly){
+  return formatNumber(hourly)+"/h"+(hourly>=360?" · "+Number((hourly/3600).toFixed(3))+"/s":"");
+}
 function editArchiveQuota(q,label,pollOnly=false){
   const scope=undoScope();
   const dialog=append(document.body,"dialog","");dialog.className="dashboard-dialog-wide";
@@ -3421,16 +3424,36 @@ function editArchiveQuota(q,label,pollOnly=false){
   quietText(dialog,(pollOnly?"The hourly limit applies across all collections.":"Live and archive requests share this hourly limit across all collections. The archive allocation reserves a portion for history.")+
     (twitter?" X history can also use unused live request slots.":""));
   const form=append(dialog,"form","");form.className="form-grid";
-  const capacity=choiceSlider(form,"Hourly request limit",[1,5,10,20,30,60,120,240,480,720,960,1800,3600],q.requests_per_hour,v=>formatNumber(v)+"/h");
+  const auto=q.rate.automatic,manual=q.rate.overrides;
+  const rates=[null,1,5,10,20,30,60,120,240,360,480,720,960,1800,3600,7200,10800,14400,18000,28800,36000,54000,72000];
+  const rateSlider=(label,current,defaultValue)=>choiceSlider(form,label,rates,current??null,
+    v=>v==null?"Auto · "+rateText(defaultValue):rateText(v));
+  const capacity=rateSlider("Hourly request limit",manual.requests_per_hour,auto.requests_per_hour);
+  const parallel=choiceSlider(form,"Concurrent requests",[null,1,2,3,4],manual.concurrency??null,
+    v=>v==null?"Auto · "+auto.concurrency:String(v));
+  const endpoints=Object.entries(auto.endpoints||{}).map(([name,value])=>
+    [name,rateSlider(humanLabel(name)+" request limit",manual.endpoints?.[name],value)]);
   const share=pollOnly?{read:()=>0}:choiceSlider(form,"Archive allocation",[0,1,2,5,10,15,20,25,30,40,50,75,100],q.share_percent,v=>v+"%");
   const summary=quietText(form,"");
+  const controls=[capacity,parallel,...endpoints.map(([,slider])=>slider)];
   const update=()=>{
-    if(pollOnly)return;
-    const effective=Math.min(capacity.read(),q.provider_pacing_limit??3600);
-    summary.textContent=Math.floor(effective*share.read()/100)+" allocated archive requests per hour"+
-      (effective<capacity.read()?" · Provider pacing limits capacity to "+formatNumber(effective)+"/h":"");
+    const hourly=capacity.read()??auto.requests_per_hour;
+    const effective=q.rate.dynamic?hourly:Math.min(hourly,q.provider_pacing_limit??hourly);
+    const notes=[];
+    if(!pollOnly)notes.push(formatNumber(Math.floor(effective*share.read()/100))+" allocated archive requests per hour");
+    if(effective<hourly)notes.push("Provider pacing limits capacity to "+formatNumber(effective)+"/h");
+    if((q.rate.dynamic&&hourly>auto.requests_per_hour)||endpoints.some(([name,s])=>s.read()>auto.endpoints[name]))
+      notes.push("Above the automatic rate. Check your plan to avoid throttling.");
+    summary.textContent=notes.join(" · ");
   };
-  capacity.input.addEventListener("input",update);share.input?.addEventListener("input",update);update();
+  for(const control of [...controls,share])control.input?.addEventListener("input",update);
+  update();
+  quietText(form,"Concurrency applies across independent sources. Each source follows its pages in order. Cooldowns still apply."+
+    (endpoints.length?" Endpoint limits also count toward the hourly limit.":""));
+  const reset=button(form,"Use automatic limits",()=>{
+    for(const control of controls){control.input.value="0";control.input.dispatchEvent(new Event("input"));}
+  },"quiet");
+  reset.type="button";
   const error=quietText(form,"");error.className="warning-text";
   const footer=panelActions(form);
   const save=append(footer,"button","Save");save.type="submit";save.className="primary";
@@ -3440,7 +3463,8 @@ function editArchiveQuota(q,label,pollOnly=false){
     if(scope!==undoScope()){dialog.close();return;}
     save.disabled=true;error.textContent="";
     try{
-      await call("/api/v2/connectors/archive-quota",{provider:q.provider,requests_per_hour:capacity.read(),share_percent:share.read()});
+      await call("/api/v2/connectors/archive-quota",{provider:q.provider,requests_per_hour:capacity.read(),share_percent:share.read(),
+        concurrency:parallel.read(),endpoints:Object.fromEntries(endpoints.map(([name,s])=>[name,s.read()]))});
       dialog.close();await refreshConnectors();
     }catch(e){error.textContent=actionFailure("Save archive quota",e,{subject:{title:connectorProviderName(q.provider)},area:"Connectors"});save.disabled=false;}
   };
@@ -5444,17 +5468,25 @@ function syncLivePolls(items){
 function backendRates(body,b,item){
   const r=b.rate;
   if(!r)return;
-  connectorFacts(body,[["Configured rate",formatNumber(r.configured_per_hour)+"/h"],
-    ["Effective rate",formatNumber(r.effective_per_hour)+"/h"],
+  const auto=r.automatic,manual=r.overrides;
+  connectorFacts(body,[
+    ...(auto&&"tier" in auto?[["Detected plan",auto.tier?humanLabel(auto.tier):"Unknown · Starter defaults"],
+      ["Automatic rate",rateText(auto.requests_per_hour)],
+      ...(auto.reported_per_minute?[["Reported limit",formatNumber(auto.reported_per_minute)+"/min"]]:[])]:[]),
+    ["Configured rate",rateText(r.configured_per_hour)+(manual?.requests_per_hour?" · Manual":" · Auto")],
+    ["Effective rate",rateText(r.effective_per_hour)],
+    ...Object.entries(r.endpoints||{}).flatMap(([name,value])=>[
+      [humanLabel(name)+" limit",rateText(value)+(manual?.endpoints?.[name]?" · Manual":" · Auto")],
+      ...(r.endpoint_next_at?.[name]>item.status_at?[["Next "+name+" slot",dateStamp(r.endpoint_next_at[name])]]:[])]),
     ...(!b.quota?[["Requests this hour",formatNumber(r.attempts)]]:[]),
-    ...(r.page_gap_seconds?[["Configured page gap",r.page_gap_seconds+" s"]]:[]),
+    ...(r.page_gap_seconds?[["Configured page gap",Number(r.page_gap_seconds.toFixed(3))+" s"]]:[]),
     ["Minimum request gap",r.interval_seconds?Number(r.interval_seconds.toFixed(2))+" s":"None"],
-    ["Concurrent requests",r.concurrency],
+    ["Concurrent requests",r.concurrency+(manual?.concurrency?" · Manual":" · Auto")],
     ["Rate status",r.reason?humanLabel(r.reason):"Normal"],
     ...(r.level?[["Recovery",r.successes+" / "+r.recovery_successes+" successes to ease backoff"]]:[]),
     ...(b.next_at>item.status_at?[["Next request",dateStamp(b.next_at)]]:[])]);
-  if(!b.quota)button(body,"Edit request limit",()=>editArchiveQuota({
-    provider:b.id,requests_per_hour:r.configured_per_hour,share_percent:0},b.label,true),"quiet");
+  button(body,"Edit request limit",()=>editArchiveQuota(b.quota||{
+    provider:b.id,requests_per_hour:r.configured_per_hour,share_percent:0,rate:r},b.label,!b.quota),"quiet");
 }
 function backendTelemetry(row,item,before){
   const services=item.backend_telemetry;

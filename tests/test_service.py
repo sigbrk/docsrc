@@ -1422,6 +1422,39 @@ serve(Path(sys.argv[1]),0,authentication="required")
 """)
         self.login()
 
+    def test_backend_parallelism_reaches_service_workers(self):
+        from docsrc.connectors import archive
+        from docsrc.connectors.base import ScheduleDefinition
+        from docsrc.connectors.scheduler import Scheduler
+        from test_connectors import FEED
+        with open_installation(self.state) as (i,db):
+            scheduler=Scheduler(Library(i,db))
+            item=scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="rss",settings={"feeds":[
+                {"endpoint":"https://example.org/a"},{"endpoint":"https://example.org/b"}]}))
+            scheduler.control(LOCAL_OWNER,item["id"],item["revision"],enabled=True)
+            archive.set_quota(db,"rss",scheduler.clock(),None,0,concurrency=2)
+        path="/api/v2/collections/reference/connectors/status"
+        self.start_poll_fixture(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n"+FEED,"hold")
+        try:
+            deadline=time.monotonic()+5
+            while True:
+                item,=self.owner_call("GET",path)["items"]
+                if item["backend_telemetry"][0]["rate"]["attempts"]==2:
+                    break
+                self.assertLess(time.monotonic(),deadline)
+                time.sleep(.05)
+            self.assertEqual(len({p["source_ref"] for p in item["live_polls"] if p["origin"]=="scheduled"}),2)
+        finally:
+            (self.state/"release").touch()
+        deadline=time.monotonic()+5
+        while True:
+            item,=self.owner_call("GET",path)["items"]
+            if not item["lease_until"]:
+                break
+            self.assertLess(time.monotonic(),deadline)
+            time.sleep(.05)
+        self.assertTrue(all(a["last_success"] for a in item["authors"]))
+
     def test_restart_automatically_resumes_due_poll_before_abandoned_deadline(self):
         from docsrc.connectors.base import ScheduleDefinition
         from docsrc.connectors.scheduler import Scheduler

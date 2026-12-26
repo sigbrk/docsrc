@@ -13,7 +13,7 @@ import json
 from math import ceil
 
 from docsrc.acquisition.tweet_timeline import canonical_author
-from docsrc.acquisition.twex import STARTER_GAP, PREFIX as TWEX_PREFIX
+from docsrc.acquisition.twex import PREFIX as TWEX_PREFIX
 from docsrc.core.models import fingerprint
 from . import rate_limits
 from .base import ScheduleDefinition
@@ -33,7 +33,7 @@ MAX_RETRY_AFTER_SECONDS = 7 * 86400
 
 @dataclass(frozen=True)
 class ProviderPacing:
-    page_gap_seconds: int
+    page_gap_seconds: float
     backoff_initial_seconds: int
     backoff_max_seconds: int
 
@@ -304,7 +304,7 @@ def provider_pacing(db,provider="twitter") -> ProviderPacing:
     Fenced/importing collections cannot execute provider requests here.
     """
     if provider=="twexapi":
-        return ProviderPacing(STARTER_GAP,DEFAULT_BACKOFF_INITIAL_SECONDS,DEFAULT_BACKOFF_MAX_SECONDS)
+        return ProviderPacing(rate_limits.configuration(db,provider)["interval_seconds"],DEFAULT_BACKOFF_INITIAL_SECONDS,DEFAULT_BACKOFF_MAX_SECONDS)
     row=db.execute("""SELECT
         MAX(coalesce(json_extract(i.definition,'$.settings.page_gap_seconds'),?)),
         MAX(coalesce(json_extract(i.definition,'$.settings.backoff_initial_seconds'),?)),
@@ -365,7 +365,7 @@ def provider_timing(db,now: datetime,provider: str="twitter") -> tuple[str,str|N
     pause=rate["pause_until"]
     if provider=="twexapi":
         last=db.execute("""SELECT max(json_extract(counts,'$.twex_request_at')) FROM connector_runtime""").fetchone()[0]
-        gate=stamp(datetime.fromisoformat(last)+timedelta(seconds=STARTER_GAP)) if last else current
+        gate=stamp(datetime.fromisoformat(last)+timedelta(seconds=rate["interval_seconds"])) if last else current
         return max(result,gate,pause or current,provider_backoff(db,now,provider) or current),pause
     gap=provider_pacing(db).page_gap_seconds
     for row in db.execute("""SELECT r.counts FROM connector_runtime r
@@ -486,7 +486,7 @@ def allocated_interval(db,now: datetime,definition: ScheduleDefinition,config: T
     key=canonical_author(account.author_url)
     provider="twexapi" if config.uses_twex(account) else "twitter"
     rows=[row for row in demand(db,(definition.id,key,state)) if row.provider==provider]
-    pacing=provider_pacing(db) if provider=="twitter" else ProviderPacing(STARTER_GAP,0,0)
+    pacing=provider_pacing(db,provider)
     plan=allocation(rows,regular_budget(db,now,pacing,provider))
     return next((seconds for row,seconds in plan.items() if (row.instance_id,row.author)==(definition.id,key)),
                 interval(definition,config,account,state))
@@ -502,7 +502,7 @@ def provider_capacity(db,now: datetime) -> dict:
     shortfall=over=False
     for provider in {row.provider for row in rows} or {"twitter"}:
         group=[row for row in rows if row.provider==provider]
-        limits=pacing if provider=="twitter" else ProviderPacing(STARTER_GAP,0,0)
+        limits=pacing if provider=="twitter" else provider_pacing(db,provider)
         available=regular_budget(db,now,limits,provider)
         assigned=allocation(group,available)
         budget+=available

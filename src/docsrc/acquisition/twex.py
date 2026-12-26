@@ -10,7 +10,7 @@ from contextlib import nullcontext
 from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlencode, urlsplit
 
-from . import network, pacing, twex_credits as usage
+from . import backend_rates, network, pacing, twex_credits as usage
 from .twex_credits import status, update as _update, clear as clear_status
 from .tweet_identity import repost_text
 from .provider_read import request_observer
@@ -30,9 +30,34 @@ BALANCE_BYTES = network.MAX_ERROR_JSON_BYTES
 PREFIX = "twexapi:"
 
 
-# Starter allows one request every five seconds, including adjacent calls
-# inside a single poll. The writer owns scheduling, workers wait here.
+# Published account and advanced-search limits in requests per second.
+# https://docs.twexapi.io/guides/rate-limits
+TIERS = {"starter": (.2, .1), "mini": (1, .2), "lite": (3, .5), "basic": (5, 1),
+         "standard": (5, 2), "pro": (10, 2), "business": (20, 5), "scale": (20, 5)}
 STARTER_GAP = 5
+
+
+def detected_rates(state):
+    account = status(state) if state else {}
+    tier = account.get("tier")
+    rpm = account.get("rate_limit_per_minute")
+    normal, search = TIERS.get(tier, TIERS["starter"])
+    hourly = int(normal * 3600)
+    if rpm:
+        hourly = min(hourly, rpm * 60)
+    return dict(tier=tier, reported_per_minute=rpm, requests_per_hour=hourly,
+                concurrency=min(backend_rates.MAX_WORKERS, ceil(hourly / 3600)),
+                endpoints={"search": int(search * 3600)})
+
+
+def endpoint_group(url):
+    return "search" if url == SEARCH else None
+
+
+def _rates(state):
+    rate = backend_rates.resolve(state, "twexapi", detected_rates(state))
+    rate["interval_seconds"] = 3600 / rate["requests_per_hour"]
+    return rate
 
 
 def configured(state: Path) -> bool:
@@ -97,7 +122,7 @@ def fetch(state: Path, url: str, size: int, host: str, *, payload=None, include_
     except (OSError, CookieAccessError):
         _update(state, problem="key")
         raise network.ProviderResponseError("Check the TwexAPI key in Settings → Credentials.") from None
-    with pacing.request(state, "twexapi", STARTER_GAP):
+    with pacing.request(state, "twexapi", lambda: _rates(state), endpoint=endpoint_group(url)):
         if url != BALANCE and status(state).get("exhausted"):
             raise network.ProviderResponseError("TwexAPI credits exhausted. Check balance after topping up.")
         response = _observed_fetch(state, url, size, token, payload, include_reposts)
@@ -173,7 +198,12 @@ def _fetch(state, url, size, token, payload, include_reposts):
             raise error
         if url == BALANCE:
             amount = credits(obj["data"])
+            data = obj["data"] if isinstance(obj["data"], dict) else {}
+            tier = str(data.get("tier", "")).strip().lower()
+            rpm = data.get("rate_limit_per_minute")
             _update(state, credits=amount, checked_at=usage.now().isoformat(),
+                    tier=tier if tier in TIERS else None,
+                    rate_limit_per_minute=rpm if type(rpm) is int and 0 < rpm <= 1_000_000 else None,
                     exhausted=amount == 0, problem=None)
             return raw
         result = normalize(url, obj, payload, include_reposts=include_reposts)

@@ -54,7 +54,7 @@ def status(state: Path) -> dict:
     with _lock:
         data = _read(state)
         return {k: data[k] for k in ("credits", "checked_at", "exhausted", "problem",
-                "next_check", "check_error") if k in data}
+                "next_check", "check_error", "tier", "rate_limit_per_minute") if k in data}
 
 
 def update(state: Path, **values) -> None:

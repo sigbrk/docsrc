@@ -44,9 +44,13 @@ def settings(definition: ScheduleDefinition) -> WatchSettings:
     return model.model_validate(definition.settings)
 
 
-def selected_settings(config: WatchSettings, account: WatchAccount) -> dict:
+def select_accounts(config: WatchSettings, accounts: list) -> WatchSettings:
     field = "accounts" if isinstance(config, (TwitterSettings, RedditSettings)) else "feeds" if isinstance(config, RSSSettings) else "channels"
-    return config.model_copy(update={field:[account]}).model_dump(mode="json")
+    return config.model_copy(update={field:accounts})
+
+
+def selected_settings(config: WatchSettings, account: WatchAccount) -> dict:
+    return select_accounts(config,[account]).model_dump(mode="json")
 
 
 RUNTIME_FIELDS=("cursor","due_at","window_begin","window_end","last_completed_end",

@@ -1422,7 +1422,8 @@ class Scheduler:
             try:
                 kind=json.loads(row["definition"])["kind"]
                 active=self._leases(row,now)
-                if active and (backend is None or any(l["backend"]==backend for l in active.values())):
+                if active and (backend is None or sum(l["backend"]==backend for l in active.values())
+                               >=rate_limits.configuration(self.db,backend)["concurrency"]):
                     continue
                 if kind not in ws.WATCH_KINDS:
                     if rate_limits.live_gate(self.db,kind,instant)>now and not self._pending_sources(row["id"]):
@@ -1458,13 +1459,12 @@ class Scheduler:
 
     def _for_backend(self,generation,kind,backend,config,accounts,pending,active):
         adapter=self.registry[kind]
-        if len(backends(adapter))==1:
-            return config,pending
-        choose=adapter.backend_selector(config,self.library.installation.state)
+        choose=(adapter.backend_selector(config,self.library.installation.state)
+                if len(backends(adapter))>1 else lambda account,state:backend)
         selected=[a for a in config.accounts if (key:=ws.member_key(a)) not in active
                   and not self.live_polls.busy(generation,key)
                   and choose(a,accounts[key])==backend]
-        return (config.model_copy(update={"accounts":selected}),
+        return (ws.select_accounts(config,selected),
                 pending.intersection(ws.member_key(a) for a in selected))
 
     def _backend_choice(self,kind,config,accounts,instant,pending,*,manual=False,requested=None,timings=None):
@@ -1497,7 +1497,7 @@ class Scheduler:
                 waits.append(gate)
         if requested:
             return requested, min(waits,default=current)
-        selection=config.model_copy(update={"accounts":eligible})
+        selection=ws.select_accounts(config,eligible)
         key=ws.choose(selection,accounts,instant,manual=manual,
                       pending=pending.intersection(ws.member_key(a) for a in eligible))
         return key,current if key else min(waits,default=current)
@@ -1528,10 +1528,13 @@ class Scheduler:
             if author_key is None:
                 raise CoreError("select an eligible source before polling")
             _,_,accounts,_=self._watch_state(row)
-            if len(backends(adapter))>1:
-                member=next(a for a in config.accounts if ws.member_key(a)==author_key)
-                service=adapter.backend_selector(config,self.library.installation.state)(member,accounts[author_key])
-                if author_key in active or any(l["backend"]==service for l in active.values()):
+            services=backends(adapter)
+            member=next(a for a in config.accounts if ws.member_key(a)==author_key)
+            service=(adapter.backend_selector(config,self.library.installation.state)(member,accounts[author_key])
+                     if len(services)>1 else next(iter(services)))
+            width=rate_limits.configuration(self.db,service)["concurrency"]
+            if len(services)>1 or width>1 or active:
+                if author_key in active or sum(l["backend"]==service for l in active.values())>=width:
                     raise Conflict("connector lease is still active")
                 active[author_key]={"backend":service,"epoch":row["lease_epoch"]+1,"until":_stamp(now+timedelta(seconds=definition.budget.seconds))}
                 accounting["backend_leases"]=active
@@ -2223,7 +2226,7 @@ class Scheduler:
         gap=1
         if lease.definition.kind=="twitter":
             state=_poll_counts(self._row(lease.instance_id)["counts"])["author_schedule"][lease.author_key]
-            gap=twex.STARTER_GAP if state.get("last_timeline_backend")=="twexapi" else ts.provider_pacing(self.db).page_gap_seconds
+            gap=ts.provider_pacing(self.db,state.get("last_timeline_backend")).page_gap_seconds
         due=now+timedelta(seconds=gap if continuation or catchup
                           else lease.definition.interval_seconds)
         with self.db:
@@ -2345,7 +2348,7 @@ class Scheduler:
         if completed:
             gap=ts.provider_pacing(self.db).page_gap_seconds if definition.kind=="twitter" else getattr(config,"page_gap_seconds",1)
             if state.get("last_timeline_backend")=="twexapi":
-                gap=twex.STARTER_GAP
+                gap=ts.provider_pacing(self.db,"twexapi").page_gap_seconds
             cutoff=_parse(state["last_completed_end"]) if lease.reconcile or lease.history_retry else lease.end
             state["due_at"]=ws.next_due(config,account,state["interval_seconds"],cutoff,self.clock(),gap)
             if (retry:=state.get("history_retry")) and not lease.reconcile:
@@ -2394,18 +2397,23 @@ class Scheduler:
                     if gate>_stamp(now):
                         raise FallbackDeferred(gate)
             rate=rate_limits.limits(self.db,provider,now)
+            endpoint_gate=rate["endpoint_next_at"].get(endpoint)
+            if endpoint_gate and endpoint_gate>_stamp(now):
+                raise rate_limits.Deferred(max(rate["next_at"],endpoint_gate))
             if rate["blocked_until"] or datetime.fromisoformat(rate["next_at"])>=lease.deadline:
                 raise rate_limits.Deferred(rate["next_at"])
             if reserve:
-                archive.live_attempt(self.db,provider,now,lease.instance_id)
-            return rate_limits.worker_gap(rate,now)
+                archive.live_attempt(self.db,provider,now,lease.instance_id,endpoint)
+            return dict(rate,interval_seconds=rate_limits.worker_gap(rate,now))
 
         def finish(error):
             self._fence(lease,deadline=False)
             rate_limits.observe(self.db,provider,self.clock(),lease.instance_id,error)
 
-        concurrency=rate_limits.policy(provider).concurrency
-        with pacing.request(self.library.installation.state,provider,lambda: mutate(check),concurrency):
+        group=rate_limits.policy(provider).endpoint_group
+        endpoint=group(url) if group else None
+        with pacing.request(self.library.installation.state,provider,lambda: mutate(check),endpoint=endpoint,
+                            on_defer=lambda delay:rate_limits.defer(self.clock(),delay)):
             mutate(lambda: check(reserve=True))
             try:
                 yield
