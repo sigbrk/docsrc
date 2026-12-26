@@ -667,6 +667,7 @@ def check_library_refresh(page, browser, origin):
         writer.goto(origin)
         expect(writer.locator("#dashboard-nav")).to_be_visible()
         arrival=envelope("Live Library arrival")
+        arrival["context"]["user_note"]+="\n\n- **First**\n- Second\n\nLast paragraph"
         arrival["items"][0]["metadata"]={"title":"Live Library arrival"}
         writer.evaluate("(capture) => call('/api/v2/captures',capture)",arrival)
     finally:
@@ -702,6 +703,9 @@ def check_library_refresh(page, browser, origin):
     note=page.locator("#library-results .current-item .library-note")
     expect(note).to_contain_text("Private review note <script>never()</script>")
     expect(note.locator("script")).to_have_count(0)
+    expect(note.locator("ul > li")).to_have_text(["First","Second"])
+    expect(note.locator("li strong")).to_have_text("First")
+    expect(note.locator(".rendered-markdown > p").last).to_have_text("Last paragraph")
     page.reload()
     expect(page.locator('[data-library-tab="notes"]')).to_have_attribute("aria-pressed","true")
 

@@ -9521,7 +9521,7 @@ async function loadStageCard(card){
     }
     for(const note of item.capture_annotations||[]){
       if(note.confidence&&note.confidence!=="unassessed")append(metadata,"p","Human confidence: "+note.confidence);
-      if(note.note)append(metadata,"pre",note.note);
+      if(note.note)renderSourceMarkdown(metadata,note.nodes);
       if(note.rationale)append(metadata,"pre",note.rationale);
     }
     const raw=artifacts.filter(a=>a.label!=="Acquired Markdown"&&!/^Document \d+ Markdown$/.test(a.label));
@@ -11005,7 +11005,7 @@ function renderLibraryCard(row,origin,historical=false){
     const label=note.kind==="forward"?"User context for forwarding":"Capture note";
     const block=append(section,"div","");block.className="library-note";
     append(block,"strong",label+(note.version_id!==row.version_id?" · Earlier version":""));
-    expandableSource(block,target=>append(target,"p",note.text).className="staged-tweet-text reading-text");
+    expandableSource(block,target=>renderSourceMarkdown(target,note.nodes));
   }
   if(row.semantic_summary&&row.kind!=="book")append(section,"p",row.semantic_summary).className="source-summary";
   const automated=new Set(row.metadata.automated_tags||[]);

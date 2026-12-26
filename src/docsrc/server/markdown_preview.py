@@ -89,6 +89,11 @@ def library_preview(data: bytes, kind: str, images: list[dict[str, str]]) -> dic
             "truncated":body["truncated"],"images":[{"role":image["role"],"name":image["name"]} for image in images]}
 
 
+def note_previews(notes: list[dict], field: str = "text") -> list[dict]:
+    """Keep original context for copying and parse the full note without document transformations."""
+    return [{**note, "nodes": markdown_nodes(note.get(field) or "")} for note in notes]
+
+
 def markdown_nodes(text: str, *, tweet: bool = False, inline_images: dict[str,int] | None = None) -> list:
     """Return compact nodes [tag, children, optional attributes] and text.
 

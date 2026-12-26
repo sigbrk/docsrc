@@ -1569,13 +1569,15 @@ class Handler(BaseHTTPRequestHandler):
             if m.dashboard_previews:
                 if m.limit>25:
                     raise ValueError("dashboard preview page exceeds budget")
-                from .markdown_preview import library_preview
+                from .markdown_preview import library_preview, note_previews
                 preview=library_preview
             result=Catalog(lib).search(actor,Selection(tuple(m.author),tuple(m.tags),tuple(m.kind),m.since,m.until,tuple(m.topics)),collection,
                                                query=m.query,limit=m.limit,offset=m.offset,dashboard_preview=preview,tag_origin=m.tag_origin,
                                                monitored_source=m.monitored_source,bookmarked=m.bookmarked,noted=m.noted,website=m.website,
                                                indexed=m.indexed,sort=m.sort,reposts=m.reposts)
             if m.dashboard_previews:
+                for row in result["items"]:
+                    row["notes"]=note_previews(row["notes"])
                 result["library_sequence"]=library_sequence(lib,collection)
             self._json(200,result)
             return
@@ -1597,11 +1599,12 @@ class Handler(BaseHTTPRequestHandler):
             return
         match=re.fullmatch(r"/api/v2/library/("+HEX+r")/versions",path)
         if match and not post:
+            from .markdown_preview import note_previews
             items=lib.versions(actor,match[1],collection)
             from docsrc.core.source_directory import document_research_priorities
             priorities=document_research_priorities(lib.db,collection,(match[1],))
             self._json(200,{"items":items,"research_priority":priorities.get(match[1]),
-                            "notes":Catalog(lib).dashboard_notes(actor,collection,(match[1],)).get(match[1],[]),
+                            "notes":note_previews(Catalog(lib).dashboard_notes(actor,collection,(match[1],)).get(match[1],[])),
                             **Catalog(lib).dashboard_state(collection,match[1])})
             return
         match=re.fullmatch(r"/api/v2/library/("+HEX+r")/versions/("+HEX+r")/(markdown|preview|body-preview)",path)
@@ -1788,15 +1791,16 @@ class Handler(BaseHTTPRequestHandler):
             if not post and match[2] is None:
                 result=staging.show(actor,match[1],collection)
                 result["auto_acquire"]=capture_acquisition_requested(lib,collection,match[1])
-                from .markdown_preview import markdown_nodes
+                from .markdown_preview import markdown_nodes, note_previews
                 for index,output in enumerate(result.get("outputs",[])):
                     if "preview" in output:
                         sources=staging.article_image_sources(staging._row(collection,match[1]),index) if result.get("images") else {}
                         output["preview_nodes"]=markdown_nodes(output["preview"],inline_images=sources)
                 if result["state"] in {"inbox","filtered"}:
-                    result["capture_annotations"]=[dict(r) for r in lib.db.execute("""SELECT c.confidence,c.note,c.rationale FROM capture_requests c
+                    annotations=[dict(r) for r in lib.db.execute("""SELECT c.confidence,c.note,c.rationale FROM capture_requests c
                         JOIN stage_requests r ON (r.actor,r.collection,r.id)=(c.actor,c.collection,c.core_id)
                         WHERE r.candidate_id=? AND r.collection=? ORDER BY c.received_at LIMIT 100""",(match[1],collection))]
+                    result["capture_annotations"]=note_previews(annotations,"note")
                 self._json(200,result)
                 return
             if post and match[2]=="actions":

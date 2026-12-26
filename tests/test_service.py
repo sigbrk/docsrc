@@ -3596,6 +3596,19 @@ class CaptureCoreTest(unittest.TestCase):
         self.assertIn("RuntimeError",line)
         self.assertNotIn("private fixture credential",line+str(responses))
 
+    def test_note_markdown_preserves_context_and_renders_blocks(self):
+        from docsrc.server.markdown_preview import note_previews
+
+        text="**Summary**\nNext line\n\n- First\n- Second\n\n1. Follow up\n\n<script>unsafe()</script>"
+        for field in ("text","note"):
+            preview,=note_previews([{field:text}],field)
+            self.assertEqual(preview[field],text)
+            paragraph,bullets,ordered,literal=preview["nodes"]
+            self.assertEqual(paragraph,["p",[["strong",["Summary"]],["br",[]],"Next line"]])
+            self.assertEqual(bullets,["ul",[["li",["First"]],["li",["Second"]]]])
+            self.assertEqual(ordered,["ol",[["li",["Follow up"]]]])
+            self.assertEqual(literal,["p",["<script>unsafe()</script>"]])
+
     def test_source_markdown_nodes_are_structured_and_inert(self):
         from docsrc.server.markdown_preview import markdown_nodes
         text=("# Heading\n\n**Bold** and *italic* ~~strike~~\n\n"
