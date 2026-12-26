@@ -4653,14 +4653,14 @@ function connectorWindowStats(parent,source,key){
   const summary=source.window_summary;
   const pollDetails=connectorPollTimes(source,!!source.progress&&["discovering","admitting"].includes(source.progress.phase))
     .filter(([label])=>label==="Last attempt");
-  if(source.last_completed_end)pollDetails.push([source.verify_since?"Last completed poll":"Completed coverage",dateStamp(source.last_completed_end)]);
+  if(source.last_completed_end)pollDetails.push([source.verify_since||source.history_retry||source.history_shortfall?"Last completed poll":"Completed coverage",dateStamp(source.last_completed_end)]);
   for(const [id,label] of [["twexapi","TwexAPI"],["twitter","FxTwitter"]]){
     if(source.timeline_checked?.[id])pollDetails.push([label+" last scan",dateStamp(source.timeline_checked[id])]);
   }
   if(!summary&&!pollDetails.length)return;
   const group=append(parent,"section","");group.className="connector-window-summary";group.dataset.scrollKey="connector-window:"+key;
   const heading=append(group,"h5","");
-  const label=summary?.reconcile?(source.window_begin?"Checking gap with TwexAPI":"Last gap check"):summary?(summary.initial_backfill?(source.window_begin?"Backfill window":"Last backfill"):
+  const label=summary?.history_retry&&source.history_retry?"Resuming backfill":summary?.reconcile?(source.window_begin?"Checking gap with TwexAPI":"Last gap check"):summary?(summary.initial_backfill?(source.window_begin?"Backfill window":"Last backfill"):
     source.window_begin?"Current window":"Last window"):"Polling details";
   append(heading,"span",label).className="window-title";
   function outcomes(counts){
@@ -4680,7 +4680,19 @@ function connectorWindowStats(parent,source,key){
       " page"+(summary.pages===1?"":"s")+(summary.pages?" · "+(processed?formatNumber(processed)+" processed":source.channel_id?"0 completed":"0 new"):"")).className="window-overview";
   }
   const content=append(group,"div","");content.className="window-details";
-  const backfilling=summary?.initial_backfill&&source.window_begin&&source.timeline_checked;
+  const retry=source.history_retry;
+  if(retry){
+    const progress=retry.reached_at?" · Reached "+absoluteDate(retry.reached_at):"";
+    quietText(content,"Historical backfill · "+connectorDateRange(retry.begin,retry.end)+progress+" · "+
+      (retry.blocked?"Pagination stopped. Review the remaining dates under Historical archival.":
+        "Queued for regular TwexAPI profile pages after a successful live poll. No automatic dated search for this history."));
+  }
+  if(source.history_shortfall){
+    const {begin,end}=source.history_shortfall;
+    quietText(content,"Profile ended early · "+connectorDateRange(begin,end)+
+      " remains unconfirmed. Use custom dates to search this period manually.");
+  }
+  const backfilling=summary?.initial_backfill&&source.window_begin&&source.timeline_checked&&!retry;
   if(backfilling){
     const reached=summary.reached_at;
     if(reached&&summary.backend==="twexapi"&&!source.verify_since)
@@ -4692,7 +4704,7 @@ function connectorWindowStats(parent,source,key){
     const more=source.verify_remaining?.length||0;
     const range=connectorDateRange(source.verify_since,source.verify_until)+(more?" · "+more+" more in date recovery":"");
     quietText(content,"Unverified interval · "+range+" · "+(summary?.reconcile&&source.window_begin?
-      "Checking with TwexAPI":backfilling?"Recover this range now or wait for a fresh TwexAPI poll after backfill.":
+      "Checking with TwexAPI":backfilling?"Pending regular TwexAPI pagination. Manual date recovery costs extra.":
       "A successful TwexAPI poll schedules a dated search. Check the backend, key and credits if waiting."));
   }
   if(summary){

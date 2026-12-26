@@ -1467,6 +1467,14 @@ async function assertArchiveHttpInspector(page,publication){
       assert.match(gapCheck[0],/Unexplored .*Pending regular backfill.*Unverified interval/);
       assert.deepEqual(gapCheck.slice(1),["2026-01-01T00:00:00.123456Z","2026-01-02T00:00:00Z",
         "2026-01-03T00:00:00.654321Z","2026-01-04T00:00:00Z"]);
+      const retryText=await page.evaluate(()=>{
+        const summary=document.createElement("div");
+        connectorWindowStats(summary,{last_completed_end:"2026-01-02T00:00:00Z",
+          history_retry:{begin:"2025-07-01T00:00:00Z",end:"2026-01-01T00:00:00Z"},
+          verify_since:"2026-01-01T00:00:00Z",verify_until:"2026-01-02T00:00:00Z"},"fixture");
+        return summary.textContent;
+      });
+      assert.match(retryText,/Historical backfill .*regular TwexAPI profile pages.*Unverified interval/);
       const rangeAuthor=card.locator(".watched-author").filter({hasText:"Other"});
       const options=rangeAuthor.getByLabel("Archive options");
       await options.selectOption("full");

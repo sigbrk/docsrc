@@ -535,9 +535,11 @@ class ArchiveManager:
         root=json.loads(self.scheduler._row(row["instance_id"])["counts"])
         member=root["author_schedule"][row["source_key"]]
         ts.repair_backfill(member,config.recovery_history_limit)
-        if not member.get("verify_since") or (member.get("window_begin") and member["counts"]["window"].get("reconcile")):
-            return
-        ts.recovered_range(member,run["begin"],run["end"],config.recovery_history_limit)
+        shortfall=member.get("history_shortfall")
+        if shortfall and run["begin"]<=shortfall["begin"] and run["end"]>=shortfall["end"]:
+            member.pop("history_shortfall")
+        if member.get("verify_since") and not (member.get("window_begin") and member["counts"]["window"].get("reconcile")):
+            ts.recovered_range(member,run["begin"],run["end"],config.recovery_history_limit)
         self.db.execute("UPDATE connector_runtime SET counts=? WHERE instance_id=?",(encoded(root),row["instance_id"]))
 
     def run_step(self, actor, *, backend=None, mutate=lambda work:work()):

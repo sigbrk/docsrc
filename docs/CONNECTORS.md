@@ -252,31 +252,32 @@ least 30 seconds (120 per hour). This delay alone says nothing about remaining
 credits. The scheduler rechecks saved waits when the backend or observed credit
 availability changes, preserving each provider's usage and cooldown.
 
-**Recovery after fallback.** The author card shows the latest completed scan
-for each backend. A poll can succeed while missing posts. For a source using
-TwexAPI, Docsrc records an unverified interval whenever FxTwitter handles
-timeline discovery, including mixed, empty and partially populated pages.
-The interval also covers time spent on FxTwitter after a completed TwexAPI
-scan. Ordinary polling continues. The next successful fresh TwexAPI window
-schedules a paid, newest-first dated search through the catch-up window,
-with the author's repost and reply settings. FxTwitter-only sources never
-initiate paid searches. Tracking starts with observed scans. Earlier silent
-omissions cannot be inferred from an existing completed checkpoint.
+**Recovery after fallback.** For a watched X author using TwexAPI, ordinary
+profile pages handle both new posts and the older end of an initial backfill.
+If FxTwitter finishes an initial scan, even with an empty page, Docsrc keeps
+the historical interval pending separately. It resumes through TwexAPI
+profile pages after a successful fresh TwexAPI poll. It reuses a saved TwexAPI
+cursor where possible. Missing or expired cursors can require paging from the
+head and known results still cost credits. A rejected cursor restarts once.
+Backfill pages yield to live polling and use the source's normal admission
+policy. They never advance the live checkpoint. The separate **Historical
+archival** job keeps its own controls, cursor and processing policy.
 
-During an open initial X backfill, **Unexplored** dates stay queued for
-ordinary timeline paging. **Unverified interval** covers the dates reached
-through FxTwitter. Failed requests cannot advance that boundary. A successful
-terminal FxTwitter response commits the rest of the window, so even an empty
-terminal result leaves those dates eligible for verification. A provider
-can silently truncate a timeline. Dates checked with TwexAPI reflect the
-provider's results and cannot guarantee completeness.
+An **Unverified interval** during live polling marks potential omissions
+while FxTwitter handled discovery. After a fresh TwexAPI scan, Docsrc can
+automatically run a paid dated search for those gaps. It does not extend the
+search across the new successful poll. Separate gaps can also be selected
+under **Period**. FxTwitter-only sources never initiate paid searches.
 
 Existing open backfills use the oldest settled post date to narrow legacy
-whole-window gaps on load. This preserves the cursor and does not start a
-search. A mixed legacy scan cannot reliably attribute individual pages, so
-the traversed portion remains eligible for verification. With no usable date
-after settled pages, Docsrc retains the uncertain interval. Completed windows
-remain unchanged. Separate gaps can be selected individually under **Period**.
+whole-window gaps. For a completed initial scan, Docsrc separates the older
+history from live gaps at the original backfill end. When later polls have
+replaced that summary, it conservatively preserves all uncertain dates since
+source creation for live verification. An already purchased page settles
+before a legacy search continuation is replaced. The correction needs no
+schema upgrade. If the TwexAPI profile ends early, the remaining history is
+shown for optional manual date recovery. It never triggers a paid search
+automatically.
 
 Search pages share normal polling quotas, deduplication, suppression and
 admission rules. The gap check shows dates, settled pages and the oldest

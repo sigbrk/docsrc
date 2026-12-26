@@ -84,13 +84,55 @@ def recovered_range(state,begin,end,limit):
         if b>end:
             remaining.append((end,b))
     if remaining!=gaps:
-        if remaining and remaining[-1][1]<gaps[-1][1]:
-            state.pop("verify_open",None)
         _store_gaps(state,remaining,limit)
 
 
+def _queue_history(state,begin,end,limit,cursor=None,reached=None):
+    """Return historical dates to ordinary paging, leaving live gaps intact."""
+    if begin>=end:
+        return
+    state["history_retry"]={"begin":begin,"end":end,"pages":0,"cursor":cursor,"counts":{}}
+    if cursor and reached and begin<=reached<end:
+        state["history_retry"]["reached_at"]=reached
+    recovered_range(state,begin,end,limit)
+
+
+def split_legacy_history(state,limit,*,pending=False):
+    """Old terminal FX scans could send the entire initial lookback to search."""
+    if (not state.get("last_completed_end") or not state.get("verify_since")
+            or state.get("backfill_end") or state.get("history_retry")):
+        return
+    window=state["counts"]["window"] or {}
+    cutoff=state["created_at"]
+    if window.get("initial_backfill") and not state.get("window_begin"):
+        cutoff=window["end"]
+    if state["verify_since"]>=cutoff:
+        return
+    cursor=json.loads(state["cursor"]) if state.get("cursor") else None
+    if not cursor or stamp(datetime.fromisoformat(cursor["floor"]))>=cutoff:
+        return
+    if state.get("window_begin") and window.get("reconcile"):
+        if pending:
+            return  # Settle the frozen page first. Never resume its search cursor.
+        state.update(window_begin=None,window_end=None,
+                     cursor=json.dumps(reset_cursor(cursor)))
+    # Later polls overwrite the initial summary. In that case preserve
+    # everything since source creation as potentially missing live data.
+    state["backfill_end"]=cutoff
+    boundary=state.get("history_boundary",{})
+    resume=None
+    if boundary.get("backend")=="twexapi" and (boundary.get("cursor") or "").startswith(TWEX_PREFIX):
+        resume={**reset_cursor(cursor),"pages":1,"cursor":boundary["cursor"],"seen":[fingerprint(None)]}
+    _queue_history(state,state["verify_since"],cutoff,limit,resume,boundary.get("oldest"))
+    state.pop("verify_due",None)
+
+
+def reset_cursor(cursor):
+    return {**cursor,"pages":0,"cursor":None,"seen":[],"older_pages":0}
+
+
 def repair_backfill(state,limit):
-    """Narrow legacy whole-window gaps only while the older tail is still queued."""
+    """Narrow whole-window gaps while the initial scan is still paging."""
     if not state.get("verify_since") or not state.get("window_begin") or state.get("last_completed_end"):
         return
     window=state["counts"]["window"]
@@ -106,7 +148,7 @@ def repair_backfill(state,limit):
         recovered_range(state,window["begin"],window["end"],limit)
 
 
-def note_fallback(state,window,config,*,previous=None,continuation=False,failed=False):
+def note_fallback(state,window,config,*,previous=None,continuation=False,failed=False,cursor=None):
     """Track settled FX spans newest first, preserving any intervening repairs."""
     if not (config.uses_twex(config.accounts[0]) or state.get("timeline_checked",{}).get("twexapi")
             or window.get("backend")=="mixed" or state.get("verify_since")):
@@ -115,11 +157,18 @@ def note_fallback(state,window,config,*,previous=None,continuation=False,failed=
     if window.get("initial_backfill"):
         if failed:
             return
-        # A terminal response commits the entire remaining window, even if
-        # empty. Keep that tail uncertain in case FX silently omitted posts.
-        if continuation:
-            begin=window.get("reached_at",end)
+        # FX starts over at the head on failover. Save the original
+        # provider cursor privately before any FX cursor replaces it.
+        if cursor and (cursor.get("cursor") or "").startswith(TWEX_PREFIX):
+            state.setdefault("twex_resume",{"cursor":cursor,"reached_at":previous})
+        if not continuation:
+            resume=state.pop("twex_resume",{})
+            _queue_history(state,begin,end,config.recovery_history_limit,resume.get("cursor"),resume.get("reached_at"))
+            return
+        begin=window.get("reached_at",end)
         end=previous or end
+    elif state.get("backfill_end"):
+        begin=max(begin,state["backfill_end"])
     if begin>=end:
         return
     merged=[]
@@ -129,13 +178,32 @@ def note_fallback(state,window,config,*,previous=None,continuation=False,failed=
         else:
             merged.append((a,b))
     _store_gaps(state,merged,config.recovery_history_limit)
-    if end==window["end"]:
-        state["verify_open"]=True
+
+
+def settle_history_page(state,window,plan,continuation,next_due):
+    """Park a provider-specific continuation outside the live checkpoint."""
+    retry=state["history_retry"]
+    if continuation:
+        retry.update(cursor=plan["cursor"],pages=window["pages"],counts=window["counts"],
+                     reached_at=window.get("reached_at"))
+        if retry["live_due"]<=next_due:
+            retry.pop("live_due")
+    else:
+        state.pop("history_retry")
+        # The profile may stop before the requested floor. Show the unconfirmed
+        # dates for manual recovery without buying a dated search.
+        oldest=window.get("reached_at",window["end"])
+        if not plan["backfill_page"]["has_older"] and oldest>window["begin"]:
+            state["history_shortfall"]={"begin":window["begin"],"end":oldest}
+    return reset_cursor(plan["cursor"])
 
 
 def complete_scan(state,window):
     """Coverage is committed only after the final page's intake settles."""
     backend=window.get("backend")
+    if window.get("initial_backfill"):
+        state["backfill_end"]=window["end"]
+        state.pop("twex_resume",None)
     if backend in ("twitter","twexapi"):
         checked=state.setdefault("timeline_checked",{})
         checked[backend]=max(window["end"],checked.get(backend,""))
@@ -152,17 +220,11 @@ def complete_scan(state,window):
             state.pop("verify_since")
             state.pop("verify_until")
     elif state.get("verify_since"):
-        # Include the interval since the last fallback. A long outage can
-        # exceed the available profile depth during the first catch-up scan.
-        rest=state.get("verify_remaining")
-        last=rest[-1][1] if rest else state["verify_until"]
-        if backend=="twexapi" and state.get("verify_open") and window["end"]>last:
-            if rest:
-                rest[-1]=[rest[-1][0],window["end"]]
-            else:
-                state["verify_until"]=window["end"]
-            state.pop("verify_open")
-        state["verify_due"]=backend=="twexapi" and not state.get("verify_open")
+        # A fresh successful profile pass already covered the new end.
+        # Do not extend the paid search through that pass.
+        if backend=="twexapi":
+            state.pop("verify_open",None)
+        state["verify_due"]=backend=="twexapi"
 
 
 def live_provider(config,account,state):

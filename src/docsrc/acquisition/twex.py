@@ -320,7 +320,7 @@ def supports_lookup(url: str) -> bool:
 
 
 def route(state: Path, enabled: bool, get, *, history: bool = False, check_balance: bool = False,
-          search_until: int | None = None, search_since: int | None = None, include_reposts: bool = False):
+          require_twex: bool = False, search_until: int | None = None, search_since: int | None = None, include_reposts: bool = False):
     """Route shared fetcher requests. A continuation always belongs to one provider."""
     def request(url: str, size: int, host: str) -> bytes:
         parts = urlsplit(url)
@@ -332,7 +332,7 @@ def route(state: Path, enabled: bool, get, *, history: bool = False, check_balan
             query = parse_qs(parts.query)
             cursor = query.get("cursor", [""])[0]
             if cursor and not cursor.startswith(PREFIX):
-                if search_since is not None:
+                if require_twex or search_since is not None:
                     raise network.ProviderResponseError("Unexpected FxTwitter cursor during TwexAPI gap check")
                 return get(url, size, host)
             if enabled and check_balance and not cursor:
@@ -359,7 +359,9 @@ def route(state: Path, enabled: bool, get, *, history: bool = False, check_balan
             return get(url, size, host)
         # A reconciliation page must come from the dated search. A timeline
         # fallback could mark the very same missing posts as verified.
-        if timeline and search_since is not None:
+        if timeline and require_twex and not enabled:
+            raise network.ProviderResponseError("TwexAPI unavailable for historical pagination")
+        if timeline and (require_twex or search_since is not None):
             if not enabled:
                 raise network.ProviderResponseError("TwexAPI unavailable for timeline reconciliation")
             return get(endpoint, size, HOST, payload=payload)
