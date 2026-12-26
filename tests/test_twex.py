@@ -1083,6 +1083,30 @@ class TwexTest(unittest.TestCase):
         self.assertEqual(self.poll()["authors"][0]["routing"]["checks"],1)
         self.assertEqual(self.calls,[twex.BALANCE,twex.PAGE])
 
+    def test_manual_poll_records_actual_hourly_gate_and_releases_on_auto(self):
+        item=self.s.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="from_now",
+            settings={"backend":"adaptive","accounts":[{"author_url":"https://x.com/Fixture",
+                "media":"none","include_thread":False}]}))
+        self.now+=timedelta(minutes=15)
+        archive.set_quota(self.db,"twitter",self.now,240,10)
+        with self.db:
+            self.db.execute("UPDATE archive_provider_quota SET live_attempts=240 WHERE provider='twitter'")
+        def attempt():
+            return self.s.poll(LOCAL_OWNER,item["id"],author_url="https://x.com/Fixture")
+        result=attempt()
+        self.assertEqual(result["deferred_backend"],"twitter")
+        self.assertEqual(result["deferred_until"],archive.stamp(self.now+timedelta(minutes=45)))
+        self.assertEqual(result["wait_reason"],"hourly_cutoff")
+        self.assertFalse(self.calls)
+        restored=archive.set_quota(self.db,"twitter",self.now,None,10)
+        self.assertEqual(restored["requests_per_hour"],7200)
+        self.assertEqual(restored["live_attempts"],240)
+        self.assertNotIn("deferred_reason",attempt())
+        self.assertEqual(len(self.calls),1)
+        self.assertIn(twex.FX,self.calls[0])
+        run=self.s.live_polls.view("reference",item["generation"])[1]
+        self.assertEqual((run["deferred_backend"],run["request_count"],run["request_limit"]),("twitter",240,240))
+
     def test_adaptive_disable_checks_preserves_paid_fallback(self):
         self.s.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="from_now",
             settings={"backend":"adaptive","verification_hours":0,"accounts":[

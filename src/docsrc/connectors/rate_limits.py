@@ -51,9 +51,13 @@ def policy(provider):
 class Deferred(Exception):
     """An existing gate blocked a request before any provider I/O."""
 
+    def __init__(self, until, provider=None):
+        super().__init__(until)
+        self.provider = provider
 
-def defer(now, delay):
-    raise Deferred(stamp(now + timedelta(seconds=delay)))
+
+def defer(now, delay, provider=None):
+    raise Deferred(stamp(now + timedelta(seconds=delay)), provider)
 
 
 def state_path(db):

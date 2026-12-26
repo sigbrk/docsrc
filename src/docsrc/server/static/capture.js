@@ -5128,7 +5128,11 @@ function connectorDue(item,source,inProgress=false){
   if(due>now)return [label,shortDate(source.due_at)];
   if(source.author_url&&["discovering","admitting"].includes(item.progress?.phase))
     return [label,"Waiting for current poll","warn"];
-  if(!source.pending_batch&&gate>now)return [label,"Due · provider pacing","warn"];
+  if(!source.pending_batch&&gate>now){
+    const backend=item.backend_telemetry?.find(b=>b.id===source.effective_backend);
+    if(backend?.rate?.reason==="hourly_cutoff")return [label,backend.label+" hourly limit · "+shortDate(backend.next_at),"warn"];
+    return [label,"Due · provider pacing","warn"];
+  }
   const minutes=Math.floor((now-due)/60000);
   return [label,minutes?"Due · "+connectorMinutes(minutes)+" overdue":"Due now","warn"];
 }
@@ -5249,6 +5253,14 @@ function requestMember(item,run){
   const hostMatches=!run.source_ref&&isFeedKind(kind)?members.filter(a=>new URL(a.author_url).hostname===run.source):[];
   return member||(run.response_id&&hostMatches.find(a=>a.last_poll_error?.response_id===run.response_id))||
     (hostMatches.length===1?hostMatches[0]:null);
+}
+function pollWaitLabel(item,run){
+  const backend=item.backend_telemetry?.find(b=>b.id===(run.deferred_backend||run.quota_provider));
+  const reason=run.wait_reason;
+  const label=reason==="hourly_cutoff"?"Hourly limit reached":reason==="cooldown"?"Rate limited":
+    reason==="provider_backoff"?"Provider backoff":reason==="adaptive_backoff"?"Adaptive backoff":"Provider pacing";
+  const usage=reason==="hourly_cutoff"&&run.request_limit?run.request_count+" / "+run.request_limit:"";
+  return [backend?.label,label,usage].filter(Boolean).join(" · ");
 }
 function livePollView(item,run,history=false){
   const now=connectorNow(item),kind=item.definition.kind,archive=run.origin==="archive";
@@ -5412,7 +5424,7 @@ function livePollView(item,run,history=false){
     const timed=!["allocation_disabled","allocation_too_small","live_poll_due"].includes(run.wait_reason);
     const spacing=archive&&["archive_pacing","provider_pacing"].includes(run.wait_reason);
     if(spacing)tone="neutral";
-    row("end",ended,archive?"Archive waiting":run.code==="provider_pacing"?"Provider pacing":"No source due",
+    row("end",ended,archive?"Archive waiting":run.code==="provider_pacing"?pollWaitLabel(item,run):"No source due",
         [waiting?"Manual poll waiting":reason||(run.fallback_reason?"":"No request sent"),run.fallback_reason,
          timed&&Date.parse(run.due_at)>now?"Eligible "+pollDue(run.due_at,now):""].filter(Boolean).join(" · "),tone,null,
         run.fallback_reason?{step:"Fallback",detail:run.fallback_reason,warning:true,...run.fallback_error}:null);
@@ -5444,8 +5456,10 @@ function liveSchedulerText(item,active,stale){
   const noPoll=!item.due_at||item.authors&&!item.authors.some(a=>a.enabled||a.pending_batch);
   if(noPoll&&job)return archiveProgressStatus(item,job)+(job.wait?.until?" · "+pollDue(job.wait.until,now):"");
   if(noPoll)return check+" · No poll scheduled";
-  if(!item.pending_batch&&Date.parse(item.provider_next_at)>Math.max(now,Date.parse(item.due_at)))
-    return wait("Provider pacing ends",item.provider_next_at);
+  if(!item.pending_batch&&Date.parse(item.provider_next_at)>Math.max(now,Date.parse(item.due_at))){
+    const gate=item.backend_telemetry?.find(b=>b.next_at===item.provider_next_at);
+    return wait(gate?pollWaitLabel(item,{deferred_backend:gate.id,wait_reason:gate.rate?.reason}):"Provider pacing ends",item.provider_next_at);
+  }
   if(Date.parse(item.due_at)>now)return check+" · Next poll "+pollDue(item.due_at,now);
   return check+" · Poll due";
 }
@@ -5629,15 +5643,15 @@ function syncRunHistory(recent,item,history){
       record.open=index===0;
       record.ontoggle=()=>{if(!record.open)record.autoOpen=false;};
       record.autoOpen=record.open;
-      const summary=append(record,"summary",pollTime(run.started_at)+" · ");
+      const summary=append(record,"summary","");
+      append(summary,"time",pollTime(run.started_at));
       if(recent.classList.contains("poll-history")){
         syncPollSource(append(summary,"span",""),item,view);
-        summary.append(" · ");
       }
       const request=run.steps.find(s=>s.timeline)||run.steps.find(s=>s.host);
-      const provider=({"api.twexapi.io":"TwexAPI","api.fxtwitter.com":"FxTwitter"})[request?.host]||request?.host;
+      const provider=run.code==="provider_pacing"?pollWaitLabel(item,run):({"api.twexapi.io":"TwexAPI","api.fxtwitter.com":"FxTwitter"})[request?.host]||request?.host;
       const credits=request?.timeline?.estimated_credits;
-      summary.append([view.task,view.context,provider,view.state,credits!=null?formatNumber(credits)+" est. credits":"",
+      append(summary,"span",[view.task,view.context,provider,view.state,credits!=null?formatNumber(credits)+" est. credits":"",
         view.duration].filter(Boolean).join(" · "));
       summary.dataset.tone=view.tone;
       renderPollSteps(append(record,"ol",""),view.rows);
@@ -5695,6 +5709,7 @@ function backendRates(body,b,item){
   if(!r)return;
   const auto=r.automatic,manual=r.overrides;
   connectorFacts(body,[
+    ...(manual?.requests_per_hour&&auto&&!("tier" in auto)?[["Automatic rate",rateText(auto.requests_per_hour)]]:[]),
     ...(auto&&"tier" in auto?[["Detected plan",auto.tier?humanLabel(auto.tier):"Unknown · Starter defaults"],
       ["Automatic rate",rateText(auto.requests_per_hour)],
       ...(auto.reported_per_minute?[["Reported limit",formatNumber(auto.reported_per_minute)+"/min"]]:[])]:[]),
@@ -5710,6 +5725,9 @@ function backendRates(body,b,item){
     ["Rate status",r.reason?humanLabel(r.reason):"Normal"],
     ...(r.level?[["Recovery",r.successes+" / "+r.recovery_successes+" successes to ease backoff"]]:[]),
     ...(b.next_at>item.status_at?[["Next request",dateStamp(b.next_at)]]:[])]);
+  if(b.id==="twitter"&&manual?.requests_per_hour<auto?.requests_per_hour)
+    quietText(body,"This manual cap includes thread and post lookups. Set Hourly request limit to Auto for "+
+      formatNumber(auto.requests_per_hour)+" requests per hour. The profile page gap stays in effect.");
   button(body,"Edit request limit",()=>editArchiveQuota(b.quota||{
     provider:b.id,requests_per_hour:r.configured_per_hour,share_percent:0,rate:r},b.label,!b.quota),"quiet");
 }
@@ -5761,7 +5779,8 @@ function backendTelemetry(row,item,before){
       ["Next live slot",b.next_at>item.status_at?dateStamp(b.next_at):"Now"],
       ...(q?[["Requests this hour",(q.live_attempts+q.archive_attempts)+" / "+q.effective_requests_per_hour],
              ["Archive this hour",q.archive_attempts+" / "+q.archive_limit],
-             ["Archive eligibility",q.wait_reason?humanLabel(q.wait_reason)+(q.available_at>item.status_at?" · "+dateStamp(q.available_at):""):"Now"]]:[])]);
+             ["Archive eligibility",!q.wait_reason?"Now":q.available_at>item.status_at?
+               dateStamp(q.available_at,humanLabel(q.wait_reason)+" · "):humanLabel(q.wait_reason)]]:[])]);
     if(b.id==="twexapi"){
       const line=quietText(body,(t?.credits==null?"Balance unavailable":formatNumber(t.credits)+" credits")+" · ");
       const topUp=append(line,"a","Top up at TwexAPI");topUp.href="https://twexapi.io/dashboard";topUp.target="_blank";topUp.rel="noopener noreferrer";
@@ -6531,7 +6550,7 @@ function renderConnectorsContent(items,force=false){
       const stillHere=()=>sameWorkspace()&&connectorLoad===load&&activePage==="connectors-page";
       const order=a=>twitter?xPollTiers.findIndex(([tier])=>tier===xPollTier(a)):Number(!a.priority);
       const targets=sweep?[...batches,...item.authors.filter(a=>a.enabled&&!a.pending_batch).sort((a,b)=>order(a)-order(b))]:
-        [{author_url:authorUrl,enabled:item.authors?.find(a=>a.author_url===authorUrl)?.enabled??true}];
+        [item.authors?.find(a=>a.author_url===authorUrl)||{author_url:authorUrl,enabled:true}];
       if(!targets.length)return;
       const queues=new Map(),outcomes=new Map();
       for(const target of targets){
@@ -6557,7 +6576,7 @@ function renderConnectorsContent(items,force=false){
       }
       async function runQueue(queue,service){
         let result,stop=null,revision=item.revision,latest=item;
-        const schedule=()=>result.backend_telemetry?.find(b=>b.id===service);
+        const schedule=()=>result.backend_telemetry?.find(b=>b.id===(result.deferred_backend||service));
         while(queue.length&&sameWorkspace()){
           const target=queue.shift(),url=target.author_url;
           if(action==="poll"&&url&&latest!==item){
@@ -6591,8 +6610,8 @@ function renderConnectorsContent(items,force=false){
             if(!sameWorkspace())return;
             if(action!=="poll"||result.deferred_reason!=="provider_pacing")break;
             const delay=Date.parse(result.deferred_until)-Date.now()+150;
-            const waitLimit=(result.provider_schedule?.page_gap_seconds??15)*1000+1000;
             const timing=schedule();
+            const waitLimit=(timing?.rate?.page_gap_seconds??result.provider_schedule?.page_gap_seconds??15)*1000+1000;
             if(!(timing?timing.rate?.blocked_until||timing.pause_until||timing.backoff_until:result.provider_pause_until||result.provider_backoff_until)&&Number.isFinite(delay)&&delay<=waitLimit&&pacingRetries++<4){
               progressNotice(operationId,operationTitle,{state:"waiting",value:outcomes.size,total:sweep?targets.length:null,detail:"Waiting for provider pacing"});
               await new Promise(resolve=>setTimeout(resolve,Math.max(150,delay)));
@@ -6611,7 +6630,7 @@ function renderConnectorsContent(items,force=false){
           // or newly paused members instead of aborting unrelated authors.
           revision=result.revision;latest=result;
           if(result.deferred_reason){
-            stop=result.deferred_reason==="provider_pacing"?"Provider pacing: retry after "+shortDate(result.deferred_until):
+            stop=result.deferred_reason==="provider_pacing"?pollWaitLabel(result,result)+" · Retry after "+shortDate(result.deferred_until):
               "No active author eligible for polling.";
             break;
           }
@@ -7606,7 +7625,7 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
     const hybrid=control(toggles,"Prefer FxTwitter for thread lookups",values.hybrid_threads??false,{type:"checkbox"});
     help(hybrid,"Applies to polling, backfill and historical archival. Try FxTwitter first for threads and individual posts, then TwexAPI on failure. Backfill and archival can buffer pages ahead.");
     append(adaptive.parentElement,"small","Adjust poll intervals to each author’s activity. The backend choice stays the same.");
-    append(hybrid.parentElement,"small","Try free lookups first, including during backfill and archival. TwexAPI handles failures when enabled.");
+    append(hybrid.parentElement,"small","For hybrid fetching, choose TwexAPI with FxTwitter fallback above and enable this option. TwexAPI gets pages and FxTwitter tries threads and posts first.");
     const intervals=section("Polling intervals");
     quietText(intervals,"Standard and Low tiers batch new posts up to their page target. High priority and fixed intervals skip batching.");
     function timing(parent,key,label,scale,description){

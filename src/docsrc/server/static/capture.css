@@ -187,7 +187,7 @@ pre.source-preview{font:14px/1.7 -apple-system,BlinkMacSystemFont,"Segoe UI",sys
 :is(.connector-facts>div>dt,.count-strip>div>span:first-child){align-self:end}
 .connector-facts dt{color:var(--muted);font-size:12px;margin:0 0 3px;overflow-wrap:anywhere}
 .connector-facts dd{margin:0;font-weight:600;font-variant-numeric:tabular-nums;overflow-wrap:anywhere;line-height:1.45}
-.connector-group .watched-author>.connector-facts{margin-top:16px;grid-template-columns:repeat(auto-fit,minmax(min(100%,145px),1fr))}
+.connector-group .watched-author>.connector-facts{margin-top:16px}
 .connector-scheduler-status>.connector-facts{grid-template-columns:repeat(auto-fit,minmax(min(100%,135px),1fr))}
 @container metrics (min-width:580px){
   #connector-classifier>.connector-facts{grid-template-columns:repeat(4,minmax(0,1fr))}
@@ -262,12 +262,12 @@ button.connector-error-control[data-tone=neutral]{--danger:var(--muted);--danger
 .source-results .panel-stat-section>h4,.source-acceptance .connector-accepted-metric>span{
   display:block;color:var(--muted);font-size:12px;font-weight:600;line-height:1.4;margin:0 0 6px}
 .source-acceptance{font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
-.source-acceptance .acceptance-by-type{grid-template-columns:1fr auto}
+.source-acceptance .acceptance-by-type{grid-template-columns:minmax(0,1fr) minmax(0,2fr);overflow-wrap:anywhere}
 .source-acceptance .acceptance-by-type span{color:var(--muted)}
 .source-acceptance .acceptance-by-type b{text-align:right}
 .source-acceptance .source-ratio,.source-acceptance .connector-accepted-metric>div>strong{font-size:19px;line-height:1.35}
 .source-results .count-strip{display:flex;flex-direction:column;gap:4px}
-.source-results .count-strip>div{display:flex;align-items:baseline;justify-content:space-between;gap:10px}
+.source-results .count-strip>div{display:grid;grid-template-columns:minmax(0,2fr) minmax(0,1fr);grid-template-rows:auto;align-items:baseline;gap:10px;overflow-wrap:anywhere}
 .source-results .count-strip>div>span:first-child{min-height:0;margin:0;align-self:baseline}
 .source-results .count-strip>div strong{font-size:13px;text-align:right}
 @container metrics (min-width:620px){
@@ -1160,9 +1160,9 @@ html:has(.source-inspector[open]){overflow:hidden}
 #connector-list .connector-header-card>p{margin:0;order:3;flex-basis:100%}
 #connector-list .connector-header-card:has(form){display:block}
 #connector-list .connector-backends>.desk-tabs{margin-bottom:12px}
-#connector-list .connector-backends .table-scroll{margin-block:8px;max-height:24rem;overflow:auto;overflow-anchor:none}
+#connector-list .connector-backends .table-scroll{scrollbar-gutter:stable;margin-block:8px;max-height:24rem;overflow:auto;overflow-anchor:none}
 #connector-list .connector-backends .table-scroll table{table-layout:fixed;min-width:54rem;--table-inset:6px}
-#connector-list .connector-backends th button.table-sort{max-width:100%;overflow-wrap:anywhere}
+#connector-list .connector-backends th button.table-sort{max-width:100%;overflow-wrap:normal;padding-inline:3px;letter-spacing:0}
 #connector-list .connector-backends .backend-comparison td{height:5.2em;vertical-align:middle}
 #connector-list .connector-backends .backend-comparison th:nth-child(7){width:16%}
 #connector-list .connector-backends .backend-requests table{min-width:66rem}
@@ -1181,7 +1181,7 @@ html:has(.source-inspector[open]){overflow:hidden}
 .x-backfill .window-progress{grid-template-columns:2fr 1.4fr .75fr 1fr;margin-top:12px}
 .x-backfill .window-progress dd{font-size:15px}
 .x-backfill .window-progress>div:first-child dd{color:var(--accent)}
-.x-backfill .window-outcomes{grid-template-columns:repeat(auto-fit,minmax(min(100%,260px),1fr));margin-block:14px 0}
+.x-backfill .window-outcomes{grid-template-columns:repeat(auto-fill,minmax(min(100%,260px),1fr));margin-block:14px 0}
 .coverage-interval{display:grid;grid-template-columns:8em 20em minmax(0,1fr);gap:4px 12px;padding-block:5px;line-height:1.45;font-size:12px}
 .coverage-interval>span:last-child{color:var(--muted)}
 @container (max-width:650px){
@@ -1218,7 +1218,13 @@ html:has(.source-inspector[open]){overflow:hidden}
 #dashboard .desk-grid{--table-inset:8px}
 #dashboard .desk-grid :is(th,td){padding-block:6px}
 #dashboard .run-history details{padding-block:9px;border-top:1px solid var(--border)}
-#dashboard .run-history summary{cursor:pointer}
+#dashboard .run-history summary{cursor:pointer;display:grid;grid-template-columns:7.5em minmax(0,1fr) 1em;gap:8px;align-items:start;overflow-wrap:anywhere}
+#dashboard .poll-history summary{grid-template-columns:7.5em minmax(0,22%) minmax(0,1fr) 1em}
+@media(max-width:640px){
+  #dashboard .run-history summary{grid-template-columns:7em minmax(0,1fr) 1em}
+  #dashboard .poll-history summary>span:last-child{grid-column:1/3}
+  #dashboard .run-history summary::after{grid-column:3;grid-row:1}
+}
 #dashboard .run-history summary[data-tone=danger]{color:var(--danger)}
 #dashboard .run-history>h5{display:flex;align-items:center;gap:8px;height:2.5rem;margin:0;flex-wrap:nowrap}
 .run-history>h5 span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -1278,6 +1284,17 @@ html:has(.source-inspector[open]){overflow:hidden}
 #dashboard .queue-search :is(input[type=search],button:not(.search-clear)){height:36px}
 #dashboard .desk-grid th button{min-width:max-content;white-space:nowrap;overflow-wrap:normal}
 #dashboard .desk-grid th{width:auto;white-space:nowrap}
+#dashboard .monitor-table .desk-grid table{table-layout:fixed}
+#dashboard .monitor-table .desk-grid :is(td,th,td button,.state-pill,th button){
+  min-width:0;max-width:100%;white-space:normal;overflow-wrap:anywhere;text-overflow:clip
+}
+#dashboard .monitor-table .desk-grid td{width:auto;vertical-align:top}
+#dashboard .monitor-table .desk-grid td button{text-align:left}
+#dashboard .monitor-table .desk-grid th button{overflow-wrap:normal}
+#dashboard .source-inspector{scrollbar-gutter:stable}
+#connector-list .watched-author .table-scroll table{table-layout:fixed}
+#connector-list .watched-author .table-scroll :is(td,th){white-space:normal;overflow-wrap:anywhere}
+.watched-author .connector-facts:not(.window-progress,.window-outcomes),.connector-group .watched-author>.connector-facts{grid-template-columns:repeat(auto-fill,minmax(min(100%,145px),1fr))}
 #dashboard .overview-panel,#dashboard .overview-jumps{margin-block:0}
 @media(max-width:780px){
   #dashboard .queue-search :is(input[type=search],button:not(.search-clear)){height:42px}

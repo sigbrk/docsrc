@@ -243,7 +243,18 @@ active author schedules a TwexAPI retry when credits are available. After
 successive failures the author uses TwexAPI for 15 minutes, 1 hour, 6 hours,
 then 24 hours before trying FxTwitter again on a due poll. A successful free
 poll resets the delay. Initial backfills and full archives prefer TwexAPI.
-The separate adaptive poll interval setting controls frequency.
+The separate adaptive poll interval setting controls frequency. A local hourly
+cutoff can defer a poll before any request goes out. It does not count as a
+failed request or trigger a paid retry. The ladder records the backend and
+usage at the time of the wait. The displayed time is the earliest eligibility,
+and a deferred manual click does not schedule a new poll for that time.
+
+For TwexAPI timeline pages with free lookups first, choose **TwexAPI with
+FxTwitter fallback** and enable **Prefer FxTwitter for thread lookups**. Check
+individual author overrides too. In **Telemetry → FxTwitter → Edit request
+limit**, setting **Hourly request limit** to **Auto** restores the 7,200/hour
+local budget without changing the profile page gap. Save to apply across
+collections. Requests already made this hour still count.
 
 **Adaptive paid verification** defaults to daily for every author. Change it
 in Connector settings or set `verification_hours` in `[settings]` (1–168 hours,

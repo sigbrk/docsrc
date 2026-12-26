@@ -1822,7 +1822,50 @@ async function assertArchiveHttpInspector(page,publication){
       await page.goForward();
       await card.locator(".backend-comparison").waitFor({timeout:5000});
       await providerView(card,"sources");
+      await card.locator(".monitor-table table").evaluate(table=>{
+        const widths=()=>Array.from(table.rows[0].cells,c=>c.offsetWidth).join();
+        const before=widths(),old=connectorItems,items=structuredClone(old);
+        try{
+          const group=table.closest(".connector-group");
+          const item=items.find(i=>i.definition.kind==="twitter");
+          const backend=item.backend_telemetry.find(b=>b.id==="twitter");
+          backend.rate.reason="hourly_cutoff";
+          backend.next_at="2099-01-01T12:00:00Z";
+          item.authors[0].effective_backend="twitter";
+          item.authors[0].provider_next_at=backend.next_at;
+          item.authors[0].due_at="2000-01-01T00:00:00Z";
+          item.authors[0].last_success="2000-01-01T00:00:00Z";
+          const view=livePollView(item,{origin:"manual",outcome:"deferred",started_at:item.status_at,
+            finished_at:item.status_at,code:"provider_pacing",deferred_backend:"twitter",
+            wait_reason:"hourly_cutoff",request_count:240,request_limit:240,steps:[]});
+          if(!view.rows.at(-1).label.includes("FxTwitter · Hourly limit reached · 240 / 240"))
+            throw Error("Missing provider gate");
+          renderConnectors(items,true);
+          const updated=group.querySelector(".monitor-table table");
+          if(!before||before!==Array.from(updated.rows[0].cells,c=>c.offsetWidth).join())
+            throw Error("Changing source status moved columns");
+          const text=updated.querySelector("td button");
+          text.textContent="verylongsource".repeat(10);
+          if(text.scrollWidth>text.clientWidth+1||getComputedStyle(text).whiteSpace==="nowrap")
+            throw Error("Long source label did not wrap");
+        }finally{renderConnectors(old,true);}
+      });
       await providerView(card,"telemetry");
+      await backendTabs.getByRole("button",{name:"FxTwitter",exact:true}).click();
+      const fxLimits=page.getByRole("dialog",{name:"FxTwitter archive quota"});
+      const fxEdit=card.getByRole("button",{name:"Edit request limit"});
+      await fxEdit.click();
+      const fxHourly=fxLimits.getByRole("slider",{name:"Hourly request limit"});
+      await fxHourly.press("Home");
+      for(let i=0;i<8;i++)await fxHourly.press("ArrowRight");
+      assert.match(await fxHourly.getAttribute("aria-valuetext"),/^240/);
+      await fxLimits.getByRole("button",{name:"Save",exact:true}).click();
+      await card.getByText(/This manual cap includes thread/).waitFor({timeout:4000});
+      await fxEdit.click();
+      await fxLimits.getByRole("button",{name:"Use automatic limits"}).click();
+      assert.match(await fxHourly.getAttribute("aria-valuetext"),/^Auto · 7,?200/);
+      await fxLimits.getByRole("button",{name:"Save",exact:true}).click();
+      await card.getByText(/7,?200\/h .*Auto/).first().waitFor({timeout:4000});
       await backendTabs.getByRole("button",{name:"TwexAPI",exact:true}).click();
       const limits=page.getByRole("dialog",{name:"TwexAPI archive quota"});
       const editLimits=card.getByRole("button",{name:"Edit request limit"});

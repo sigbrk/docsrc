@@ -2591,9 +2591,9 @@ class Scheduler:
             rate=rate_limits.limits(self.db,provider,now)
             endpoint_gate=rate["endpoint_next_at"].get(endpoint)
             if endpoint_gate and endpoint_gate>_stamp(now):
-                raise rate_limits.Deferred(max(rate["next_at"],endpoint_gate))
+                raise rate_limits.Deferred(max(rate["next_at"],endpoint_gate),provider)
             if rate["blocked_until"] or datetime.fromisoformat(rate["next_at"])>=lease.deadline:
-                raise rate_limits.Deferred(rate["next_at"])
+                raise rate_limits.Deferred(rate["next_at"],provider)
             if reserve:
                 archive.live_attempt(self.db,provider,now,lease.instance_id,endpoint)
             return dict(rate,interval_seconds=rate_limits.worker_gap(rate,now))
@@ -2605,7 +2605,7 @@ class Scheduler:
         group=rate_limits.policy(provider).endpoint_group
         endpoint=group(url) if group else None
         with pacing.request(self.library.installation.state,provider,lambda: mutate(check),endpoint=endpoint,
-                            on_defer=lambda delay:rate_limits.defer(self.clock(),delay)):
+                            on_defer=lambda delay:rate_limits.defer(self.clock(),delay,provider)):
             mutate(lambda: check(reserve=True))
             try:
                 yield
@@ -2863,6 +2863,25 @@ class Scheduler:
         return run_inline(self.poll_steps(actor,instance_id,expected_revision=expected_revision,
             expected_generation=expected_generation,manual=manual,author_url=author_url),provider_reads=True)
 
+    def _deferred_poll(self,row,live,due,provider=None,*,reason="provider_pacing",fallback=None):
+        """Keep the actual gate and its counters with this attempt across quota resets."""
+        view=self._view(row)
+        details={}
+        if reason=="provider_pacing":
+            services=view.get("backend_telemetry",[])
+            if provider is None and len(services)==1:
+                provider=services[0]["id"]
+            backend=next((b for b in services if b["id"]==provider),None)
+            if backend:
+                rate=backend["rate"]
+                details.update(deferred_backend=provider,wait_reason=rate["reason"] or "provider_pacing")
+                if rate["reason"]=="hourly_cutoff":
+                    details.update(request_count=rate["attempts"],request_limit=rate["configured_per_hour"])
+        if live:
+            live.finish("deferred",code=reason,due_at=due,**details,
+                        **({"fallback_reason":fallback} if fallback else {}))
+        return {**view,"deferred_until":due,"deferred_reason":reason,**details}
+
     def poll_steps(self,actor: Actor,instance_id: str,*,expected_revision: int | None=None,
                    expected_generation: str | None=None,manual: bool=True,author_url: str | None=None,
                    backend=None,mutate: Callable=lambda work:work()):
@@ -2894,10 +2913,12 @@ class Scheduler:
             if paced or author_key is None:
                 reason="provider_pacing" if paced else "no_author_due"
                 due=gate if paced else ws.schedule_due(config,accounts,instant)
-                if manual:
-                    self.live_polls.start(row["collection"],row["generation"],kind,author_key,"manual").finish(
-                        "deferred",code=reason,due_at=due)
-                return {**self._view(row),"deferred_until":due,"deferred_reason":reason}
+                live=self.live_polls.start(row["collection"],row["generation"],kind,author_key,"manual") if manual else None
+                provider=backend
+                if author_key and len(backends(self.registry[kind]))>1:
+                    member=next(a for a in config.accounts if ws.member_key(a)==author_key)
+                    provider=self.registry[kind].backend_selector(config,self.library.installation.state)(member,accounts[author_key])
+                return self._deferred_poll(row,live,due,provider,reason=reason)
         elif author_url is not None:
             raise ValueError("source selection requires a watch-list connector")
         elif not self._pending_sources(instance_id):
@@ -2905,7 +2926,7 @@ class Scheduler:
             kind=json.loads(row["definition"])["kind"]
             gate=rate_limits.live_gate(self.db,kind,instant)
             if gate>_stamp(instant):
-                return {**self._view(row),"deferred_until":gate,"deferred_reason":"provider_pacing"}
+                return self._deferred_poll(row,None,gate,kind)
         lease=self._claim(actor,instance_id,expected_revision,expected_generation,author_key=author_key)
         live=self.live_polls.start(lease.definition.collection,lease.generation,lease.definition.kind,
             author_key,"manual" if manual else "scheduled",lease.page,mutate=mutate)
@@ -3022,8 +3043,7 @@ class Scheduler:
                                 (due,instance_id))
                 if author_key:
                     self._checkpoint_author(lease)
-            live.finish("deferred",code="provider_pacing",due_at=due)
-            return {**self._view(self._row(instance_id)),"deferred_until":due,"deferred_reason":"provider_pacing"}
+            return self._deferred_poll(self._row(instance_id),live,due,wait.provider)
         except FallbackDeferred as wait:
             due=wait.args[0]
             with self.db:
@@ -3033,8 +3053,7 @@ class Scheduler:
                 self.db.execute("UPDATE connector_runtime SET due_at=?,counts=? WHERE instance_id=?",
                                 (due,_json(root),instance_id))
                 self._checkpoint_author(lease)
-            live.finish("deferred",code="provider_pacing",due_at=due,fallback_reason="Waiting for FxTwitter")
-            return {**self._view(self._row(instance_id)),"deferred_until":due,"deferred_reason":"provider_pacing"}
+            return self._deferred_poll(self._row(instance_id),live,due,"twitter",fallback="Waiting for FxTwitter")
         except LeaseLost:
             raise
         except Exception as exc:

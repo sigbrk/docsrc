@@ -1228,9 +1228,9 @@ const desk=(()=>{
     ];
     if(kind==="twitter")columns.splice(2,0,["Tier",s=>xPollTier(s)]);
     if(item.backend_telemetry?.length>1){
-      const label=id=>item.backend_telemetry.find(b=>b.id===id)?.label||"—";
+      const label=id=>id==="adaptive"?"Adaptive":item.backend_telemetry.find(b=>b.id===id)?.label||"—";
       columns.splice(2,0,["Backend",s=>label(s.configured_backend)+(s.backend_override?" · override":" · default")],
-        ["Last used",s=>label(s.last_backend)+(s.last_backend&&s.last_backend!==s.configured_backend?" · fallback":"")]);
+        ["Last used",s=>label(s.last_backend)+(s.last_backend&&s.configured_backend!=="adaptive"&&s.last_backend!==s.configured_backend?" · fallback":"")]);
     }
     const ordered=orderWatchMembers(sources,connectorWatchOrder.get(item.generation));
     const root=el(parent,"div","monitor-table");
@@ -1260,7 +1260,20 @@ const desk=(()=>{
     const table=append(scroll,"table",""),head=append(append(table,"thead",""),"tr",""),body=append(table,"tbody","");
     const all=append(append(head,"th",""),"input","");all.type="checkbox";all.setAttribute("aria-label","Select visible sources");
     const visible=columns.filter(([name])=>!state.hide.includes(name));
-    for(const [name] of visible)append(head,"th",name);
+    // Derive widths from the column definition, never the current values.
+    const widths={"Source":185,"Status":125,"Backend":145,"Last used":145,"Tier":105,
+      "Last success":150,"Next poll":165,"Added":150,"Routing":150};
+    const cols=document.createElement("colgroup");
+    table.prepend(cols);
+    let total=44;
+    append(cols,"col","").style.width=total+"px";
+    for(const [name] of visible){
+      append(head,"th",name);
+      const width=Number(state.widths[name])||widths[name]||130;
+      append(cols,"col","").style.width=width+"px";
+      total+=width;
+    }
+    table.style.minWidth=total+"px";
     const boxes=new Map();
     function update(){
       const selected=[...boxes.keys()].filter(s=>state.selected.has(s.author_url));
@@ -1290,8 +1303,6 @@ const desk=(()=>{
       box.onchange=()=>{if(box.checked)state.selected.add(source.author_url);else state.selected.delete(source.author_url);update();};
       for(const [name,get] of visible){
         const value=get(source),cell=append(tr,"td","");
-        const width=Number(state.widths[name]);
-        if(width){cell.style.width=width+"px";cell.style.maxWidth=width+"px";}
         if(name==="Source"){
           const go=button(cell,value,()=>showSource(parent.parentElement,source.author_url),"quiet");
           go.title=source.author_url;
