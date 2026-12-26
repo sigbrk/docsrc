@@ -123,6 +123,11 @@ class TwitterSettings(Config):
     def hybrid(self,account: TwitterAccount) -> bool:
         return self.uses_twex(account) and (self.hybrid_threads if account.hybrid_threads is None else account.hybrid_threads)
 
+    def can_buffer(self,account: TwitterAccount,pages: int,size: int,budget: int) -> bool:
+        """Both historical paths count the active page and bound queued evidence."""
+        return (self.hybrid(account) and account.include_thread and pages<self.archive_buffer_pages
+                and size<min(8*1024**2,budget))
+
     @property
     def priority_count(self) -> int:
         return sum(a.priority for a in self.accounts)

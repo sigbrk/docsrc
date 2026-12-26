@@ -244,9 +244,8 @@ class TwitterHistory:
     def prefetch(self,state):
         """Use spare Twex slots for at most two pages behind the active page."""
         queue=state.get("prefetched",[])
-        if (not self.config.hybrid(self.account) or not self.account.include_thread
-                or not state["pending"] or state.get("search_until") or "verify_cursor" in state
-                or state.get("retry_fx") or state.get("prefetch_failed") or len(queue)+1>=self.config.archive_buffer_pages
+        if (not state["pending"] or state.get("search_until") or "verify_cursor" in state
+                or state.get("retry_fx") or state.get("prefetch_failed")
                 or self.quota_route(self.config,self.account,self.lib.installation.state)!="twexapi"):
             return None
         tail=queue[-1] if queue else state
@@ -254,7 +253,7 @@ class TwitterHistory:
                 or tail["pages"]>=self.config.archive_max_pages):
             return None
         # Keep the active request's byte budget independent of lookahead.
-        if len(json.dumps(queue))>=min(8*1024*1024,self.definition.budget.bytes):
+        if not self.config.can_buffer(self.account,len(queue)+1,len(json.dumps(queue)),self.definition.budget.bytes):
             return None
         checkpoint={k:tail[k] for k in ("cursor","seen","pages","exhausted")}
         checkpoint["recent_pages"]=state.get("recent_pages",[])

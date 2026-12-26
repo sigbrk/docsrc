@@ -189,7 +189,8 @@ def delivery_source_profile(db: sqlite3.Connection, collection: str, actor: str 
         if principal.startswith("connector-"):
             # A PubMed query is part of the generation's immutable discovery scope.
             receipt=db.execute("""SELECT json_extract(i.definition,'$.kind') AS platform,
-                coalesce(ci.source_key,CASE WHEN p.value IS NOT NULL THEN json_extract(b.plan,'$.author') END,
+                coalesce(ci.source_key,CASE WHEN p.value IS NOT NULL THEN coalesce(json_extract(b.plan,'$.buffered_for'),
+                        json_extract(b.plan,'$.author')) END,
                     d.author_key,CASE WHEN json_extract(i.definition,'$.kind')='pubmed'
                                       THEN json_extract(i.definition,'$.settings.query') END) AS locator
                 FROM connector_instances i

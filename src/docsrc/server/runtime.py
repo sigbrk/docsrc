@@ -62,7 +62,7 @@ class WriterDispatch:
     def __init__(self,db=None):
         self.queue=Queue()
         services=backend_lanes()
-        self.network_queues={lane:Queue() for lane in ("interactive","manual-media","poll","classification","recurring","capture","reply")}
+        self.network_queues={lane:Queue() for lane in ("interactive","manual-media","poll","backfill","classification","recurring","capture","reply")}
         self.network_queues.update({backend_lane(b,i):Queue() for b in services for i in range(MAX_WORKERS)})
         # Manual sweeps submit one request per service. Let the next free
         # slot take the next poll, with the same bounded input queue.
@@ -319,6 +319,7 @@ class Application:
     next_video_cleanup: float = 0.0
     video_cleanup_error: str | None = None
     tool_health: ToolHealth = field(default_factory=ToolHealth)
+    connector_scheduler: Scheduler | None = None
 
 
 def serve(state: Path,port: int=8765, *, lan: str | None=None, authentication: str | None=None,
@@ -362,7 +363,7 @@ def serve(state: Path,port: int=8765, *, lan: str | None=None, authentication: s
         inbox_classifications=InboxClassifications(lib)
         app=Application(lib,credentials,Sessions(credentials,trusted=authentication=="trusted"),
                         uuid4().hex,secrets.token_urlsafe(32),authentication,semantic_scheduler,
-                        live_polls=scheduler.live_polls,inbox_classifications=inbox_classifications)
+                        live_polls=scheduler.live_polls,inbox_classifications=inbox_classifications,connector_scheduler=scheduler)
         descriptor=installation.state/DESCRIPTOR
         socket_path=installation.state/SOCKET
         for path,is_socket in ((descriptor,False),(socket_path,True)):
@@ -475,7 +476,9 @@ def serve(state: Path,port: int=8765, *, lan: str | None=None, authentication: s
                 next_semantic=0.0
                 # One outstanding job per lane. Browser retrieval can wait
                 # on an unrelated provider without delaying the next poll.
-                jobs={"recurring":recurring,"capture":lambda:acquire_pending_capture_steps(lib),
+                jobs={"recurring":recurring,
+                      "backfill":lambda:scheduler.backfill_steps(local_installation_actor(db),mutate=dispatch.mutate),
+                      "capture":lambda:acquire_pending_capture_steps(lib),
                       "classification":inbox_classifications.tick}
                 backend_slots={}
                 for service,kind in scheduler.lanes.items():

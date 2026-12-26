@@ -1373,6 +1373,8 @@ class Handler(BaseHTTPRequestHandler):
             if m.action=="poll":
                 dispatch=self.server.dispatch
                 mutate=dispatch.mutate if dispatch is not None else lambda work:work()
+                # Manual and automatic backfill share the writer's lookahead registrations.
+                scheduler=getattr(app,"connector_scheduler",None) or scheduler
                 result=yield from scheduler.poll_steps(actor,match[1],expected_revision=m.revision,expected_generation=m.generation,
                                       author_url=m.author_url,mutate=mutate)
             elif m.action=="discard_pending":

@@ -4290,7 +4290,7 @@ function classificationCounts(parent,classification){
   if(!Object.keys(outcomes).length)return;
   const labels={archive:"Archive",review:"Review",filter:"Set aside",delivery_pending:"Delivery pending"};
   const section=statSection(parent,"Classification decisions",{secondary:true});
-  section.title="Admission decisions, including retries, not completed archival or staging. See Collection reliability for actual intake.";
+  section.title="Policy and classifier decisions can include retries. Intake outcomes count processed items.";
   countsRow(section,Object.fromEntries(Object.keys(labels).map(key=>[key,outcomes[key]||0])),labels);
 }
 function admissionReason(code){
@@ -4807,7 +4807,8 @@ function connectorWindowStats(parent,source,key){
   const heading=append(group,"h5","");
   const label=source.history_retry?.replay_pause&&summary?.initial_backfill?"Paused backfill":summary?.history_retry&&source.history_retry?"Resuming backfill":summary?.reconcile?(source.window_begin?"Checking gap with TwexAPI":"Last gap check"):summary?(summary.initial_backfill?(source.window_begin?"Backfill window":"Last backfill"):
     source.window_begin?"Current window":"Last window"):"Polling details";
-  append(heading,"span",label).className="window-title";
+  const queued=source.backfill_queued_pages;
+  append(heading,"span",label+(queued?" · "+plural(queued,"page")+" buffered ahead":"")).className="window-title";
   function outcomes(counts){
     const entries=Object.entries(counts||{}).filter(([k,n])=>k!=="replayed"&&n>0);
     const labels={saved:"saved",staged:"staged",duplicate:"duplicates",suppressed:"suppressed",
@@ -5170,21 +5171,20 @@ function threadPreference(policy){
 function connectorMemberDetails(parent,item,source,progress,inProgress,pending,desired){
   connectorMemberFailure(parent,item,source);
   connectorCollectionMetrics(parent,source);
-  connectorProgress(parent,item,source,progress,inProgress,pending);
-  if(item.definition.kind==="youtube")connectorCaptionQueue(parent,source,item);
   if(source.routing){
     const r=source.routing;
-    const check=!r.check_at?"Paid verification off":item.twexapi?.exhausted?"Paid verification suspended":
-      r.check_at>item.status_at?"Paid verification eligible "+absoluteDate(r.check_at):"Paid verification due";
+    const check=!r.check_at?"Paid verification off":item.twexapi?.exhausted?"Suspended":
+      r.check_at>item.status_at?"Eligible "+absoluteDate(r.check_at):"Due";
     const retry=r.until>item.status_at?"Retry FxTwitter after "+absoluteDate(r.until):
       r.until&&source.effective_backend==="twitter"?"FxTwitter retry first":"";
     connectorFacts(parent,[["Adaptive · next page",source.effective_backend==="twexapi"?"TwexAPI":"FxTwitter"],
       ...(source.thread_policy?[["Threads on paid pages",threadPreference(source.thread_policy)]]:[]),
-      ["Verification",check],...(retry?[["Free retry",retry]]:[])]);
+      [r.check_at?"Paid verification":"Verification",check],...(retry?[["Free retry",retry]]:[])]).classList.add("source-routing");
   }else if(source.configured_backend==="twexapi"&&source.thread_policy){
-    connectorFacts(parent,[["Timeline","TwexAPI"],["Threads on paid pages",threadPreference(source.thread_policy)]]);
-
+    connectorFacts(parent,[["Timeline","TwexAPI"],["Threads on paid pages",threadPreference(source.thread_policy)]]).classList.add("source-routing");
   }
+  connectorProgress(parent,item,source,progress,inProgress,pending);
+  if(item.definition.kind==="youtube")connectorCaptionQueue(parent,source,item);
   connectorWindowStats(parent,source,item.generation+":"+source.author_url);
   archiveStatus(parent,item,source,desired);
 }
@@ -5267,7 +5267,7 @@ function livePollView(item,run,history=false){
     run.finished_at?livePollDuration(Math.max(0,Date.parse(run.finished_at)-Date.parse(run.started_at)))+" total":
     pollDelay(Math.max(0,now-Date.parse(run.started_at)))+" elapsed";
   const route=find(archive?"archive_prepare":"discovery");
-  const task=route?.lookahead?"Archive lookahead":({backfill:"Backfill",live:"Live poll",gap:"Gap check",
+  const task=route?.lookahead?(archive?"Archive lookahead":"Backfill lookahead"):({backfill:"Backfill",live:"Live poll",gap:"Gap check",
     recovery:"Date recovery",archive:"Archive step"})[route?.workload];
   const preference=threadPreference(route?.thread_policy);
   row("start",run.started_at,task||(archive?"Archive step":checking?"Scheduler check":run.outcome==="deferred"?"Poll requested":"Poll started"),
@@ -5352,6 +5352,9 @@ function livePollView(item,run,history=false){
   if(run.replay_pause){
     tone="warn";state=archive?"Archive paused":"Backfill paused";
     row("end",ended,state,replayWarning(run.replay_pause,archive?"archive":"backfill"),tone);
+  }else if(run.buffered){
+    state="Page buffered";
+    row("end",ended,state,"Saved for backfill. Progress advances after processing.");
   }else if(run.outcome==="complete"){
     tone="good";
     if(archive){
@@ -5605,6 +5608,10 @@ function syncLivePolls(items){
     const rows=match?.view.rows||(last?livePollView(item,last,true).rows:null);
     const visible=rows?.length?rows:list.fallbackStep?[list.fallbackStep]:[];
     list.hidden=!visible.length;
+    if(list.dataset.operation==="poll"){
+      const paused=!item.enabled||item.authors?.some(a=>a.author_url===list.dataset.source&&!a.enabled);
+      list.parentElement.classList.toggle("paused-summary",!!paused&&!rows?.length&&list.fallbackStep?.key==="idle");
+    }
     renderPollSteps(list,visible);
   }
   for(const card of field("connector-list").querySelectorAll(".connector-live-polls")){
@@ -5820,7 +5827,7 @@ function acceptedBreakdown(value){
   return [[value.saved_only,"saved only"],[value.saved_and_forwarded,"saved & forwarded"],[value.forwarded_only,"forwarded only"]]
     .filter(([n])=>n>0).map(([n,label])=>formatNumber(n)+" "+label).join(" · ");
 }
-function connectorIntakeRow(parent,source){
+function connectorIntakeRow(parent,source,summary=null){
   const progress=source.intake_progress;
   const ledger=source.intake_totals||{};
   // Consistent core headings keep adjacent connector/author cards comparable.
@@ -5829,17 +5836,26 @@ function connectorIntakeRow(parent,source){
   for(const [key,value] of Object.entries(ledger))if(!(key in counts)&&value)counts[key]=value;
   const totals={...(progress?{discovered:progress.discovered}:{}),...counts,awaiting_intake:progress?.pending??0,
     ...(progress?.waiting_captions?{waiting_captions:progress.waiting_captions}:{})};
+  const combined=summary&&source.acceptance&&progress?.discovered===source.acceptance.discovered;
+  if(combined)delete totals.discovered;
   const row=countsRow(parent,totals,{...connectorCountLabels,discovered:"Discovered",saved:"Saved directly",awaiting_intake:"Awaiting intake",waiting_captions:"Waiting for captions / replay"});
   row.classList.add("intake-strip");
   if(progress?.pending)row.querySelector('[data-metric="awaiting_intake"] strong').classList.add("warning-text");
   const acceptance=source.acceptance;
   if(acceptance){
-    const metric=append(row,"div","");metric.className="connector-accepted-metric";
+    const metric=append(summary||row,"div","");metric.className="connector-accepted-metric";
     const {accepted,discovered,unattributed}=acceptance;
-    append(metric,"span","Accepted");
+    append(metric,"span",combined?"Accepted / discovered":"Accepted");
     const values=append(metric,"div","");
     const rate=discovered?Math.round(100*accepted/discovered)+"%":"";
-    append(values,"strong",(unattributed?"≥":"")+formatNumber(accepted)+" / "+formatNumber(discovered)+(rate?" ("+(unattributed?"≥":"")+rate+")":""));
+    const prefix=(unattributed?"≥":"")+formatNumber(accepted)+" / ";
+    const percent=rate?" ("+(unattributed?"≥":"")+rate+")":"";
+    if(combined){
+      const ratio=append(values,"b",prefix);ratio.className="source-ratio";
+      const denominator=append(ratio,"span","");denominator.dataset.metric="discovered";
+      append(denominator,"strong",formatNumber(discovered));
+      ratio.append(percent);
+    }else append(values,"strong",prefix+formatNumber(discovered)+percent);
     if(acceptance.by_post_type){
       const breakdown=append(values,"div","");breakdown.className="acceptance-by-type";
       for(const [key,label] of [["post","Posts"],["reply","Replies"]]){
@@ -5857,13 +5873,14 @@ function connectorIntakeRow(parent,source){
     const reviewCounts=[[acceptance.discarded,"discarded"],[acceptance.pending_review,"awaiting review"],
       [acceptance.set_aside,"set aside"],[acceptance.evicted,"removed automatically"]]
       .filter(([count])=>count>0).map(([count,label])=>formatNumber(count)+" "+label);
-    const acceptedNotes=acceptedBreakdown(acceptance);
+    const savedOnly=summary&&accepted>0&&acceptance.saved_only===accepted&&accepted===counts.saved;
+    const acceptedNotes=savedOnly?"":acceptedBreakdown(acceptance);
     if(acceptedNotes||reviewCounts.length){
       const notes=append(values,"div","");notes.className="acceptance-notes";
       if(acceptedNotes)append(notes,"span",acceptedNotes);
       if(reviewCounts.length)append(notes,"span",reviewCounts.join(" · "));
     }
-    metric.title="Accepted out of all discovered item revisions, including uploads waiting for captions, pending intake, pending reviews, duplicates and suppressed items in the denominator. Forwarded counts delivery admission or approval, not consumer acknowledgment."+
+    metric.title=(savedOnly?"All accepted items were saved without forwarding. ":"")+"Accepted out of all discovered item revisions, including uploads waiting for captions, pending intake, pending reviews, duplicates and suppressed items in the denominator. Forwarded counts delivery admission or approval, not consumer acknowledgment."+
       (unattributed?" "+formatNumber(unattributed)+" older item revisions lack complete author attribution.":"");
   }
   row.dataset.coreOnly=String(!!progress&&Object.keys(totals).length===6&&!!acceptance);
@@ -5872,12 +5889,21 @@ function connectorCollectionMetrics(parent,item,{flat=false}={}){
   const section=flat?connectorPanel(parent,item,"collection-metrics"):statSection(parent,"Collection reliability");
   section.classList.add("connector-collection-metrics");
   if(flat)panelHeading(section,"Collection reliability","h4");
+  if(!flat){
+    const columns=append(section,"div","");columns.className="source-results";
+    const summary=item.acceptance?append(columns,"div",""):null;
+    if(summary)summary.className="source-acceptance";
+    const intake=statSection(columns,"Intake outcomes",{flat:true});
+    connectorIntakeRow(intake,item,summary);
+    if(connectorClassifier?.config?.enabled)classificationCounts(columns,item.classification);
+    return section;
+  }
   connectorIntakeRow(section,item);
-  if(flat&&item.definition?.kind==="youtube"){
+  if(item.definition?.kind==="youtube"){
     const queue=item.authors.flatMap(channel=>channel.caption_queue||[]);
     if(queue.length)quietText(section,captionQueueSummary(queue,item.definition.settings.caption_delay_seconds,connectorNow(item)));
   }
-  if(connectorClassifier?.config?.enabled)classificationCounts(flat?section:parent,item.classification);
+  if(connectorClassifier?.config?.enabled)classificationCounts(section,item.classification);
   return section;
 }
 function connectorDisplaySignature(items){
@@ -7493,7 +7519,7 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
     const toggles=fields(routing);toggles.classList.add("x-toggles");
     const adaptive=control(toggles,"Adaptive polling",values.adaptive_polling??true,{type:"checkbox"});
     const hybrid=control(toggles,"Prefer FxTwitter for thread lookups",values.hybrid_threads??false,{type:"checkbox"});
-    help(hybrid,"Applies to polling, backfill and historical archival. Try FxTwitter first for threads and individual posts, then TwexAPI on failure. Only historical archival buffers pages ahead.");
+    help(hybrid,"Applies to polling, backfill and historical archival. Try FxTwitter first for threads and individual posts, then TwexAPI on failure. Backfill and archival can buffer pages ahead.");
     append(adaptive.parentElement,"small","Adjust poll intervals to each author’s activity. The backend choice stays the same.");
     append(hybrid.parentElement,"small","Try free lookups first, including during backfill and archival. TwexAPI handles failures when enabled.");
     const intervals=section("Polling intervals");
@@ -7556,16 +7582,16 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
     help(pageSize.input,"FxTwitter may return a different count. Until the first capacity sample, batching uses the requested size within the poll item budget. This hint also applies to archive pages.");
     numericFields.push({key:"page_size",...pageSize});
     const defaultMedia=control(downloads,"Default download media",values.default_media||"images",{choices:mediaOptions});
-    const history=section("Historical archival");
+    const history=section("Backfill and historical archival");
     const archive=fields(history,3);
-    numericFields.push({key:"archive_buffer_pages",...choiceSlider(archive,"Hybrid archive buffer · including current page",
+    numericFields.push({key:"archive_buffer_pages",...choiceSlider(archive,"Hybrid page buffer · including current page",
       [1,2,3],twitterSetting(values,"archive_buffer_pages"),v=>v===1?"1 · No lookahead":v+" pages")});
     const historyPages=choiceSlider(archive,"Maximum archive pages",[1,10,25,50,100,250,500,900,1000,2000,5000,10000],
       twitterSetting(values,"archive_max_pages"),v=>formatNumber(v));
     numericFields.push({key:"archive_max_pages",...historyPages});
     numericFields.push({key:"recovery_history_limit",...choiceSlider(archive,"Range recoveries retained per author",
       [1,5,10,20,50,100],twitterSetting(values,"recovery_history_limit"),v=>formatNumber(v))});
-    quietText(history,"With FxTwitter lookups enabled, archival can fetch TwexAPI pages ahead. A buffer of one disables lookahead. Backfill processes one page at a time.");
+    quietText(history,"With FxTwitter thread lookups enabled, backfill and archival can spend credits to fetch TwexAPI pages ahead. Choose 1 to disable lookahead. Saved changes apply after pending pages finish. No restart needed.");
     if(focused)for(const input of [adaptive,backend,hybrid,defaultMedia,...numericFields.map(x=>x.input)]){
       input.parentElement.hidden=true;input.disabled=true;
     }
@@ -7603,8 +7629,8 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
       const authorBackend=control(row,"Author X backend",value.backend??"",{choices:[["","Inherit default"],...backends]});
       for(const option of authorBackend.querySelectorAll("option[value=twexapi],option[value=adaptive]"))option.disabled=!twexReady;
       const threadRoute=control(row,"Thread lookup backend",value.hybrid_threads==null?"":String(value.hybrid_threads),
-        {choices:[["","Inherit default"],["true","FxTwitter first · buffer archive pages"],["false","Follow timeline backend"]]});
-      help(threadRoute,"Applies to polling, backfill and archival. Only historical archival buffers pages ahead.");
+        {choices:[["","Inherit default"],["true","FxTwitter first · buffer backfill and archive pages"],["false","Follow timeline backend"]]});
+      help(threadRoute,"Applies to polling, backfill and archival. Backfill and archival share the hybrid page buffer.");
       help(authorBackend,backendHelp);
       const media=control(row,"Download media",value.media??"",{choices:[["","Inherit default"],...mediaOptions]});
       const captionLanguage=control(row,"Video caption language",value.caption_language??"",{maxLength:32});

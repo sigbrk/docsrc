@@ -1451,6 +1451,32 @@ async function assertArchiveHttpInspector(page,publication){
         }
         root.style.flex="";
       });
+      await page.evaluate(()=>{
+        const panel=document.createElement("section");
+        panel.className="watched-author";panel.id="results-fixture";
+        panel.style.cssText="position:fixed;inset:10px auto auto 10px;background:var(--surface);padding:20px;z-index:9999";
+        document.querySelector("#dashboard").append(panel);
+        const previous=connectorClassifier;
+        try{
+          connectorClassifier={config:{enabled:true}};
+          connectorCollectionMetrics(panel,{intake_progress:{discovered:454,pending:0},intake_totals:{saved:454},
+            acceptance:{accepted:454,discovered:454,saved_only:454,by_post_type:{
+              post:{accepted:270,discovered:270},reply:{accepted:184,discovered:184}}},
+            classification:{outcomes:{archive:454}}});
+          for(const width of [330,520,880]){
+            panel.style.width=width+"px";
+            const grid=panel.querySelector(".source-results");
+            if(grid.scrollWidth>grid.clientWidth+1)throw Error("Results overflow at "+width);
+            if(width===880&&new Set([...grid.children].map(child=>child.offsetTop)).size!==1)
+              throw Error("Misaligned source metrics");
+          }
+        }finally{connectorClassifier=previous;}
+      });
+      const results=page.locator("#results-fixture");
+      assert.equal(await results.locator('[data-metric="discovered"] strong').innerText(),"454");
+      assert.equal(await results.locator(".count-strip").count(),2);
+      assert.equal(await results.locator(".acceptance-notes").count(),0);
+      await results.evaluate(panel=>panel.remove());
       const option=backend.locator('option[value="twexapi"]');
       assert.equal(await option.evaluate(el=>el.disabled),true);
       assert.equal(await backend.locator('option[value="adaptive"]').evaluate(el=>el.disabled),true);
@@ -1462,6 +1488,14 @@ async function assertArchiveHttpInspector(page,publication){
       await backend.selectOption("adaptive");
       const verification=card.getByRole("slider",{name:"Adaptive paid verification",exact:true});
       await verification.press("Home");
+      await card.getByRole("slider",{name:/Hybrid page buffer/}).press("ArrowLeft");
+      const queued=await page.evaluate(()=>{
+        const at="2026-01-01T07:00:18Z";
+        return livePollView({enabled:true,definition:{kind:"twitter"},status_at:at},
+          {origin:"scheduled",started_at:at,finished_at:at,outcome:"complete",buffered:true,
+           steps:[{phase:"discovery",at,workload:"backfill",lookahead:true}]}).rows.map(r=>r.label);
+      });
+      assert.deepEqual(queued,["Backfill lookahead","Page buffered"]);
       await card.getByLabel("Prefer FxTwitter for thread lookups").check();
       await card.getByRole("button",{name:"Save connector",exact:true}).click();
       await card.getByLabel("Default X backend",{exact:true}).waitFor({state:"detached"});
@@ -1479,6 +1513,7 @@ async function assertArchiveHttpInspector(page,publication){
       await card.getByText(/TwexAPI · Balance unavailable/).waitFor();
       await card.getByRole("region",{name:"Adaptive polling · cumulative estimates"}).waitFor();
       assert.equal(await page.evaluate(()=>connectorItems.find(c=>c.definition.kind==="twitter").definition.settings.hybrid_threads),true);
+      assert.equal(await page.evaluate(()=>connectorItems.find(c=>c.definition.kind==="twitter").definition.settings.archive_buffer_pages),2);
       assert.equal(await page.evaluate(()=>connectorItems.find(c=>c.definition.kind==="twitter").definition.settings.verification_hours),0);
       await providerView(card,"details");
       await card.locator(".watched-author").filter({hasText:"@Fixture"}).getByText(/123.456 total posts/).waitFor();

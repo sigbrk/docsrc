@@ -19,6 +19,7 @@ import re
 import shutil
 import sqlite3
 import time
+from threading import Event
 from typing import Any, Callable
 from urllib.error import HTTPError
 from urllib.parse import urlsplit
@@ -637,6 +638,10 @@ class Scheduler:
             lambda url,size,host:substack_fetch_archive(url,size,host,installation_state=library.installation.state))
         self.clock=clock
         self.archives=archive.ArchiveManager(self)
+        # Only the writer touches these registrations. The durable queue is
+        # the ordinary frozen batches, linked by predecessor work ID.
+        self._backfills: dict[str,Lease]={}
+        self._fetching: dict[str,Event]={}
 
     def _owner(self,actor: Actor,collection: str) -> None:
         actor.require(collection,save=True)
@@ -677,7 +682,7 @@ class Scheduler:
 
     def _pending_sources(self,instance_id: str) -> set[str]:
         return {r[0] for r in self.db.execute("""SELECT coalesce(json_extract(plan,'$.author'),'') FROM connector_batches
-            WHERE instance_id=? AND state='ready'""",(instance_id,))}
+            WHERE instance_id=? AND state='ready' AND json_extract(plan,'$.buffered_for') IS NULL""",(instance_id,))}
 
     def _batch(self,lease: Lease):
         return self.db.execute("""SELECT * FROM connector_batches WHERE instance_id=? AND state='ready'
@@ -703,7 +708,7 @@ class Scheduler:
         digests={}
         caption_cursors={}
         for batch in self.db.execute("""SELECT plan FROM connector_batches
-                WHERE instance_id=? AND state='ready' ORDER BY rowid""",(row["id"],)):
+                WHERE instance_id=? AND state='ready' AND json_extract(plan,'$.buffered_for') IS NULL ORDER BY rowid""",(row["id"],)):
             plan=json.loads(batch["plan"])
             source=plan.get("author")
             digests[source]=fingerprint(plan)
@@ -825,8 +830,12 @@ class Scheduler:
                 timings={}
                 legacy=None
                 key_ready=any(config.uses_twex(a) for a in config.accounts) and twex.configured(self.library.installation.state)
+                buffered=dict(self.db.execute("""SELECT json_extract(plan,'$.buffered_for'),count(*)
+                    FROM connector_batches WHERE instance_id=? AND state='ready'
+                    AND json_extract(plan,'$.buffered_for') IS NOT NULL GROUP BY 1""",(row["id"],)))
                 for source,account in zip(authors,config.accounts):
                     member=schedules[ws.member_key(account)]
+                    source["backfill_queued_pages"]=buffered.get(ws.member_key(account),0)
                     source["timeline_checked"]=member.get("timeline_checked",{})
                     source["thread_policy"]=config.lookup_policy(account)
                     if "backfill_range" in member:
@@ -1348,7 +1357,7 @@ class Scheduler:
         self.library.recover()
         for batch in self.db.execute("SELECT * FROM connector_batches WHERE instance_id=? AND state='ready'",(instance_id,)):
             plan=json.loads(batch["plan"])
-            if fingerprint(plan)==digest:
+            if "buffered_for" not in plan and fingerprint(plan)==digest:
                 break
         else:
             raise Conflict("pending connector batch changed")
@@ -1393,6 +1402,11 @@ class Scheduler:
                 self.db.execute("UPDATE connector_runtime SET counts=? WHERE instance_id=?",(_json(accounting),instance_id))
             classifier.cancel_pending(self.db,collection,principal,self.clock(),request_ids=[e["request_id"] for e in plan["items"]])
             self.db.execute("UPDATE connector_batches SET state='cleanup',plan='{}' WHERE work_id=?",(batch["work_id"],))
+            # Explicit discard leaves the cursor unchanged. Its descendants
+            # cannot be promoted without first accepting this page.
+            if plan.get("author"):
+                self.db.execute("""UPDATE connector_batches SET state='cleanup',plan='{}'
+                    WHERE instance_id=? AND json_extract(plan,'$.buffered_for')=?""",(instance_id,plan["author"]))
             self._advance_control_revision(self._row(instance_id))
             self.db.execute("UPDATE connector_runtime SET error_code='operator_discarded_pending',lease_epoch=lease_epoch+1 WHERE instance_id=?",(instance_id,))
         recover_batches(self.library)
@@ -1700,7 +1714,18 @@ class Scheduler:
         return IO(lease.live.wrap(work),deadline=time.monotonic()+(lease.deadline-self.clock()).total_seconds(),
                   connector_generation=lease.generation)
 
-    def _twitter_observations(self,lease: Lease,result: PollResult,get: Fetcher):
+    def _backfill_io(self,lease,adapter,config,context,mutate) -> IO:
+        # Keep discovery and optional enrichment in one shutdown-checkpoint
+        # step. Only the writer checks receipts and suppression.
+        def discover():
+            result=adapter.poll(config,context)
+            enrich=mutate(lambda:self._twitter_enrichment(lease,result,context.fetch))
+            return enrich() if enrich else result
+        return replace(self._discovery_io(lease,discover),archive_checkpoint=True)
+
+    def _twitter_enrichment(self,lease: Lease,result: PollResult,get: Fetcher):
+        """Select eligible inputs on the writer, then enrich on the discovery worker."""
+        self._fence(lease)
         from docsrc.acquisition.x_article import request_article
 
         fresh=[index for index,item in enumerate(result.items)
@@ -1709,7 +1734,7 @@ class Scheduler:
                 (lease.instance_id,fingerprint([item.provider_item_id,item.revision_key]))).fetchone()
             and not suppressed(self.db,lease.definition.collection,[item.identity])]
         if not fresh:
-            return result
+            return None
 
         def enrich():
             replies,articles={},{}
@@ -1734,7 +1759,7 @@ class Scheduler:
                     items[index]=replace(item,input=value)
             return replace(result,items=tuple(items))
 
-        return (yield self._discovery_io(lease,enrich))
+        return enrich
 
     def _subscriber_observations(self,lease: Lease,result: PollResult,adapter,publication,get: Fetcher):
         # A fresh subscriber revision may upgrade a known public preview.
@@ -1866,7 +1891,8 @@ class Scheduler:
                         **origin}
         return entry,value,policy_snapshot
 
-    def _freeze(self,lease: Lease,result: PollResult,*,classification: tuple[int,ClassifierSettings]|None=None) -> dict:
+    def _freeze(self,lease: Lease,result: PollResult,*,classification: tuple[int,ClassifierSettings]|None=None,
+                after: str|None=None,queued: Mapping[str,str]|None=None) -> dict:
         self._fence(lease)
         collection=lease.definition.collection
         require_no_deletion(self.db,collection)
@@ -1904,6 +1930,11 @@ class Scheduler:
                 raise ValueError("duplicate item revision in connector batch")
             seen.add(key)
             binding=self._binding(item)
+            if queued and key in queued:
+                if queued[key]!=binding:
+                    raise Conflict("buffered revision binds different immutable content")
+                replayed+=1
+                continue
             prior=self.db.execute("SELECT binding,post_type FROM connector_items WHERE instance_id=? AND item_key=?",
                                   (lease.instance_id,key)).fetchone()
             if prior:
@@ -1974,6 +2005,10 @@ class Scheduler:
             plan["late"]=late
             plan["twitter_sample"]={"capacity":result.capacity_sample,"hours":dict(hours),
                                     "recent":recent,"new":len(fresh)}
+        if after:
+            # The unique ready slot for the actual author belongs to the
+            # head. Each predecessor can have exactly one frozen successor.
+            plan.update(author="after:"+after,buffered_for=lease.author_key)
         encoded=_json(plan)
         if size>MAX_BATCH_BYTES or len(encoded.encode())>8*1024*1024:
             raise BudgetExceeded("connector prepared batch exceeds budget")
@@ -2212,6 +2247,102 @@ class Scheduler:
             live.step("intake",counts=dict(counts))
         return counts,deferred
 
+    def backfill_steps(self,actor: Actor,*,mutate: Callable=lambda work:work()):
+        """Use a spare request slot while the active backfill is processing posts."""
+        if not self._backfills:
+            return
+        now=self.clock()
+        state=self.library.installation.state
+        if (ts.provider_timing(self.db,now,"twexapi")[0]>_stamp(now)
+                or not twex.configured(state) or twex.status(state).get("exhausted")
+                or self.due(backend="twexapi",limit=1,collections=actor.collections)):
+            return
+        for head,lease in list(self._backfills.items()):
+            if head in self._fetching or lease.definition.collection not in actor.collections:
+                continue
+            self._owner(actor,lease.definition.collection)
+            try:
+                self._fence(lease)
+            except (LeaseLost,BudgetExceeded):
+                self._backfills.pop(head,None)
+                continue
+            root=_poll_counts(self._row(lease.instance_id)["counts"])
+            author=root["author_schedule"][lease.author_key]
+            # Let pending edits, the live head or a full archive take over
+            # after already buffered pages instead of refilling indefinitely.
+            if (root.get("pending_configuration")
+                    or lease.history_retry and author["history_retry"].get("live_due","")<=_stamp(now)
+                    or self.db.execute("""SELECT 1 FROM connector_archives WHERE instance_id=?
+                        AND source_key=? AND status='running'""",(lease.instance_id,lease.author_key)).fetchone()):
+                self._backfills.pop(head,None)
+                continue
+            _,adapter,config=validate(lease.definition,self.registry)
+            previous=list(author.get("recent_pages",()))
+            queued={}
+            tail=head
+            size=0
+            for depth in range(1,config.archive_buffer_pages+1):
+                row=self.db.execute("""SELECT work_id,plan,size FROM connector_batches
+                    WHERE instance_id=? AND work_id=? AND state='ready'""",(lease.instance_id,tail)).fetchone()
+                if not row:
+                    raise IntegrityError("missing frozen backfill page")
+                plan=json.loads(row["plan"])
+                if depth>1:
+                    size+=row["size"]+len(row["plan"])
+                queued.update((entry["item_key"],entry["binding"]) for entry in plan["items"])
+                if plan.get("page_signature"):
+                    previous.append(plan["page_signature"])
+                child=self.db.execute("""SELECT work_id FROM connector_batches WHERE instance_id=?
+                    AND state='ready' AND json_extract(plan,'$.author')=?""",(lease.instance_id,"after:"+tail)).fetchone()
+                if not child:
+                    break
+                tail=child["work_id"]
+            if (not config.can_buffer(config.accounts[0],depth,size,lease.definition.budget.bytes)
+                    or plan.get("pause_after") or plan["coverage"]!="continuation"
+                    or not (plan["cursor"].get("cursor") or "").startswith(twex.PREFIX)):
+                self._backfills.pop(head,None)
+                continue
+            run=self.live_polls.start(lease.definition.collection,lease.generation,"twitter",lease.author_key,
+                                      "scheduled",lease.page+depth,mutate=mutate)
+            ahead=replace(lease,live=run,cursor=plan["cursor"],page=lease.page+depth)
+            self._fetching[head]=Event()
+            try:
+                run.step("discovery",workload="backfill",lookahead=True,thread_policy=config.lookup_policy(config.accounts[0]))
+                limits=PollLimits(**lease.definition.budget.model_dump())
+                def transport(url,size,host,**options):
+                    return self._provider_get(ahead,url,size,host,mutate,**options)
+                get=scoped_fetch(adapter.hosts(config),transport,limits,time.monotonic()+(lease.deadline-now).total_seconds())
+                get=twex.route(state,True,get,require_twex=True,prefer_fx=True,
+                               include_reposts=config.accounts[0].include_reposts)
+                classification=classifier.settings(self.db,lease.definition.collection)
+                context=PollContext(lease.instance_id,ahead.cursor,now,lease.deadline,lease.begin,lease.end,
+                    lease.definition.initial_mode,lease.definition.admission_default or AdmissionPolicy.STAGE,
+                    limits,get,lease.definition.resolve_policy(classification[1].defaults),previous_pages=tuple(previous))
+                result=yield self._backfill_io(ahead,adapter,config,context,mutate)
+                self._record_timeline_outcome(ahead,success=True)
+                self._freeze(ahead,result,classification=classification,after=tail,queued=queued)
+                run.finish("complete",buffered=True)
+            except TimelineReplay as replay:
+                # Drain already purchased work before parking at the exact
+                # input cursor of the repeated page. Never buy it again on restart.
+                with self.db:
+                    self._fence(lease)
+                    self.db.execute("""UPDATE connector_batches SET plan=json_set(plan,'$.pause_after',?)
+                        WHERE work_id=? AND state='ready'""",(replay.signature,tail))
+                run.finish("failed",code="timeline_replay",detail=str(replay),phase="discovery",replay_pause=replay.signature)
+            except rate_limits.Deferred as wait:
+                run.finish("deferred",code="provider_pacing",due_at=wait.args[0])
+            except LeaseLost:
+                return
+            except (OSError,ValueError,CoreError) as error:
+                # Resume via normal discovery after draining the frozen pages.
+                self._backfills.pop(head,None)
+                run.finish("failed",phase="discovery",code=_poll_error_code(error),detail=_poll_error_detail(error))
+            finally:
+                self._fetching.pop(head).set()
+                run.finish("interrupted")
+            return
+
     def _admit_steps(self,lease: Lease,mutate: Callable,*,resumed: bool):
         batch=self._batch(lease)
         if batch is None:
@@ -2226,8 +2357,34 @@ class Scheduler:
         live=lease.live
         def load(entry):
             return decode_packet(work,entry["packet"]) if entry["kind"]=="packet" else decode_request(work,entry["request"])
-        counts,deferred=yield from self._admit_items(lease,actor,plan,load,mutate,
-            lambda **options:self._fence(lease,**options),resumed=resumed)
+        work_id=batch["work_id"]
+        if lease.definition.kind=="twitter" and lease.usage_lane=="history" and not lease.reconcile:
+            config=ws.settings(lease.definition)
+            account=config.accounts[0]
+            if resumed:
+                live.step("discovery",workload="backfill",thread_policy=config.lookup_policy(account))
+            if plan["coverage"]=="continuation" and config.can_buffer(account,1,0,lease.definition.budget.bytes):
+                self._backfills[work_id]=lease
+        def drain():
+            # Retire the lease only after a dispatched successor has checkpointed,
+            # including when an intake error leaves the head pending for retry.
+            self._backfills.pop(work_id,None)
+            if flight:=self._fetching.get(work_id):
+                timeout=max(0,(lease.deadline-self.clock()).total_seconds())
+                if not (yield self._discovery_io(lease,lambda:flight.wait(timeout))):
+                    raise BudgetExceeded("backfill checkpoint exceeded lease deadline")
+                self._fence(lease)
+        try:
+            counts,deferred=yield from self._admit_items(lease,actor,plan,load,mutate,
+                lambda **options:self._fence(lease,**options),resumed=resumed)
+        except Exception:
+            yield from drain()
+            raise
+        finally:
+            self._backfills.pop(work_id,None)
+        yield from drain()
+        if lease.definition.kind=="twitter" and lease.usage_lane=="history":
+            plan=json.loads(self._batch(lease)["plan"])
         now=self.clock()
         continuation=plan["coverage"]=="continuation"
         catchup=lease.end<now-timedelta(seconds=lease.definition.interval_seconds)
@@ -2290,8 +2447,17 @@ class Scheduler:
             accumulated=Counter(window["counts"])
             accumulated.update(counts)
             window["counts"]=dict(accumulated)
-            if lease.history_retry:
+            self.db.execute("UPDATE connector_batches SET state='cleanup',plan='{}' WHERE work_id=?",(work_id,))
+            buffered=self.db.execute("""UPDATE connector_batches
+                SET plan=json_remove(json_set(plan,'$.author',?), '$.buffered_for')
+                WHERE instance_id=? AND state='ready' AND json_extract(plan,'$.author')=?
+                AND json_extract(plan,'$.buffered_for')=?""",
+                (lease.author_key,lease.instance_id,"after:"+work_id,lease.author_key)).rowcount
+            if buffered:
+                due=now
+            elif lease.history_retry:
                 plan["cursor"]=ts.settle_history_page(state,window,plan,continuation,_stamp(due))
+            keep_open=continuation and (not lease.history_retry or buffered)
             accounting["page"]=dict(counts)
             self.db.execute("""UPDATE connector_runtime SET cursor=?,due_at=?,last_success=?,lease_until=NULL,
                 failure_count=0,coverage=?,counts=?,error_code=NULL,
@@ -2299,10 +2465,12 @@ class Scheduler:
                 window_begin=CASE WHEN ? THEN window_begin ELSE NULL END,
                 window_end=CASE WHEN ? THEN window_end ELSE NULL END WHERE instance_id=?""",
                 (_json(plan["cursor"]),_stamp(due),_stamp(now),plan["coverage"],_json(accounting),
-                 continuation or lease.reconcile or lease.history_retry,continuation and not lease.history_retry,
-                 continuation and not lease.history_retry,lease.instance_id))
-            self.db.execute("UPDATE connector_batches SET state='cleanup',plan='{}' WHERE work_id=?",
-                            (batch["work_id"],))
+                 continuation or lease.reconcile or lease.history_retry,keep_open,keep_open,lease.instance_id))
+            if signature:=plan.get("pause_after"):
+                self._park_backfill(state,window,plan["cursor"],signature)
+                self.db.execute("""UPDATE connector_runtime SET window_begin=NULL,window_end=NULL,
+                    cursor=?,counts=?,due_at=? WHERE instance_id=?""",
+                    (_json(ts.reset_cursor(plan["cursor"])),_json(accounting),_stamp(now),lease.instance_id))
             next_at=_stamp(due)
             if lease.author_key is not None:
                 next_at=self._checkpoint_author(lease,completed=not continuation)
@@ -2504,6 +2672,14 @@ class Scheduler:
             record()
             return result
 
+    @staticmethod
+    def _park_backfill(state,window,cursor,signature):
+        state["history_retry"]={k:window.get(k) for k in ("begin","end","pages","counts","reached_at")}
+        state["history_retry"].update(cursor=cursor,blocked=True,replay_pause=signature,
+            free_resume=bool(cursor and cursor.get("cursor") and not cursor["cursor"].startswith(twex.PREFIX)))
+        if not state["last_completed_end"]:
+            state.update(shared_head=window["end"],backfill_end=window["end"])
+
     def _pause_backfill(self,lease,replay):
         """Park the last committed historical cursor and release the live lane."""
         with self.db:
@@ -2515,11 +2691,7 @@ class Scheduler:
             saved=state.pop("twex_resume",None)
             if saved and not ((cursor or {}).get("cursor") or "").startswith(twex.PREFIX):
                 cursor=saved["cursor"]
-            state["history_retry"]={k:window.get(k) for k in ("begin","end","pages","counts","reached_at")}
-            state["history_retry"].update(cursor=cursor,blocked=True,replay_pause=replay.signature,
-                free_resume=bool(cursor and cursor.get("cursor") and not cursor["cursor"].startswith(twex.PREFIX)))
-            if not state["last_completed_end"]:
-                state.update(shared_head=window["end"],backfill_end=window["end"])
+            self._park_backfill(state,window,cursor,replay.signature)
             self.db.execute("""UPDATE connector_runtime SET window_begin=NULL,window_end=NULL,
                 cursor=?,counts=?,due_at=?,lease_until=NULL WHERE instance_id=?""",
                 (_json(ts.reset_cursor(cursor)) if cursor else None,_json(root),_stamp(self.clock()),lease.instance_id))
@@ -2776,8 +2948,12 @@ class Scheduler:
                                     if lease.definition.kind=="twitter" else None,
                                     previous_pages=tuple(accounts[author_key].get("recent_pages",()))
                                     if lease.definition.kind=="twitter" and lease.usage_lane=="history" and not lease.reconcile else ())
+                backfill=lease.definition.kind=="twitter" and lease.usage_lane=="history" and not lease.reconcile
                 try:
-                    result=yield self._discovery_io(lease,lambda: adapter.poll(config,context))
+                    if backfill:
+                        result=yield self._backfill_io(lease,adapter,config,context,mutate)
+                    else:
+                        result=yield self._discovery_io(lease,lambda:adapter.poll(config,context))
                 except TimelineReplay as replay:
                     return self._pause_backfill(lease,replay)
                 except (OSError,ValueError) as error:
@@ -2798,7 +2974,8 @@ class Scheduler:
                         if lease.free_timeline and not enabled and lease.usage_lane=="adaptive" and isinstance(result,TwitterPage):
                             twex.usage.record(self.library.installation.state,"adaptive","free",result.scanned)
                         self._record_timeline_outcome(lease,success=True)
-                    result=yield from self._twitter_observations(lease,result,get)
+                    if not backfill and (enrich:=self._twitter_enrichment(lease,result,get)):
+                        result=yield self._discovery_io(lease,enrich)
                 if lease.definition.kind in ws.FEED_KINDS:
                     self._fence(lease)
                     result,public_updates=reconcile_live(self,lease,result)

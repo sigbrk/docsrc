@@ -76,10 +76,10 @@
 .build-grid{grid-template-columns:minmax(0,1.6fr) minmax(0,1fr)}
 .intake-strip{grid-template-columns:repeat(auto-fit,minmax(min(100%,105px),1fr));column-gap:14px}
 .intake-strip>.connector-accepted-metric{grid-column:span 2;min-width:0}
-.intake-strip .acceptance-by-type{display:grid;grid-template-columns:max-content minmax(0,1fr);align-items:baseline;gap:2px 10px;margin-top:6px;font-size:12px;font-variant-numeric:tabular-nums}
-.intake-strip .acceptance-by-type b{font-weight:650;overflow-wrap:anywhere}
-.intake-strip .acceptance-notes{margin-top:6px}
-.intake-strip .acceptance-notes span{font-size:11px;line-height:1.5}
+:is(.intake-strip,.source-acceptance) .acceptance-by-type{display:grid;grid-template-columns:max-content minmax(0,1fr);align-items:baseline;gap:2px 10px;margin-top:6px;font-size:12px;font-variant-numeric:tabular-nums}
+:is(.intake-strip,.source-acceptance) .acceptance-by-type b{font-weight:650;overflow-wrap:anywhere}
+:is(.intake-strip,.source-acceptance) .acceptance-notes{margin-top:6px}
+:is(.intake-strip,.source-acceptance) .acceptance-notes span{display:block;color:var(--muted);font-size:11px;line-height:1.5}
 @container metrics (min-width:720px){
   .intake-strip[data-core-only="true"]{grid-template-columns:repeat(6,minmax(0,1fr)) minmax(0,2.2fr)}
   .intake-strip[data-core-only="true"]>.connector-accepted-metric{grid-column:auto}
@@ -250,6 +250,30 @@ button.connector-error-control[data-tone=neutral]{--danger:var(--muted);--danger
 }
 .connector-progress,.source-steps[data-operation=archive]{height:clamp(7rem,20vh,11rem);margin-block:12px}
 .connector-progress>.source-steps{margin:0}
+.connector-progress.paused-summary{height:auto}
+.watched-author>.source-routing{padding-top:12px;border-top:1px solid var(--border)}
+.source-results{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,195px),1fr));gap:16px;margin-top:10px}
+.source-results>.panel-stat-section{border:0;margin:0;padding:0}
+.source-results>div,.source-results>section{min-width:0}
+.source-results .panel-stat-section>h4,.source-acceptance .connector-accepted-metric>span{
+  display:block;color:var(--muted);font-size:12px;font-weight:600;line-height:1.4;margin:0 0 6px}
+.source-acceptance{font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+.source-acceptance .acceptance-by-type{grid-template-columns:1fr auto}
+.source-acceptance .acceptance-by-type span{color:var(--muted)}
+.source-acceptance .acceptance-by-type b{text-align:right}
+.source-acceptance .source-ratio,.source-acceptance .connector-accepted-metric>div>strong{font-size:19px;line-height:1.35}
+.source-results .count-strip{display:flex;flex-direction:column;gap:4px}
+.source-results .count-strip>div{display:flex;align-items:baseline;justify-content:space-between;gap:10px}
+.source-results .count-strip>div>span:first-child{min-height:0;margin:0;align-self:baseline}
+.source-results .count-strip>div strong{font-size:13px;text-align:right}
+@container metrics (min-width:620px){
+  .source-results>section:not(:first-child){border-left:1px solid var(--border);padding-left:16px}
+}
+@container metrics (min-width:420px) and (max-width:619px){
+  .source-results>.source-acceptance{grid-column:1/-1}
+  .source-acceptance .connector-accepted-metric>div{display:grid;grid-template-columns:1fr 1fr;gap:6px 16px;align-items:center}
+  .source-acceptance .acceptance-by-type,.source-acceptance .acceptance-notes{margin:0}
+}
 .poll-viewport{height:clamp(10rem,28vh,18rem)}
 .poll-history>.no-polls::before{content:"No recent polls.";color:var(--muted)}
 .poll-steps>li:has(.connector-error-control){cursor:pointer}
@@ -1151,7 +1175,7 @@ html:has(.source-inspector[open]){overflow:hidden}
 .x-backfill .window-progress dd{font-size:15px}
 .x-backfill .window-progress>div:first-child dd{color:var(--accent)}
 .x-backfill .window-outcomes{grid-template-columns:repeat(auto-fit,minmax(min(100%,260px),1fr));margin-block:14px 0}
-.coverage-interval{display:grid;grid-template-columns:8em 16em minmax(0,1fr);gap:4px 12px;padding-block:5px;line-height:1.45;font-size:12px}
+.coverage-interval{display:grid;grid-template-columns:8em 20em minmax(0,1fr);gap:4px 12px;padding-block:5px;line-height:1.45;font-size:12px}
 .coverage-interval>span:last-child{color:var(--muted)}
 @container (max-width:650px){
   .x-backfill .window-progress{grid-template-columns:1.4fr 1fr}

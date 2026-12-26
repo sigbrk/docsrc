@@ -1136,6 +1136,155 @@ class TwexTest(unittest.TestCase):
         self.assertEqual(failed["routing"]["fallbacks"],1)
         self.assertEqual(failed["last_completed_end"],first["last_completed_end"])
 
+    def buffered_backfill(self,width=3,*,repeat=False,topup=False):
+        from docsrc.core.io_steps import run_inline
+        from docsrc.connectors.scheduler import recover_interrupted_polls
+        item=self.s.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="backfill",
+            backfill_days=1,admission_default="auto_save",settings={"backend":"adaptive","hybrid_threads":True,
+            "archive_buffer_pages":width,"accounts":[{"author_url":"https://x.com/Fixture","media":"none"}]}))
+        if topup:
+            self.balance=0
+            self.s.get=lambda *_:page()
+            self.assertIn("history_retry",self.poll()["authors"][0])
+            self.balance=500
+            self.balance_check()
+            with patch.object(twex.network,"fetch",return_value=b'{"data":[],"has_next_page":false}'):
+                self.live_head=self.poll()["authors"][0]["last_completed_end"]
+        pages=[]
+        def read(url,*args,**kw):
+            if url!=twex.PAGE:
+                return self.read(url,*args,**kw)
+            pages.append(kw["json_body"].get("next_cursor"))
+            n=len(pages)
+            return json.dumps({"data":[tweet(str(80 if repeat else 81-n))],"has_next_page":n<3,
+                               "next_cursor":"next"+str(n)}).encode()
+        def thread(url,**kw):
+            sid=url.split("/")[-1].split("?")[0]
+            return json.dumps({"code":200,"status":node(sid),"thread":[node(sid)]}).encode()
+        self.enterContext(patch.object(twex.network,"fetch",read))
+        self.enterContext(patch("docsrc.acquisition.tweet.live_http",thread))
+        self.now+=timedelta(seconds=30)
+        steps=self.s.poll_steps(LOCAL_OWNER,item["id"])
+        try:
+            io=next(steps)
+            while not self.s._backfills and not self.db.execute("SELECT 1 FROM connector_batches").fetchone():
+                io=steps.send(io.work())
+            for _ in range(3):
+                self.now+=timedelta(seconds=10)
+                run_inline(self.s.backfill_steps(LOCAL_OWNER))
+            self.assertEqual(pages,[None,"next1","next2"][:2 if repeat else width])
+            self.assertEqual(self.db.execute("SELECT count(*) FROM connector_items").fetchone()[0],0)
+            self.assertEqual(self.db.execute("SELECT count(*) FROM connector_batches WHERE state='ready'").fetchone()[0],
+                             1 if repeat else width)
+        finally:
+            steps.close()
+        recover_interrupted_polls(self.db)
+        self.s=Scheduler(self.s.library,get=self.fx,clock=lambda:self.now)
+        return pages
+
+    def test_backfill_shutdown_during_lookahead(self):
+        from docsrc.server.runtime import WriterDispatch
+        from docsrc.connectors.scheduler import recover_interrupted_polls
+        from threading import Event
+        import time
+        item=self.s.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="backfill",
+            backfill_days=1,admission_default="auto_save",settings={"backend":"adaptive","hybrid_threads":True,
+            "accounts":[{"author_url":"https://x.com/Fixture","media":"none"}]}))
+        pages=[]
+        started,release,returned=Event(),Event(),Event()
+        def read(url,*args,**kw):
+            if url!=twex.PAGE:
+                return self.read(url,*args,**kw)
+            pages.append(kw["json_body"].get("next_cursor"))
+            if len(pages)==2:
+                returned.set()
+            return json.dumps({"data":[tweet(str(81-len(pages)))],"has_next_page":len(pages)==1,
+                               "next_cursor":"next1"}).encode()
+        def thread(url,**kw):
+            sid=url.split("/")[-1].split("?")[0]
+            started.set()
+            self.assertTrue(release.wait(8))
+            return json.dumps({"code":200,"status":node(sid),"thread":[node(sid)]}).encode()
+        self.enterContext(patch.object(twex.network,"fetch",read))
+        self.enterContext(patch("docsrc.acquisition.tweet.live_http",thread))
+        dispatch=WriterDispatch(self.db)
+        def pump(done):
+            until=time.monotonic()+5
+            while not done():
+                self.assertLess(time.monotonic(),until)
+                if not dispatch.run_one():
+                    time.sleep(.001)
+        try:
+            self.now+=timedelta(seconds=10)
+            first=dispatch.submit(lambda:self.s.poll_steps(LOCAL_OWNER,item["id"],mutate=dispatch.mutate),
+                                  network=True,lane="poll")
+            pump(lambda:started.is_set() or first.done())
+            if first.done():
+                self.fail(first.result())
+            self.now+=timedelta(seconds=10)
+            second=dispatch.submit(lambda:self.s.backfill_steps(LOCAL_OWNER,mutate=dispatch.mutate),
+                                   network=True,lane="backfill")
+            pump(lambda:returned.is_set() or second.done())
+            self.assertTrue(returned.is_set())
+            self.assertFalse(first.done())
+        finally:
+            release.set()
+            dispatch.close()
+        second.result()
+        recover_interrupted_polls(self.db)
+        self.s=Scheduler(self.s.library,get=self.fx,clock=lambda:self.now)
+        self.assertEqual(self.s.list(LOCAL_OWNER)[0]["authors"][0]["backfill_queued_pages"],1)
+        self.poll()
+        self.poll()
+        self.assertEqual(pages,[None,"next1"])
+        self.assertEqual(self.db.execute("SELECT count(*) FROM documents").fetchone()[0],2)
+
+    def test_hybrid_backfill_buffer_survives_restart(self):
+        pages=self.buffered_backfill()
+        for n in range(1,4):
+            self.poll()
+            self.assertEqual(self.db.execute("SELECT count(*) FROM connector_items").fetchone()[0],n)
+            self.assertEqual(self.db.execute("SELECT count(*) FROM connector_batches").fetchone()[0],3-n)
+            self.assertEqual(pages,[None,"next1","next2"])
+        self.assertEqual(self.db.execute("SELECT count(*) FROM documents").fetchone()[0],3)
+
+    def test_hybrid_backfill_buffer_after_topup(self):
+        pages=self.buffered_backfill(topup=True)
+        for _ in range(3):
+            source=self.poll()["authors"][0]
+            self.assertEqual(source["last_completed_end"],self.live_head)
+        self.assertNotIn("history_retry",source)
+        self.assertEqual(pages,[None,"next1","next2"])
+
+    def test_hybrid_backfill_buffer_config_drain(self):
+        pages=self.buffered_backfill(2)
+        item=self.s.list(LOCAL_OWNER)[0]
+        definition=item["definition"]
+        definition["settings"]["archive_buffer_pages"]=1
+        pending=self.s.configure(LOCAL_OWNER,ScheduleDefinition.model_validate(definition),expected_revision=item["revision"])
+        self.assertTrue(pending["pending_configuration"])
+        self.assertTrue(self.poll()["pending_configuration"])
+        settled=self.poll()
+        self.assertIsNone(settled["pending_configuration"])
+        self.assertEqual(settled["definition"]["settings"]["archive_buffer_pages"],1)
+        self.assertEqual(pages,[None,"next1"])
+
+    def test_hybrid_backfill_buffer_disabled(self):
+        self.buffered_backfill(1)
+
+    def test_hybrid_backfill_buffer_two(self):
+        pages=self.buffered_backfill(2)
+        self.poll()
+        self.poll()
+        self.poll()
+        self.assertEqual(pages,[None,"next1","next2"])
+
+    def test_hybrid_backfill_buffer_replay(self):
+        pages=self.buffered_backfill(repeat=True)
+        author=self.poll()["authors"][0]
+        self.assertTrue(author["history_retry"]["replay_pause"])
+        self.assertEqual(pages,[None,"next1"])
+
     def test_hybrid_live_backfill_free_thread(self):
         self.s.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="backfill",
             backfill_days=1,admission_default="auto_save",settings={"backend":"adaptive","hybrid_threads":True,

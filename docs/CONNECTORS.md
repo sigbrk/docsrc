@@ -268,14 +268,21 @@ The service can fetch threads and statuses for different posts from the same
 author concurrently. Each post follows its own chain of parent requests in order.
 **Telemetry → Edit request limit → Concurrent requests** bounds the work across
 all authors on that backend. Setting it to one serializes that backend.
-During full archival, Docsrc can use spare TwexAPI slots to buffer two more
+During backfill and full archival, Docsrc can use spare TwexAPI slots to buffer two more
 profile pages behind the active page. Each page respects the connector byte
-budget. **Hybrid archive buffer** (`archive_buffer_pages`) sets the total
+budget. **Hybrid page buffer** (`archive_buffer_pages`) sets the total
 from 1 to 3 pages, including the active page. Choose 1 to disable lookahead
 while keeping free lookups. Lookahead stops when buffered data reaches
 8 MiB or the connector byte budget, whichever is smaller. Fetching ahead spends
 credits before documents are saved. Pause and restart retain this private
-queue. Cancel discards it. The archive advances through the pages in order,
+queue. Backfill stores each page with its normal processing policy and only
+advances the cursor after intake settles. Live polls and date recovery do
+not fetch ahead. Saving connector settings does not require a restart.
+Pending edits stop further lookahead during backfill and take effect once
+active work and frozen pages settle. Explicitly discarding a pending backfill
+page also discards its successors without advancing the cursor.
+
+Cancel discards the archive queue. The archive advances through the pages in order,
 and the card shows the buffered page count and paid lookup retries.
 
 Each accepted page and its outgoing cursor commit together before another page
