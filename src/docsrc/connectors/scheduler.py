@@ -2620,10 +2620,9 @@ class Scheduler:
                     twitter_health.record_efficiency(root,self.clock(),windows=1,empty=int(not window["new_posts"]))
             elif seconds>0:
                 state["rate_per_day"]=ws.update_rate(state.get("rate_per_day"),root["window"].get("activity_count",0),seconds)
-            if (definition.kind=="twitter" and not lease.reconcile and not root["window"].get("initial_backfill")
-                    and (attempts:=root["window"].get("request_attempts"))):
-                previous=state.get("requests_per_poll",attempts)
-                state["requests_per_poll"]=0.75*previous+0.25*attempts
+            if (definition.kind=="twitter" and not lease.reconcile and not lease.history_retry
+                    and not window.get("initial_backfill")):
+                ts.learn_demand(state,window,seconds)
             state["interval_seconds"]=(ts.allocated_interval(self.db,self.clock(),definition,config,account,state)
                 if definition.kind=="twitter" else ws.interval(definition,config,account,state))
         if definition.kind=="twitter":
@@ -2697,7 +2696,8 @@ class Scheduler:
             if rate["blocked_until"] or datetime.fromisoformat(rate["next_at"])>=lease.deadline:
                 raise rate_limits.Deferred(rate["next_at"],provider)
             if reserve:
-                archive.live_attempt(self.db,provider,now,lease.instance_id,endpoint)
+                archive.live_attempt(self.db,provider,now,lease.instance_id,endpoint,
+                                     lookup=provider=="twitter" and not urlsplit(url).path.endswith("/statuses"))
             return dict(rate,interval_seconds=rate_limits.worker_gap(rate,now))
 
         def finish(error):

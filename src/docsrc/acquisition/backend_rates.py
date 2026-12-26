@@ -51,4 +51,4 @@ def resolve(state, provider, defaults, manual=None):
     endpoints = {name: min(hourly, manual.get("endpoints", {}).get(name) or limit)
                  for name, limit in defaults.get("endpoints", {}).items()}
     return dict(requests_per_hour=hourly, concurrency=width, endpoints=endpoints,
-                automatic=defaults, overrides=manual)
+                automatic=defaults, overrides=manual, start_spacing=defaults.get("start_spacing", False))

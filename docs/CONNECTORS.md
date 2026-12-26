@@ -335,10 +335,10 @@ still require FxTwitter. **Historical archival → Last request** shows the back
 used for the most recent archive request. A waiting step names the backend for
 the **next** request and shows why it is delayed. These can differ when a
 TwexAPI error triggers an FxTwitter retry. A single source can encounter spacing
-between its own requests. At the default settings, a TwexAPI request can follow
-another five seconds after its response arrives, while FxTwitter archive requests are spaced by at
-least 30 seconds (120 per hour). This delay alone says nothing about remaining
-credits. The scheduler rechecks saved waits when the backend or observed credit
+between its own requests. Starter allows one TwexAPI request start every five
+seconds. FxTwitter allows up to 7,200 requests per hour by default, with a
+separate profile page gap. Thread lookups can use the intervening slots without
+restarting the profile timer. These waits are independent of the credit balance. The scheduler rechecks saved waits when the backend or observed credit
 availability changes, preserving each provider's usage and cooldown.
 
 **Recovery after fallback.** Live monitoring and historical archival have
@@ -410,7 +410,16 @@ for a custom arrangement. Provider cooldowns still apply.
 | Pro | 10 | 2 |
 | Business and Scale | 20 | 5 |
 
-Automatic concurrency uses the account rate rounded up to a maximum of four.
+If the account plan is missing, open **Connectors → X / Twitter → Telemetry →
+TwexAPI → Edit request limit → Plan preset**. Select the plan confirmed by
+TwexAPI and choose **Save**. Presets set manual overrides for the request
+rate, search ceiling and concurrency. The archive allocation stays unchanged.
+Choose **Automatic** to follow balance checks again.
+
+Request spacing is measured between starts. Starter has one in-flight request.
+Mini allows two independent requests to overlap, with starts at least one
+second apart. Higher plans use the rate rounded up to a maximum of four
+in-flight requests. Pages in a cursor chain still run in order.
 The search limit applies across live reconciliation and historical date ranges.
 Ordinary pages can use available capacity while search waits. History receives
 10% by default plus elapsed unused live slots. At Starter rates this gives
@@ -524,7 +533,7 @@ Each page becomes an ordinary frozen connector batch. Persist the account positi
 
 Choose a polling tier in the author card or set `poll_tier` in the connector definition. **High** targets the priority interval or the Standard minimum, whichever is shorter. **Standard** aims for 40% of a usable timeline page every 15 minutes to 4 hours. **Low** aims for 70% every 1 to 12 hours. These defaults apply to new configurations. Existing saved bounds remain in force. To adopt the longer waits, open X / Twitter → Connector settings and set Maximum poll interval to 240 minutes and Low tier maximum to 12 hours. With adaptive polling off, Standard and Low use their respective maximums. The legacy Priority flag maps to High when set and Standard otherwise. Explicit per-author overrides take precedence over automatic cadence and use the ordinary validation bounds. Quick tier edits save independently while polling continues and preserve open windows and checkpoints. If a discovery-settings edit is already queued, the scheduler retains the tier change with it and the author card shows its queued status. If a quick save fails, the author card retains your choice for retry and the notification explains the failure.
 
-When multiple authors are due, High goes first, followed by Standard and Low. Authors overdue by at least the Standard minimum get a turn ahead of newly due authors. Live backfill continuation pages yield to fresh queries until they age into that queue. When estimated demand exceeds available capacity, automatic intervals stretch toward their maxima for Low, then Standard. Demand uses the recent number of actual provider requests per completed recurring poll window, including pages, thread lookups and retries. One-time initial backfills still count toward quota. High and fixed overrides keep their target intervals. Shared pacing and cooldowns still apply. The scheduler budgets for the active archive's configured allocation where possible, then gives eligible live work priority when dispatching. The dashboard shows both planned polls and estimated requests per hour. If fixed intervals or minimum demand saturate capacity, the dashboard reports overload and archive progress depends on live gaps and provider availability.
+When multiple authors are due, High goes first, followed by Standard and Low. Authors overdue by at least the Standard minimum get a turn ahead of newly due authors. Live backfill continuation pages yield to fresh queries until they age into that queue. When estimated demand exceeds available capacity, automatic intervals stretch toward their maxima for Low, then Standard. Demand is estimated per polling interval so a multi-day catch-up does not count as a single ordinary poll. Scheduling charges FxTwitter profile slots for timeline requests and TwexAPI slots for all TwexAPI requests. The dashboard shows estimated pages separately from total requests including lookups and retries. One-time initial backfills still count toward quota. High and fixed overrides keep their target intervals. Shared pacing and cooldowns still apply. The scheduler budgets for the active archive's configured allocation where possible, then gives eligible live work priority when dispatching. If fixed intervals or minimum demand saturate capacity, the dashboard reports overload and archive progress depends on live gaps and provider availability.
 
 The scheduler estimates how long each author will take to fill a batch. For a steady 96 posts per day and 20 usable posts per page, Standard targets eight posts in two hours. Low targets fourteen posts in three and a half hours. A target is at least one post. A quiet author still gets checked at the maximum interval, subject to available capacity and provider health. The target affects only the next window. Every open scan still follows its cursors and coverage checks. Longer intervals can miss posts deleted before discovery.
 
@@ -854,7 +863,7 @@ Only one archive can run per source. If full history is running, choose **Pause 
 
 The [TwexAPI timeline](https://docs.twexapi.io/api-reference/all-tweets-replies-endpoints/get-all-tweets-replies-cursor-api-twitter-tweets-replies-page-post) accepts a screen name and cursor only. By default, Docsrc filters structured reposts and focal text beginning with `RT @handle:` before requesting threads or media. Reposts returned by a timeline read still count toward provider charges. To review older captures, open **Library → Documents → Filters → X reposts**, optionally narrow by author, then select the matching documents and review the existing deletion preview. The text rule may also match manually typed attributions. Quoted and thread text alone do not qualify.
 
-Archive controls are available during live polling. Live and historical intake for a single source take turns. Once a live X page is retained and being processed, TwexAPI can fetch archive pages for that author while FxTwitter handles live threads. A live worker waiting for FxTwitter can leave a TwexAPI request slot free even at concurrency one. When all poll workers are occupied, the listing worker can use that idle slot without waiting behind queued polls. The provider’s request limits, cooldowns and archive allocation still apply. A stalled live batch without an active worker does not trigger this lookahead. The connector's Pause control also works during a manually started poll.
+Archive controls are available during live polling. Live and historical intake for a single source take turns. Once a live X page is retained and being processed, TwexAPI can fetch archive pages for that author while FxTwitter handles live threads. A live worker waiting for FxTwitter can leave a TwexAPI request slot free even at concurrency one. When all poll workers are occupied, the listing worker can use that idle slot for any eligible archive, including another author, without waiting behind queued polls. The provider’s request limits, cooldowns and archive allocation still apply. A stalled live batch without an active worker does not trigger this lookahead. The connector's Pause control also works during a manually started poll.
 
 Successful historical saves contribute to **Discovered**, **Saved directly**, and **Accepted** in Collection reliability and to intake activity at the time they were collected. The **Historical archival** section reports progress for the current job. Live polling windows continue to report their own activity. A running archive resumes from its saved checkpoint when the service restarts with the same installation.
 

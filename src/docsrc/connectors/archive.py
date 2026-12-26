@@ -246,6 +246,11 @@ def quota_view(db, provider, now, *, endpoint=None, idle_slot=False):
         # cannot use this idle slot. All actual rate gates still apply.
         live_due = None if idle_slot else _next_live_poll(
             db,stamp(now + gap),provider,current=current,parallel=config["concurrency"]>1)
+        # A queued Fx profile cannot use the short lookup slot if its
+        # separate page gap extends past that slot.
+        if (live_due and provider=="twitter" and endpoint=="lookup"
+                and ts.provider_timing(db,now,provider)[0]>=stamp(now+gap)):
+            live_due=None
         if live_due and not (live_due<=current and rate_limits.archive_turn(db,provider,now,data=data)):
             reason="live_poll_due" if live_due<=current else "live_poll"
             delays.append((stamp(max(now,datetime.fromisoformat(live_due))+gap),reason))
@@ -323,14 +328,14 @@ def set_quota(db, provider, now, requests_per_hour, share_percent, *, concurrenc
     return quota_view(db, provider, now)
 
 
-def live_attempt(db, provider, now, instance_id=None, endpoint=None):
+def live_attempt(db, provider, now, instance_id=None, endpoint=None, *, lookup=False):
     data = quota(db, provider, now)
     data["live_attempts"] += 1
     with db:
         store_quota(db, data)
         rate_limits.note_start(db,provider,instance_id,now,endpoint,share=data["share_percent"])
         if provider in ("twitter","twexapi") and instance_id is not None:
-            ts.note_request(db,instance_id,now,live=True,provider=provider)
+            ts.note_request(db,instance_id,now,live=True,provider=provider,lookup=lookup)
 
 
 def reserve(db, provider, now, instance_id=None, endpoint=None, *, idle_slot=False):
@@ -917,8 +922,6 @@ class ArchiveManager:
             # work is safe only after live discovery has frozen its batch.
             busy=self.live_busy(candidate["instance_id"],candidate["source_key"],now)
             overlap=busy and not candidate["range_listing"]
-            if listings_only and not busy:
-                continue
             if overlap and (backend not in PREFETCH_PROVIDERS or
                     candidate["source_key"] not in self.scheduler._pending_sources(candidate["instance_id"])):
                 continue
@@ -928,7 +931,9 @@ class ArchiveManager:
             # Read one checkpoint at a time; do not materialize every
             # author's pending evidence merely to find the next due job.
             connector = self.scheduler._row(candidate["instance_id"])
-            if (overlap or listings_only) and candidate["source_key"] not in self.scheduler._leases(connector,current):
+            # A free backend slot can serve any eligible archive. Only a
+            # source with unfinished live work needs its own active lease.
+            if busy and (overlap or listings_only) and candidate["source_key"] not in self.scheduler._leases(connector,current):
                 continue
             definition, config, members, _ = self.scheduler._watch_state(connector)
             if members.get(candidate["source_key"],{}).get("protected"):

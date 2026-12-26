@@ -263,7 +263,7 @@ def limits(db, provider, now):
     gate = blocked or current
     if interval and state.get("started"):
         gate=max(gate,stamp(datetime.fromisoformat(state["started"])+timedelta(seconds=interval)))
-    if interval and state.get("finished") and (config["concurrency"] == 1 or state["level"]):
+    if interval and state.get("finished") and (state["level"] or (config["concurrency"] == 1 and not config["start_spacing"])):
         gate=max(gate,stamp(datetime.fromisoformat(state["finished"])+timedelta(seconds=interval)))
     endpoint_next_at = {name: stamp(datetime.fromisoformat(start)+timedelta(seconds=3600/hourly))
                         for name,hourly in config["endpoints"].items()
@@ -272,6 +272,7 @@ def limits(db, provider, now):
     effective = min(configured,3600/interval) if interval else configured
     return dict(configured_per_hour=configured, effective_per_hour=0 if blocked else round(effective,2),
                 interval_seconds=interval, configured_interval_seconds=config["interval_seconds"], concurrency=config["concurrency"],
+                start_spacing=config["start_spacing"],
                 automatic=config["automatic"], overrides=config["overrides"], endpoints=config["endpoints"],
                 endpoint_next_at=endpoint_next_at, attempts=data["live_attempts"]+data["archive_attempts"],
                 reason=reason or ("adaptive_backoff" if state["level"] else None),

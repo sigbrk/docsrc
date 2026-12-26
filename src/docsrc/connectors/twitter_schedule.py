@@ -403,25 +403,47 @@ def provider_timing(db,now: datetime,provider: str="twitter") -> tuple[str,str|N
     return max(result,backoff or current),pause
 
 
-def note_request(db, instance_id: str, now: datetime, *, live: bool=False, provider: str="twitter") -> None:
+def note_request(db, instance_id: str, now: datetime, *, live: bool=False, provider: str="twitter",
+                 lookup: bool=False) -> None:
     """Persist a shared provider pacing reservation in the caller's transaction."""
     row=db.execute("SELECT counts FROM connector_runtime WHERE instance_id=?",(instance_id,)).fetchone()
     root=json.loads(row["counts"])
     if provider=="twexapi":
         root["twex_request_at"]=stamp(now)
-    else:
+    elif not lookup:
         root["provider_request_at"]=stamp(now)
         root["provider_next_at"]=stamp(now+timedelta(seconds=provider_pacing(db).page_gap_seconds))
     if live:
         window=root["window"]
-        attempts=window["request_attempts"]=window.get("request_attempts",0)+1
-        root["author_schedule"][root["selected_author"]]["counts"]["window"]["request_attempts"]=attempts
+        member=root["author_schedule"][root["selected_author"]]["counts"]["window"]
+        member["request_attempts"]=window["request_attempts"]=window.get("request_attempts",0)+1
+        # Only Fx profile pages spend a profile slot. Every Twex request
+        # spends a Twex slot, including lookups that fall back from Fx.
+        slots=window.setdefault("backend_slots",{})
+        if provider=="twexapi" or not lookup:
+            slots[provider]=slots.get(provider,0)+1
+        member["backend_slots"]=slots
     db.execute("UPDATE connector_runtime SET counts=? WHERE instance_id=?",
                (json.dumps(root,sort_keys=True,separators=(",",":")),instance_id))
 
 
 def provider_gate(db,now: datetime) -> str:
     return provider_timing(db,now)[0]
+
+
+def learn_demand(state, window, seconds):
+    """Estimate recurring use per polling interval, even after a long outage."""
+    if not window.get("request_attempts") or not window.get("backend_slots"):
+        return
+    fraction=min(1, state["interval_seconds"]/max(1,seconds))
+    previous=state.get("poll_cost",{})
+    samples=dict(window["backend_slots"],total=window["request_attempts"],pages=window["pages"])
+    cost={}
+    for name,value in samples.items():
+        sample=max(1,value*fraction)
+        cost[name]=0.75*previous.get(name,sample)+0.25*sample
+    state["poll_cost"]=cost
+    state.pop("requests_per_poll",None)
 
 
 @dataclass(frozen=True)
@@ -433,6 +455,8 @@ class PollDemand:
     maximum: int
     requests: float=1
     provider: str="twitter"
+    total: float=1
+    pages: float=1
 
 
 def demand(db,override: tuple[str,str,dict]|None=None) -> list[PollDemand]:
@@ -453,8 +477,10 @@ def demand(db,override: tuple[str,str,dict]|None=None) -> list[PollDemand]:
             desired=interval(definition,config,account,state)
             # The longer batching ceilings must never stretch a High author.
             maximum=desired if account.priority or account.poll_interval_seconds is not None else interval_bounds(config,account)[1]
-            result.append(PollDemand(row["id"],key,account.tier,desired,maximum,state.get("requests_per_poll",1),
-                                     "twexapi" if config.uses_twex(account) else "twitter"))
+            provider="twexapi" if config.uses_twex(account) else "twitter"
+            cost=state.get("poll_cost",{})
+            result.append(PollDemand(row["id"],key,account.tier,desired,maximum,cost.get(provider,1),
+                                     provider,cost.get("total",1),cost.get("pages",1)))
     return result
 
 
@@ -531,10 +557,11 @@ def provider_capacity(db,now: datetime) -> dict:
         over|=sum(3600*row.requests/seconds for row,seconds in assigned.items())>available+1e-6
         plan.update(assigned)
     target=sum(3600/seconds for seconds in plan.values())
-    requests=sum(3600*row.requests/seconds for row,seconds in plan.items())
+    requests=sum(3600*row.total/seconds for row,seconds in plan.items())
+    pages=sum(3600*row.pages/seconds for row,seconds in plan.items())
     return {"active_authors":len(rows),"requested_polls_per_hour":round(requested,2),
             "target_polls_per_hour":round(target,2),"minimum_polls_per_hour":round(minimum,2),
-            "target_requests_per_hour":round(requests,2),
+            "target_requests_per_hour":round(requests,2),"target_pages_per_hour":round(pages,2),
             "regular_budget_per_hour":int(budget),"page_budget_per_hour":int(capacity),
             "page_gap_seconds":pacing.page_gap_seconds,"backoff_initial_seconds":pacing.backoff_initial_seconds,
             "backoff_max_seconds":pacing.backoff_max_seconds,

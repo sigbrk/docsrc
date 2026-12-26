@@ -62,9 +62,11 @@ def request(installation, service, interval, concurrency=1, *, endpoint=None, on
             if hourly and (delay := group.last + 3600 / hourly - time.monotonic()) > 0:
                 _wait(delay, on_defer)
         with slots.gate:
+            start_spacing = False
             while True:
                 rate = interval() if callable(interval) else interval
                 if isinstance(rate, dict):
+                    start_spacing = rate.get("start_spacing", False)
                     concurrency = rate["concurrency"]
                     rate = rate["interval_seconds"]
                 if slots.running < concurrency:
@@ -84,6 +86,6 @@ def request(installation, service, interval, concurrency=1, *, endpoint=None, on
         _active.reset(token)
         with slots.gate:
             slots.running -= 1
-            if concurrency == 1:
+            if concurrency == 1 and not start_spacing:
                 slots.last = time.monotonic()
             slots.gate.notify_all()

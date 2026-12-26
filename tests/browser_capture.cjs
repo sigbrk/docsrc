@@ -1945,6 +1945,17 @@ async function assertArchiveHttpInspector(page,publication){
       const limits=page.getByRole("dialog",{name:"TwexAPI archive quota"});
       const editLimits=card.getByRole("button",{name:"Edit request limit"});
       await editLimits.click();
+      const plan=limits.getByLabel("Plan preset");
+      assert.equal(await plan.inputValue(),"auto");
+      await plan.selectOption("mini");
+      await limits.getByRole("button",{name:"Save",exact:true}).click();
+      await limits.waitFor({state:"hidden"});
+      await card.getByText("2 · Manual",{exact:true}).waitFor();
+      await card.getByText(/^3,?600\/h · 1\/s · Manual$/).waitFor();
+      await card.getByText(/^720\/h · 0.2\/s · Manual$/).waitFor();
+      await editLimits.click();
+      assert.equal(await plan.inputValue(),"mini");
+      await limits.getByRole("button",{name:"Use automatic limits"}).click();
       for(const label of ["Hourly request limit","Concurrent requests","Search request limit"]){
         const slider=limits.getByRole("slider",{name:label});
         assert.match(await slider.getAttribute("aria-valuetext"),/^Auto/);

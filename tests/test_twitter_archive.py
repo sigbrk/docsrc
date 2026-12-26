@@ -664,6 +664,8 @@ with open_installation(Path(sys.argv[1])) as (install,db):
             self.assertEqual(archive.quota_view(db,"twitter",self.now)["archive_attempts"],0)
             polled=s.list(LOCAL_OWNER)[0]
             self.assertEqual(polled["authors"][0]["archive"]["pending"],0)
+            self.assertEqual(polled["provider_schedule"]["target_pages_per_hour"],
+                             polled["provider_schedule"]["target_polls_per_hour"])
             self.assertEqual(polled["provider_schedule"]["target_requests_per_hour"],
                              2*polled["provider_schedule"]["target_polls_per_hour"])
             s.run_due(LOCAL_OWNER)

@@ -3460,18 +3460,36 @@ function editArchiveQuota(q,label,pollOnly=false){
     (twitter?" X history can also use unused live request slots.":""));
   const form=append(dialog,"form","");form.className="form-grid";
   const auto=q.rate.automatic,manual=q.rate.overrides;
+  const presets=Object.entries(auto.presets||{});
+  const preset=presets.length?connectorControl(form,"Plan preset","",{choices:[
+    ["","Custom limits"],["auto","Automatic"],...presets.map(([key,value])=>
+      [key,humanLabel(key)+" · "+value.requests_per_hour/3600+" QPS"])]}):null;
+  if(preset)quietText(form,"Select the plan shown in your provider dashboard. A preset sets the hourly limit, search limit and concurrency. QPS counts request starts per second.");
   const rates=[null,1,5,10,20,30,60,120,240,360,480,720,960,1800,3600,7200,10800,14400,18000,28800,36000,54000,72000];
-  const rateSlider=(label,current,defaultValue)=>choiceSlider(form,label,rates,current??null,
+  function limitSlider(label,choices,current,display){
+    const values=[null,...new Set([...choices,current].filter(v=>v!=null).sort((a,b)=>a-b))];
+    const slider=choiceSlider(form,label,values,current??null,display);
+    return {...slider,set(value){
+      const index=values.indexOf(value);
+      if(index<0)throw new Error("Unsupported value for "+label);
+      slider.input.value=String(index);
+      slider.input.dispatchEvent(new Event("input"));
+    }};
+  }
+  const rateSlider=(label,current,defaultValue)=>limitSlider(label,rates,current,
     v=>v==null?"Auto · "+rateText(defaultValue):rateText(v));
   const capacity=rateSlider("Hourly request limit",manual.requests_per_hour,auto.requests_per_hour);
-  const parallel=choiceSlider(form,"Concurrent requests",[null,1,2,3,4],manual.concurrency??null,
+  const parallel=limitSlider("Concurrent requests",[1,2,3,4],manual.concurrency,
     v=>v==null?"Auto · "+auto.concurrency:String(v));
   const endpoints=Object.entries(auto.endpoints||{}).map(([name,value])=>
     [name,rateSlider(humanLabel(name)+" request limit",manual.endpoints?.[name],value)]);
   const share=pollOnly?{read:()=>0}:choiceSlider(form,"Archive allocation",[0,1,2,5,10,15,20,25,30,40,50,75,100],q.share_percent,v=>v+"%");
   const summary=quietText(form,"");
   const controls=[capacity,parallel,...endpoints.map(([,slider])=>slider)];
+  const presetValues=plan=>[plan.requests_per_hour,plan.concurrency,...endpoints.map(([name])=>plan.endpoints[name])];
   const update=()=>{
+    if(preset)preset.value=controls.every(s=>s.read()==null)?"auto":
+      presets.find(([,plan])=>presetValues(plan).every((v,i)=>v===controls[i].read()))?.[0]||"";
     const hourly=capacity.read()??auto.requests_per_hour;
     const effective=q.rate.dynamic?hourly:Math.min(hourly,q.provider_pacing_limit??hourly);
     const notes=[];
@@ -3487,9 +3505,15 @@ function editArchiveQuota(q,label,pollOnly=false){
   quietText(form,(twitter?"Concurrency applies across sources and independent X archive lookups. Pages stay in order. ":
     "Concurrency applies across sources. ")+"Cooldowns still apply."+
     (endpoints.length?" Endpoint limits also count toward the hourly limit.":""));
-  const reset=button(form,"Use automatic limits",()=>{
-    for(const control of controls){control.input.value="0";control.input.dispatchEvent(new Event("input"));}
-  },"quiet");
+  const applyLimits=plan=>{
+    const targets=plan?presetValues(plan):controls.map(()=>null);
+    controls.forEach((slider,index)=>slider.set(targets[index]));
+  };
+  if(preset){
+    preset.options[0].disabled=true;
+    preset.onchange=()=>applyLimits(auto.presets[preset.value]);
+  }
+  const reset=button(form,"Use automatic limits",()=>applyLimits(null),"quiet");
   reset.type="button";
   const error=quietText(form,"");error.className="warning-text";
   const footer=panelActions(form);
@@ -5823,7 +5847,7 @@ function backendRates(body,b,item){
   const auto=r.automatic,manual=r.overrides;
   connectorFacts(body,[
     ["Automatic rate",auto?.requests_per_hour?rateText(auto.requests_per_hour):"—"],
-    ...(b.id==="twexapi"||auto&&"tier" in auto?[["Detected plan",auto?.tier?humanLabel(auto.tier):"Unknown · Starter defaults"],
+    ...(b.id==="twexapi"||auto&&"tier" in auto?[["Detected plan",auto?.tier?humanLabel(auto.tier):manual?.requests_per_hour?"Unknown · Manual limits":"Unknown · Starter defaults"],
       ["Reported limit",auto?.reported_per_minute?formatNumber(auto.reported_per_minute)+"/min":"—"]]:[]),
     ["Configured rate",rateText(r.configured_per_hour)+(manual?.requests_per_hour?" · Manual":" · Auto")],
     ["Effective rate",rateText(r.effective_per_hour)],
@@ -5837,6 +5861,8 @@ function backendRates(body,b,item){
     ["Rate status",r.reason?humanLabel(r.reason):"Normal"],
     ["Recovery",r.level?r.successes+" / "+r.recovery_successes+" successes":"—"],
     ["Next request",b.next_at>item.status_at?slotStamp(b.next_at):"Now"]]);
+  if(auto?.presets&&!auto.tier&&!manual?.requests_per_hour)
+    quietText(body,"No plan detected. Using Starter limits. For Mini (1 QPS) or another plan, choose Edit request limit → Plan preset.");
   if(b.id==="twitter"&&manual?.requests_per_hour<auto?.requests_per_hour)
     quietText(body,"This manual cap includes thread and post lookups. Set Hourly request limit to Auto for "+
       formatNumber(auto.requests_per_hour)+" requests per hour. The profile page gap stays in effect.");
@@ -6892,8 +6918,9 @@ function renderConnectorsContent(items,force=false){
         " · "+item.authors.filter(a=>a.enabled&&!a.protected).length+" enabled"+
         (item.authors.some(a=>a.protected)?" · "+item.authors.filter(a=>a.protected).length+" protected":"")+(capacity?
           " · "+capacity.target_polls_per_hour+" planned polls/h · "+
-          (capacity.target_requests_per_hour==null?"":capacity.target_requests_per_hour+" estimated requests/h · ")+
-          capacity.page_budget_per_hour+" page slots/h":""));
+          (capacity.target_pages_per_hour==null?"":capacity.target_pages_per_hour+" estimated pages/h · ")+
+          capacity.page_budget_per_hour+" page slots/h"+
+          (capacity.target_requests_per_hour==null?"":" · "+capacity.target_requests_per_hour+" estimated requests/h including lookups"):""));
       header.insertBefore(capacityText,controls);
       if(capacity&&(capacity.capacity_shortfall||capacity.target_exceeds_budget))
         quietText(header,"Configured deadlines may exceed the local request budget.").classList.add("warning-text");

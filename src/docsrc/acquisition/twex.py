@@ -37,6 +37,19 @@ TIERS = {"starter": (.2, .1), "mini": (1, .2), "lite": (3, .5), "basic": (5, 1),
 STARTER_GAP = 5
 
 
+def _concurrency(hourly):
+    # QPS limits request starts. At one start per second a slow response
+    # may overlap the next independent request, even on Mini.
+    return min(backend_rates.MAX_WORKERS, max(2 if hourly>=3600 else 1, ceil(hourly / 3600)))
+
+
+PLAN_RATES = {
+    name: dict(requests_per_hour=int(qps*3600), concurrency=_concurrency(qps*3600),
+               endpoints={"search": int(search*3600)})
+    for name,(qps,search) in TIERS.items()
+}
+
+
 def detected_rates(state):
     account = status(state) if state else {}
     tier = account.get("tier")
@@ -46,7 +59,7 @@ def detected_rates(state):
     if rpm:
         hourly = min(hourly, rpm * 60)
     return dict(tier=tier, reported_per_minute=rpm, requests_per_hour=hourly,
-                concurrency=min(backend_rates.MAX_WORKERS, ceil(hourly / 3600)),
+                concurrency=_concurrency(hourly), start_spacing=True, presets=PLAN_RATES,
                 endpoints={"search": int(search * 3600)})
 
 
@@ -199,8 +212,10 @@ def _fetch(state, url, size, token, payload, include_reposts):
         if url == BALANCE:
             amount = credits(obj["data"])
             data = obj["data"] if isinstance(obj["data"], dict) else {}
-            tier = str(data.get("tier", "")).strip().lower()
+            tier = str(data.get("tier") or data.get("plan") or "").strip().lower()
             rpm = data.get("rate_limit_per_minute")
+            if isinstance(rpm, str) and re.fullmatch(r"[0-9]{1,7}", rpm):
+                rpm = int(rpm)
             _update(state, credits=amount, checked_at=usage.now().isoformat(),
                     tier=tier if tier in TIERS else None,
                     rate_limit_per_minute=rpm if type(rpm) is int and 0 < rpm <= 1_000_000 else None,
