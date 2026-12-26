@@ -286,10 +286,28 @@ def adaptive_success(state,window,now,config):
         schedule_check(route,config,now)
 
 
+def resume_paid_backfill(state):
+    """Restore a displaced paid continuation only when claiming its next page."""
+    saved=state.pop("twex_resume")["cursor"]
+    current=json.loads(state["cursor"]) if state.get("cursor") else None
+    token=(current or {}).get("cursor")
+    if token and token.startswith(TWEX_PREFIX):
+        # A previous version may already have paged past this checkpoint.
+        if (token==saved["cursor"] or fingerprint(saved["cursor"]) in current["seen"]
+                or current["pages"]>saved["pages"]):
+            return
+    elif token:
+        state.setdefault("backfill_positions",{})["twitter"]={
+            "cursor":token,"oldest":state["counts"]["window"].get("reached_at")}
+    state["cursor"]=json.dumps(saved,separators=(",",":"))
+
+
 def live_provider(config,account,state):
     if state.get("fallback_pending"):
         return "twitter"
     cursor=(json.loads(state["cursor"]) or {}).get("cursor") if state.get("cursor") else None
+    if config.uses_twex(account) and state.get("twex_resume") and state.get("window_begin"):
+        return "twexapi"
     if config.adaptive(account) and not cursor and not state.get("adaptive_paid"):
         return "twitter"
     if config.uses_twex(account) and (not cursor or cursor.startswith(TWEX_PREFIX)):

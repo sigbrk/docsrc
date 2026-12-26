@@ -1444,6 +1444,16 @@ async function assertArchiveHttpInspector(page,publication){
       await card.getByRole("button",{name:"Save connector",exact:true}).click();
       await card.getByLabel("Default X backend",{exact:true}).waitFor({state:"detached"});
       await providerView(card,"telemetry");
+      await card.locator(".connector-live-polls").evaluate(panel=>{
+        for(const viewport of panel.querySelectorAll(".poll-viewport,.poll-history>div")){
+          const height=panel.offsetHeight,extra=document.createElement("div");
+          extra.style.height="1800px";
+          viewport.append(extra);
+          viewport.scrollTop=50;
+          if(!viewport.scrollTop||!height||height!==panel.offsetHeight)throw Error("Telemetry ladder shifted card");
+          extra.remove();
+        }
+      });
       await card.getByText(/TwexAPI · Balance unavailable/).waitFor();
       await card.getByRole("region",{name:"Adaptive polling · cumulative estimates"}).waitFor();
       assert.equal(await page.evaluate(()=>connectorItems.find(c=>c.definition.kind==="twitter").definition.settings.hybrid_threads),true);
@@ -1532,6 +1542,16 @@ async function assertArchiveHttpInspector(page,publication){
           if(!poll.textContent.includes("1 of 3 processed")||!archive.textContent.includes("Preparing archive document")
             ||poll.textContent.includes("Preparing archive document")||author.querySelector("progress"))
             throw Error("Unexpected concurrent ladders: "+author.textContent);
+          for(const viewport of [poll.parentElement,archive]){
+            const height=viewport.offsetHeight;
+            const bottom=author.getBoundingClientRect().bottom;
+            const list=viewport===archive?archive:poll;
+            for(let i=0;i<20;i++)list.append(list.firstElementChild.cloneNode(true));
+            if(!height||viewport.scrollHeight<=height||viewport.offsetHeight!==height||
+               author.getBoundingClientRect().bottom!==bottom)throw Error("Source ladder shifted card");
+            viewport.scrollTop=50;
+            if(!viewport.scrollTop)throw Error("Source ladder cannot scroll");
+          }
         }finally{renderConnectors(old,true);}
       });
       await rangeAuthor.getByRole("button",{name:"Pause archive"}).click();

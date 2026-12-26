@@ -1547,8 +1547,11 @@ class Scheduler:
             state=accounts[author_key]
             if definition.kind=="twitter":
                 ts.repair_backfill(state,config.recovery_history_limit)
-                ts.split_legacy_history(state,config.recovery_history_limit,
-                                        pending=author_key in self._pending_sources(instance_id))
+                retained=author_key in self._pending_sources(instance_id)
+                ts.split_legacy_history(state,config.recovery_history_limit,pending=retained)
+                if (is_twex and not retained and state.get("twex_resume") and state.get("window_begin")
+                        and state["counts"]["window"].get("initial_backfill")):
+                    ts.resume_paid_backfill(state)
             account=next(a for a in config.accounts if ws.member_key(a)==author_key)
             mode,days=ws.effective_initial(definition,account)
             accounting.update(state["counts"],author_schedule=accounts,selected_author=author_key)
@@ -2596,6 +2599,14 @@ class Scheduler:
                 detail=((detail or "")[:420]+" TwexAPI gap check failed. Live polling will retry first.").strip()
                 accounting["last_poll_error"]["detail"]=detail
             elif rewind:
+                # A rejected Fx request says nothing about the Twex cursor
+                # it replaced. Keep it even if no fallback page ever settled.
+                member=accounting["author_schedule"][lease.author_key]
+                if (accounting["window"].get("initial_backfill") and not lease.history_retry
+                        and member.get("last_timeline_backend")=="twitter"
+                        and lease.cursor["cursor"].startswith(twex.PREFIX)):
+                    member.setdefault("twex_resume",{"cursor":lease.cursor,
+                        "reached_at":accounting["window"].get("reached_at")})
                 # Preserve the original initial cutoff (including an
                 # established from-now floor) and accumulated window counts.
                 reset={**lease.cursor,"pages":0,"cursor":None,"seen":[],"older_pages":0}

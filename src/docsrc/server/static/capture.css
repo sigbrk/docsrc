@@ -224,7 +224,13 @@ button.connector-error-control[data-tone=neutral]{--danger:var(--muted);--danger
 .poll-steps time,.poll-steps>li>div,.poll-history>h5>span{color:var(--muted);font-weight:400}
 .poll-steps time{font-size:12px}
 .poll-steps>li:last-child>div{color:var(--text)}
-.source-steps{margin-block:12px}
+.connector-progress,.source-steps[data-operation=archive],.poll-viewport,#dashboard .poll-history>div{
+  box-sizing:border-box;overflow:auto;scrollbar-gutter:stable;overscroll-behavior:contain;
+}
+.connector-progress,.source-steps[data-operation=archive]{height:clamp(7rem,20vh,11rem);margin-block:12px}
+.connector-progress>.source-steps{margin:0}
+.poll-viewport{height:clamp(10rem,28vh,18rem)}
+.poll-history>.no-polls::before{content:"No recent polls.";color:var(--muted)}
 .poll-steps>li:has(.connector-error-control){cursor:pointer}
 .poll-steps .connector-error-control{max-width:100%;font-size:inherit;line-height:inherit;overflow-wrap:anywhere}
 .connector-provider-message{white-space:pre-wrap;overflow-wrap:anywhere;max-height:10em;overflow:auto}
@@ -1126,7 +1132,7 @@ html:has(.source-inspector[open]){overflow:hidden}
 #dashboard .desk-grid{--table-inset:8px}
 #dashboard .desk-grid :is(th,td){padding-block:6px}
 #dashboard .poll-history section{padding-block:9px;border-top:1px solid var(--border)}
-#dashboard .poll-history>div{max-height:50vh;overflow:auto}
+#dashboard .poll-history>div{height:clamp(12rem,38vh,26rem)}
 #dashboard .source-directory-group>h3{display:flex;align-items:center;gap:10px}
 .source-library-table td:first-child{min-width:12ch}
 .source-library-table td:last-child{width:1%;white-space:nowrap}

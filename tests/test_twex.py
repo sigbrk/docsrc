@@ -459,6 +459,55 @@ class TwexTest(unittest.TestCase):
         self.assertIn("history_retry",repaired)
         self.assertNotIn("history_retry",self.poll()["authors"][0])
 
+    def test_existing_paid_replay_prefers_furthest_checkpoint(self):
+        saved={"cursor":"twexapi:original","pages":20,"seen":[]}
+        for depth,expected in [(4,"twexapi:original"),(21,"twexapi:current")]:
+            current={"cursor":"twexapi:current","pages":depth,"seen":[]}
+            state={"twex_resume":{"cursor":saved},"cursor":json.dumps(current)}
+            twitter_schedule.resume_paid_backfill(state)
+            self.assertEqual(json.loads(state["cursor"])["cursor"],expected)
+            self.assertNotIn("twex_resume",state)
+
+    def test_topup_restores_paid_cursor_during_fx_backfill(self):
+        self.check_paid_resume(0)
+
+    def test_topup_restores_paid_cursor_after_fx_rewind(self):
+        self.check_paid_resume(3)
+
+    def test_topup_after_all_fx_fallback_pages_failed(self):
+        self.check_paid_resume(3,blocked=True)
+
+    def check_paid_resume(self,failures,blocked=False):
+        self.initial_outage()
+        self.balance=10000
+        paid=[]
+        def read(url,*args,**kw):
+            if url!=twex.PAGE:
+                return self.read(url,*args,**kw)
+            paid.append(kw["json_body"].get("next_cursor"))
+            if len(paid)==2:
+                raise HTTPError(url,402,"credits",{},None)
+            return json.dumps({"data":[tweet()],"has_next_page":True,
+                               "next_cursor":"paid1" if len(paid)==1 else "paid2"}).encode()
+        def free(url,*_):
+            if blocked or "cursor=" in url:
+                raise HTTPError(url,503,"unavailable",{},None)
+            return page(node(42),bottom="fx1")
+        self.s.get=free
+        with patch.object(twex.network,"fetch",read):
+            self.poll()
+            if not blocked:
+                self.poll()
+            for _ in range(failures):
+                self.now+=timedelta(minutes=45)
+                self.s.poll(LOCAL_OWNER,"reference-twitter")
+            self.balance_check()
+            self.s=Scheduler(self.s.library,get=free,clock=lambda:self.now)
+            source=self.poll()["authors"][0]
+        self.assertEqual(paid,[None,"paid1","paid1"])
+        self.assertEqual(source["window_summary"]["pages"],2 if blocked else 3)
+        self.assertNotIn("paid1",str(source))
+
     def test_empty_fx_terminal_resumes_private_twex_cursor_after_topup(self):
         self.initial_outage()
         self.balance=100

@@ -3647,10 +3647,10 @@ function archiveStatus(parent,item,source,desired){
         (h.normal_processing?"Normal":"Archive only")+(h.include_replies?" · Replies":"")+(h.include_reposts?" · Reposts":""),
         formatNumber(h.scanned),recoverySummary(h.counts),formatNumber(h.estimated_credits)]));
   }
-  if(job.status==="running")sourceLadder(section,item,source,true,status==="Running"?{
+  if(job.status==="running")sourceLadder(section,item,source,true,{
     key:"archive",label:run?"Recovering posts":"Archiving history",tone:"info",at:item.status_at||job.started_at,
-    detail:job.pending?formatNumber(job.pending)+" awaiting processing":"Preparing next step…"
-  }:null);
+    detail:status!=="Running"?status:job.pending?formatNumber(job.pending)+" awaiting processing":"Preparing next step…"
+  });
   if(job.focal_only)quietText(section,formatNumber(job.focal_only)+" "+(job.focal_only===1?"post":"posts")+" saved from verified timeline evidence because thread retrieval was unavailable.");
   if(job.counts.skipped>(job.skipped_failed||0))quietText(section,item.definition.kind==="twitter"?"Skipped posts include exclusions and previously removed items.":"Skipped: gated posts without subscriber acquisition, or previously removed sources.");
   if(job.skipped_failed)quietText(section,formatNumber(job.skipped_failed)+" failed "+(job.skipped_failed===1?"post":"posts")+" skipped manually.");
@@ -4663,11 +4663,18 @@ function sourceLadder(parent,item,source,archive,fallback){
   list.dataset.source=source?.author_url||"";
   list.dataset.operation=archive?"archive":"poll";
   list.fallbackStep=fallback;
+  const viewport=archive?list:parent;
+  viewport.tabIndex=0;
+  viewport.dataset.ladder=JSON.stringify([item.generation,list.dataset.source,list.dataset.operation]);
 }
 function connectorProgress(parent,item,source,progress,running,pending=false){
   const status=append(parent,"div","");status.setAttribute("role","status");status.className="connector-progress";
   const batch=progress?.total!=null;
-  sourceLadder(status,item,source,false,{
+  const idle=!progress&&!running&&!pending;
+  sourceLadder(status,item,source,false,idle?{
+    key:"idle",at:source?.last_attempt||item.status_at,tone:"neutral",
+    label:source?.last_attempt?"Last attempt":"Idle",detail:source?.enabled===false||!item.enabled?"Paused":"No poll in progress."
+  }:{
     key:batch?"intake":"discovery",at:item.status_at||new Date().toISOString(),tone:running?"info":pending?"warn":"neutral",
     label:batch?(running?"Processing":"Current batch"):"Discovery",
     detail:batch?progress.completed+" of "+progress.total+" processed":
@@ -5069,7 +5076,7 @@ function connectorMemberFailure(parent,item,source){
 function connectorMemberDetails(parent,item,source,progress,inProgress,pending,desired){
   connectorMemberFailure(parent,item,source);
   connectorCollectionMetrics(parent,source);
-  if(progress||inProgress||pending)connectorProgress(parent,item,source,progress,inProgress,pending);
+  connectorProgress(parent,item,source,progress,inProgress,pending);
   if(item.definition.kind==="youtube")connectorCaptionQueue(parent,source,item);
   if(source.routing){
     const r=source.routing;
@@ -5354,14 +5361,15 @@ function createLivePollCard(parent,item){
   append(header,"h4","Live polling");
   badge(header,"Idle","neutral");
   append(header,"time","").className="poll-freshness";
-  emptyState(card,"").setAttribute("role","status");
-  append(card,"div","").className="poll-runs";
+  const viewport=append(card,"div","");viewport.className="poll-viewport";viewport.tabIndex=0;
+  emptyState(viewport,"").setAttribute("role","status");
+  append(viewport,"div","").className="poll-runs";
   const health=append(card,"div","");health.className="poll-health";
   append(health,"span","Scheduler");append(health,"span","");
   const recent=append(card,"section","");recent.className="poll-history";
   const summary=append(recent,"h5","");
   append(summary,"strong","Recent polls");append(summary,"span","");
-  append(recent,"div","");
+  append(recent,"div","").tabIndex=0;
   return card;
 }
 function syncPollSource(element,item,view){
@@ -5390,7 +5398,8 @@ function syncPollSource(element,item,view){
 function syncLivePollCard(card,item){
   const all=item.live_polls||[],active=all.filter(run=>!run.outcome);
   const stale=connectorStatusStale;
-  const [header,idle,body,health,recent]=card.children;
+  const [header,viewport,health,recent]=card.children;
+  const [idle,body]=viewport.children;
   idle.hidden=active.length>0;
   if(!idle.hidden)pollText(idle,stale?"Current poll status unavailable.":"No poll in progress.");
   const time=header.querySelector("time");
@@ -5431,7 +5440,7 @@ function syncLivePollCard(card,item){
   pollDetail(health.lastElementChild,liveSchedulerText(item,active.length,stale),
     !stale&&schedulerError&&{kind:item.definition.kind,step:"Scheduler check",...schedulerError});
   const history=all.filter(run=>run.outcome);
-  recent.hidden=!history.length;
+  recent.lastElementChild.classList.toggle("no-polls",!history.length);
   const summary=recent.firstElementChild.lastElementChild;
   const interrupted=history.find(run=>run.restart);
   summary.hidden=!interrupted;
@@ -5465,7 +5474,9 @@ function syncLivePolls(items){
       .map(run=>({archive:run.origin==="archive",view:livePollView(item,run)})));
     const match=active.get(item).find(({archive,view})=>archive===(list.dataset.operation==="archive")&&
       (!list.dataset.source||view.watched?.author_url===list.dataset.source));
-    const rows=match?.view.rows;
+    const last=!match&&list.fallbackStep?.key==="idle"&&item.live_polls?.find(run=>
+      run.outcome&&run.origin!=="archive"&&run.source&&sameConnectorSource(item.definition.kind,list.dataset.source,run.source));
+    const rows=match?.view.rows||(last?livePollView(item,last,true).rows:null);
     const visible=rows?.length?rows:list.fallbackStep?[list.fallbackStep]:[];
     list.hidden=!visible.length;
     renderPollSteps(list,visible);
@@ -5784,9 +5795,16 @@ function renderConnectors(items,force=false){
     syncPollingTierControls(panel,items);preserveViewport(()=>syncLivePolls(items));return;
   }
   return preserveViewport(()=>{
+    const offsets=new Map();
+    for(const node of panel.querySelectorAll("[data-ladder]")){
+      if(node.scrollTop)offsets.set(node.dataset.ladder,node.scrollTop);
+    }
     renderConnectorsContent(items,force);
     // Live state keeps updating while an editor holds the rest of the view.
     syncLivePolls(items);
+    if(offsets.size)for(const node of panel.querySelectorAll("[data-ladder]")){
+      if(offsets.has(node.dataset.ladder))node.scrollTop=offsets.get(node.dataset.ladder);
+    }
   });
 }
 
