@@ -417,6 +417,22 @@ uses the entire balance independently. Billing assumptions are 5 credits per
 timeline result, 5 per thread or status lookup and 15 per dated search result,
 with a minimum of one result for successful empty pages.
 
+**Timeline page** in the progress ladder and the backend request log shows the
+pagination step, the number of rows returned before filtering, RTs excluded
+locally, the date range of available post timestamps and the estimated charge
+for that page alone. Separate thread and status requests cost extra. The short
+`#` fingerprint uses sorted post IDs, including reposts. Matching fingerprints
+on successive pages indicate the same IDs came back even if the order changed.
+This can be expected when checking the latest page of a quiet account. Empty
+pages have no fingerprint. Older request records lack these details.
+
+The source card measures backward progress by date. The right edge is the
+newer end of the window. Stripes mark unverified intervals. Full history uses
+the account join date when the cached FxTwitter profile provides it. The bar
+appears once a progress date and both endpoints are known. It measures time
+reached, so it can stay still on repost-only pages and cannot certify that
+every post was saved.
+
 Days left use hourly totals for the past seven days, with at least one day
 of exposure for new installations. **Current live polling** includes Adaptive.
 **Adaptive authors only** isolates the paid cost of that subset.

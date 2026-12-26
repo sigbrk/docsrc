@@ -16,7 +16,7 @@ from .tweet_identity import repost_text
 from .provider_read import request_observer
 from .cookies import CookieAccessError
 from .api_keys import api_key
-from .tweet_timeline import HOST as FX, MAX_PAGE_BYTES, cursor_value, validate_status
+from .tweet_timeline import HOST as FX, MAX_PAGE_BYTES, cursor_value, validate_status, page_metrics
 from .tweet_fetch import TweetResponse
 
 HOST = "api.twexapi.io"
@@ -292,7 +292,9 @@ def normalize(url: str, obj: dict, payload: dict | list, *, include_reposts=Fals
         cursor = cursor_value(obj.get("next_cursor"))
         if type(more) is not bool or (more and not cursor):
             raise ValueError
-        return {"code": 200, "results": nodes, "filtered_page": bool(rows) and not nodes, "billable_rows": len(rows),
+        cost = usage.estimate("page" if url == PAGE else "search", len(rows))
+        return {"code": 200, "results": nodes, "page_metrics": page_metrics(rows, include_reposts, credits=cost),
+                "filtered_page": bool(rows) and not nodes, "billable_rows": len(rows),
                 "cursor": {"bottom": cursor_value(PREFIX + cursor) if more else None}}
     sid = payload["tweet_id"] if url == THREAD else payload[0]
     focal = next((n for n in nodes if n["id"] == sid), None)

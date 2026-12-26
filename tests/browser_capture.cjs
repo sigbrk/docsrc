@@ -1603,13 +1603,19 @@ async function assertArchiveHttpInspector(page,publication){
             lookups:2000,search_results:666,daily:{combined:500},days:{combined:20}}};
         if(showFallback){
           const item=data.items[0],source=item.authors[0],reason="TwexAPI HTTP 401";
-          item.backend_telemetry.find(b=>b.id==="twexapi").recent=[{
+          const timeline={number:149,returned:25,filtered_reposts:24,signature:"0123456789ab",estimated_credits:125,
+            oldest:"2026-01-02T12:00:00Z",newest:"2026-01-03T12:00:00Z"};
+          source.window_summary={initial_backfill:true,begin:"2026-01-01T12:00:00Z",end:"2026-01-05T12:00:00Z",
+            reached_at:timeline.newest,pages:149,counts:{saved:1}};
+          source.verify_since=timeline.newest;source.verify_until="2026-01-04T12:00:00Z";
+          item.backend_telemetry.find(b=>b.id==="twexapi").recent=[{timeline,
             at:failure.at,source:source.author_url.toLowerCase(),lane:"live",phase:"timeline",duration_ms:780}];
           source.archive={status:"running",counts:{saved:0,existing:0,skipped:0},pending:0,
             fallback_reason:reason,fallback_error:failure,last_backend:"twexapi"};
           item.live_polls=[{id:"test-fallback",source:source.author_url,origin:"archive",outcome:"complete",pages:0,
-            pending:0,started_at:failure.at,finished_at:failure.at,steps:[{at:failure.at,phase:"fallback",
-            target:"twitter",detail:reason,failure}]}];
+            pending:0,started_at:failure.at,finished_at:failure.at,steps:[
+              {phase:"timeline",host:"api.twexapi.io",at:failure.at,ended_at:failure.at,status:200,duration_ms:780,timeline},
+              {at:failure.at,phase:"fallback",target:"twitter",detail:reason,failure}]}];
           if(throttled){
             item.enabled=true;
             const due_at=new Date(Date.now()+12000).toISOString();
@@ -1633,10 +1639,14 @@ async function assertArchiveHttpInspector(page,publication){
       await backendTabs.getByRole("button",{name:"TwexAPI",exact:true}).click();
       await card.getByRole("region",{name:"TwexAPI balance projections"}).getByText("20",{exact:true}).waitFor();
       await card.getByRole("button",{name:"Check balance now"}).waitFor();
+      const expectedPage=/Page 149 · #0123456789ab · 25 posts returned · 24 RTs filtered · .*2026.*125 est. credits/;
+      await card.locator(".backend-requests").getByText(expectedPage).waitFor({timeout:4000});
       const requestLink=card.locator(".backend-requests a.poll-source-link");
       await requestLink.click({timeout:4000});
       const sourceDialog=card.locator("dialog.source-inspector[open]");
       await sourceDialog.waitFor({timeout:4000});
+      await sourceDialog.getByText(/50% of time span reached/).waitFor({timeout:4000});
+      assert.deepEqual(await sourceDialog.locator(".coverage-gap").evaluate(el=>[el.style.left,el.style.right]),["50%","25%"]);
       await page.keyboard.press("Escape");
       await sourceDialog.waitFor({state:"hidden",timeout:4000});
       await page.evaluate(()=>refreshConnectors());
@@ -1695,6 +1705,7 @@ async function assertArchiveHttpInspector(page,publication){
         await modal.getByText("TwexAPI rejected authentication.").waitFor({timeout:4000});
         await page.keyboard.press("Escape");
       };
+      await card.locator(".poll-history").getByText(expectedPage).waitFor({timeout:4000});
       await checkFailure(card.locator(".poll-history").getByRole("button",{name:/TwexAPI HTTP 401/}));
       await providerView(card,"details");
       await checkFailure(card.getByRole("button",{name:"TwexAPI HTTP 401",exact:true}));

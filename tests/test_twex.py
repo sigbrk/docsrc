@@ -112,6 +112,29 @@ class TwexTest(unittest.TestCase):
         self.assertEqual(archive.quota(self.db,"twitter",self.now)["live_attempts"],0)
         self.assertEqual(self.db.execute("SELECT count(*) FROM documents").fetchone()[0],1)
 
+    def test_page_metrics_before_filtering(self):
+        self.initial_outage()
+        self.balance=500
+        rows=[dict(tweet("10"),full_text="RT @other: forwarded",created_at="2026-01-02T00:00:00Z"),
+              dict(tweet("11"),retweeted_tweet={"id":"2"},created_at="2026-01-03T00:00:00Z")]
+        def read(url,*args,**kw):
+            if url!=twex.PAGE:
+                return self.read(url,*args,**kw)
+            return json.dumps({"data":rows,"has_next_page":True,"next_cursor":"private-token"}).encode()
+        with patch.object(twex.network,"fetch",read):
+            item=self.poll()
+        service=next(b for b in item["backend_telemetry"] if b["id"]=="twexapi")
+        self.assertEqual(service["counts"]["requests"],2)
+        metrics=service["recent"][0]["timeline"]
+        self.assertEqual(metrics, next(step["timeline"] for step in self.s.live_polls.view("reference",item["generation"])[0]["steps"] if "timeline" in step))
+        self.assertEqual((metrics["returned"],metrics["filtered_reposts"],metrics["number"],metrics["estimated_credits"]),(2,2,1,10))
+        self.assertEqual(metrics["oldest"],"2026-01-02T00:00:00+00:00")
+        self.assertEqual(metrics["newest"],"2026-01-03T00:00:00+00:00")
+        self.assertNotIn("private-token",str(service))
+        search=twex.normalize(twex.SEARCH,{"data":rows[::-1],"has_next_page":False},{},include_reposts=True)["page_metrics"]
+        self.assertEqual(search["signature"],metrics["signature"])
+        self.assertEqual((search["filtered_reposts"],search["estimated_credits"]),(0,30))
+
     def test_staged_save_uses_selected_author(self):
         from docsrc.core.commands import ReviewCommand
         from docsrc.core.staging import Staging
@@ -1461,6 +1484,9 @@ class TwexTest(unittest.TestCase):
             self.assertEqual(job["pending"],0)
             self.assertEqual(job["status"],"running")
             self.assertEqual(self.step(10)["pending"],1)
+            services=self.s.list(LOCAL_OWNER)[0]["backend_telemetry"]
+            recent=next(b["recent"] for b in services if b["id"]=="twexapi")
+            self.assertEqual([r["timeline"]["number"] for r in recent if r["phase"]=="timeline"],[2,1])
         self.assertEqual(self.calls,[twex.BALANCE])
 
     def test_library_reposts_use_focal_text(self):
@@ -1547,6 +1573,8 @@ class TwexTest(unittest.TestCase):
             self.assertEqual(attempt["error"],expected)
             self.assertEqual(steps[0]["response_id"],attempt["response_id"])
             self.assertTrue(services["twitter"]["recent"][0]["fallback"])
+            self.assertEqual(services["twitter"]["recent"][0]["timeline"]["estimated_credits"],0)
+            self.assertNotIn("timeline",attempt)
             root=json.loads(self.s._row(item["id"])["counts"])
             self.assertIn(attempt["response_id"],[f["id"] for f in root["http_failures"]])
             self.assertNotIn("secret",str(root))

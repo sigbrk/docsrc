@@ -3640,6 +3640,11 @@ function archiveStatus(parent,item,source,desired){
     ...(job.resumed_from?[["Backfill boundary",dateStamp(job.resumed_from)]]:[]),
     ...(job.oldest_at?[["Oldest processed",dateStamp(job.oldest_at)]]:[]),
     ...(job.status==="running"&&item.enabled&&Date.parse(next)>Date.now()?[["Next check",dateStamp(next)]]:[])]);
+  if(item.definition.kind==="twitter"){
+    const begin=run?.begin||sourceProfile(twitterEndpoint(source)).joined_at;
+    timelineCoverage(section,source,begin,run?.end||job.started_at,job.oldest_at||job.resumed_from,
+      run?"Recovery":"Since account creation");
+  }
   if(job.recovery_history?.length){
     const history=collapsible(section,"Recovery history · "+job.recovery_history.length);
     history.dataset.scrollKey="recovery-history:"+item.generation+":"+source.author_url;
@@ -4737,6 +4742,35 @@ function connectorCaptionQueue(parent,source,item){
     append(row,"span",reason+(upload.attempts?" · "+formatNumber(upload.attempts)+" prior check"+(upload.attempts===1?"":"s"):"")+" · "+eligible).className="muted";
   }
 }
+// A date frontier measures how far pagination has reached. Sparse days,
+// filtered posts and gaps make a post-completeness percentage unknowable.
+function timelineCoverage(parent,source,begin,end,reached,label){
+  const start=Date.parse(begin),stop=Date.parse(end),frontier=Date.parse(reached);
+  if(!(stop>start)||!Number.isFinite(frontier)||frontier>stop)return;
+  const position=time=>Math.max(0,Math.min(100,100*(time-start)/(stop-start)));
+  const left=position(frontier);
+  const group=append(parent,"div","");group.className="timeline-coverage";
+  const bar=append(group,"div","");bar.className="coverage-track";
+  const span=append(bar,"span","");span.style.left=left+"%";
+  const gaps=[[source.verify_since,source.verify_until],...(source.verify_remaining||[])];
+  let uncertain=false;
+  for(const [from,to] of gaps){
+    const a=position(Date.parse(from)),b=position(Date.parse(to));
+    if(!(b>a))continue;
+    const gap=append(bar,"span","");gap.className="coverage-gap";
+    gap.style.left=a+"%";gap.style.right=(100-b)+"%";
+    gap.title="Unverified · "+connectorDateRange(from,to);uncertain=true;
+  }
+  const day=value=>new Date(value).toLocaleDateString(undefined,{year:"numeric",month:"short",day:"numeric"});
+  const dates=append(group,"div","");dates.className="coverage-dates";
+  append(dates,"span",day(begin));
+  const percent=left===0?"100":left>99&&left<100?"<1":Math.floor(100-left);
+  append(dates,"span",label+" · "+percent+"% of time span reached"+(uncertain?" · Stripes show unverified dates":""));
+  append(dates,"span",day(end));
+  bar.setAttribute("role","img");
+  bar.setAttribute("aria-label",label+" reached "+absoluteDate(reached)+" going back from "+absoluteDate(end)+
+    (uncertain?" with unverified dates":""));
+}
 function connectorWindowStats(parent,source,key){
   const summary=source.window_summary;
   const pollDetails=connectorPollTimes(source,!!source.progress&&["discovering","admitting"].includes(source.progress.phase))
@@ -4769,6 +4803,9 @@ function connectorWindowStats(parent,source,key){
   }
   const content=append(group,"div","");content.className="window-details";
   const retry=source.history_retry;
+  const range=retry||(summary?.initial_backfill||summary?.reconcile?summary:null);
+  if(source.timeline_checked&&range)
+    timelineCoverage(content,source,range.begin,range.end,range.reached_at,range.reconcile?"Gap check":"Backfill");
   if(retry){
     const progress=retry.reached_at?" · Reached "+absoluteDate(retry.reached_at):"";
     quietText(content,"Historical backfill · "+connectorDateRange(retry.begin,retry.end)+progress+" · "+
@@ -5123,6 +5160,13 @@ function pollCounts(counts){
   return Object.entries(counts||{}).filter(([key,n])=>key!=="replayed"&&n)
     .map(([key,n])=>formatNumber(n)+" "+(names[key]||key)).join(" · ");
 }
+function timelineDetails(page){
+  const range=page.oldest&&page.newest?(page.oldest===page.newest?absoluteDate(page.oldest):
+    connectorDateRange(page.oldest,page.newest)):"";
+  return ["Page "+page.number+(page.signature?" · #"+page.signature:""),
+    plural(page.returned,"post")+" returned",page.filtered_reposts+" RTs filtered",
+    range,formatNumber(page.estimated_credits)+" est. credits"].filter(Boolean).join(" · ");
+}
 function requestMember(item,run){
   const kind=item.definition.kind;
   const members=item.authors||[];
@@ -5201,6 +5245,7 @@ function livePollView(item,run,history=false){
             (failed?reason+" · ":"")+livePollDuration(step.duration_ms),failed?quiet?"neutral":soft?"warn":"danger":"good",null,
             failed?{step:operation+" request",detail:reason,response_id:step.response_id,warning:!!soft,routine:quiet,
               ...(same?{retry_at:retryAt,code:run.code,phase:run.phase}:{})}:null);
+        if(step.timeline)row(slot+"-page",step.ended_at,"Timeline page",timelineDetails(step.timeline));
         if(!page&&!archive)state="Reading response";
       }
     }else if(step.phase==="fallback"){
@@ -5581,10 +5626,10 @@ function backendTelemetry(row,item,before){
     if(failures.length)quietText(body,failures.map(([key,n])=>key.slice(6)+" × "+n).join(" · ")).classList.add("warning-text");
     append(body,"h5","Recent requests");
     if(!b.recent.length)quietText(body,"No requests recorded in the last 24 hours.");
-    else tableRows(body,"Recent backend requests",["When","Source","Lane","Operation","Result","Duration"],
+    else tableRows(body,"Recent backend requests",["When","Source","Lane","Operation","Result","Duration","Timeline page"],
       b.recent.map(r=>[dateStamp(r.at),r.source,humanLabel(r.lane)+(r.fallback?" · fallback":""),humanLabel(r.phase),
         r.error?connectorFailureLine(document.createDocumentFragment(),r.error,{...r,detail:r.error,scope:r.lane}):"OK",
-        livePollDuration(r.duration_ms)]),(tr,index)=>{
+        livePollDuration(r.duration_ms),r.timeline?timelineDetails(r.timeline):"—"]),(tr,index)=>{
           const request=b.recent[index];
           if(request.source)syncPollSource(tr.cells[1],item,{source:request.source,watched:requestMember(item,request)},!item.authors);
         }).classList.add("backend-requests");
@@ -5776,7 +5821,7 @@ function connectorDisplaySignature(items){
       quota:b.quota&&{...b.quota,available_at:future(b.quota.available_at)}})),provider_next_at:Date.parse(provider_next_at)>connectorNow(item)?provider_next_at:null,
       due_state:dueState(item),authors:item.authors?.map(a=>({...a,provider_next_at:future(a.provider_next_at),due_state:dueState(a),
         caption_ready:a.caption_queue?.map(upload=>Date.parse(upload.eligible_at)<=connectorNow(item))})),
-      twitter_totals:item.definition.kind==="twitter"?item.authors.map(a=>profilePostCount(twitterEndpoint(a))):null,
+      twitter_totals:item.definition.kind==="twitter"?item.authors.map(a=>sourceProfile(twitterEndpoint(a))):null,
       youtube_profiles:item.definition.kind==="youtube"?editableConnectorDefinition(item).settings.channels.map(a=>sourceProfile(youtubeEndpoint(a))):null};
   });
   return JSON.stringify([view,twexReady,connectorClassifier?.revision,[...connectorBusy],[...connectorControlsBusy],

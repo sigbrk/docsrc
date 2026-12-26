@@ -39,6 +39,12 @@ class SourceProfilesTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 profiles.twitter_profile("https://x.com/MixedCase/status/123")
 
+    def test_profile_join_date_is_optional(self):
+        user={"screen_name":"Fixture","name":"Fixture"}
+        for joined,valid in [("Wed Oct 10 20:19:24 +0000 2018",True),("unknown",False)]:
+            with patch.object(network,"fetch",return_value=json.dumps({"code":200,"user":dict(user,joined=joined)}).encode()):
+                self.assertEqual("joined_at" in profiles.twitter_profile("https://x.com/Fixture"),valid)
+
     def test_twitter_status_count_is_optional_and_zero_is_valid(self):
         user={"screen_name":"Fixture","name":"Fixture"}
         with patch.object(network,"fetch") as fetch:

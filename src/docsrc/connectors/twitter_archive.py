@@ -141,7 +141,7 @@ class TwitterHistory:
             try:
                 page=fetch_page(self.account.author_url,begin=begin,
                     end=end,count=min(self.config.page_size,self.definition.budget.items),
-                    cursor=current,include_replies=not recovery or self.account.include_replies,include_thread=self.account.include_thread,
+                    cursor=current,page_number=state["pages"]+1,include_replies=not recovery or self.account.include_replies,include_thread=self.account.include_thread,
                     include_reposts=self.account.include_reposts,
                     media=self.account.media or self.config.default_media,image_max_bytes=self.account.image_max_bytes,
                     video_max_bytes=self.account.video_max_bytes,caption_language=self.account.caption_language,

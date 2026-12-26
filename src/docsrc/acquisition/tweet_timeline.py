@@ -19,6 +19,7 @@ from docsrc.core.models import AcquisitionRequest, Artifact, DocumentMetadata, D
 from .tweet_fetch import live_http,LiveTweetFetcher,TweetResponse
 from .author_urls import TWITTER_HOSTS, TWITTER_TABS, profile_route
 from .network import MAX_TIMELINE_CURSOR_BYTES, ProviderResponseError
+from .provider_read import request_observer
 from .tweet_identity import repost_text
 from .tweet_identity import live_status_id, live_node_id, live_date_fields, normalize_twitter_author_key
 
@@ -346,9 +347,33 @@ class TimelinePage:
         raise TimelinePaginationStalled("Timeline pagination stalled; collection window incomplete.")
 
 
+def page_metrics(rows, include_reposts, *, credits=0):
+    """Describe the raw page before author, window and duplicate filters."""
+    ids, dates = [], []
+    filtered = 0
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        sid = row.get("tweet_id") or row.get("id")
+        if isinstance(sid, (str, int)) and str(sid).isdigit():
+            ids.append(str(sid))
+        if not include_reposts and (row.get("retweeted_tweet") or repost_text(row.get("full_text") or row.get("text"))):
+            filtered += 1
+        try:
+            dates.append(status_time({"created_at": row.get("created_at") or row.get("created_at_datetime")}))
+        except (ValueError, OverflowError):
+            continue
+    metrics = dict(returned=len(rows), filtered_reposts=filtered, estimated_credits=credits)
+    if ids:
+        metrics["signature"] = fingerprint(sorted(ids))[:12]
+    if dates:
+        metrics.update(oldest=min(dates).isoformat(), newest=max(dates).isoformat())
+    return metrics
+
+
 def fetch_page(author_url: str, *, begin: datetime, end: datetime,
                count: int=20, cursor: str | None=None, include_replies: bool=False, include_thread: bool=True,
-               include_reposts: bool=False,
+               include_reposts: bool=False, page_number: int=1,
                media: str="images", image_max_bytes: int=8*1024**2,
                video_max_bytes: int=25*1024**2, caption_language: str | None=None, get: Fetcher | None=None,
                max_page_bytes: int=MAX_PAGE_BYTES, max_results: int=MAX_PAGE_SIZE,
@@ -411,6 +436,10 @@ def fetch_page(author_url: str, *, begin: datetime, end: datetime,
     # cursor covers the entire returned page. Never truncate and skip posts.
     if not isinstance(results,list):
         raise ProviderResponseError("timeline results are not an array")
+    if observe := getattr(request_observer.get(), "timeline_page", None):
+        metrics = response.get("page_metrics") if isinstance(raw, TweetResponse) else None
+        observe(raw.origin if isinstance(raw, TweetResponse) else endpoint, page_number,
+                metrics or page_metrics(results, include_reposts))
     if len(results)>max_results:
         raise ProviderResponseError(f"timeline returned {len(results)} results; exceeds the {max_results}-result safety budget")
     pagination=response.get("cursor")

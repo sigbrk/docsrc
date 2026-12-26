@@ -310,6 +310,20 @@ class LivePoll:
             attempt = self._attempt(self.steps[slot], True) if step else None
         self.mutate(lambda: self.owner.persist(self.key, response, attempt))
 
+    def timeline_page(self, url, number, metrics):
+        # The decoder runs after the HTTP observer closes. Enrich that same
+        # attempt by ID, without counting a second request or storing a cursor.
+        host = urlsplit(url).hostname
+        with self.owner.lock:
+            slot = ("timeline", self.services.get(host))
+            entry = self.steps.get(slot)
+            if (self.id not in self.owner.active or not entry or entry["host"] != host
+                    or entry.get("status") != 200 or entry.get("api_status")):
+                return
+            self.steps[slot] = dict(entry, timeline=dict(metrics, number=number))
+            attempt = self._attempt(self.steps[slot], True)
+        self.mutate(lambda: self.owner.persist(self.key, attempt=attempt))
+
     def _attempt(self, entry, correction=False):
         service = self.services.get(entry["host"], self.kind if not self.services else None)
         if not service:
@@ -326,6 +340,8 @@ class LivePoll:
                        duration_ms=entry["duration_ms"], error=error,
                        response_id=entry.get("response_id"), status=status,
                        fallback=bool(switch and switch.get("target") == service))
+        if "timeline" in entry:
+            attempt["timeline"] = entry["timeline"]
         return service, attempt, correction
 
     def _response(self, entry: dict, started: float, response=None, **fields) -> None:

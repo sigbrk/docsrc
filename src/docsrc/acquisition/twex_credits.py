@@ -73,11 +73,15 @@ def update(state: Path, **values) -> None:
         _save(state, data)
 
 
+def estimate(endpoint: str, units: int) -> int:
+    return max(1, units) * (15 if endpoint == "search" else 5)
+
+
 def record(state: Path, lane: str, endpoint: str, units: int = 1) -> None:
     """One estimated charge per successful response, including filtered rows."""
     instant = now()
     hour = int(instant.timestamp() // 3600)
-    cost = max(1, units) * (15 if endpoint == "search" else 5)
+    cost = estimate(endpoint, units)
     with _lock:
         data = dict(_read(state))
         data.setdefault("started", instant.timestamp())
