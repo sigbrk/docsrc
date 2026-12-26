@@ -3,7 +3,7 @@ Normative adapter contract. See [design](DESIGN.md).
 
 ## 1. Connector scheduling and optional adapters
 
-Each backend gets its own pool of up to four recurring workers. A watch-list adapter with several services declares `backends` (stable service IDs and display names), `backend_hosts` (request hosts mapped to service IDs), and `backend_selector(config, installation)` (returns a function of account and schedule state). Use `backend_aliases` for settings whose public values differ from service IDs. Archive steps specify their actual service in `quota_provider`. A dynamic backend registers a `Policy.detect` callback returning hourly capacity, concurrency and optional endpoint ceilings. Map live request URLs with `Policy.endpoint_group` and use the same group in `HistoricalStep.endpoint`. Each backend schedules live and historical work independently. Live polling gets the first turn and history gets regular turns during sustained catch-up. Requests can overlap across backends, including within a single watch list. One SQLite writer serializes reservations, receipts and checkpoints.
+Each backend gets its own pool of up to four recurring poll workers. A backend supporting archive lookahead also has one worker restricted to listing evidence while the poll workers are occupied. All workers share the backend’s request slots. A watch-list adapter with several services declares `backends` (stable service IDs and display names), `backend_hosts` (request hosts mapped to service IDs), and `backend_selector(config, installation)` (returns a function of account and schedule state). Use `backend_aliases` for settings whose public values differ from service IDs. Archive steps specify their actual service in `quota_provider`. A dynamic backend registers a `Policy.detect` callback returning hourly capacity, concurrency and optional endpoint ceilings. Map live request URLs with `Policy.endpoint_group` and use the same group in `HistoricalStep.endpoint`. Each backend schedules live and historical work independently. Live polling gets the first turn and history gets regular turns during sustained catch-up. Requests can overlap across backends, including within a single watch list. One SQLite writer serializes reservations, receipts and checkpoints.
 
 History adapters can opt into same-source concurrency with `prepare_lookup(state, entry, backend)` and `accept_lookup(state, entry, result, failure)`. Prepare an independent read using a private copy of the entry. The writer matches the result to the original listing occurrence by request ID. Only ordered processing at the front of the queue can settle an item, advance the active page, or perform admission and Save. An adapter with page lookahead also declares `prefetch_backend` and supplies `prefetch(state)`. Only one continuation request can own the page cursor at a time.
 
@@ -300,7 +300,10 @@ During timeline archival, Docsrc can use spare TwexAPI slots to buffer two more
 profile pages behind the active page. Each page respects the connector byte
 budget. **Hybrid page buffer** (`archive_buffer_pages`) sets the total
 from 1 to 3 pages, including the active page. Choose 1 to disable lookahead
-while keeping free lookups. Lookahead stops when buffered data reaches
+while keeping free lookups. In **Historical archival**, **Pages buffered** counts
+the extra pages. The ladder shows **During live intake** on overlapping work
+and **Page buffered** when a page is checkpointed. Archive saves and classification
+wait for the live batch to finish. Lookahead stops when buffered data reaches
 8 MiB or the connector byte budget, whichever is smaller. Fetching ahead spends
 credits before documents are saved. Pause and restart retain this private
 queue. Normal processing freezes each page’s admission rules. The next
@@ -851,7 +854,7 @@ Only one archive can run per source. If full history is running, choose **Pause 
 
 The [TwexAPI timeline](https://docs.twexapi.io/api-reference/all-tweets-replies-endpoints/get-all-tweets-replies-cursor-api-twitter-tweets-replies-page-post) accepts a screen name and cursor only. By default, Docsrc filters structured reposts and focal text beginning with `RT @handle:` before requesting threads or media. Reposts returned by a timeline read still count toward provider charges. To review older captures, open **Library → Documents → Filters → X reposts**, optionally narrow by author, then select the matching documents and review the existing deletion preview. The text rule may also match manually typed attributions. Quoted and thread text alone do not qualify.
 
-Archive controls are available during live polling. A retained page holds archival for its own source. Archival for other sources can continue when the shared provider budget permits. The connector's Pause control also works during a manually started poll.
+Archive controls are available during live polling. Live and historical intake for a single source take turns. Once a live X page is retained and being processed, TwexAPI can fetch archive pages for that author while FxTwitter handles live threads. A live worker waiting for FxTwitter can leave a TwexAPI request slot free even at concurrency one. When all poll workers are occupied, the listing worker can use that idle slot without waiting behind queued polls. The provider’s request limits, cooldowns and archive allocation still apply. A stalled live batch without an active worker does not trigger this lookahead. The connector's Pause control also works during a manually started poll.
 
 Successful historical saves contribute to **Discovered**, **Saved directly**, and **Accepted** in Collection reliability and to intake activity at the time they were collected. The **Historical archival** section reports progress for the current job. Live polling windows continue to report their own activity. A running archive resumes from its saved checkpoint when the service restarts with the same installation.
 

@@ -28,6 +28,21 @@ def _wait(delay, on_defer):
     sleep(delay)
 
 
+def has_capacity(installation, service, concurrency):
+    """Nonblocking hint for speculative work. request() still owns admission."""
+    with _lock:
+        slots = _slots.get((installation, service))
+    if slots is None:
+        return True
+    # A worker holding the condition may itself be waiting for the writer.
+    if not slots.gate.acquire(blocking=False):
+        return False
+    try:
+        return slots.running < concurrency
+    finally:
+        slots.gate.release()
+
+
 @contextmanager
 def request(installation, service, interval, concurrency=1, *, endpoint=None, on_defer=None):
     key = (installation, service)

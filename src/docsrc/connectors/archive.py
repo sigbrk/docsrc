@@ -30,7 +30,9 @@ from docsrc.acquisition.tweet_timeline import TimelinePaginationStalled
 
 HISTORY_ADAPTERS = {"substack": SubstackHistory, "twitter": TwitterHistory}
 PROVIDERS = frozenset(HISTORY_ADAPTERS)
-QUOTA_PROVIDERS = PROVIDERS | {"twexapi"}
+PREFETCH_PROVIDERS = frozenset(adapter.prefetch_backend for adapter in HISTORY_ADAPTERS.values()
+                               if hasattr(adapter,"prefetch_backend"))
+QUOTA_PROVIDERS = PROVIDERS | PREFETCH_PROVIDERS
 
 
 def stamp(value):
@@ -161,10 +163,10 @@ def legacy_backfills(db,connector):
     return {"https://x.com/"+row["author_key"]:row["oldest"] for row in rows if row["oldest"]}
 
 
-def _next_live_poll(db, before, provider, *, parallel=False):
+def _next_live_poll(db, before, provider, *, current, parallel=False):
     """Reserve headroom only for live authors using this backend."""
     earliest=None
-    for row in db.execute("""SELECT i.definition,r.counts,r.due_at FROM connector_runtime r
+    for row in db.execute("""SELECT i.definition,r.counts,r.due_at,r.lease_until FROM connector_runtime r
             JOIN connector_instances i ON i.id=r.instance_id
             WHERE i.enabled=1 AND r.due_at<? AND json_extract(i.definition,'$.kind')='twitter'
             AND NOT EXISTS (SELECT 1 FROM collection_transfers t WHERE t.collection=i.collection)""",(before,)):
@@ -174,9 +176,10 @@ def _next_live_poll(db, before, provider, *, parallel=False):
         else:
             root=json.loads(row["counts"])
             accounts=root["author_schedule"]
-            # Already running polls own a slot. Keep the other slots free
-            # for new work while still prioritizing queued live sources.
-            active=root.get("backend_leases",{}) if parallel else {}
+            # A claimed poll is not another queued poll. Even at width one
+            # its intake may be waiting on a different service entirely.
+            active={k for k,lease in root.get("backend_leases",{}).items()
+                    if row["lease_until"] and row["lease_until"]>current and lease["until"]>current}
             due=None
             config=ts.TwitterSettings.model_validate(settings)
             definition=ScheduleDefinition.model_validate_json(row["definition"])
@@ -196,7 +199,7 @@ def _next_live_poll(db, before, provider, *, parallel=False):
     return earliest
 
 
-def quota_view(db, provider, now, *, endpoint=None):
+def quota_view(db, provider, now, *, endpoint=None, idle_slot=False):
     config = rate_limits.configuration(db,provider)
     data = quota(db, provider, now, config=config)
     pacing = ts.provider_pacing(db,provider) if provider in ("twitter","twexapi") else None
@@ -239,7 +242,10 @@ def quota_view(db, provider, now, *, endpoint=None):
         # Protect imminent polls. Once polls are overdue, yield the gate
         # on earned turns or sustained catch-up can postpone history forever.
         gap = timedelta(seconds=3600/capacity if endpoint=="lookup" else pacing.page_gap_seconds)
-        live_due = _next_live_poll(db,stamp(now + gap),provider,parallel=config["concurrency"]>1)
+        # If every poll worker is occupied with intake, a queued poll
+        # cannot use this idle slot. All actual rate gates still apply.
+        live_due = None if idle_slot else _next_live_poll(
+            db,stamp(now + gap),provider,current=current,parallel=config["concurrency"]>1)
         if live_due and not (live_due<=current and rate_limits.archive_turn(db,provider,now,data=data)):
             reason="live_poll_due" if live_due<=current else "live_poll"
             delays.append((stamp(max(now,datetime.fromisoformat(live_due))+gap),reason))
@@ -327,8 +333,8 @@ def live_attempt(db, provider, now, instance_id=None, endpoint=None):
             ts.note_request(db,instance_id,now,live=True,provider=provider)
 
 
-def reserve(db, provider, now, instance_id=None, endpoint=None):
-    data = quota_view(db, provider, now, endpoint=endpoint)
+def reserve(db, provider, now, instance_id=None, endpoint=None, *, idle_slot=False):
+    data = quota_view(db, provider, now, endpoint=endpoint, idle_slot=idle_slot)
     limit = data["archive_limit"]
     if not limit or data["available_at"] > stamp(now):
         return False
@@ -852,13 +858,17 @@ class ArchiveManager:
             diagnostic=dict(code=_poll_error_code(error),phase="request",
                             detail="Archive lookahead failed. The pending item will retry in order.",
                             **(live.last_failure or {}))
-        if slot==pipeline.PAGE and latest.get("replay_pause"):
-            diagnostic["replay_pause"]=latest["replay_pause"]
+        if slot==pipeline.PAGE:
+            if latest.get("replay_pause"):
+                diagnostic["replay_pause"]=latest["replay_pause"]
+            elif result and result[0]=="prefetch" and not latest.get("prefetch_failed"):
+                diagnostic["buffered"]=True
+                diagnostic["queued_pages"]=len(latest["prefetched"])
         live.finish("complete" if result else "failed",archive_status=status,**diagnostic,
                     pending=len(latest["pending"]),pages=latest["pages"],counts=latest["counts"])
         return self.scheduler._view(self.scheduler._row(row["instance_id"]))
 
-    def run_step(self, actor, *, backend=None, mutate=lambda work:work(), contended=False):
+    def run_step(self, actor, *, backend=None, mutate=lambda work:work(), contended=False, listings_only=False):
         if not actor.can_manage_identity or not actor.can_review:
             return None
         # Round robin by oldest last attempted slice, across all collections.
@@ -867,6 +877,10 @@ class ArchiveManager:
         # A wait belongs to the specific backend that declined the reservation.
         # Recheck routing before trusting a future deadline, including legacy
         # checkpoints that predate separate backend budgets.
+        if listings_only:
+            if backend not in PREFETCH_PROVIDERS or not request_slots.has_capacity(
+                    self.library.installation.state,backend,rate_limits.configuration(self.db,backend)["concurrency"]):
+                return None
         gates={}
         rows = self.db.execute("""SELECT a.instance_id,a.source_key,a.job_id,a.revision,i.collection,i.generation,i.config_revision,json_extract(i.definition,'$.kind') AS kind,
             a.due_at, json_extract(a.state,'$.options') AS options, json_extract(a.state,'$.quota_provider') AS quota_provider,
@@ -899,13 +913,23 @@ class ArchiveManager:
             if any(k[0]==job[0] and k!=job for k in self.flights):
                 continue
             active=self.flights.get(job,{})
-            if not active and self.scheduler.live_polls.busy(candidate["generation"],candidate["source_key"],archive=True,listing=candidate["range_listing"]):
+            # Live and historical intake are mutually exclusive. Listing
+            # work is safe only after live discovery has frozen its batch.
+            busy=self.live_busy(candidate["instance_id"],candidate["source_key"],now)
+            overlap=busy and not candidate["range_listing"]
+            if listings_only and not busy:
                 continue
-            if not candidate["range_listing"] and self.live_busy(candidate["instance_id"],candidate["source_key"],now):
+            if overlap and (backend not in PREFETCH_PROVIDERS or
+                    candidate["source_key"] not in self.scheduler._pending_sources(candidate["instance_id"])):
+                continue
+            if not active and self.scheduler.live_polls.busy(candidate["generation"],candidate["source_key"],
+                    archive=True,listing=busy or candidate["range_listing"]):
                 continue
             # Read one checkpoint at a time; do not materialize every
             # author's pending evidence merely to find the next due job.
             connector = self.scheduler._row(candidate["instance_id"])
+            if (overlap or listings_only) and candidate["source_key"] not in self.scheduler._leases(connector,current):
+                continue
             definition, config, members, _ = self.scheduler._watch_state(connector)
             if members.get(candidate["source_key"],{}).get("protected"):
                 continue
@@ -923,11 +947,16 @@ class ArchiveManager:
                 if candidate["quota_route"]==route and provider in ("twitter","twexapi"):
                     endpoint=candidate["quota_endpoint"]
                     if (provider,endpoint) not in gates:
-                        gates[provider,endpoint]=quota_view(self.db,provider,now,endpoint=endpoint)["available_at"]
+                        gates[provider,endpoint]=quota_view(self.db,provider,now,endpoint=endpoint,
+                            idle_slot=listings_only and provider==backend)["available_at"]
                     if gates[provider,endpoint]>current:
                         continue
             row={**dict(candidate),**dict(self.row(candidate["instance_id"],candidate["source_key"]))}
             state = json.loads(row["state"])
+            if overlap and not state.get("joined") and publication.enabled and ws.effective_initial(
+                    definition,publication)[0]=="backfill":
+                # Never move a legacy live cursor until its page settles.
+                continue
             if pipeline.at_target(state):
                 if not active:
                     state.update(finished=True,target_reached=True)
@@ -952,10 +981,11 @@ class ArchiveManager:
             live=slot=None
             def start():
                 run=self.scheduler.live_polls.start(scope,row["generation"],definition.kind,row["source_key"],"archive",mutate=mutate)
-                run.range_listing=bool(row["range_listing"])
+                run.listing=row.get("listing",False)
                 if definition.kind=="twitter":
                     run.step("archive_prepare",workload="recovery" if recovery else "archive",
-                             lookahead=slot==pipeline.PAGE,thread_policy=config.lookup_policy(publication))
+                             lookahead=slot==pipeline.PAGE,during_live_intake=overlap,
+                             thread_policy=config.lookup_policy(publication))
                 else:
                     run.step("archive_prepare")
                 return run
@@ -976,6 +1006,9 @@ class ArchiveManager:
                            and getattr(adapter,"prefetch_backend",None)==backend else None)
                     if lookahead and candidate["due_at"]>current and not ahead:
                         continue
+                    if (overlap or listings_only) and state["pending"] and not ahead:
+                        # Even preparing the head can settle an existing item.
+                        continue
                     if backend:
                         width=rate_limits.configuration(self.db,backend)["concurrency"]
                         if sum(service==backend for service in active.values())>=width:
@@ -994,10 +1027,13 @@ class ArchiveManager:
                              state.get("quota_provider") or definition.kind)
                     if backend and backend!=service:
                         continue
+                    row["listing"]=bool(task and task.listing) or bool(row["range_listing"])
+                    if (overlap or listings_only) and not row["listing"]:
+                        continue
                     if contended and service not in turns:
                         continue
-                    if (contended or key!=pipeline.HEAD) and task and task.provider_request and quota_view(
-                            self.db,service,now,endpoint=task.endpoint)["available_at"]>current:
+                    if (contended or listings_only or key!=pipeline.HEAD) and task and task.provider_request and quota_view(
+                            self.db,service,now,endpoint=task.endpoint,idle_slot=listings_only)["available_at"]>current:
                         continue
                     slot=key
                     self.flights.setdefault(job,{})[slot]=service
@@ -1010,7 +1046,8 @@ class ArchiveManager:
                     if task is not None:
                         at=self.clock()
                         provider=service
-                        if task.provider_request and not reserve(self.db, provider, at, row["instance_id"],task.endpoint):
+                        if task.provider_request and not reserve(self.db, provider, at, row["instance_id"],task.endpoint,
+                                                                 idle_slot=listings_only):
                             if slot!=pipeline.HEAD:
                                 continue
                             state["quota_provider"]=provider
@@ -1240,4 +1277,4 @@ class ArchiveManager:
         connector = self.scheduler._row(row["instance_id"])
         return (connector["enabled"] and connector["generation"] == row["generation"]
                 and connector["config_revision"] == row["config_revision"]
-                and (row["range_listing"] or not self.live_busy(row["instance_id"],row["source_key"],self.clock())))
+                and (row.get("listing") or not self.live_busy(row["instance_id"],row["source_key"],self.clock())))

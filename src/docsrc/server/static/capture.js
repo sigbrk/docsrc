@@ -3768,6 +3768,7 @@ function archiveStatus(parent,item,source,desired){
 function archiveProgressStatus(item,job){
   if(job.status!=="running")return humanLabel(job.status);
   if(!item.enabled)return "Waiting for connector resume";
+  if(job.wait?.reason==="live_poll_active"&&job.pending)return "Archive saves waiting for live intake";
   if(job.wait)return archiveWaitLabel(job.wait.reason,job.wait.backend);
   return job.last_error?"Waiting to retry":"Running";
 }
@@ -5402,7 +5403,7 @@ function livePollView(item,run,history=false){
     route.thread_policy==="free_first"&&item.definition.settings?.archive_buffer_pages;
   const occupancy=buffer>1?watched.backfill_queued_pages+" of "+(buffer-1)+" pages buffered ahead":"";
   row("start",run.started_at,task||(archive?"Archive step":checking?"Scheduler check":run.outcome==="deferred"?"Poll requested":"Poll started"),
-      [history?context:"",occupancy,page?.resumed?"Resuming a retained batch":"",
+      [history?context:"",route?.during_live_intake?"During live intake":"",occupancy,page?.resumed?"Resuming a retained batch":"",
         preference?"Threads · "+preference:"",duration].filter(Boolean).join(" · "));
   for(const step of steps){
     if(step.host){
@@ -5492,7 +5493,8 @@ function livePollView(item,run,history=false){
     row("end",ended,state,replayWarning(run.replay_pause,archive?"archive":"backfill"),tone);
   }else if(run.buffered){
     state="Page buffered";
-    row("end",ended,state,"Saved for backfill. Progress advances after processing.");
+    row("end",ended,state,archive?plural(run.queued_pages,"page")+" ahead · Saved for archive processing":
+      "Saved for backfill. Progress advances after processing.");
   }else if(run.outcome==="complete"){
     tone="good";
     if(archive){

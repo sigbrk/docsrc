@@ -27,6 +27,9 @@ class HistoricalStep:
     provider_request: bool = True
     quota_provider: str | None = None
     endpoint: str | None = None
+    # Listing evidence can be checkpointed alongside live intake. Steps
+    # that may save, classify or deliver must keep exclusive source access.
+    listing: bool = False
 
 
 def history_request_id(entry: dict, page: int | None = None, ordinal: int = 0) -> str:

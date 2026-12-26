@@ -2070,6 +2070,112 @@ class TwexTest(unittest.TestCase):
         archive.set_quota(self.db,"twexapi",self.now,720,0)
         self.assertFalse(archive.reserve(self.db,"twexapi",self.now+timedelta(minutes=10),item["id"]))
 
+    def test_same_author_archive_fills_buffer_during_live_fx_lookup(self):
+        from docsrc.server.runtime import WriterDispatch, backend_lane, backend_ready, backend_steps, backend_workers
+        from docsrc.acquisition.backend_rates import MAX_WORKERS
+        from threading import Event
+        import time
+        item=self.s.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",admission_default="auto_save",
+            settings={"backend":"twexapi","hybrid_threads":True,"archive_buffer_pages":3,
+                      "accounts":[{"author_url":"https://x.com/Fixture","media":"none","poll_tier":"high",
+                                   "initial_archive":{"normal_processing":True}},
+                                  {"author_url":"https://x.com/Other","media":"none"}]}))
+        self.s.control(LOCAL_OWNER,item["id"],item["revision"],enabled=True)
+        archive.set_quota(self.db,"twexapi",self.now,720,10,concurrency=1)
+        self.now+=timedelta(minutes=30)
+        started,release=Event(),Event()
+        cursors=[]
+        def read(url,*args,**kw):
+            if url!=twex.PAGE:
+                return self.read(url,*args,**kw)
+            if not started.is_set():
+                post=tweet()
+                post["created_at"]=(NOW+timedelta(minutes=1)).isoformat()
+                return json.dumps({"data":[post],"has_next_page":False}).encode()
+            cursors.append(kw["json_body"].get("next_cursor"))
+            n=len(cursors)
+            return json.dumps({"data":[tweet(str(42-n))],"has_next_page":True,"next_cursor":"next"+str(n)}).encode()
+        def blocked(url,**kw):
+            self.assertIn("/thread/42",url)
+            started.set()
+            self.assertTrue(release.wait(10))
+            post=node(42,date=NOW+timedelta(minutes=1))
+            return json.dumps({"code":200,"status":post,"thread":[post]}).encode()
+        dispatch=WriterDispatch(self.db)
+        self.addCleanup(dispatch.close)
+        def pump(done):
+            deadline=time.monotonic()+6
+            while not done():
+                self.assertLess(time.monotonic(),deadline)
+                if not dispatch.run_one():
+                    time.sleep(.001)
+        def launch(index):
+            self.assertIn(index,backend_workers("twexapi"))
+            self.assertTrue(backend_ready("twexapi",index,1,dispatch.active))
+            return dispatch.submit(lambda:backend_steps(self.s,LOCAL_OWNER,"twexapi",index,dispatch.mutate),
+                                   network=True,lane=backend_lane("twexapi",index))
+        def source():
+            return self.s.list(LOCAL_OWNER)[0]["authors"][0]
+        with patch.object(twex.network,"fetch",read),patch("docsrc.acquisition.tweet.live_http",blocked):
+            live=launch(0)
+            try:
+                pump(lambda:started.is_set() or live.done())
+                if live.done():
+                    self.fail(live.result())
+                self.assertTrue(source()["pending_batch"])
+                # A second live author is queued but cannot run on the one
+                # occupied live worker. Its reservation must not slide forever.
+                self.assertFalse(backend_ready("twexapi",1,1,dispatch.active))
+                self.assertTrue(pacing.has_capacity(self.state,"twexapi",1))
+                # A busy provider or zero archive allocation must still win.
+                self.now+=timedelta(seconds=6)
+                with pacing.request(self.state,"twexapi",0):
+                    self.assertFalse(pacing.has_capacity(self.state,"twexapi",1))
+                    extra=launch(MAX_WORKERS)
+                    pump(extra.done)
+                    extra.result()
+                archive.set_quota(self.db,"twexapi",self.now,720,0,concurrency=1)
+                extra=launch(MAX_WORKERS)
+                pump(extra.done)
+                extra.result()
+                self.assertEqual(archive.quota(self.db,"twexapi",self.now)["archive_attempts"],0)
+                archive.set_quota(self.db,"twexapi",self.now,720,10,concurrency=1)
+                for _ in range(5):
+                    self.now+=timedelta(seconds=6)
+                    extra=launch(MAX_WORKERS)
+                    pump(extra.done)
+                    extra.result()
+                self.assertFalse(live.done())
+                job=source()["archive"]
+                self.assertEqual(cursors,[None,"next1","next2"],job)
+                self.assertEqual((job["pages"],job["queued_pages"],job["pending"]),(1,2,1))
+                runs=self.s.live_polls.view("reference",item["generation"])
+                self.assertEqual([r["queued_pages"] for r in runs if r.get("buffered")],[2,1])
+                self.assertTrue(any(step.get("during_live_intake") for r in runs for step in r["steps"]))
+                self.assertEqual(job["counts"]["saved"],0)
+                self.assertIsNone(source()["last_completed_end"])
+            finally:
+                release.set()
+                pump(live.done)
+            live.result()
+        self.assertTrue(source()["last_completed_end"])
+        self.assertEqual(source()["archive"]["queued_pages"],2)
+        self.assertEqual(source()["archive"]["counts"]["saved"],0)
+        # Reopen the scheduler. The buffered evidence should drain through
+        # ordinary processing without another timeline request.
+        def thread(url,*_):
+            post=node(url.split("/")[-1].split("?")[0])
+            return json.dumps({"code":200,"status":post,"thread":[post]}).encode()
+        self.s=Scheduler(self.s.library,get=thread,clock=lambda:self.now)
+        with patch.object(twex.network,"fetch",side_effect=AssertionError("unexpected paid request")):
+            for _ in range(16):
+                job=self.archive_slice("twitter")
+                if job["counts"]["saved"]==3:
+                    break
+        self.assertEqual(job["counts"]["saved"],3,job)
+        self.assertEqual(job["queued_pages"],0)
+        self.assertEqual(len(self.s.library.list(LOCAL_OWNER)),4)
+
     def test_parallel_archives(self):
         self.parallel(history=True)
 

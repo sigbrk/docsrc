@@ -1742,8 +1742,8 @@ async function assertArchiveHttpInspector(page,publication){
           source.archive={status:"running",counts:{saved:0,existing:0,skipped:0},pending:0,
             fallback_reason:reason,fallback_error:failure,last_backend:"twexapi"};
           item.live_polls=[{id:"test-fallback",source:source.author_url,origin:"archive",outcome:"complete",pages:0,
-            pending:0,started_at:failure.at,finished_at:failure.at,steps:[
-              {phase:"archive_prepare",workload:"archive",lookahead:true,thread_policy:"free_first",at:failure.at},
+            pending:0,buffered:true,queued_pages:2,started_at:failure.at,finished_at:failure.at,steps:[
+              {phase:"archive_prepare",workload:"archive",lookahead:true,during_live_intake:true,thread_policy:"free_first",at:failure.at},
               {phase:"timeline",host:"api.twexapi.io",at:failure.at,ended_at:failure.at,status:200,duration_ms:780,timeline},
               {at:failure.at,phase:"fallback",target:"twitter",detail:reason,failure}]}];
           if(throttled){
@@ -1751,7 +1751,7 @@ async function assertArchiveHttpInspector(page,publication){
             const due_at=new Date(Date.now()+12000).toISOString();
             source.archive={...source.archive,fallback_reason:null,last_error:throttle,due_at,
               wait:{reason:"provider_cooldown",backend:"twexapi",until:due_at}};
-            item.live_polls=[{...item.live_polls[0],id:"test-throttle",outcome:"failed",due_at,...throttle,
+            item.live_polls=[{...item.live_polls[0],id:"test-throttle",buffered:false,outcome:"failed",due_at,...throttle,
               steps:[{phase:"timeline",host:"api.twexapi.io",status:429,response_id:throttle.response_id,
                 at:failure.at,ended_at:failure.at,duration_ms:300}]}];
           }
@@ -1966,7 +1966,8 @@ async function assertArchiveHttpInspector(page,publication){
         await page.keyboard.press("Escape");
       };
       await card.locator(".poll-history").getByText("Archive lookahead",{exact:true}).waitFor({timeout:4000});
-      await card.locator(".poll-history").getByText(/Threads · FxTwitter first/).waitFor({timeout:4000});
+      await card.locator(".poll-history").getByText(/During live intake.*Threads · FxTwitter first/).waitFor({timeout:4000});
+      await card.locator(".poll-history").getByText(/2 pages ahead · Saved for archive processing/).waitFor({timeout:4000});
       await card.locator(".poll-history").getByText(expectedPage).waitFor({timeout:4000});
       await checkFailure(card.locator(".poll-history").getByRole("button",{name:/TwexAPI HTTP 401/}));
       await providerView(card,"details");

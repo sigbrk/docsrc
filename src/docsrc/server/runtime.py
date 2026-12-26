@@ -24,7 +24,7 @@ from uuid import uuid4
 from docsrc.core.commands import CoreError,Conflict
 from docsrc.acquisition.model_download import model_download_consent
 from docsrc.connectors.registry import backend_lanes
-from docsrc.connectors import rate_limits
+from docsrc.connectors import archive, rate_limits
 from docsrc.acquisition.backend_rates import MAX_WORKERS
 from docsrc.acquisition.provider_read import ProviderReads
 from docsrc.core.collections import local_installation_actor
@@ -52,6 +52,25 @@ def backend_lane(service, index):
     return "backend:"+service+(f":{index}" if index else "")
 
 
+def backend_workers(service):
+    # One listing-only worker can use a free provider slot while the live
+    # worker is doing intake on another provider. Network concurrency is
+    # still enforced at the shared request slot, including paid fallbacks.
+    return range(MAX_WORKERS + int(service in archive.PREFETCH_PROVIDERS))
+
+
+def backend_ready(service, index, width, active):
+    if index==MAX_WORKERS:
+        return all(backend_lane(service,i) in active for i in range(width))
+    return index<width and (not index or backend_lane(service,index-1) in active)
+
+
+def backend_steps(scheduler, actor, service, index, mutate):
+    if index==MAX_WORKERS:
+        return scheduler.archives.run_step(actor,backend=service,mutate=mutate,listings_only=True)
+    return scheduler.run_due_steps(actor,backend=service,limit=1,mutate=mutate)
+
+
 class WriterDispatch:
     """Bounded I/O lanes sharing one mutation thread.
 
@@ -63,7 +82,7 @@ class WriterDispatch:
         self.queue=Queue()
         services=backend_lanes()
         self.network_queues={lane:Queue() for lane in ("interactive","manual-media","poll","backfill","classification","recurring","capture","reply")}
-        self.network_queues.update({backend_lane(b,i):Queue() for b in services for i in range(MAX_WORKERS)})
+        self.network_queues.update({backend_lane(b,i):Queue() for b in services for i in backend_workers(b)})
         # Manual sweeps submit one request per service. Let the next free
         # slot take the next poll, with the same bounded input queue.
         width=max(list(services.values()).count(kind) for kind in set(services.values()))
@@ -442,14 +461,14 @@ def serve(state: Path,port: int=8765, *, lan: str | None=None, authentication: s
                 app.connector_heartbeat.begin()
                 scheduler.settle_pending_configurations(local_installation_actor(db))
 
-            def backend_job(backend,kind,lane):
+            def backend_job(backend,kind,lane,index):
                 if not db.execute("""SELECT 1 FROM connector_instances WHERE json_extract(definition,'$.kind')=? LIMIT 1""",(kind,)).fetchone():
                     app.connector_heartbeat.inactive(lane)
                     return
                 app.connector_heartbeat.begin(lane)
                 failed=True
                 try:
-                    results=yield from scheduler.run_due_steps(local_installation_actor(db),backend=backend,limit=1,mutate=dispatch.mutate)
+                    results=yield from backend_steps(scheduler,local_installation_actor(db),backend,index,dispatch.mutate)
                     failed=False
                     if results:
                         return 0
@@ -482,10 +501,10 @@ def serve(state: Path,port: int=8765, *, lan: str | None=None, authentication: s
                       "classification":inbox_classifications.tick}
                 backend_slots={}
                 for service,kind in scheduler.lanes.items():
-                    for index in range(MAX_WORKERS):
+                    for index in backend_workers(service):
                         lane=backend_lane(service,index)
                         backend_slots[lane]=(service,index)
-                        jobs[lane]=lambda b=service,k=kind,l=lane:backend_job(b,k,l)
+                        jobs[lane]=lambda b=service,k=kind,l=lane,n=index:backend_job(b,k,l,n)
                 next_limits=0
                 next_run=dict.fromkeys(jobs,0.0)
                 running={}
@@ -531,10 +550,8 @@ def serve(state: Path,port: int=8765, *, lan: str | None=None, authentication: s
                             if lane in backend_slots:
                                 service,index=backend_slots[lane]
                                 rate=rates[service]
-                                if index>=rate["concurrency"]:
+                                if not backend_ready(service,index,rate["concurrency"],dispatch.active):
                                     app.connector_heartbeat.inactive(lane)
-                                    continue
-                                if index and backend_lane(service,index-1) not in dispatch.active:
                                     continue
                             if lane=="classification" and not inbox_classifications.has_work():
                                 continue

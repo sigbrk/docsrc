@@ -161,7 +161,8 @@ class TwitterHistory:
                     return ("retry_page",None)
                 raise
             return ("page",(page,current))
-        return HistoricalStep(get,quota_provider=provider,endpoint="search" if until and provider=="twexapi" else None)
+        return HistoricalStep(get,quota_provider=provider,endpoint="search" if until and provider=="twexapi" else None,
+                              listing=provider=="twexapi")
 
     @staticmethod
     def pending_request(entry):
@@ -274,7 +275,7 @@ class TwitterHistory:
                 reason=(f"HTTP {error.code}" if isinstance(error,HTTPError) else
                         "network error" if isinstance(error,OSError) else "invalid timeline response")
                 return "prefetch_failed",reason
-        return HistoricalStep(work,quota_provider="twexapi")
+        return HistoricalStep(work,quota_provider="twexapi",listing=True)
 
     def prepare_lookup(self,state,entry,backend):
         # Reuse the producer to discover the exact next URL and request budget.
@@ -374,7 +375,7 @@ class TwitterHistory:
                 def balance():
                     twex.refresh(self._get)
                     return ("balance",None)
-                return HistoricalStep(balance,quota_provider="twexapi")
+                return HistoricalStep(balance,quota_provider="twexapi",listing=True)
             if state["exhausted"]:
                 raise TwitterArchiveError("History needs TwexAPI verification. Check the key and balance request budget, then resume.")
             return self._page(state)
