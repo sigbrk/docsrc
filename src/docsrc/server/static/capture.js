@@ -3411,7 +3411,7 @@ function renderConnectorSchedulerContent(status,stale=false){
   if(current?.error_code)quietText(panel,"Scheduler check failed. Inspect recovery status.");
   const quotas=connectorArchiveQuotas.filter(q=>visibleConnectors().some(i=>i.definition.kind===q.provider||(q.provider==="twexapi"&&i.definition.kind==="twitter"&&(twexReady||i.twexapi))));
   if(!quotas.length)return;
-  quietText(panel,"Request counts cover this installation. Live requests have priority. Live and archive requests share each backend’s hourly limit.");
+  quietText(panel,"Live and archive requests share each backend’s hourly limit across all collections. The archive share sets how often history gets a turn during live catch-up.");
   const now=Date.now();
   const rows=quotas.map(q=>{
     const twitter=q.provider==="twitter"||q.provider==="twexapi";
@@ -3456,7 +3456,7 @@ function editArchiveQuota(q,label,pollOnly=false){
   dialog.setAttribute("aria-label",title);
   append(dialog,"h3",title);
   const twitter=q.provider==="twitter"||q.provider==="twexapi";
-  quietText(dialog,(pollOnly?"The hourly limit applies across all collections.":"Live and archive requests share this hourly limit across all collections. The archive allocation reserves a portion for history.")+
+  quietText(dialog,(pollOnly?"The hourly limit applies across all collections.":"Live and archive requests share this hourly limit across all collections. The archive share sets how often history gets a turn when both queues are busy.")+
     (twitter?" X history can also use unused live request slots.":""));
   const form=append(dialog,"form","");form.className="form-grid";
   const auto=q.rate.automatic,manual=q.rate.overrides;
@@ -3476,6 +3476,7 @@ function editArchiveQuota(q,label,pollOnly=false){
     const effective=q.rate.dynamic?hourly:Math.min(hourly,q.provider_pacing_limit??hourly);
     const notes=[];
     if(!pollOnly)notes.push(formatNumber(Math.floor(effective*share.read()/100))+" allocated archive requests per hour");
+    if(share.read()>=50)notes.push("Live and archive requests alternate when both are ready");
     if(effective<hourly)notes.push("Provider pacing limits capacity to "+formatNumber(effective)+"/h");
     if((q.rate.dynamic&&hourly>auto.requests_per_hour)||endpoints.some(([name,s])=>s.read()>auto.endpoints[name]))
       notes.push("Above the automatic rate. Check your plan to avoid throttling.");
@@ -3680,6 +3681,7 @@ function confirmArchive(item,source,desired,dated=false,edit=false){
       };
     }
   }
+  if(edit&&source.archive.status!=="running")quietText(dialog,"Saving keeps this archive paused. Choose Resume archive to continue.");
   if(!item.enabled)quietText(dialog,"The job will wait until the connector is resumed.");
   const footer=panelActions(dialog);
   const start=button(footer,edit?"Save archive changes":"Start archive",async()=>{
@@ -3706,6 +3708,11 @@ function archiveStatus(parent,item,source,desired){
   if(job?.status==="paused"&&job.replay_pause)
     quietText(section,replayWarning(job.replay_pause,"archive")).classList.add("warning-text");
   if(!job)return;
+  if(!source.protected&&["running","paused"].includes(job.status)){
+    if(job.shared_backfill)quietText(section,"Live polling continues independently.");
+    else if(item.definition.kind==="twitter"&&!job.recovery&&source.enabled&&source.initial_mode==="backfill"&&(!source.last_completed_end||source.history_retry))
+      quietText(section,"Full history will share the backfill. Normal source rules apply inside its window and may forward posts.");
+  }
   if(job.has_paused_archive)quietText(section,"Finish or cancel recovery to restore the saved archive position.");
   const status=source.protected&&job.status==="running"?"On hold · protected":archiveProgressStatus(item,job);
   const next=job.wait?job.wait.until:job.last_error||job.verification_pending?job.due_at:null;
@@ -3778,8 +3785,8 @@ function archiveWaitLabel(reason,backend,limit){
     archive_retry:"Waiting to retry",
     provider_pacing:"Waiting for provider request spacing",
     archive_pacing:"Archive request spacing"+spacing,
-    live_poll:"Waiting for live polling",
-    live_poll_due:"Waiting for live polling",
+    live_poll:"Next slot reserved for a scheduled poll",
+    live_poll_due:"Live polling has the next turn",
     live_poll_active:"Live poll in progress",
     live_batch:"Waiting for live intake to finish"
   })[reason]||"Waiting to continue";
@@ -3880,9 +3887,6 @@ function archiveControls(tools,item,source,desired){
     start.onclick=report(()=>confirmArchive(item,source,desired));
   }else{
     const target=job.recovery?"recovery":"archive";
-    if(job.shared_backfill)quietText(tools,"Live polling continues independently.");
-    else if(item.definition.kind==="twitter"&&!job.recovery&&source.enabled&&source.initial_mode==="backfill"&&(!source.last_completed_end||source.history_retry))
-      quietText(tools,"Full history will share the backfill. Normal source rules apply inside its window and may forward posts.");
     action((job.status==="running"?"Pause ":"Resume ")+target,job.status==="running"?"archive_pause":"archive_resume");
     if(job.can_skip){
       const skip=action("Skip failed post & resume","archive_skip");
@@ -7915,30 +7919,18 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
       const thread=control(checks,"Include author thread",value.include_thread??true,{type:"checkbox"});
       const reposts=control(checks,"Include reposts",value.include_reposts??false,{type:"checkbox"});
       help(reposts,"Collect this author's reposts during polling and historical archival. Previously skipped posts require a new archive scan.");
-      const replyChoices=[["selective","Selective"],["normal","Normal"],["disabled","Disabled"]];
-      let preferredCriteria=value.reply_criteria||"selective",archiveAll=null;
-      const replies=control(checks,"Replies",value.include_replies===false?"disabled":preferredCriteria,{choices:replyChoices});
-      const discoveryLocked=existing&&!!authorStates.find(a=>a.author_url===value.author_url)?.window_begin;
-      function syncReplies(effectiveArchive){
-        const all=effectiveArchive==="all";
-        if(archiveAll===all)return;
-        const enabled=replies.value!=="disabled";
-        if(archiveAll!==true&&enabled)preferredCriteria=replies.value;
-        archiveAll=all;
-        replies.replaceChildren(...(all?[["normal","Yes"],["disabled","No"]]:replyChoices).map(([v,l])=>new Option(l,v)));
-        replies.value=enabled?(all?"normal":preferredCriteria):"disabled";
-        // Only discovery changes are locked during a polling window.
-        if(discoveryLocked){
-          const disabled=value.include_replies===false;
-          for(const option of replies.options)option.disabled=(option.value==="disabled")!==disabled;
-          replies.disabled=disabled;
-        }
-        help(replies,(all?"Collect replies written by this author. Archive everything bypasses classification.":
-          "Selective (default): stricter relevance criteria for the verified parent and reply together. Normal: ordinary criteria for the conversation. Disabled: do not collect replies.")+
-          (discoveryLocked?" Finish the current polling window before enabling or disabling reply discovery.":""));
-      }
-      replies.addEventListener("change",()=>{if(!archiveAll&&replies.value!=="disabled")preferredCriteria=replies.value;});
-      const readCriteria=()=>archiveAll||replies.value==="disabled"?preferredCriteria:replies.value;
+      const replies=control(checks,"Replies",value.include_replies!==false,{type:"checkbox"});
+      const criteria=control(row,"Reply criteria",value.reply_criteria||"selective",
+        {choices:[["selective","Selective"],["normal","Normal"]]});
+      replies.disabled=existing&&!!authorStates.find(a=>a.author_url===value.author_url)?.window_begin;
+      help(replies,"Collect replies written by this author."+
+        (replies.disabled?" Finish the current polling window before changing this setting.":""));
+      help(criteria,"Selective applies stricter relevance criteria to the verified parent and reply together. Normal uses ordinary criteria for the conversation.");
+      let archiveAll;
+      function updateCriteria(){criteria.parentElement.hidden=archiveAll||!replies.checked;}
+      function syncReplies(effectiveArchive){archiveAll=effectiveArchive==="all";updateCriteria();}
+      replies.onchange=updateCriteria;
+      const readCriteria=()=>criteria.value;
       const policy=classifierPolicyEditor(row,value.policy??legacySourcePolicy(value.admission),policyParent,
         {prefix:"Account",inheritanceScope,exampleSource:()=>({kind:"twitter",author:url.value}),onEffectiveArchive:syncReplies});
       const archive=existing?null:historyFields(row,{optional:true,route:()=>({
@@ -7979,7 +7971,7 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
         backfill_days:e.existing?(e.value.backfill_days??null):null,...e.archive?.initial(),
         poll_interval_seconds:e.interval.value?Math.round(Number(e.interval.value)*60):null,
         backend:e.authorBackend.value||null,hybrid_threads:e.threadRoute.value===""?null:e.threadRoute.value==="true",media:e.media.value||null,caption_language:e.captionLanguage.value.trim()||null,image_max_bytes:e.image.read(),video_max_bytes:e.video.read(),
-        include_thread:e.thread.checked,include_reposts:e.reposts.checked,include_replies:e.replies.value!=="disabled",
+        include_thread:e.thread.checked,include_reposts:e.reposts.checked,include_replies:e.replies.checked,
         reply_criteria:e.readCriteria(),
         admission:null,policy:e.policy()}));
       if(focused)return {...values,accounts:authorMode===null?[...values.accounts,...accounts]:

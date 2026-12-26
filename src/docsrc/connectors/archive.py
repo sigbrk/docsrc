@@ -1,6 +1,6 @@
 """Low-priority historical lane. Each durable step uses at most one provider quota request.
 
-The live scheduler owns the writer and always services due live work first.
+The scheduler owns the writer. Each backend shares turns with live work.
 Only bounded, private per-item acquisition evidence may be checkpointed.
 Credentials are never persisted there.
 """
@@ -236,11 +236,11 @@ def quota_view(db, provider, now, *, endpoint=None):
             reason=("provider_cooldown" if gate==pause else
                     "provider_backoff" if gate==ts.provider_backoff(db,now,provider) else "provider_pacing")
             delays.append((gate,reason))
-        # Leave the next slot to any scheduled live poll due before our
-        # request would release the shared provider gate.
+        # Protect imminent polls. Once polls are overdue, yield the gate
+        # on earned turns or sustained catch-up can postpone history forever.
         gap = timedelta(seconds=3600/capacity if endpoint=="lookup" else pacing.page_gap_seconds)
         live_due = _next_live_poll(db,stamp(now + gap),provider,parallel=config["concurrency"]>1)
-        if live_due:
+        if live_due and not (live_due<=current and rate_limits.archive_turn(db,provider,now,data=data)):
             reason="live_poll_due" if live_due<=current else "live_poll"
             delays.append((stamp(max(now,datetime.fromisoformat(live_due))+gap),reason))
     used = data["archive_attempts"] + data["live_attempts"]
@@ -322,7 +322,7 @@ def live_attempt(db, provider, now, instance_id=None, endpoint=None):
     data["live_attempts"] += 1
     with db:
         store_quota(db, data)
-        rate_limits.note_start(db,provider,instance_id,now,endpoint)
+        rate_limits.note_start(db,provider,instance_id,now,endpoint,share=data["share_percent"])
         if provider in ("twitter","twexapi") and instance_id is not None:
             ts.note_request(db,instance_id,now,live=True,provider=provider)
 
@@ -336,7 +336,7 @@ def reserve(db, provider, now, instance_id=None, endpoint=None):
     data["next_archive_at"] = stamp(now + timedelta(seconds=3600 / limit))
     with db:
         store_quota(db, data)
-        rate_limits.note_start(db,provider,instance_id,now,endpoint)
+        rate_limits.note_start(db,provider,instance_id,now,endpoint,archive=True,share=data["share_percent"])
         if provider in ("twitter","twexapi") and instance_id is not None and endpoint!="lookup":
             ts.note_request(db, instance_id, now, provider=provider)
     return True
@@ -651,12 +651,18 @@ class ArchiveManager:
                 raise Conflict("This archive has no earlier continuation to resume.")
             state.pop("target_reached")
             state.pop("finished",None)
-            status="running"
+            status="paused"
         state["options"]=settings
-        for field in ("waiting_for_quota","quota_route","quota_endpoint"):
-            state.pop(field,None)
+        # A routing change can release a quota wait. Editing a date must
+        # not wake a running job early from an unrelated failure backoff.
+        due=row["due_at"]
+        if state.get("waiting_for_quota") and any(
+                settings.get(key)!=previous.get(key) for key in ("backend","hybrid_threads")):
+            for field in ("waiting_for_quota","quota_route","quota_endpoint"):
+                state.pop(field,None)
+            due=now
         self.db.execute("""UPDATE connector_archives SET revision=revision+1,status=?,due_at=?,state=?
-            WHERE instance_id=? AND source_key=?""",(status,now,encoded(state),row["instance_id"],row["source_key"]))
+            WHERE instance_id=? AND source_key=?""",(status,due,encoded(state),row["instance_id"],row["source_key"]))
         return settings
 
     def control(self, actor, instance_id, source_key, action, revision, generation, archive_revision, job_id, *, archive_range=None, archive_options=None):
@@ -852,7 +858,7 @@ class ArchiveManager:
                     pending=len(latest["pending"]),pages=latest["pages"],counts=latest["counts"])
         return self.scheduler._view(self.scheduler._row(row["instance_id"]))
 
-    def run_step(self, actor, *, backend=None, mutate=lambda work:work()):
+    def run_step(self, actor, *, backend=None, mutate=lambda work:work(), contended=False):
         if not actor.can_manage_identity or not actor.can_review:
             return None
         # Round robin by oldest last attempted slice, across all collections.
@@ -875,10 +881,19 @@ class ArchiveManager:
             AND NOT EXISTS (SELECT 1 FROM collection_transfers t WHERE t.collection=i.collection)
             ORDER BY coalesce(json_extract(a.state,'$.last_step_at'),a.due_at),a.instance_id,a.source_key""",
             (current,)).fetchall()
+        if contended and rows:
+            # The inline scheduler can serve several backends. Only
+            # preempt a due poll for the service that earned a turn.
+            services=(backend,) if backend else QUOTA_PROVIDERS
+            turns={s for s in services if rate_limits.archive_turn(self.db,s,now)}
+            if not turns:
+                return None
         for candidate in rows:
             if candidate["collection"] not in actor.collections:
                 continue
             if backend and self.scheduler.lanes[backend]!=candidate["kind"]:
+                continue
+            if contended and not any(self.scheduler.lanes.get(s)==candidate["kind"] for s in turns):
                 continue
             job=(candidate["job_id"],candidate["revision"],candidate["config_revision"])
             if any(k[0]==job[0] and k!=job for k in self.flights):
@@ -979,7 +994,9 @@ class ArchiveManager:
                              state.get("quota_provider") or definition.kind)
                     if backend and backend!=service:
                         continue
-                    if key!=pipeline.HEAD and task.provider_request and quota_view(
+                    if contended and service not in turns:
+                        continue
+                    if (contended or key!=pipeline.HEAD) and task and task.provider_request and quota_view(
                             self.db,service,now,endpoint=task.endpoint)["available_at"]>current:
                         continue
                     slot=key

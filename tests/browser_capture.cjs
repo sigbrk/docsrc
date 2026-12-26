@@ -1604,6 +1604,7 @@ async function assertArchiveHttpInspector(page,publication){
         const at=new Date().toISOString();
         const run={started_at:at,source:source.author_url,source_ref:source.source_ref,page:1};
         const active={...item,enabled:true,authors:item.authors.map(a=>a!==source?a:{...a,
+          archive:{...a.archive,shared_backfill:{begin:at,end:at}},
           progress:{phase:"admitting",completed:1,total:3,counts:{saved:1}}}),
           live_polls:[{...run,id:"test-live",origin:"manual",steps:[{phase:"page",at,total:3,replayed:0},
             {phase:"intake",at,action:"save",index:2,counts:{saved:1}}]},
@@ -1616,6 +1617,9 @@ async function assertArchiveHttpInspector(page,publication){
           if(!actions?.querySelector(".author-edit-trigger")||!actions.textContent.includes("Poll now")||
              !actions.textContent.includes("Remove author")||!author.lastElementChild.matches(".source-polling"))
             throw Error("Source controls or live polling out of order");
+          const hint="Live polling continues independently.";
+          if(!author.textContent.includes(hint)||Array.from(author.querySelectorAll(".panel-actions")).some(el=>el.textContent.includes(hint)))
+            throw Error("Archive hint should be outside the button row");
           const poll=author.querySelector(".source-steps[data-operation=poll]");
           const archive=author.querySelector(".source-steps[data-operation=archive]");
           if(!poll.textContent.includes("1 of 3 processed")||!archive.textContent.includes("Preparing archive document")
@@ -1670,6 +1674,14 @@ async function assertArchiveHttpInspector(page,publication){
         }finally{renderConnectors(old,true);}
       });
       await rangeAuthor.getByRole("button",{name:"Pause archive"}).click();
+      await rangeAuthor.getByRole("button",{name:"Edit archive…"}).click();
+      await rangeDialog.getByText(/Saving keeps this archive paused/).waitFor();
+      await rangeDialog.getByLabel("Archive timeline backend").selectOption("fxtwitter");
+      await rangeDialog.getByRole("button",{name:"Save archive changes"}).click();
+      await rangeAuthor.getByRole("button",{name:"Resume archive"}).waitFor();
+      await rangeAuthor.getByRole("button",{name:"Edit archive…"}).click();
+      assert.equal(await rangeDialog.getByLabel("Archive timeline backend").inputValue(),"fxtwitter");
+      await rangeDialog.getByRole("button",{name:"Cancel"}).click();
       await recover.click();
       await rangeDialog.getByText(/Full history will stay paused/).waitFor();
       await rangeDialog.getByLabel("Period").selectOption("1");
@@ -3018,7 +3030,7 @@ async function assertArchiveHttpInspector(page,publication){
       assert.equal(await input.getAttribute("min"),lower);
     }
     // Archive-all sources bypass relevance classification and expose Yes/No.
-    assert.equal(await editor.getByLabel("Replies",{exact:true}).inputValue(),"normal");
+    assert.equal(await editor.getByLabel("Replies",{exact:true}).isChecked(),true);
     assert.equal(await editor.getByLabel("Pages per account",{exact:true}).count(),0);
     assert.equal(await editor.getByLabel("Posts per page",{exact:true}).count(),0);
     assert.equal(await editor.getByLabel("Author initial collection",{exact:true}).count(),0);
@@ -3050,7 +3062,7 @@ async function assertArchiveHttpInspector(page,publication){
     assert.equal(await authorUrls.inputValue(),authorUrl);
     assert.equal(await editor.getByRole("button",{name:"Cancel adding account",exact:true}).count(),0);
     await page.locator("#connector-editor").getByLabel("Download media",{exact:true}).selectOption("none");
-    assert.equal(await editor.getByLabel("Replies",{exact:true}).inputValue(),"normal");
+    assert.equal(await editor.getByLabel("Replies",{exact:true}).isChecked(),true);
     // Verify the new author form sends only the monitoring reason. Seed an
     // explicitly authored old research-interest value to exercise consolidation.
     const configurePath="**/api/v2/collections/reference/connectors/configure";
@@ -3396,7 +3408,7 @@ async function assertArchiveHttpInspector(page,publication){
     for(const name of ["Author initial collection","Author backfill days"])
       assert.equal(await authorInline.getByLabel(name,{exact:true}).count(),0,name+" removed");
     assert.equal(await authorInline.getByLabel("Replies",{exact:true}).isDisabled(),false);
-    assert.equal(await authorInline.getByLabel("Replies",{exact:true}).inputValue(),"normal");
+    assert.equal(await authorInline.getByLabel("Replies",{exact:true}).isChecked(),true);
     assert.equal(await authorInline.getByLabel("Monitor author",{exact:true}).count(),0);
     assert.equal(await authorInline.getByRole("button",{name:"Correct handle capitalization",exact:true}).count(),0);
     assert.equal(await authorInline.locator(".provider-rows>fieldset").evaluate(el=>getComputedStyle(el).borderWidth),"0px");
@@ -3413,7 +3425,7 @@ async function assertArchiveHttpInspector(page,publication){
     assert.equal(await authorInline.getByLabel("Author processing",{exact:true}).evaluate(el=>getComputedStyle(el.parentElement).alignItems),"stretch");
     assert.equal(await authorInline.locator(".classifier-criteria").count(),0);
     await authorInline.getByLabel("Archive policy",{exact:true}).selectOption("all_relevant");
-    assert.equal(await authorInline.getByLabel("Replies",{exact:true}).inputValue(),"selective");
+    assert.equal(await authorInline.getByLabel("Reply criteria",{exact:true}).inputValue(),"selective");
     await authorInline.getByText("Classification examples",{exact:true}).waitFor();
     assert.equal(await authorInline.getByLabel("Inherit negative examples",{exact:true}).count(),0);
     assert.equal(await authorInline.getByLabel("Inherit research interests",{exact:true}).count(),0);
@@ -3458,7 +3470,7 @@ async function assertArchiveHttpInspector(page,publication){
     await authorInline.getByLabel("Download media",{exact:true}).selectOption("all");
     assert.equal(await authorInline.getByLabel("Max image size",{exact:true}).locator("..").locator("output").textContent(),"2M");
     await authorInline.getByLabel("Monitoring reason (used by classifier)",{exact:true}).fill("AI hardware and accelerators\n\nPrior distinct research context");
-    await authorInline.getByLabel("Replies",{exact:true}).selectOption("normal");
+    await authorInline.getByLabel("Reply criteria",{exact:true}).selectOption("normal");
     await authorInline.getByRole("button",{name:"Save changes",exact:true}).click();
     await twitterRow.locator(".monitoring-reason").filter({hasText:"AI hardware and accelerators"}).waitFor();
     const consolidated=cli("connectors","list").items.find(x=>x.id==="reference-twitter").definition.settings.accounts[0];

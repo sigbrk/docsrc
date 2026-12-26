@@ -2018,6 +2018,58 @@ class TwexTest(unittest.TestCase):
         self.assertEqual(services["twexapi"]["counts"]["failed"],2)
         self.assertEqual(services["twitter"]["counts"]["fallbacks"],2)
 
+    def test_catchup_shares_twex_with_archive_before_live_queue_drains(self):
+        from docsrc.core.io_steps import run_inline
+        # Separate authors, one backend worker. The live queue stays nonempty
+        # through the archive balance check and the first timeline listing.
+        accounts=[{"author_url":"https://x.com/Live"+str(i),"media":"none","include_thread":False}
+                  for i in range(16)]
+        accounts.append({"author_url":"https://x.com/Fixture","enabled":False,
+                         "initial_archive":{},"include_thread":False,"media":"none"})
+        item=self.s.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",
+            settings={"backend":"twexapi","accounts":accounts}))
+        self.s.control(LOCAL_OWNER,item["id"],item["revision"],enabled=True)
+        archive.set_quota(self.db,"twexapi",self.now,720,25,concurrency=1)
+        self.now+=timedelta(minutes=30)
+        names=[]
+        def read(url,*args,**kw):
+            if url==twex.PAGE:
+                name=kw["json_body"]["screen_name"]
+                names.append(name)
+                if name!="Fixture":
+                    row=tweet()
+                    row["user"]["screen_name"]=name
+                    return json.dumps({"data":[row],"has_next_page":False}).encode()
+            return self.read(url,*args,**kw)
+        with patch.object(twex.network,"fetch",read):
+            for _ in range(10):
+                self.assertTrue(self.s.due(backend="twexapi"))
+                run_inline(self.s.run_due_steps(LOCAL_OWNER,backend="twexapi"),provider_reads=True)
+                self.now+=timedelta(seconds=6)
+        self.assertNotEqual(names[0],"Fixture")
+        self.assertIn("Fixture",names)
+        self.assertNotEqual(names[-1],"Fixture")
+        job=self.s.list(LOCAL_OWNER)[0]["authors"][-1]["archive"]
+        self.assertEqual(job["pages"],1,job)
+        self.assertGreaterEqual(archive.quota(self.db,"twexapi",self.now)["archive_attempts"],2)
+
+    def test_archive_turn_is_backend_local_and_respects_cooldown(self):
+        item=self.configure()
+        archive.set_quota(self.db,"twexapi",self.now,720,25)
+        for i in range(3):
+            self.assertFalse(rate_limits.archive_turn(self.db,"twexapi",self.now))
+            rate_limits.note_start(self.db,"twexapi",item["id"],self.now,None,share=25)
+            self.now+=timedelta(seconds=6)
+        self.assertTrue(rate_limits.archive_turn(self.db,"twexapi",self.now))
+        self.assertFalse(rate_limits.archive_turn(self.db,"twitter",self.now))
+        archive.cooldown(self.db,"twexapi",self.now,HTTPError(twex.PAGE,429,"",{"Retry-After":"120"},None))
+        self.assertFalse(archive.reserve(self.db,"twexapi",self.now,item["id"]))
+        self.now+=timedelta(minutes=3)
+        self.assertTrue(archive.reserve(self.db,"twexapi",self.now,item["id"]))
+        self.assertFalse(rate_limits.archive_turn(self.db,"twexapi",self.now))
+        archive.set_quota(self.db,"twexapi",self.now,720,0)
+        self.assertFalse(archive.reserve(self.db,"twexapi",self.now+timedelta(minutes=10),item["id"]))
+
     def test_parallel_archives(self):
         self.parallel(history=True)
 

@@ -3365,7 +3365,17 @@ class Scheduler:
         def failed(row,phase,exc):
             failures.append(self._scheduler_failure(actor,row,phase,exc))
         results=[]
-        for instance_id in self.due(backend=backend,limit=limit,collections=actor.collections,on_error=failed):
+        due=self.due(backend=backend,limit=limit,collections=actor.collections,on_error=failed)
+        if due and (backend is None or backend in archive.QUOTA_PROVIDERS):
+            # Never reserve capacity speculatively. If the archive is blocked
+            # by a lease, endpoint gate or cooldown, dispatch live work now.
+            historical=yield from self.archives.run_step(actor,backend=backend,mutate=mutate,contended=True)
+            if historical is not None:
+                results.append(historical)
+                if len(results)>=limit:
+                    return failures+results
+                due=self.due(backend=backend,limit=limit-len(results),collections=actor.collections,on_error=failed)
+        for instance_id in due:
             row=self._row(instance_id)
             try:
                 result=yield from self.poll_steps(actor,instance_id,manual=False,backend=backend,mutate=mutate)

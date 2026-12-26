@@ -106,9 +106,13 @@ class TwitterHistoryTest(unittest.TestCase):
             self.assertEqual(len(self.calls),2)
         with open_installation(self.root) as (i,db):
             s=self.scheduler(Library(i,db))
-            resumed=control("archive_update",{})
-            self.assertEqual(resumed["job_id"],job["job_id"])
-            self.assertEqual(resumed["pending"],1)
+            extended=control("archive_update",{})
+            self.assertEqual(extended["job_id"],job["job_id"])
+            self.assertEqual(extended["pending"],1)
+            self.assertEqual(extended["status"],"paused")
+            self.assertEqual(self.step(s,5)["status"],"paused")
+            self.assertEqual(len(self.calls),2)
+            control("archive_resume",None)
             for _ in range(6):
                 done=self.step(s,5)
                 if done["status"]!="running":
@@ -414,6 +418,12 @@ with open_installation(Path(sys.argv[1])) as (install,db):
             job=self.step(s)
             self.assertEqual(job["last_error"]["code"],"http_503")
             self.assertEqual(job["due_at"],archive.stamp(retry))
+            item=s.list(LOCAL_OWNER)[0]
+            edited=s.archives.control(LOCAL_OWNER,item["id"],"https://x.com/Fixture","archive_update",
+                item["revision"],item["generation"],job["revision"],job["job_id"],
+                archive_options={"hybrid_threads":True})["authors"][0]["archive"]
+            self.assertEqual(edited["status"],"running")
+            self.assertEqual(edited["due_at"],archive.stamp(retry))
 
     def test_wait_status_preserves_a_delayed_retry_during_live_work(self):
         with open_installation(self.root) as (i,db):
@@ -484,6 +494,9 @@ with open_installation(Path(sys.argv[1])) as (install,db):
                 s.run_due(LOCAL_OWNER)
             item=s.list(LOCAL_OWNER)[0]
             self.assertTrue(all(a["last_completed_end"] for a in item["authors"]))
+            # Each empty timeline also triggers a profile check. The ninth
+            # request earns a history turn after the fifth poll finishes.
+            self.assertEqual(next(i for i,(_,_,history) in enumerate(calls) if history),5)
             self.assertEqual(item["authors"][0]["archive"]["counts"]["saved"],1)
             self.assertEqual(item["authors"][0]["archive"]["status"],"completed")
             quota=archive.quota_view(db,"twitter",self.now)

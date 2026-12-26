@@ -225,28 +225,28 @@ with sync_playwright() as pw:
     add_author.get_by_role("button",name="Fetch post",exact=True).click()
     add_author.get_by_text("Verified original post",exact=True).wait_for()
     assert not add_author.get_by_label("Pasted excerpt",exact=True).is_visible()
-    reply_mode=add_author.get_by_label("Replies",exact=True)
+    replies=add_author.get_by_label("Replies",exact=True)
+    reply_mode=add_author.get_by_label("Reply criteria",exact=True)
     archive=add_author.get_by_label("Archive policy",exact=True)
-    assert reply_mode.input_value()=="normal"
-    assert reply_mode.locator("option").all_text_contents()==["Yes","No"]
+    assert replies.is_checked() and reply_mode.is_hidden()
     # Inherited drafts and explicit policy changes both update the choices
     # without overwriting the author's preferred classifier mode.
     page.evaluate("()=>{readCollectionDraft=()=>({archive:'relevant_and_durable'});refreshInheritedEditors();}")
     assert reply_mode.input_value()=="selective"
-    assert reply_mode.locator("option").all_text_contents()==["Selective","Normal","Disabled"]
+    assert reply_mode.locator("option").all_text_contents()==["Selective","Normal"]
     reply_mode.select_option("normal")
     page.evaluate("()=>{readCollectionDraft=null;refreshInheritedEditors();}")
-    assert reply_mode.locator("option").all_text_contents()==["Yes","No"]
+    assert replies.is_checked() and reply_mode.is_hidden()
     archive.select_option("relevant_and_durable")
     assert reply_mode.input_value()=="normal"
     reply_mode.select_option("selective")
     archive.select_option("all")
-    assert reply_mode.input_value()=="normal"
-    reply_mode.select_option("disabled")
+    assert reply_mode.is_hidden()
+    replies.uncheck()
     archive.select_option("relevant_and_durable")
-    assert reply_mode.input_value()=="disabled"
+    assert not replies.is_checked() and reply_mode.is_hidden()
     archive.select_option("all")
-    reply_mode.select_option("normal")
+    replies.check()
     archive.select_option("relevant_and_durable")
     assert reply_mode.input_value()=="selective"
     classifier_warning=add_author.get_by_text("Admission classifier is off for this collection.",exact=False)
@@ -727,8 +727,8 @@ with sync_playwright() as pw:
     bounds=[checks.nth(i).bounding_box() for i in range(4)]
     centers=[b["y"]+b["height"]/2 for b in bounds]
     assert max(centers)-min(centers)<=2
-    assert editor.get_by_label("Replies",exact=True).input_value()=="normal"
-    assert editor.get_by_label("Replies",exact=True).locator("option").all_text_contents()==["Yes","No"]
+    assert editor.get_by_label("Replies",exact=True).is_checked()
+    assert editor.get_by_label("Reply criteria",exact=True).is_hidden()
     assert "Replies: Yes" in target.locator(".connector-author-policy").inner_text()
     assert target.get_by_role("button",name="Close editor",exact=True).is_enabled()
     target.get_by_role("button",name="Close editor",exact=True).click()

@@ -163,10 +163,41 @@ def _record(db, provider, instance_id, state):
         WHERE instance_id=?""", ('$.rate_limits."' + provider + '"',json.dumps(state),instance_id))
 
 
-def note_start(db, provider, instance_id, now, endpoint):
+def archive_turn(db, provider, now, *, data=None):
+    """An earned turn changes ordering only. Normal reservations still apply."""
+    if data is None:
+        data = quota(db, provider, now)
+    share = data["share_percent"]
+    if not share or data["requests_per_hour"] * share < 100:
+        return False
+    state = _state(db, provider)
+    return (state.get("archive_share") == share and
+            state.get("archive_weight", 0) >= 100 - min(share, 50))
+
+
+def note_start(db, provider, instance_id, now, endpoint, *, archive=False, share=0):
     """Persist start spacing across lanes, restarts and plan changes."""
-    if instance_id and (policy(provider).detect or policy(provider).interval or endpoint):
+    if instance_id and (share or policy(provider).detect or policy(provider).interval or endpoint):
         state = _state(db,provider)
+        # Weighted turns are backend-wide, even across collections and
+        # restarts. Never bank an idle hour's worth of archive priority.
+        # At 10%, nine live starts earn one archive start. A failed request
+        # counts on either side, just like the provider's hourly accounting.
+        if share:
+            weight = state.get("archive_weight", 0) if state.get("archive_share") == share else 0
+            state["archive_share"] = share
+            # A high hourly allowance can use idle capacity, but history
+            # never preempts two live requests in a row under contention.
+            increment = min(share, 50)
+            cost = 100 - increment
+            if archive:
+                weight = max(0, weight - cost)
+            elif weight < cost:
+                weight += increment
+            state["archive_weight"] = weight
+        else:
+            state.pop("archive_share", None)
+            state.pop("archive_weight", None)
         state["started"] = stamp(now)
         if endpoint:
             state.setdefault("endpoint_starts", {})[endpoint] = stamp(now)
