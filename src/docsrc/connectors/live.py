@@ -322,7 +322,8 @@ class LivePoll:
         switch = self.steps.get("fallback")
         attempt = dict(id=entry["id"], at=entry["ended_at"], phase=entry["phase"],
                        lane="archive" if self.info["origin"] == "archive" else "live",
-                       source=self.info["source"], duration_ms=entry["duration_ms"], error=error,
+                       source=self.info["source"], source_ref=self.info.get("source_ref"),
+                       duration_ms=entry["duration_ms"], error=error,
                        response_id=entry.get("response_id"), status=status,
                        fallback=bool(switch and switch.get("target") == service))
         return service, attempt, correction

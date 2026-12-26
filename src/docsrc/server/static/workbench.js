@@ -1103,7 +1103,8 @@ const desk=(()=>{
     if(!providers.has(item.generation)){
       const key="provider-"+item.generation;
       const saved=preference(key)||{};
-      providers.set(item.generation,{key,selected:new Set(),mode:"sources",sort:saved.sort||[],hide:saved.hide||["Review","Added","Failures","Routing"],
+      providers.set(item.generation,{key,selected:new Set(),mode:["telemetry","details"].includes(saved.mode)?saved.mode:"sources",
+        backend:saved.backend||"overview",sort:saved.sort||[],hide:saved.hide||["Review","Added","Failures","Routing"],
         widths:saved.widths||{},left:0,busy:false});
       if(saved.filter&&!connectorSourceFilters.has(item.generation))connectorSourceFilters.set(item.generation,saved.filter);
       if(saved.order)connectorWatchOrder.set(item.generation,saved.order);
@@ -1112,12 +1113,12 @@ const desk=(()=>{
   }
   function rememberProvider(item){
     const state=providerState(item),{key,sort,hide,widths}=state;
-    const value={sort,hide,widths,filter:connectorSourceFilters.get(item.generation),order:connectorWatchOrder.get(item.generation)};
+    const value={sort,hide,widths,mode:state.mode,backend:state.backend,filter:connectorSourceFilters.get(item.generation),order:connectorWatchOrder.get(item.generation)};
     const encoded=JSON.stringify(value);
     if(state.snapshot!==encoded&&write(scoped(key),value))state.snapshot=encoded;
   }
-  function providerMode(row,mode,navigate=true){
-    const state=providers.get(row.dataset.generation);
+  function providerMode(row,item,mode,navigate=true){
+    const state=providers.get(item.generation);
     if(!state)return;
     state.mode=mode;
     row.dataset.view=mode;
@@ -1128,7 +1129,10 @@ const desk=(()=>{
       if(table&&table.clientWidth)table.scrollLeft=state.left;
     }
     sourceDrafts(row);
-    if(navigate)rememberNavigation();
+    if(navigate){
+      rememberProvider(item);
+      rememberNavigation();
+    }
   }
   function sourceDrafts(row){
     // A hidden editor still holds a configuration draft. Keep it reachable
@@ -1329,7 +1333,7 @@ const desk=(()=>{
     tabs.setAttribute("aria-label",connectorProviderName(item.definition.kind)+" sections");
     for(const [id,label] of [["sources","Sources"],["telemetry","Telemetry"],["details","Source details"]]){
       if(id==="details"&&!sources)continue;
-      const tab=button(tabs,label,()=>visitDashboardView(()=>providerMode(row,id)));tab.dataset.providerView=id;
+      const tab=button(tabs,label,()=>visitDashboardView(()=>providerMode(row,item,id)));tab.dataset.providerView=id;
     }
     if(sources){
       const failed=sources.filter(s=>s.error_code);
@@ -1340,7 +1344,7 @@ const desk=(()=>{
       }
       tableView(members,item,state,sources);
     }
-    providerMode(row,state.mode,false);
+    providerMode(row,item,state.mode,false);
     const panel=row.querySelector("dialog.source-inspector[open]");
     if(panel){
       const cards=members?.querySelectorAll(".watched-author")||[];
@@ -1433,11 +1437,13 @@ const desk=(()=>{
     const {item,row}=currentProvider();
     if(!row||params.get("connector")!==activeConnectorTab)return;
     const mode=params.get("section")||"sources";
+    if(mode==="telemetry")row.selectBackend?.(params.get("backend")||"overview");
     const ref=params.get("member");
     const member=ref&&item.authors?.find(a=>a.source_ref===ref);
     const detail=member&&[...row.querySelectorAll(".watched-author")].some(c=>c.dataset.author===member.author_url);
-    providerMode(row,["telemetry","details"].includes(mode)&&row.querySelector('[data-provider-view="'+mode+'"]')?
+    providerMode(row,item,["telemetry","details"].includes(mode)&&row.querySelector('[data-provider-view="'+mode+'"]')?
       mode:"sources",false);
+    rememberProvider(item);
     if(detail)showSource(row,member.author_url);
     rememberNavigation("replace");
   }
@@ -1446,8 +1452,9 @@ const desk=(()=>{
     if(activePage!=="connectors-page")return;
     const {state}=currentProvider();
     if(state&&state.mode!=="sources")params.set("section",state.mode);
+    if(state?.mode==="telemetry"&&state.backend&&state.backend!=="overview")params.set("backend",state.backend);
   }
   return {dialog,mount,leave,navigate,collection,stageSubject,advanceStage,cancelStageAdvance,libraryDeleteSubject,returnOnUndo,saved,route,settingsView,activity,overviewStatus,shortcutControl,undoSeconds,
     restoreProvider,inspectedSource,restoreSource,captureReaderPosition,restoreReaderPosition,cancelFeedRestore,
-    rememberOrder,loading,loaded,queueChanged,ready,openItem,provider,providerState,showSource,sortTable,directory,setDirectory,preference};
+    rememberOrder,loading,loaded,queueChanged,ready,openItem,provider,providerState,rememberProvider,showSource,sortTable,directory,setDirectory,preference};
 })();

@@ -2776,6 +2776,7 @@ function restoreConnectorRoute(route,tab){
   }
   if(!generation)desk.restoreProvider(route);
   else if(selectedCollection===route.get("collection")){
+    if(route.has("section"))desk.restoreProvider(route);
     const connector=connectorItems.find(item=>item.generation===generation&&item.definition.kind===tab);
     const member=connector?.authors?.find(author=>author.source_ref===route.get("connector-source"));
     if(!connector||connector.authors&&!member)throw Error("The monitored source is no longer configured.");
@@ -5122,16 +5123,20 @@ function pollCounts(counts){
   return Object.entries(counts||{}).filter(([key,n])=>key!=="replayed"&&n)
     .map(([key,n])=>formatNumber(n)+" "+(names[key]||key)).join(" · ");
 }
-function livePollView(item,run,history=false){
-  const now=connectorNow(item),kind=item.definition.kind,archive=run.origin==="archive";
+function requestMember(item,run){
+  const kind=item.definition.kind;
   const members=item.authors||[];
   const member=members.find(a=>run.source_ref?a.source_ref===run.source_ref:
     run.source&&sameConnectorSource(kind,a.author_url,run.source));
   // Older feed histories have only a hostname. A response ID or a unique
   // host match can identify the feed without guessing among multiple feeds.
   const hostMatches=!run.source_ref&&isFeedKind(kind)?members.filter(a=>new URL(a.author_url).hostname===run.source):[];
-  const watched=member||(run.response_id&&hostMatches.find(a=>a.last_poll_error?.response_id===run.response_id))||
+  return member||(run.response_id&&hostMatches.find(a=>a.last_poll_error?.response_id===run.response_id))||
     (hostMatches.length===1?hostMatches[0]:null);
+}
+function livePollView(item,run,history=false){
+  const now=connectorNow(item),kind=item.definition.kind,archive=run.origin==="archive";
+  const watched=requestMember(item,run);
   const source=connectorErrorSource({kind,author_url:watched?.author_url||run.source})||connectorProviderName(kind);
   const enabled=item.enabled&&(archive||run.retained||!item.authors||!run.source||watched?.enabled);
   const steps=run.steps,find=key=>steps.find(step=>step.phase===key);
@@ -5372,7 +5377,7 @@ function createLivePollCard(parent,item){
   append(recent,"div","").tabIndex=0;
   return card;
 }
-function syncPollSource(element,item,view){
+function syncPollSource(element,item,view,openEditor=true){
   const kind=item.definition.kind,generation=item.generation,member=view.watched;
   if(item.authors&&!member){
     if(element.firstElementChild)element.textContent=view.source;
@@ -5381,14 +5386,19 @@ function syncPollSource(element,item,view){
   }
   const route=new URLSearchParams({collection:item.definition.collection,page:"connectors-page",connector:kind,
     "connector-generation":generation});
+  const state=desk.providerState(item);
+  if(state.mode==="telemetry"){
+    route.set("section","telemetry");
+    if(state.backend!=="overview")route.set("backend",state.backend);
+  }
   if(member)route.set("connector-source",member.source_ref);
   const href="#"+route;
   let link=element.firstElementChild;
   if(link?.getAttribute("href")!==href){
     element.replaceChildren();
     link=append(element,"a",view.source);link.href=href;link.className="poll-source-link";
-    link.title="Open source settings";
-    const open=report(()=>focusConnectorSource({kind,generation,author_key:member?.author_url},{openEditor:true}));
+    link.title=openEditor?"Open source settings":"Open source details";
+    const open=report(()=>focusConnectorSource({kind,generation,author_key:member?.author_url},{openEditor}));
     link.onclick=event=>{
       if(event.metaKey||event.ctrlKey||event.shiftKey||event.altKey)return;
       return open(event);
@@ -5512,6 +5522,9 @@ function backendRates(body,b,item){
 }
 function backendTelemetry(row,item,before){
   const services=item.backend_telemetry;
+  delete row.selectBackend;
+  const provider=desk.providerState(item);
+  if(!(services?.length>1))provider.backend="overview";
   if(!services?.length){delete row.dataset.backend;return;}
   const panel=connectorPanel(row,item,"backends",before);
   if(services.length===1){
@@ -5528,14 +5541,14 @@ function backendTelemetry(row,item,before){
     b.active?"Polling":b.next_at>item.status_at?"Pacing":b.counts.requests?"Ready":"Idle";
   function select(id){
     const b=services.find(s=>s.id===id);
-    row.dataset.backend=b?.id||"overview";
+    provider.backend=row.dataset.backend=b?.id||"overview";
     for(const control of tabs.children)control.setAttribute("aria-pressed",String(control.dataset.service===row.dataset.backend));
     body.replaceChildren();
     if(!b){
       tableRows(body,"Backend comparison",["Backend","Status","Configured / effective per hour","Requests · 24h","Success","Live / archive · this hour","Next live slot","Credits"],
         services.map(s=>[s.label,state(s),s.rate?s.rate.configured_per_hour+" / "+s.rate.effective_per_hour:"—",s.counts.requests||0,rate(s.counts),
           s.quota?s.quota.live_attempts+" / "+s.quota.archive_attempts:"—",
-          s.next_at>item.status_at?dateStamp(s.next_at):"Now",item[s.id]?.credits??"—"]));
+          s.next_at>item.status_at?dateStamp(s.next_at):"Now",item[s.id]?.credits??"—"])).classList.add("backend-comparison");
       const routed=(item.authors||[]).filter(a=>a.routing);
       if(routed.length)tableRows(body,"Adaptive polling · cumulative estimates",
         ["Author","Next route","Free pages","Est. credits avoided","Fallbacks","Checks","Late discoveries"],
@@ -5571,12 +5584,18 @@ function backendTelemetry(row,item,before){
     else tableRows(body,"Recent backend requests",["When","Source","Lane","Operation","Result","Duration"],
       b.recent.map(r=>[dateStamp(r.at),r.source,humanLabel(r.lane)+(r.fallback?" · fallback":""),humanLabel(r.phase),
         r.error?connectorFailureLine(document.createDocumentFragment(),r.error,{...r,detail:r.error,scope:r.lane}):"OK",
-        livePollDuration(r.duration_ms)]));
+        livePollDuration(r.duration_ms)]),(tr,index)=>{
+          const request=b.recent[index];
+          if(request.source)syncPollSource(tr.cells[1],item,{source:request.source,watched:requestMember(item,request)},!item.authors);
+        }).classList.add("backend-requests");
   }
   for(const {id,label} of [{id:"overview",label:"Overview"},...services]){
-    const control=button(tabs,label,()=>select(id));control.dataset.service=id;
+    const control=button(tabs,label,()=>visitDashboardView(()=>{
+      select(id);desk.rememberProvider(item);rememberNavigation();
+    }));control.dataset.service=id;
   }
-  select(row.dataset.backend);
+  row.selectBackend=select;
+  select(provider.backend);
 }
 function connectorPollStatus(parent,item,running,focusedStamp=null,before=null){
   const authors=Array.isArray(item.authors)?item.authors:null;
@@ -6250,6 +6269,8 @@ function renderConnectorsContent(items,force=false){
   for(const item of items) {
     const row=groups.get(item.generation)||append(panel,"section","");
     const live=row.querySelector(":scope > .connector-live-polls");
+    const offsets=new Map([...row.querySelectorAll(".connector-backends .table-scroll")].map(
+      table=>[table.getAttribute("aria-label"),[table.scrollLeft,table.scrollTop]]));
     for(const child of [...row.children])if(child!==live&&!child.matches("dialog.source-inspector[open]"))child.remove();
     row.dataset.undoKey="connector:"+item.generation;row.dataset.generation=item.generation;
     row.classList.add("connector-group");row.dataset.connectorKind=item.definition.kind;
@@ -6464,6 +6485,10 @@ function renderConnectorsContent(items,force=false){
       if(running||localBusy||item.pending_batch)connectorProgress(header,item,null,progress,running||localBusy,item.pending_batch);
     }
     backendTelemetry(row,item,live);
+    for(const table of row.querySelectorAll(".connector-backends .table-scroll")){
+      const offset=offsets.get(table.getAttribute("aria-label"));
+      if(offset)table.scrollTo(...offset);
+    }
     connectorPollStatus(row,item,running||localBusy,focusedStamp,live);
     if(!live)createLivePollCard(row,item);
     const reliability=connectorCollectionMetrics(row,item,{flat:true});

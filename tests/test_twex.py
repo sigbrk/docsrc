@@ -487,8 +487,10 @@ class TwexTest(unittest.TestCase):
             paid.append(kw["json_body"].get("next_cursor"))
             if len(paid)==2:
                 raise HTTPError(url,402,"credits",{},None)
-            return json.dumps({"data":[tweet()],"has_next_page":True,
-                               "next_cursor":"paid1" if len(paid)==1 else "paid2"}).encode()
+            rows=[tweet()] if len(paid)==1 else [
+                dict(tweet(str(100*len(paid)+i)), full_text="RT @other: forwarded") for i in range(25)]
+            return json.dumps({"data":rows,"has_next_page":True,
+                               "next_cursor":"paid"+str(max(1,len(paid)-1))}).encode()
         def free(url,*_):
             if blocked or "cursor=" in url:
                 raise HTTPError(url,503,"unavailable",{},None)
@@ -504,7 +506,12 @@ class TwexTest(unittest.TestCase):
             self.balance_check()
             self.s=Scheduler(self.s.library,get=free,clock=lambda:self.now)
             source=self.poll()["authors"][0]
-        self.assertEqual(paid,[None,"paid1","paid1"])
+            self.poll()
+        self.assertEqual(paid,[None,"paid1","paid1","paid2"])
+        # Two distinct repost-only pages cost credits even with no new documents.
+        forecast=twex.usage.summary(self.state)["forecast"]
+        self.assertEqual(forecast["page_samples"],3)
+        self.assertEqual(forecast["remaining"],self.balance-250)
         self.assertEqual(source["window_summary"]["pages"],2 if blocked else 3)
         self.assertNotIn("paid1",str(source))
 

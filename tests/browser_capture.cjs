@@ -1603,6 +1603,8 @@ async function assertArchiveHttpInspector(page,publication){
             lookups:2000,search_results:666,daily:{combined:500},days:{combined:20}}};
         if(showFallback){
           const item=data.items[0],source=item.authors[0],reason="TwexAPI HTTP 401";
+          item.backend_telemetry.find(b=>b.id==="twexapi").recent=[{
+            at:failure.at,source:source.author_url.toLowerCase(),lane:"live",phase:"timeline",duration_ms:780}];
           source.archive={status:"running",counts:{saved:0,existing:0,skipped:0},pending:0,
             fallback_reason:reason,fallback_error:failure,last_backend:"twexapi"};
           item.live_polls=[{id:"test-fallback",source:source.author_url,origin:"archive",outcome:"complete",pages:0,
@@ -1631,6 +1633,45 @@ async function assertArchiveHttpInspector(page,publication){
       await backendTabs.getByRole("button",{name:"TwexAPI",exact:true}).click();
       await card.getByRole("region",{name:"TwexAPI balance projections"}).getByText("20",{exact:true}).waitFor();
       await card.getByRole("button",{name:"Check balance now"}).waitFor();
+      const requestLink=card.locator(".backend-requests a.poll-source-link");
+      await requestLink.click({timeout:4000});
+      const sourceDialog=card.locator("dialog.source-inspector[open]");
+      await sourceDialog.waitFor({timeout:4000});
+      await page.keyboard.press("Escape");
+      await sourceDialog.waitFor({state:"hidden",timeout:4000});
+      await page.evaluate(()=>refreshConnectors());
+      assert.equal(await requestLink.isVisible(),true);
+      assert.match(page.url(),/section=telemetry&backend=twexapi/);
+      await backendTabs.getByRole("button",{name:"Overview",exact:true}).click();
+      await card.locator(".backend-comparison").evaluate(table=>{
+        const group=table.closest(".connector-group");
+        const columns=()=>[...group.querySelectorAll(".backend-comparison th")].map(th=>th.offsetWidth);
+        group.style.maxWidth="540px";
+        const before=columns(),height=table.offsetHeight;
+        table.scrollLeft=120;
+        assertScroll(table);
+        function assertScroll(node){
+          if(node.scrollLeft!==120)throw Error("Backend comparison scroll "+[node.scrollLeft,node.clientWidth,node.scrollWidth]);
+        }
+        const copy=structuredClone(connectorItems);
+        for(const service of copy[0].backend_telemetry){
+          service.next_at="2099-12-31T23:59:00Z";service.active=false;
+          service.counts.requests=900000;
+        }
+        renderConnectors(copy,true);
+        const after=group.querySelector(".backend-comparison");
+        if(height!==after.offsetHeight||JSON.stringify(columns())!==JSON.stringify(before))
+          throw Error("Backend comparison moved on refresh");
+        assertScroll(after);
+        group.style.maxWidth="";
+      });
+      await page.goBack();
+      await requestLink.waitFor({timeout:5000});
+      await page.goForward();
+      await card.locator(".backend-comparison").waitFor({timeout:5000});
+      await providerView(card,"sources");
+      await providerView(card,"telemetry");
+      await backendTabs.getByRole("button",{name:"TwexAPI",exact:true}).click();
       const limits=page.getByRole("dialog",{name:"TwexAPI archive quota"});
       const editLimits=card.getByRole("button",{name:"Edit request limit"});
       await editLimits.click();

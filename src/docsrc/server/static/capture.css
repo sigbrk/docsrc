@@ -1108,7 +1108,12 @@ html:has(.source-inspector[open]){overflow:hidden}
 #connector-list .connector-header-card>p{margin:0;order:3;flex-basis:100%}
 #connector-list .connector-header-card:has(form){display:block}
 #connector-list .connector-backends>.desk-tabs{margin-bottom:12px}
-#connector-list .connector-backends .table-scroll{margin-block:8px}
+#connector-list .connector-backends .table-scroll{margin-block:8px;max-height:24rem;overflow:auto;overflow-anchor:none}
+#connector-list .connector-backends .table-scroll table{table-layout:fixed;min-width:54rem;--table-inset:6px}
+#connector-list .connector-backends th button.table-sort{max-width:100%;overflow-wrap:anywhere}
+#connector-list .connector-backends .backend-comparison td{height:5.2em;vertical-align:middle}
+#connector-list .connector-backends .backend-comparison th:nth-child(7){width:16%}
+#connector-list .connector-backends .backend-requests th:nth-child(2){width:24%}
 #connector-list .connector-group[data-backend]:not([data-backend=overview])>:is(.connector-poll-status,.connector-live-polls,.connector-collection-metrics),
 #connector-list .connector-group:not([data-view=telemetry])>:is(.connector-backends,.connector-poll-status,.connector-live-polls,.connector-collection-metrics),
 #connector-list .connector-group[data-view=telemetry]>.connector-members-card,
