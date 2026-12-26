@@ -39,6 +39,18 @@ class SourceProfilesTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 profiles.twitter_profile("https://x.com/MixedCase/status/123")
 
+    def test_twitter_status_count_is_optional_and_zero_is_valid(self):
+        user={"screen_name":"Fixture","name":"Fixture"}
+        with patch.object(network,"fetch") as fetch:
+            for value in (0,123456,None,True,-1,1.5,"42",2**53):
+                with self.subTest(value=value):
+                    fetch.return_value=json.dumps({"code":200,"user":dict(user,statuses=value)}).encode()
+                    result=profiles.twitter_profile("https://x.com/fixture")
+                    if value in (0,123456):
+                        self.assertEqual(result["statuses_count"],value)
+                    else:
+                        self.assertNotIn("statuses_count",result)
+
     def test_favicon_follows_declared_same_site_raster_and_blocks_unrelated_origins(self):
         def fetch(url,limit,host,**kwargs):
             if url=="https://example.org/":

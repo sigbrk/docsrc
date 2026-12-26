@@ -1310,6 +1310,10 @@ async function assertArchiveHttpInspector(page,publication){
     browser=await chromium.launch({executablePath:process.env.CAPTURE_TEST_CHROMIUM,headless:true,args:["--no-proxy-server"]});
     const context=await browser.newContext({acceptDownloads:true});
     const page=await context.newPage();
+    await page.route("**/sources/profiles?platform=twitter",route=>route.fulfill({json:{pending:false,items:[
+      {platform:"twitter",locator:"https://x.com/fixture",display_name:"Fixture",statuses_count:123456},
+      {platform:"twitter",locator:"https://x.com/other",display_name:"Other",statuses_count:0}
+    ]}}));
     const errors=[];
     page.on("pageerror",error=>errors.push(error.message));
     const catalogue=await holdConnectorCatalogue(page);
@@ -1445,6 +1449,8 @@ async function assertArchiveHttpInspector(page,publication){
       assert.equal(await page.evaluate(()=>connectorItems.find(c=>c.definition.kind==="twitter").definition.settings.hybrid_threads),true);
       assert.equal(await page.evaluate(()=>connectorItems.find(c=>c.definition.kind==="twitter").definition.settings.verification_hours),0);
       await providerView(card,"details");
+      await card.locator(".watched-author").filter({hasText:"@Fixture"}).getByText(/123.456 total posts/).waitFor();
+      await card.locator(".watched-author").filter({hasText:"@Other"}).getByText(/0 total posts/).waitFor();
       await card.getByText(/Paid verification off/).waitFor();
       await card.getByRole("button",{name:"Connector settings",exact:true}).click();
       await backend.selectOption("twexapi");
@@ -1689,8 +1695,17 @@ async function assertArchiveHttpInspector(page,publication){
         connectorWindowStats(root,{window_begin:begin,window_summary:{initial_backfill:true,begin,end,reached_at,pages:2}},"fixture");
         return root.textContent.includes("Reached "+absoluteDate(reached_at));
       }));
+      let profileReads=0;
+      await page.route("**/sources/profiles",route=>{
+        profileReads++;
+        return route.fulfill({json:{pending:false,items:[]}});
+      });
+      await page.locator('#dashboard-nav [data-panel="sources-page"]').click();
+      await page.locator('[data-directory="details"]').click();
+      await page.locator("#sources-page .source-directory-endpoint").getByText(/123.456 total posts/).waitFor();
+      assert.equal(profileReads,0);
       assert.deepEqual(errors,[]);
-      console.log("TwexAPI settings, credit notification and recovery passed");
+      console.log("TwexAPI settings, credit notification, recovery and cached X profile totals passed");
       return;
     }
     if(!positionFixture)await assertDashboardCardGrids(page);
@@ -2739,7 +2754,7 @@ async function assertArchiveHttpInspector(page,publication){
     await page.route("**/sources/profiles",route=>{
       profileRequests++;
       return route.fulfill({json:{pending:false,items:[
-        {platform:"twitter",locator:"https://x.com/fixture",display_name:"Fixture Public Name",description:"Public profile bio"},
+        {platform:"twitter",locator:"https://x.com/fixture",display_name:"Fixture Public Name",description:"Public profile bio",statuses_count:321},
         {platform:"rss",locator:"https://example.org/feed",icon:"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aA3sAAAAASUVORK5CYII="}
       ]}});
     });
@@ -2753,6 +2768,7 @@ async function assertArchiveHttpInspector(page,publication){
     await profileRow.locator('.status-title > .source-routing-badge[data-routing="archive-forward"]').filter({hasText:"Archive & forward"}).waitFor();
     await profileRow.getByText("Fixture Public Name",{exact:true}).waitFor();
     assert.equal(await profileRow.getByRole("img",{name:"X / Twitter",exact:true}).count(),1);
+    await profileRow.getByText("321 total posts",{exact:true}).waitFor();
     assert.equal(await profileRow.getByText("Public profile bio",{exact:true}).count(),1);
     assert.equal(await profileRow.getByRole("link",{name:"https://x.com/fixture",exact:true}).count(),1);
     await sourceCard("example.org").getByRole("img",{name:"Website favicon",exact:true}).waitFor();

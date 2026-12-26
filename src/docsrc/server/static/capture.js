@@ -3769,12 +3769,21 @@ function archiveControls(tools,item,source,desired){
   }
 }
 let connectorProfileRequest=null,connectorProfileTimer=null;
+function twitterEndpoint(author){
+  return {platform:"twitter",locator:author.author_url.toLowerCase()};
+}
+function profilePostCount(endpoint){
+  const count=sourceProfile(endpoint).statuses_count;
+  return Number.isSafeInteger(count)&&count>=0?formatNumber(count)+(count===1?" total post":" total posts"):null;
+}
 function ensureConnectorProfiles(){
-  const item=connectorItems.find(i=>i.definition.kind==="youtube");
-  const channels=item?editableConnectorDefinition(item).settings.channels:[];
-  if(!channels.length){connectorProfileRequest=null;clearTimeout(connectorProfileTimer);return;}
+  const platform=activeConnectorTab==="twitter"?"twitter":"youtube";
+  const item=connectorItems.find(i=>i.definition.kind===platform);
+  const endpoints=!item?[]:platform==="twitter"?item.authors.map(twitterEndpoint):
+    editableConnectorDefinition(item).settings.channels.map(youtubeEndpoint);
+  if(!endpoints.length){connectorProfileRequest=null;clearTimeout(connectorProfileTimer);return;}
   const scope=undoScope(),load=connectorLoad,cache=sourceProfileCache(scope);
-  const keys=sourceProfileKeys(channels.map(youtubeEndpoint));
+  const keys=sourceProfileKeys(endpoints);
   if(sourceProfilesFresh(cache,keys)){connectorProfileRequest=null;clearTimeout(connectorProfileTimer);return;}
   const signature=JSON.stringify([scope,load,[...keys].sort()]);
   if(connectorProfileRequest?.signature===signature&&Date.now()<connectorProfileRequest.expires)return;
@@ -3786,7 +3795,7 @@ function ensureConnectorProfiles(){
     if(!current())return;
     if(activePage!=="connectors-page"){connectorProfileRequest=null;return;}
     try{
-      const data=await call("/api/v2/sources/profiles?platform=youtube");
+      const data=await call("/api/v2/sources/profiles?platform="+platform);
       if(!current())return;
       const changed=cacheSourceProfiles(cache,keys,data);
       if(activePage==="connectors-page"){
@@ -4551,6 +4560,7 @@ function selectConnectorTab(kind,{scroll=true,navigate=true}={}){
   activeConnectorTab=kind;
   try{localStorage.setItem(connectorTabKey(),kind);}catch{/* Private browsing may disable storage. */}
   applyConnectorTab();
+  ensureConnectorProfiles();
   closeConnectorFinder();
   updateConnectorCreate();
   if(navigate&&activePage==="connectors-page")rememberNavigation();
@@ -5736,6 +5746,7 @@ function connectorDisplaySignature(items){
       quota:b.quota&&{...b.quota,available_at:future(b.quota.available_at)}})),provider_next_at:Date.parse(provider_next_at)>connectorNow(item)?provider_next_at:null,
       due_state:dueState(item),authors:item.authors?.map(a=>({...a,provider_next_at:future(a.provider_next_at),due_state:dueState(a),
         caption_ready:a.caption_queue?.map(upload=>Date.parse(upload.eligible_at)<=connectorNow(item))})),
+      twitter_totals:item.definition.kind==="twitter"?item.authors.map(a=>profilePostCount(twitterEndpoint(a))):null,
       youtube_profiles:item.definition.kind==="youtube"?editableConnectorDefinition(item).settings.channels.map(a=>sourceProfile(youtubeEndpoint(a))):null};
   });
   return JSON.stringify([view,twexReady,connectorClassifier?.revision,[...connectorBusy],[...connectorControlsBusy],
@@ -6488,6 +6499,8 @@ function renderConnectorsContent(items,force=false){
         if(author.monitoring_reason)append(a,"p",author.monitoring_reason).className="monitoring-reason";
         const context=[(author.initial_mode==="backfill"?"Backfill "+author.backfill_days+" days":humanLabel(author.initial_mode)),
           "Every "+Math.round(author.interval_seconds/60*10)/10+" min"];
+        const total=profilePostCount(twitterEndpoint(author));
+        if(total)context.push(total);
         if(author.rate_per_day!=null)context.push(Math.round(author.rate_per_day*10)/10+" posts/day");
         if(author.batching){
           const b=author.batching;
@@ -12957,6 +12970,8 @@ function sourceCard(parent,item,groupKey,visibleEndpoints){
     if(endpoint.platform!=="pubmed"&&endpoint.locator.startsWith("https://"))
       link(account,sourceEndpointUrl(endpoint),sourceEndpointUrl(endpoint));
     else append(account,"p",endpoint.locator);
+    const total=endpoint.platform==="twitter"&&profilePostCount(endpoint);
+    if(total)quietText(account,total);
     if(profile.description)append(account,"p",profile.description).className="muted source-profile-description";
     const actions=append(row,"div","");actions.className="toolbar source-endpoint-actions";
     if(endpoint.generation){

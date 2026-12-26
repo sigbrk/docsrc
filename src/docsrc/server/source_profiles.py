@@ -53,7 +53,11 @@ def twitter_profile(url: str) -> dict:
     name = _text(user.get("name"), 256)
     if not name:
         raise ValueError("profile has no display name")
-    return {"display_name": name, "description": _text(user.get("description"), 512, multiline=True)}
+    profile: dict = {"display_name": name, "description": _text(user.get("description"), 512, multiline=True)}
+    statuses = user.get("statuses")
+    if type(statuses) is int and 0 <= statuses <= 2**53 - 1:
+        profile["statuses_count"] = statuses
+    return profile
 
 
 def _web_origin(url: str) -> str:
