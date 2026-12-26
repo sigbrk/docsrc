@@ -3,11 +3,26 @@
 Claims only protect active I/O. The durable queue stays intact until the
 writer has merged the response, so an interrupted claim needs no recovery.
 """
+from datetime import datetime
+
 from .base import history_request_id
 from docsrc.acquisition.backend_rates import MAX_WORKERS
 
 HEAD = "head"
 PAGE = "page"
+
+
+def before_target(state, entry):
+    begin=state.get("options",{}).get("begin")
+    return bool(begin and datetime.fromisoformat(entry["date"])<datetime.fromisoformat(begin))
+
+
+def at_target(state):
+    """Leave the boundary page and its continuation intact for an extension."""
+    if state["pending"]:
+        return before_target(state,state["pending"][0])
+    newest=state.get("page_newest")
+    return bool(newest and before_target(state,{"date":newest}))
 
 
 def choose_lookup(adapter, state, active, backend, width):
@@ -19,6 +34,8 @@ def choose_lookup(adapter, state, active, backend, width):
     seen = set()
     for index, entry in enumerate(state["pending"][:min(width, MAX_WORKERS)]):
         key = history_request_id(entry)
+        if before_target(state,entry):
+            break
         if entry["id"] in seen:
             continue
         seen.add(entry["id"])

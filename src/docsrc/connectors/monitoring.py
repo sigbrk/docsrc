@@ -39,6 +39,8 @@ class TwitterAuthorMonitoring:
 
     def upsert(self, collection, definition, handle, raw):
         account=TwitterAccount.model_validate(raw)
+        if account.initial_archive is not None:
+            raise ValueError("Use the dashboard to start historical archival.")
         if canonical_author(account.author_url)!=canonical_author("https://x.com/"+handle):
             raise ValueError("author identity does not match the selected profile")
         if definition is None:

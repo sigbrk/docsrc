@@ -1450,6 +1450,37 @@ class TwexTest(unittest.TestCase):
         run_inline(self.s.archives.run_step(LOCAL_OWNER,backend=backend),provider_reads=True)
         return self.s.list(LOCAL_OWNER)[0]["authors"][0]["archive"]
 
+    def test_migrate_active_backfill_to_bounded_history(self):
+        item=self.s.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="backfill",
+            backfill_days=180,admission_default="stage",settings={"backend":"adaptive","accounts":[
+                {"author_url":"https://x.com/Fixture","media":"none","include_thread":False}]}))
+        self.s.control(LOCAL_OWNER,item["id"],item["revision"],enabled=True)
+        cursors=[]
+        def read(url,*args,**kw):
+            if url!=twex.PAGE:
+                return self.read(url,*args,**kw)
+            cursors.append(kw["json_body"].get("next_cursor"))
+            return json.dumps({"data":[tweet(str(80+len(cursors)))],"has_next_page":len(cursors)==1,
+                               "next_cursor":"private-first"}).encode()
+        with patch.object(twex.network,"fetch",read):
+            first=self.poll()["authors"][0]
+            for _ in range(2):
+                self.assertEqual(self.s.settle_pending_configurations(LOCAL_OWNER),[])
+            moved=self.s.list(LOCAL_OWNER)[0]["authors"][0]
+            self.assertEqual(moved["archive"]["options"]["begin"],first["window_begin"])
+            self.assertTrue(moved["archive"]["options"]["normal_processing"])
+            self.assertNotIn("private-first",json.dumps(moved))
+            self.s.get=lambda *_:page(node(82,date=NOW+timedelta(minutes=31)))
+            fresh=self.poll()["authors"][0]
+            self.assertEqual(fresh["window_summary"]["begin"],first["window_end"])
+            for _ in range(6):
+                job=self.archive_slice()
+                if job["status"]!="running":
+                    break
+        self.assertEqual(cursors,[None,"private-first"])
+        self.assertEqual(job["status"],"completed",job)
+        self.assertEqual(job["counts"]["staged"],1)
+
     def test_shared_archive_inherits_active_paid_page_and_live_starts_at_head(self):
         item=self.s.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="backfill",
             backfill_days=180,admission_default="stage",settings={"backend":"adaptive","accounts":[

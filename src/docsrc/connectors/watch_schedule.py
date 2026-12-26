@@ -207,6 +207,8 @@ def update_configuration(old_definition: ScheduleDefinition,old_config: WatchSet
             result[key]=new_state(definition,config,account,stamp(now),stamp(now))
             continue
         previous=before[key]
+        if getattr(account,"initial_archive",None) is not None:
+            raise ValueError("Edit historical archival separately for an existing source.")
         state=dict(accounts[key])
         if (effective_initial(old_definition,previous)!=effective_initial(definition,account) or
                 getattr(previous,"backfill_uploads",None)!=getattr(account,"backfill_uploads",None)):

@@ -13,7 +13,7 @@ from docsrc.acquisition.tweet_timeline import HOST, MAX_PAGE_BYTES, canonical_au
 from docsrc.core.follow_context import AuthorDiscoveryContext
 from docsrc.core.models import AdmissionPolicy, fingerprint
 from docsrc.core.admission_policy import PolicyOverride,ReplyCriteria,ResolvedSourcePolicy,SourcePolicy,legacy_override
-from .base import Config, SourceMetadata, Discovery, PollContext, PollResult, PollBudgetExceeded
+from .base import ArchiveOptions, Config, SourceMetadata, Discovery, PollContext, PollResult, PollBudgetExceeded
 
 # Each page is a separate bounded, durable scheduler poll. This ceiling
 # bounds opaque cursor history; exceeding it is an explicit failure, not
@@ -41,6 +41,7 @@ class TwitterPage(PollResult):
 
 
 class TwitterAccount(SourceMetadata):
+    initial_archive: ArchiveOptions | None = Field(default=None, exclude_if=lambda value: value is None)
     backend: Backend | None = None
     hybrid_threads: bool | None = None
     author_url: str = Field(max_length=2048)

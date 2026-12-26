@@ -366,6 +366,7 @@ class TimelinePage:
     filtered_page: bool = False
     billable_rows: int = 0
     signature: str | None = None
+    newest: str | None = None
     # Provider order is not guaranteed (e.g. pinned posts), so do not claim
     # complete history or stop solely because an old date appeared.
 
@@ -585,7 +586,7 @@ def fetch_page(author_url: str, *, begin: datetime, end: datetime,
         entries[index]=replace(item,request=request)
     page=TimelinePage(tuple(entries),bottom,len(results),other,outside,page_digest,
                       bool(dates) and all(date<begin for date in dates),len(usable),has_older,
-                      signature=signature, filtered_page=provider=="twexapi" and response.get("filtered_page") is True,
+                      signature=signature, newest=metrics.get("newest"), filtered_page=provider=="twexapi" and response.get("filtered_page") is True,
                       billable_rows=response.get("billable_rows",0) if provider=="twexapi" else 0)
     if bottom is not None and bottom==cursor:
         return page.finish_at_repeated_cursor()

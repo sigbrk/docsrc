@@ -40,7 +40,7 @@ from docsrc.core import delivery,server_transfer,manual_media,video_retention
 from docsrc.core.models import TEMPORARY_VIDEO_ROLE
 from docsrc.core.metadata_edit import MetadataEdit,correct_metadata
 from docsrc.connectors.scheduler import Scheduler,MAX_CONFIG_BYTES,PollTierConflict
-from docsrc.connectors.base import ScheduleDefinition
+from docsrc.connectors.base import ArchiveOptions, ScheduleDefinition
 from docsrc.connectors.twitter import PollTier
 from .auth import AuthenticationError,AuthorizationError,Credentials,SESSION_SECONDS,TRUSTED_OWNER
 from .capture import (CAPTURE_CONTRACT_REVISION,MAX_REQUEST,MAX_IMAGE_REQUEST,CaptureConflict,CaptureContractRejected,
@@ -314,9 +314,10 @@ class ArchiveRangeInput(Strict):
 
 
 class ConnectorControlInput(Strict):
+    archive_options: ArchiveOptions | None=None
     archive_range: ArchiveRangeInput | None=None
     revision: int=Field(ge=1)
-    action: str=Field(pattern=r"^(pause|resume|poll|discard_pending|delete|remove_source|archive_start|archive_start_range|archive_start_full|archive_start_older|archive_pause|archive_resume|archive_resume_backfill|archive_skip|archive_cancel)$")
+    action: str=Field(pattern=r"^(pause|resume|poll|discard_pending|delete|remove_source|archive_update|archive_start|archive_start_range|archive_start_full|archive_start_older|archive_pause|archive_resume|archive_resume_backfill|archive_skip|archive_cancel)$")
     digest: str | None=Field(default=None,pattern=r"^[0-9a-f]{64}$")
     generation: str | None=Field(default=None,pattern=r"^[0-9a-f]{32}$")
     author_url: str | None=Field(default=None,max_length=2048)
@@ -1361,6 +1362,8 @@ class Handler(BaseHTTPRequestHandler):
         match=re.fullmatch(r"/api/v2/connectors/([A-Za-z0-9_-][A-Za-z0-9_.:-]{0,127})/actions",path)
         if match and post:
             m=self._model(ConnectorControlInput)
+            if m.archive_options is not None and m.action not in ("archive_start","archive_start_full","archive_update"):
+                raise ValueError("Archive settings require a regular archive.")
             if (m.archive_range is not None)!=(m.action=="archive_start_range"):
                 raise ValueError("Supply dates only when starting a range archive.")
             if m.action.startswith("archive_"):
@@ -1368,6 +1371,7 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError("Archive actions require a source and connector generation.")
                 result=scheduler.archives.control(actor,match[1],m.author_url,m.action,m.revision,m.generation,
                                                   m.archive_revision,m.archive_job_id,
+                                                  archive_options=m.archive_options,
                                                   archive_range=m.archive_range.model_dump() if m.archive_range else None)
                 self._json(200,with_live_polls(result))
                 return

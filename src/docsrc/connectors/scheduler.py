@@ -1075,6 +1075,14 @@ class Scheduler:
         if not self.db.execute("SELECT 1 FROM collections WHERE id=?",(definition.collection,)).fetchone():
             raise CoreError("unknown connector collection")
         normalized,adapter,config=validate(definition,self.registry)
+        if definition.kind in archive.PROVIDERS:
+            for account in config.accounts:
+                if account.initial_archive is not None:
+                    archive.archive_settings(definition.kind,account.initial_archive,_stamp(self.clock()))
+                    if account.initial_mode not in (None,"from_now"):
+                        raise ValueError("Historical archival requires live monitoring from now.")
+                    account.initial_mode="from_now"
+            normalized=normalized.model_copy(update={"settings":config.model_dump(mode="json")})
         incoming=normalized.model_dump(mode="json")
         if len(_json(incoming).encode())>MAX_CONFIG_BYTES:
             raise ValueError("connector configuration exceeds budget")
@@ -1101,10 +1109,14 @@ class Scheduler:
                     due=ws.schedule_due(config,accounts,self.clock())
                 pacing_at=self.clock()
                 old_limit=archive.quota_view(self.db,"twitter",pacing_at)["archive_limit"] if normalized.kind=="twitter" else None
+                if normalized.kind in archive.PROVIDERS:
+                    encoded=_json(archive.committed_definition(stored))
                 self.db.execute("INSERT INTO connector_instances VALUES (?,?,?,?,?,1,0,?)",
                                 (normalized.id,normalized.collection,uuid4().hex,encoded,scope,now))
                 self.db.execute("INSERT INTO connector_runtime(instance_id,due_at,counts) VALUES (?,?,?)",
                                 (normalized.id,due,_json(accounting)))
+                if normalized.kind in archive.PROVIDERS:
+                    self.archives.start_new(normalized,config,set(),now)
                 directory.register_definition(self.db,incoming)
                 if old_limit is not None:
                     archive.pacing_changed(self.db,"twitter",old_limit,pacing_at)
@@ -1254,6 +1266,7 @@ class Scheduler:
             return False
         from docsrc.core.collections import require_collection_writable
         require_collection_writable(self.db,row["collection"])
+        previous_keys=set(accounting.get("author_schedule",{}))
         due=self._configuration_state(row,definition,config,accounting)
         if safe_during_poll:
             # Retain unchanged authors verbatim. The schedule update changes
@@ -1271,9 +1284,10 @@ class Scheduler:
         old_limit=archive.quota_view(self.db,"twitter",pacing_at)["archive_limit"] if definition.kind=="twitter" else None
         with self.db:
             self.db.execute("UPDATE connector_instances SET definition=?,config_revision=? WHERE id=?",
-                            (_json(definition.model_dump(mode="json")),pending["revision"],instance_id))
+                            (_json(archive.committed_definition(definition.model_dump(mode="json"))),pending["revision"],instance_id))
             if definition.kind in archive.PROVIDERS:
                 self.archives.remove_missing(instance_id,config)
+                self.archives.start_new(definition,config,previous_keys,_stamp(pacing_at))
                 if definition.kind=="twitter":
                     archive.wake_waiters(self.db,"twitter",pacing_at)
                     archive.wake_waiters(self.db,"twexapi",pacing_at)
@@ -1868,6 +1882,37 @@ class Scheduler:
             entry["request_id"]=entry["request_id"][:-64]+fingerprint([adapter.actor.id,pending["request_id"],entry["item_key"]])
             pending["admission"]=entry
 
+    def _article_admission(self,row,state,adapter,packet):
+        """Use the feed policy and single-byline override for verified archive articles."""
+        account=adapter.publication
+        pending=state["pending"][0]
+        definition=adapter.definition
+        revision,config=classifier.settings(self.db,definition.collection)
+        policy=account.resolve_policy(definition.resolve_policy(config.defaults))
+        admission=account.admission or definition.admission_default or AdmissionPolicy.STAGE
+        if len(packet.metadata.authors)==1:
+            name=packet.metadata.authors[0].strip().casefold()
+            legacy=account.author_policies.get(name)
+            admission=legacy or admission
+            policy=policy.resolve(account.author_overrides.get(name) or legacy_override(legacy))
+        reason=directory.reason_for_definition(self.db,definition.model_dump(mode="json"),row["source_key"])
+        context=RecoveryAdmission(row["instance_id"],row["generation"],definition,row["source_key"],reason)
+        revision_key=packet_fingerprint(packet)
+        item=Discovery(str(pending["id"]),revision_key,self.clock(),packet.identity,packet.metadata,
+                       admission,packet,resolved_policy=policy,author_key=row["source_key"])
+        key=fingerprint(["substack-archive",row["source_key"],pending["id"],revision_key])
+        entry,_,snapshot=self._admission_entry(context,item,key,self._binding(item),config,account)
+        if pending.get("admission"):
+            if pending["admission"]["binding"]!=entry["binding"]:
+                raise Conflict("Article changed during intake. Resolve the pending article before continuing.")
+            return
+        state["admission_plan"]={"policies":{entry["policy_key"]:snapshot},"replayed":0,
+            "classifier":{"revision":revision,"config":config.model_dump(mode="json")}}
+        pending["admission"]=entry
+        with self.db:
+            self.db.execute("UPDATE connector_archives SET state=? WHERE job_id=? AND revision=?",
+                            (_json(state),row["job_id"],row["revision"]))
+
     def admit_recovered(self,row,state,adapter,result,live,mutate):
         """Use the archive fence and already acquired packet. Never claim a polling window."""
         def fence(**_):
@@ -1875,17 +1920,30 @@ class Scheduler:
                 raise LeaseLost("Archive changed during recovery.")
             self.library.require_promotion_fence(row["collection"])
         fence()
-        if adapter._existing(state):
-            return
+        article=adapter.definition.kind=="substack"
         pending=state["pending"][0]
-        entry={**pending["admission"],"kind":"request","request":pending["request"]}
+        if article:
+            packet=result[1]
+            self._article_admission(row,state,adapter,packet)
+            entry={**pending["admission"],"kind":"packet","packet":encode_packets((packet,))[0][0]}
+        else:
+            if adapter._existing(state):
+                return
+            packet=adapter.typed_packet(pending,result[1])
+            entry={**pending["admission"],"kind":"request","request":pending["request"]}
         plan={**state["admission_plan"],"items":[entry]}
         context=RecoveryAdmission(row["instance_id"],row["generation"],adapter.definition,row["source_key"],live=live)
         actor=Actor("connector-"+row["generation"],frozenset({row["collection"]}),can_save=True,can_stage=True)
-        packet=adapter.typed_packet(pending,result[1])
         counts,_=yield from self._admit_items(context,actor,plan,lambda _:packet,mutate,fence,
-            classify_load=lambda _:adapter.pending_request(pending))
+            classify_load=None if article else lambda _:adapter.pending_request(pending))
         disposition=next(k for k,n in counts.items() if n)
+        if article:
+            if disposition in ("saved","duplicate"):
+                source=self.library._document(row["collection"],packet.identity)
+                if source is not None:
+                    adapter.bind(source,pending)
+            adapter.settle(state,disposition)
+            return
         if result[0]=="focal_packet" and disposition=="saved":
             state["focal_only"]=state.get("focal_only",0)+1
         adapter._settle(state,disposition)
@@ -2324,6 +2382,7 @@ class Scheduler:
             # Let pending edits, the live head or a full archive take over
             # after already buffered pages instead of refilling indefinitely.
             if (author.get("protected") or root.get("pending_configuration")
+                    or self._row(lease.instance_id)["enabled"]
                     or lease.history_retry and author["history_retry"].get("live_due","")<=_stamp(now)
                     or self.db.execute("""SELECT 1 FROM connector_archives WHERE instance_id=?
                         AND source_key=? AND status='running'""",(lease.instance_id,lease.author_key)).fetchone()):
@@ -3235,6 +3294,25 @@ class Scheduler:
                     row=self._row(record["id"])
                     try:
                         self._apply_pending_configuration(record["id"])
+                    except Exception as exc:
+                        failures.append(self._scheduler_failure(actor,row,"configuration",exc))
+            # Existing initial X windows may still own frozen or buffered
+            # admissions. Drain those before adopting the provider cursor.
+            for record in self.db.execute("""SELECT i.id,i.collection FROM connector_instances i
+                JOIN connector_runtime r ON r.instance_id=i.id
+                WHERE i.enabled=1 AND json_extract(i.definition,'$.kind')='twitter'
+                AND instr(i.definition,'"backfill"')>0
+                AND coalesce(json_extract(r.counts,'$.scheduler_error.retry_at'),'')<=?
+                AND NOT EXISTS (SELECT 1 FROM collection_transfers t WHERE t.collection=i.collection)
+                AND EXISTS (SELECT 1 FROM json_each(r.counts,'$.author_schedule') m WHERE
+                    json_type(m.value,'$.history_retry')='object' OR
+                    (json_extract(m.value,'$.last_completed_end') IS NULL AND json_extract(m.value,'$.shared_head') IS NULL))
+                """,(now,)).fetchall():
+                if record["collection"] in actor.collections:
+                    row=self._row(record["id"])
+                    try:
+                        self._owner(actor,record["collection"])
+                        self.archives.migrate_history(row)
                     except Exception as exc:
                         failures.append(self._scheduler_failure(actor,row,"configuration",exc))
         return failures

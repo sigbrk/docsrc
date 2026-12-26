@@ -95,6 +95,21 @@ class ArchiveTest(unittest.TestCase):
         s.run_due(LOCAL_OWNER)
         return s.list(LOCAL_OWNER)[0]["authors"][0]["archive"]
 
+    def test_bounded_publication_archive_with_source_processing(self):
+        with open_installation(self.state) as (i,db):
+            s=self.scheduler(Library(i,db))
+            item=s.configure(LOCAL_OWNER,ScheduleDefinition(kind="substack",admission_default="stage",
+                settings={"feeds":[{"endpoint":HOME,"enabled":False,"acquisition":"subscriber",
+                    "initial_archive":{"normal_processing":True,"begin":(NOW-timedelta(hours=36)).isoformat()}}]}))
+            s.control(LOCAL_OWNER,item["id"],item["revision"],enabled=True)
+            for _ in range(8):
+                done=self.step(s)
+                if done["status"]!="running":
+                    break
+            self.assertTrue(done["target_reached"],done)
+            self.assertEqual(done["counts"]["staged"],1)
+            self.assertFalse(any(url.endswith("/free") for url in self.calls))
+
     def test_preview_upgrade_restart_quota_no_delivery_and_live_alias(self):
         with open_installation(self.state) as (i, db):
             lib = Library(i, db)
@@ -243,6 +258,29 @@ class ArchiveTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.action(s, item, "archive_start")
             self.assertEqual([r["kind"] for r in s.catalogue() if r["historical_archive"]], ["substack", "twitter"])
+
+    def test_extend_during_listing_keeps_paid_result_and_revision_fence(self):
+        with open_installation(self.state) as (i,db):
+            s=self.scheduler(Library(i,db))
+            item=self.configure(s,subscriber=False)
+            s.poll(LOCAL_OWNER,item["id"])
+            def control(action,revision,job_id,days):
+                return s.archives.control(LOCAL_OWNER,item["id"],A,action,item["revision"],item["generation"],
+                    revision,job_id,archive_options={"begin":(NOW-timedelta(days=days)).isoformat()})["authors"][0]["archive"]
+            job=control("archive_start",None,None,1)
+            steps=s.run_due_steps(LOCAL_OWNER)
+            response=next(steps).work()
+            extended=control("archive_update",job["revision"],job["job_id"],3)
+            with self.assertRaises(Conflict):
+                control("archive_update",job["revision"],job["job_id"],5)
+            with self.assertRaises(StopIteration):
+                steps.send(response)
+            current=s.list(LOCAL_OWNER)[0]["authors"][0]["archive"]
+            self.assertEqual(current["revision"],extended["revision"])
+            self.assertEqual(current["options"],extended["options"])
+            self.assertEqual(current["pending"],2)
+            self.assertEqual(current["pages"],1)
+            self.assertEqual(archive.quota_view(db,"substack",self.now)["archive_attempts"],1)
 
     def test_pause_during_listing_fences_result_but_charges_request(self):
         from docsrc.core.io_steps import IO

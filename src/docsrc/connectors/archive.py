@@ -18,7 +18,7 @@ from docsrc.core import admission_classifier as classifier
 from docsrc.core.io_steps import IO
 from docsrc.core.retention import identity_digest
 from . import watch_schedule as ws, twitter_schedule as ts
-from .base import PollBudgetExceeded, ScheduleDefinition, history_request_id
+from .base import ArchiveOptions, PollBudgetExceeded, ScheduleDefinition, history_request_id
 from .http_diagnostics import current_http_reference, http_failure
 from .substack_archive import SubstackHistory, entry_identities
 from docsrc.acquisition import backend_rates, pacing as request_slots, twex
@@ -39,6 +39,39 @@ def stamp(value):
 
 def encoded(value):
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+
+
+def committed_definition(document):
+    """Creation requests survive queued edits, but never replay on future edits."""
+    if document["kind"] in PROVIDERS:
+        key="accounts" if document["kind"]=="twitter" else "feeds"
+        for member in document["settings"][key]:
+            member.pop("initial_archive",None)
+    return document
+
+
+def archive_settings(kind, options, now):
+    options=ArchiveOptions.model_validate(options or {})
+    if kind!="twitter" and (options.backend is not None or options.hybrid_threads is not None):
+        raise ValueError("Backend overrides require an X archive.")
+    data=options.model_dump(mode="json")
+    if options.begin is not None:
+        if options.begin.utcoffset() is None:
+            raise ValueError("Supply a time zone for the archive start date.")
+        data["begin"]=stamp(options.begin)
+        if data["begin"]>=now or (kind=="twitter" and data["begin"]<"2006-01-01"):
+            raise ValueError("Choose a past archive start date within the provider's history.")
+    return data
+
+
+def archive_account(account, options):
+    return account.model_copy(update={k:options[k] for k in ("backend","hybrid_threads")
+                                      if options.get(k) is not None})
+
+
+def checkpoint(kind, now, options):
+    return {"anchor":now, "last_step_at":now, "pending":[], **HISTORY_ADAPTERS[kind].initial_checkpoint(),
+            "counts":{"saved":0,"existing":0,"skipped":0}, "options":options}
 
 
 def finish_recovery(state,status,now,limit):
@@ -316,6 +349,7 @@ class ArchiveManager:
         self.library = scheduler.library
         self.clock = scheduler.clock
         self.flights = {}  # writer-only claims, never persisted as progress
+        self.active_rows = {}  # borrowed by the writer to extend a running scan
 
     def row(self, instance_id, source_key):
         return self.db.execute("SELECT * FROM connector_archives WHERE instance_id=? AND source_key=?",
@@ -414,12 +448,15 @@ class ArchiveManager:
                 if resume:=member.pop("twex_resume",None):
                     positions["twexapi"]={"cursor":resume["cursor"]["cursor"],"oldest":resume.get("reached_at")}
                 member.update(shared_head=end,backfill_end=end,window_begin=None,window_end=None,
+                              due_at=stamp(self.clock()),
                               cursor=encoded(ts.reset_cursor(cursor)) if cursor else None)
                 ts.recovered_range(member,begin,end,config.recovery_history_limit)
             member["backfill_positions"]=positions
-            self.db.execute("UPDATE connector_runtime SET counts=? WHERE instance_id=?",
-                            (encoded(root),connector["id"]))
-        elif member.get("shared_range"):
+            due=ws.schedule_due(config,root["author_schedule"],self.clock(),
+                                pending=self.scheduler._pending_sources(connector["id"]))
+            self.db.execute("UPDATE connector_runtime SET counts=?,due_at=? WHERE instance_id=?",
+                            (encoded(root),due,connector["id"]))
+        elif member.get("shared_range") and not state.get("explicit_processing"):
             # A cancelled scan can be started again with the original cutoff.
             state["shared_backfill"]=member["shared_range"]
         if not state.get("restart_full"):
@@ -442,14 +479,55 @@ class ArchiveManager:
         state["joined"]=True
         return True
 
+    def migrate_history(self,connector):
+        """Hand off old X windows only at settled boundaries on the service writer."""
+        definition,config,members,_=self.scheduler._watch_state(connector)
+        now=stamp(self.clock())
+        for account in config.accounts:
+            key=ws.member_key(account)
+            member=members[key]
+            retry=member.get("history_retry")
+            if (not account.enabled or member.get("protected") or
+                    ws.effective_initial(definition,account)[0]!="backfill" or
+                    not retry and (not member["window_begin"] or member["last_completed_end"] or member.get("shared_head"))):
+                continue
+            row=self.row(definition.id,key)
+            existing=json.loads(row["state"]) if row else {}
+            if existing.get("search_until") and row["status"] in ("running","paused"):
+                continue
+            if row and row["status"] in ("running","paused"):
+                if existing.get("joined") or existing["pending"] or existing.get("prefetched"):
+                    continue
+                state=existing
+            else:
+                state=checkpoint(definition.kind,now,{})
+                state["recovery_history"]=existing.get("recovery_history",[])
+                state["quota_provider"]="twexapi" if config.uses_twex(account) else "twitter"
+            if row and any(job[0]==row["job_id"] for job in self.flights):
+                continue
+            with self.db:
+                if not self._join_history(self.scheduler._row(definition.id),definition,config,account,state):
+                    continue
+                status="running" if state is not existing else row["status"]
+                if retry and retry.get("replay_pause"):
+                    status="paused"
+                    state["replay_pause"]=retry["replay_pause"]
+                if state is existing:
+                    self.db.execute("""UPDATE connector_archives SET state=?,status=?,revision=revision+1
+                        WHERE instance_id=? AND source_key=?""",(encoded(state),status,definition.id,key))
+                else:
+                    state["options"]={"begin":state["shared_backfill"]["begin"],"normal_processing":True}
+                    self.db.execute("INSERT OR REPLACE INTO connector_archives VALUES (?,?,?,1,?,?,?)",
+                                    (definition.id,key,uuid4().hex,status,now,encoded(state)))
+
     def _restore_paused(self, row, state, now):
         """Finish a date range without advancing or restarting the suspended full archive."""
         parked = state["paused_archive"]
         checkpoint = parked["state"]
         checkpoint["recovery_history"] = state["recovery_history"]
-        self.db.execute("""UPDATE connector_archives SET job_id=?,revision=?,status='paused',due_at=?,state=?
+        self.db.execute("""UPDATE connector_archives SET job_id=?,revision=?,status=?,due_at=?,state=?
             WHERE instance_id=? AND source_key=? AND job_id=? AND revision=?""",
-            (parked["job_id"], parked["revision"] + 1, now, encoded(checkpoint),
+            (parked["job_id"], parked["revision"] + 1, parked.get("status","paused"), now, encoded(checkpoint),
              row["instance_id"], row["source_key"], row["job_id"], row["revision"]))
 
     def view(self, instance_id, source_key, wait=None):
@@ -465,6 +543,9 @@ class ArchiveManager:
             json_extract(state,'$.oldest_at') AS oldest_at,
             json_extract(state,'$.resumed_from') AS resumed_from,
             json_extract(state,'$.replay_pause') AS replay_pause,
+            json_extract(state,'$.options') AS options,
+            json_extract(state,'$.target_reached') AS target_reached,
+            json_extract(state,'$.search_until') IS NOT NULL AS dated,
             json_extract(state,'$.shared_backfill') AS shared_backfill,
             json_extract(state,'$.recovery') AS recovery,
             json_type(state,'$.paused_archive') IS NOT NULL AS has_paused_archive,
@@ -489,6 +570,9 @@ class ArchiveManager:
         if row is None:
             return None
         fields=dict(row)
+        fields["options"]=json.loads(fields["options"] or "{}")
+        if fields["target_reached"]:
+            fields["pending"]=0
         fields["shared_backfill"]=json.loads(fields["shared_backfill"]) if fields["shared_backfill"] else None
         fields["recovery"]=json.loads(fields["recovery"]) if fields["recovery"] else None
         fields["recovery_history"]=json.loads(fields["recovery_history"] or "[]")
@@ -533,7 +617,49 @@ class ArchiveManager:
                 self.db.execute("DELETE FROM connector_archives WHERE instance_id=? AND source_key=?",
                                 (instance_id, row["source_key"]))
 
-    def control(self, actor, instance_id, source_key, action, revision, generation, archive_revision, job_id, *, archive_range=None):
+    def start_new(self, definition, config, existing, now):
+        """Called in the configuration transaction, only for newly added sources."""
+        for account in config.accounts:
+            key=ws.member_key(account)
+            if key in existing or account.initial_archive is None:
+                continue
+            options=archive_settings(definition.kind,account.initial_archive,now)
+            state=checkpoint(definition.kind,now,options)
+            if definition.kind=="twitter":
+                state.update(joined=True,quota_provider="twexapi" if config.uses_twex(
+                    archive_account(account,options)) else "twitter")
+            self.db.execute("INSERT INTO connector_archives VALUES (?,?,?,1,'running',?,?)",
+                            (definition.id,key,uuid4().hex,now,encoded(state)))
+
+    def _update(self,row,kind,options,now):
+        if not row or row["status"] not in ("running","paused","completed") or options is None:
+            raise Conflict("Select an existing historical archive to edit.")
+        state=json.loads(row["state"])
+        if state.get("search_until") or state.get("recovery"):
+            raise Conflict("A dated search has a fixed range.")
+        settings=archive_settings(kind,options,state["anchor"])
+        previous=state.get("options",{})
+        begin=settings["begin"]
+        floor=previous.get("begin")
+        if begin and (not floor or begin>floor):
+            raise Conflict("An archive can only be extended to an earlier date or all history.")
+        if settings["normal_processing"]!=previous.get("normal_processing",False):
+            raise Conflict("Processing is fixed for this archive. Start a new archive to change it.")
+        status=row["status"]
+        if status=="completed":
+            if not state.get("target_reached") or begin==floor:
+                raise Conflict("This archive has no earlier continuation to resume.")
+            state.pop("target_reached")
+            state.pop("finished",None)
+            status="running"
+        state["options"]=settings
+        for field in ("waiting_for_quota","quota_route","quota_endpoint"):
+            state.pop(field,None)
+        self.db.execute("""UPDATE connector_archives SET revision=revision+1,status=?,due_at=?,state=?
+            WHERE instance_id=? AND source_key=?""",(status,now,encoded(state),row["instance_id"],row["source_key"]))
+        return settings
+
+    def control(self, actor, instance_id, source_key, action, revision, generation, archive_revision, job_id, *, archive_range=None, archive_options=None):
         connector = self.scheduler._row(instance_id)
         self.scheduler._owner(actor, connector["collection"])
         if connector["config_revision"] != revision or connector["generation"] != generation:
@@ -555,7 +681,9 @@ class ArchiveManager:
         if (archive_range is not None)!=(action=="archive_start_range") or (archive_range and definition.kind!="twitter"):
             raise ValueError("Date ranges require a new X archive.")
         with self.db:
-            if action=="archive_resume_backfill" and definition.kind=="twitter":
+            if action=="archive_update":
+                settings=self._update(row,definition.kind,archive_options,now)
+            elif action=="archive_resume_backfill" and definition.kind=="twitter":
                 root=json.loads(connector["counts"])
                 member=root["author_schedule"][source_key]
                 retry=member.get("history_retry",{})
@@ -569,21 +697,24 @@ class ArchiveManager:
                                 (encoded(root),now,instance_id))
             elif action == "archive_start" or (action in ("archive_start_full","archive_start_older","archive_start_range") and definition.kind=="twitter"):
                 previous = json.loads(row["state"]) if row else {}
-                suspend = (action == "archive_start_range" and row and row["status"] == "paused"
+                suspend = (action == "archive_start_range" and row and (row["status"]=="paused" or
+                           row["status"]=="completed" and previous.get("target_reached"))
                            and not previous.get("recovery") and "paused_archive" not in previous)
                 if row and row["status"] in {"running", "paused"} and not suspend:
                     raise Conflict("An archive already exists; resume or cancel it first.")
-                state = {"anchor": now, "last_step_at": now, "pending": [], **HISTORY_ADAPTERS[definition.kind].initial_checkpoint(),
-                         "counts": {"saved": 0, "existing": 0, "skipped": 0}}
+                options=archive_settings(definition.kind,archive_options,now)
+                state=checkpoint(definition.kind,now,options)
                 if definition.kind=="twitter":
+                    state["explicit_processing"]=archive_options is not None
                     account=next(a for a in config.accounts if ws.member_key(a)==source_key)
+                    account=archive_account(account,options)
                     state["quota_provider"]="twexapi" if config.uses_twex(account) else "twitter"
                     resume=history_resume(config,account,members[source_key])
                     if row:
                         state["recovery_history"]=previous.pop("recovery_history",[])[:config.recovery_history_limit]
                     if suspend:
                         state["paused_archive"] = {"job_id": row["job_id"], "revision": row["revision"],
-                                                   "state": previous}
+                                                   "state": previous, "status":row["status"]}
                     if action=="archive_start_range":
                         if not twex.configured(self.library.installation.state):
                             raise Conflict("Add a TwexAPI key in Settings → Credentials before starting a dated archive.")
@@ -629,6 +760,7 @@ class ArchiveManager:
                 state = json.loads(row["state"])
                 if action=="archive_resume" and definition.kind=="twitter":
                     account=next(a for a in config.accounts if ws.member_key(a)==source_key)
+                    account=archive_account(account,state.get("options",{}))
                     self._join_history(connector,definition,config,account,state)
                     if signature:=state.pop("replay_pause",None):
                         state["recent_pages"]=[s for s in state.get("recent_pages",[]) if not s.endswith(":"+signature)]
@@ -637,7 +769,7 @@ class ArchiveManager:
                 if action in {"archive_skip","archive_cancel"} and state.get("admission_plan"):
                     affected=state["pending"][:1] if action=="archive_skip" else state["pending"]
                     classifier.cancel_pending(self.db,definition.collection,"connector-"+generation,self.clock(),
-                        request_ids=[entry["admission"]["request_id"] for entry in affected])
+                        request_ids=[entry["admission"]["request_id"] for entry in affected if entry.get("admission")])
                 if action=="archive_skip":
                     if not state["pending"] or not state.get("last_error"):
                         raise Conflict("Only a failed pending post can be skipped.")
@@ -665,6 +797,14 @@ class ArchiveManager:
                 else:
                     self.db.execute("""UPDATE connector_archives SET revision=revision+1,status=?,due_at=?,state=?
                         WHERE instance_id=? AND source_key=?""", (after, now, encoded(state), instance_id, source_key))
+        if action=="archive_update":
+            # A date extension or routing edit does not invalidate a paid
+            # response in flight. Carry only its exact prior revision over
+            # the edit. Pause, cancellation and removal remain hard fences.
+            for active in self.active_rows.values():
+                if active["job_id"]==job_id and active["revision"]==archive_revision:
+                    active["revision"]+=1
+                    active["updated_options"]=settings
         return self.scheduler._view(self.scheduler._row(instance_id))
 
     def _apply_coverage(self,row,state,config):
@@ -723,7 +863,7 @@ class ArchiveManager:
         # checkpoints that predate separate backend budgets.
         gates={}
         rows = self.db.execute("""SELECT a.instance_id,a.source_key,a.job_id,a.revision,i.collection,i.generation,i.config_revision,json_extract(i.definition,'$.kind') AS kind,
-            a.due_at, json_extract(a.state,'$.quota_provider') AS quota_provider,
+            a.due_at, json_extract(a.state,'$.options') AS options, json_extract(a.state,'$.quota_provider') AS quota_provider,
             json_extract(a.state,'$.quota_route') AS quota_route,
             json_extract(a.state,'$.quota_endpoint') AS quota_endpoint,
             (json_type(a.state,'$.recovery')='object' AND json_array_length(a.state,'$.pending')=0
@@ -741,6 +881,8 @@ class ArchiveManager:
             if backend and self.scheduler.lanes[backend]!=candidate["kind"]:
                 continue
             job=(candidate["job_id"],candidate["revision"],candidate["config_revision"])
+            if any(k[0]==job[0] and k!=job for k in self.flights):
+                continue
             active=self.flights.get(job,{})
             if not active and self.scheduler.live_polls.busy(candidate["generation"],candidate["source_key"],archive=True,listing=candidate["range_listing"]):
                 continue
@@ -757,6 +899,7 @@ class ArchiveManager:
             publication = next((a for a in config.accounts if ws.member_key(a) == candidate["source_key"]), None)
             if publication is None:
                 continue
+            publication=archive_account(publication,json.loads(candidate["options"] or "{}"))
             lookahead=(definition.kind=="twitter" and backend=="twexapi" and config.hybrid(publication)
                        and candidate["quota_provider"]=="twitter")
             if candidate["due_at"]>current and not lookahead:
@@ -770,6 +913,14 @@ class ArchiveManager:
                         continue
             row={**dict(candidate),**dict(self.row(candidate["instance_id"],candidate["source_key"]))}
             state = json.loads(row["state"])
+            if pipeline.at_target(state):
+                if not active:
+                    state.update(finished=True,target_reached=True)
+                    with self.db:
+                        self.db.execute("""UPDATE connector_archives SET status='completed',state=?
+                            WHERE job_id=? AND revision=?""",(encoded(state),row["job_id"],row["revision"]))
+                    return self.scheduler._view(self.scheduler._row(row["instance_id"]))
+                continue
             recovery=state.get("recovery")
             prior_credits=recovery["estimated_credits"] if recovery else 0
             parallel=hasattr(HISTORY_ADAPTERS[definition.kind],"prepare_lookup")
@@ -833,6 +984,7 @@ class ArchiveManager:
                         continue
                     slot=key
                     self.flights.setdefault(job,{})[slot]=service
+                    self.active_rows[job,slot]=row
                     live=start()
                     fallback=current_http_reference(state.get("fallback_error"),self.clock())
                     if slot==pipeline.HEAD and state.get("fallback_reason") and (service=="twitter" or
@@ -913,6 +1065,8 @@ class ArchiveManager:
                             # A handled failure can return a fallback checkpoint.
                             rate_limits.observe(self.db,provider,self.clock(),row["instance_id"],live.throttle or live.last_failure)
                         phase="processing"
+                        if "updated_options" in row:
+                            state["options"]=row["updated_options"]
                         live.step("archive_process")
                         if slot!=pipeline.HEAD:
                             return self._background(row,adapter,slot,result,live)
@@ -922,7 +1076,9 @@ class ArchiveManager:
                                 and state["pending"][0].get("admission")):
                             yield from self.scheduler.admit_recovered(row,state,adapter,result,live,mutate)
                         else:
-                            adapter.accept(state, result)
+                            packet=adapter.accept(state, result)
+                            if definition.kind=="substack" and packet is not None:
+                                yield from self.scheduler.admit_recovered(row,state,adapter,("packet",packet),live,mutate)
                             if definition.kind=="twitter" and result[0]=="profile" and result[1] is None:
                                 live.step("profile_check",detail="FxTwitter could not confirm account privacy. Archive checks continue.")
                         if task.provider_request and (service=="twexapi" or result[0]=="retry_paid"):
@@ -1010,6 +1166,8 @@ class ArchiveManager:
                 # A control/configuration change invalidates the entire old step.
                 # Quota reservations remain charged even when results are discarded.
                 if self.matches(row):
+                    if "updated_options" in row:
+                        state["options"]=row["updated_options"]
                     if original:
                         latest=json.loads(self.row(row["instance_id"],row["source_key"])["state"])
                         pipeline.merge_head(state,latest,original)
@@ -1045,6 +1203,7 @@ class ArchiveManager:
                     return self.scheduler._view(self.scheduler._row(row["instance_id"]))
             finally:
                 if slot:
+                    self.active_rows.pop((job,slot))
                     self.flights[job].pop(slot)
                     if not self.flights[job]:
                         del self.flights[job]

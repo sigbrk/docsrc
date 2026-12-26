@@ -6,7 +6,6 @@ const processing:Choice[]=[['automatic','Automatic — apply policies'],['review
 const archives:Choice[]=[['all','Archive everything'],['all_relevant','Archive relevant material'],['relevant_and_durable','Archive relevant material worth keeping long-term'],['none','Do not archive']];
 const deliveries:Choice[]=[['true','Yes'],['false','No']];
 const mediaOptions:Choice[]=[['none','None'],['images','Images'],['videos','Videos'],['all','Images and videos']];
-const history:Choice[]=[['from_now','From now'],['backfill','Backfill']];
 const relevance:Choice[]=[['relevant','Relevant'],['irrelevant','Irrelevant'],['uncertain','Uncertain']];
 const archival:Choice[]=[['durable','Worth keeping long-term'],['ephemeral','Temporary'],['uncertain','Uncertain']];
 const sensitivity:Choice[]=[['time_sensitive','Time-sensitive'],['not_time_sensitive','Not time-sensitive'],['uncertain','Uncertain']];
@@ -198,15 +197,8 @@ function renderForm(m:Monitoring,form:HTMLFormElement,storageKey:string,draft:Au
     const tier=optionField(m.monitored?timing:initialFields,'Polling tier',
         [['high','High',atHighLimit],['standard','Standard'],['low','Low',a.poll_tier===undefined]],selectedTier);
     if(atHighLimit)tier.title='Connector High tier limit reached.';
-    const initial=optionField(m.monitored?timing:initialFields,'Start collecting',history,a.initial_mode??m.initial_mode);
-    initial.disabled=m.monitored;
     const poll=number(timing,'Author poll override (minutes)',a.poll_interval_seconds==null?null:a.poll_interval_seconds/60,m.min_interval_seconds/60,m.max_interval_seconds/60,'any');
     poll.placeholder='Automatic';
-    const days=number(m.monitored?timing:initialFields,'Backfill days',a.backfill_days??m.backfill_days??7,1);days.required=true;
-    const backfillError='Enter a whole number of backfill days, at least 1.';
-    days.oninvalid=()=>setStatus(backfillError);
-    days.oninput=()=>{if($('monitorStatus').textContent===backfillError)setStatus('');};
-    const updateDays=()=>{days.parentElement!.hidden=choiceValue(initial)!=='backfill';days.disabled=m.monitored||choiceValue(initial)!=='backfill';};initial.onchange=updateDays;updateDays();
     const mediaFields=el('div');discovery.append(mediaFields);
     const media=optionField(mediaFields,'Download media',mediaOptions,a.media,labelFor(mediaOptions,m.default_media));
     const replies=optionField(mediaFields,'Replies',[['selective','Selective'],['normal','Normal'],['disabled','Disabled']],a.include_replies?(a.reply_criteria??'selective'):'disabled');
@@ -245,7 +237,7 @@ function renderForm(m:Monitoring,form:HTMLFormElement,storageKey:string,draft:Au
     const fields:Record<string,EditorField>={
         ...(source?{source}:{}),...(researchPriority?{researchPriority}:{}),reason,
         ...origin.fields,admission,archive,delivery,...Object.fromEntries(rubrics),
-        enabled,thread,reposts,tier,initial,poll,days,media,image,video,
+        enabled,thread,reposts,tier,poll,media,image,video,
     };
     const readDraft=():DraftValues=>({
         ...Object.fromEntries(Object.entries(fields).map(([key,field])=>[key,fieldValue(field)])),
@@ -310,18 +302,15 @@ function renderForm(m:Monitoring,form:HTMLFormElement,storageKey:string,draft:Au
                     return {...example,horizon:example.time_sensitivity==='time_sensitive'?example.horizon:null};
                 });
             }
-            const tierValue=choiceValue(tier),initialValue=choiceValue(initial),deliveryValue=choiceValue(delivery);
-            const backfillDays=m.monitored?a.backfill_days:initialValue==='backfill'?days.valueAsNumber:null;
-            if(!m.monitored&&backfillDays!==null&&(!Number.isSafeInteger(backfillDays)||backfillDays<1))
-                throw Error(backfillError);
+            const tierValue=choiceValue(tier),deliveryValue=choiceValue(delivery);
             const account:Account={...a,admission:null,enabled:enabled.checked,priority:tierValue==='high',
                 ...(a.poll_tier===undefined?{}:{poll_tier:tierValue as PollTier}),monitoring_reason:reason.value,source_identity:sourceIdentity,
                 ...(researchPriority?{research_priority:choiceValue(researchPriority) as ResearchPriority}:{}),
                 discovery_context:origin.read(),media:optional(choiceValue(media)),include_replies:choiceValue(replies)!=='disabled',reply_criteria:preferred,include_thread:thread.checked,include_reposts:reposts.checked,
                 poll_interval_seconds:poll.value?Math.round(Number(poll.value)*60):null,
                 image_max_bytes:Math.round(Number(image.value)*1048576),video_max_bytes:Math.round(Number(video.value)*1048576),
-                initial_mode:m.monitored?a.initial_mode:initialValue,
-                backfill_days:backfillDays,
+                initial_mode:m.monitored?a.initial_mode:'from_now',
+                backfill_days:m.monitored?a.backfill_days:null,
                 policy:{admission:optional(choiceValue(admission)),archive:optional(choiceValue(archive)),delivery_enabled:deliveryValue===''?null:deliveryValue==='true',classifier}};
             form.inert=true;submit.disabled=true;
             submit.textContent='Saving…';await onSave(account);

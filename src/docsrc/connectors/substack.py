@@ -20,7 +20,7 @@ from docsrc.acquisition.render import plain_html, markdown_text
 from docsrc.acquisition.substack import (default_post_bytes, GATED_AUDIENCES, PAID_AUDIENCES, SubstackAccessError,
     check_session_cookie, publication_host, post_endpoint, parse_post, verify_body)
 from docsrc.core.models import Artifact, DocumentMetadata, DocumentPacket, Provenance, fingerprint
-from .base import Discovery, Fetcher, PollContext, PollResult
+from .base import ArchiveOptions, Discovery, Fetcher, PollContext, PollResult
 from .rss import CONTENT, RSSConnector, RSSFeed, RSSSettings, feed_endpoint, _text
 
 LIKELY_PAID_PREVIEW = "substack/likely-paid-preview"
@@ -94,6 +94,7 @@ def publication_feed(value: str) -> str:
 
 
 class SubstackPublication(RSSFeed):
+    initial_archive: ArchiveOptions | None = Field(default=None, exclude_if=lambda value: value is None)
     acquisition: Literal["provider_record", "fetch_link", "bookmark_link", "subscriber"] = "provider_record"
     skip_paid_previews: bool = False
     max_article_bytes: int = Field(default_factory=default_post_bytes, ge=1, le=MAX_EXACT_JSON_INTEGER)

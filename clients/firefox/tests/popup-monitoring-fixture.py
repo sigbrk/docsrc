@@ -47,8 +47,8 @@ def send(message):
             assert message["account"]["source_identity"]=={"id":"1"*32,"revision":3}
             assert message["account"]["monitoring_reason"]=="Updated shared reason"
             assert message["account"]["research_priority"]=="experimental"
-            assert message["account"]["initial_mode"]=="backfill"
-            assert message["account"]["backfill_days"]==365
+            assert message["account"]["initial_mode"]=="from_now"
+            assert message["account"]["backfill_days"] is None
             return {"ok":True,"value":{**view,"monitored":True,"generation":"0"*32,"revision":1,"account":message["account"]}}
         assert message["revision"]==view["revision"] and message["viewBinding"]=="binding"
         assert message["account"]["monitoring_reason"]=="New reason"
@@ -99,9 +99,7 @@ with sync_playwright() as pw:
     expect(page.locator("#capturePanel")).to_be_hidden()
     expect(page.locator("#captureActions")).to_be_hidden()
     expect(page.locator("#receiptPanel")).to_be_hidden()
-    expect(page.get_by_role("radio",name="Backfill",exact=True)).to_be_checked()
-    expect(page.get_by_label("Backfill days",exact=True)).to_have_value("1")
-    expect(page.get_by_label("Backfill days",exact=True)).to_be_disabled()
+    expect(page.get_by_label("Backfill days",exact=True)).to_have_count(0)
     priority=page.get_by_role("group",name="Research priority",exact=True)
     expect(priority).to_be_visible()
     expect(priority.get_by_role("radio",name="High",exact=True)).to_be_checked()
@@ -111,7 +109,7 @@ with sync_playwright() as pw:
     assert page.locator("#sourcePaths,#confidence,#rationale").count()==0
     assert page.locator("#sourcePanel").inner_text().count("@Example")==1
     assert page.locator("#sourcePanel").inner_text().count("https://x.com/Example")==1
-    assert sorted(m["type"] for m in messages)==["inspectAuthor","popupState","refreshConnection","target"]
+    assert sorted(m["type"] for m in messages)==["inspectAuthor","openRoute","popupState","refreshConnection","target"]
     if os.environ.get("DOCSRC_POPUP_SCREENSHOT"):
         page.screenshot(path=os.environ["DOCSRC_POPUP_SCREENSHOT"],full_page=True)
     expect(page.locator(".monitor-criteria")).to_be_hidden()
@@ -174,9 +172,7 @@ with sync_playwright() as pw:
     expect(submit).to_be_in_viewport()
     assert submit.bounding_box()["y"]<fresh.locator("#destinationPanel").bounding_box()["y"]
     start=fresh.get_by_role("group",name="Start collecting",exact=True)
-    expect(start).to_be_visible()
-    assert start.get_by_role("radio").count()==2
-    expect(start.get_by_role("radio",name="From now",exact=True)).to_be_checked()
+    expect(start).to_have_count(0)
     expect(fresh.locator("#capturePanel")).to_be_hidden()
     source=fresh.get_by_role("combobox",name="Source identity",exact=True)
     expect(source.locator("option")).to_have_count(65)
@@ -188,9 +184,6 @@ with sync_playwright() as pw:
     source.select_option(label="New source")
     expect(fresh_priority.get_by_role("radio",name="Standard",exact=True)).to_be_checked()
     source.select_option(label="Linked source")
-    fresh.get_by_role("radio",name="Backfill",exact=True).check()
-    expect(fresh.get_by_label("Backfill days")).to_be_visible()
-    fresh.get_by_label("Backfill days").fill("365")
     expect(fresh.get_by_role("group",name="Polling tier",exact=True)).to_be_visible()
     fresh.get_by_role("radio",name="Low",exact=True).check()
     fresh.close()
@@ -198,15 +191,9 @@ with sync_playwright() as pw:
     fresh=open_popup(315)
     expect(fresh.get_by_role("combobox",name="Source identity",exact=True)).to_have_value("1"*32)
     expect(fresh.get_by_role("radio",name="Low",exact=True)).to_be_checked()
-    expect(fresh.get_by_label("Backfill days")).to_have_value("365")
+    expect(fresh.get_by_label("Backfill days")).to_have_count(0)
     expect(fresh.get_by_label("Monitoring reason (used by classifier)")).to_have_value("Updated shared reason")
     submit=fresh.get_by_role("button",name="Monitor author",exact=True)
-    fresh.get_by_label("Backfill days").fill("")
-    submit.click()
-    assert [m["type"] for m in messages].count("saveAuthor")==1
-    expect(fresh.get_by_label("Backfill days")).to_be_focused()
-    expect(fresh.locator("#monitorStatus")).to_have_text("Enter a whole number of backfill days, at least 1.")
-    fresh.get_by_label("Backfill days").fill("365")
     fresh.evaluate("window.scrollTo(0, document.documentElement.scrollHeight)")
     expect(submit).to_be_in_viewport()
     assert submit.evaluate("""button => {

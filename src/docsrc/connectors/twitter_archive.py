@@ -27,6 +27,7 @@ from docsrc.core.models import AdmissionPolicy, DocumentIdentity, DocumentPacket
 from docsrc.core.prepared import encode_request, decode_request_bytes
 from docsrc.core.retention import identity_digest, suppressed
 from .base import HistoricalStep, PollBudgetExceeded, PollLimits, history_request_id, scoped_fetch
+from .archive_pipeline import before_target
 from .twitter import TwitterSettings
 
 
@@ -250,6 +251,9 @@ class TwitterHistory:
                 or self.quota_route(self.config,self.account,self.lib.installation.state)!="twexapi"):
             return None
         tail=queue[-1] if queue else state
+        if (any(before_target(state,entry) for entry in tail["pending"])
+                or tail.get("page_newest") and before_target(state,{"date":tail["page_newest"]})):
+            return None
         if (tail.get("exhausted") or not (tail.get("cursor") or "").startswith(twex.PREFIX)
                 or tail["pages"]>=self.config.archive_max_pages):
             return None
@@ -258,7 +262,7 @@ class TwitterHistory:
             return None
         checkpoint={k:tail[k] for k in ("cursor","seen","pages","exhausted")}
         checkpoint["recent_pages"]=state.get("recent_pages",[])
-        checkpoint.update(anchor=state["anchor"],pending=[],counts={"skipped":0},last_backend="twexapi")
+        checkpoint.update(options=state.get("options",{}),anchor=state["anchor"],pending=[],counts={"skipped":0},last_backend="twexapi")
         if state.get("shared_backfill"):
             checkpoint["shared_backfill"]=state["shared_backfill"]
         task=self._page(checkpoint)
@@ -319,6 +323,7 @@ class TwitterHistory:
             page=state["prefetched"].pop(0)
             state["counts"]["skipped"]+=page["counts"]["skipped"]
             state.pop("admission_plan",None)
+            state["page_newest"]=page.get("page_newest")
             for key in ("pending","cursor","seen","pages","exhausted","admission_plan"):
                 if key in page:
                     state[key]=page[key]
@@ -604,16 +609,17 @@ class TwitterHistory:
             admissions=[]
             retained=skipped=0
             recovery=state.get("recovery")
+            normal_archive=state.get("options",{}).get("normal_processing")
+            state.pop("admission_plan",None)
             shared=state.get("shared_backfill")
             if shared:
                 begin,end=(datetime.fromisoformat(shared[k]) for k in ("begin","end"))
-                state.pop("admission_plan",None)
             if recovery:
                 recovery["scanned"]+=page.billable_rows
                 recovery["estimated_credits"]+=15*page.billable_rows
-                state.pop("admission_plan",None)
             for ordinal,item in enumerate(page.items):
-                if recovery and item.is_reply and not recovery["include_replies"]:
+                if item.is_reply and ((recovery and not recovery["include_replies"])
+                        or (normal_archive and not self.account.include_replies)):
                     skipped+=1
                     continue
                 if suppressed(self.db,self.collection,[item.identity]):
@@ -628,13 +634,20 @@ class TwitterHistory:
                     "identity_digest":identity_digest(item.identity),"request":plan,
                     "blobs":{k:_encode_blob(v) for k,v in blobs.items()}}
                 entry["request_id"]=history_request_id(entry,state["pages"]+1,ordinal)
-                normal=(shared and self.account.enabled and begin<=item.published_at<end
+                normal=normal_archive or (shared and self.account.enabled and begin<=item.published_at<end
                         and (not item.is_reply or self.account.include_replies))
                 if recovery or normal:
                     entry["item_key"]=fingerprint([item.identity.external_id,item.revision])
                     if normal or (recovery and recovery["normal_processing"]):
                         admissions.append((item,entry))
                 pending.append(entry)
+            state["page_newest"]=page.newest
+            if state.get("options",{}).get("begin"):
+                # Never let an out-of-order old pin cut off newer results.
+                # Only the older suffix is a continuation of the listing.
+                last=max((i for i,e in enumerate(pending) if not before_target(state,e)),default=-1)
+                pending=[e for i,e in enumerate(pending) if i>last or not before_target(state,e)]
+                admissions=[(item,e) for item,e in admissions if e in pending]
             if admissions:
                 self.scheduler.freeze_recovery_page(self,state,admissions)
             state["counts"]["skipped"]+=skipped

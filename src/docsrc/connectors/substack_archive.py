@@ -231,7 +231,9 @@ class SubstackHistory:
 
     def settle(self, state, outcome):
         entry = state["pending"].pop(0)
-        state["counts"][outcome] += 1
+        outcome={"duplicate":"existing","suppressed":"skipped"}.get(outcome,outcome)
+        state["counts"][outcome] = state["counts"].get(outcome,0)+1
+        state.pop("admission_plan",None)
         previous=state.get("oldest_at")
         if previous is None or datetime.fromisoformat(entry["date"])<datetime.fromisoformat(previous):
             state["oldest_at"] = entry["date"]
@@ -344,12 +346,14 @@ class SubstackHistory:
             self.bind(source, entry)
         metadata = DocumentMetadata(entry["title"], entry["url"], tuple(entry["authors"]), entry["date"], tags)
         evidence = Artifact("provider_record", "substack-archive-record.json", "application/json",
-                            json.dumps({k: v for k, v in entry.items() if k not in {"preview_words","request_id"}},
+                            json.dumps({k: v for k, v in entry.items() if k not in {"preview_words","request_id","admission"}},
                                        ensure_ascii=True, sort_keys=True).encode())
         packet, article_tags = article_packet(ids[2], metadata, post, self.scheduler.clock(),
                                                (*assets, evidence), producer="substack-archive")
         packet = replace(packet, metadata=replace(metadata, tags=(*tags, *article_tags),
                                                   automated_tags=(*automated_tags, *article_tags)))
+        if state.get("options",{}).get("normal_processing"):
+            return packet
         receipt = self.lib.save(self.actor, IntakeRequest(history_request_id(entry),
             self.collection, AdmissionPolicy.AUTO_SAVE, packet), delivery_enabled=False)
         self.bind({"id": receipt.document_id}, entry)

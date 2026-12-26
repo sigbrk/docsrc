@@ -12,7 +12,7 @@ from docsrc.connectors import archive, twitter_schedule as ts
 from docsrc.connectors.base import PollResult, ScheduleDefinition
 from docsrc.connectors.scheduler import Scheduler
 from docsrc.core import delivery
-from docsrc.core.commands import LOCAL_OWNER
+from docsrc.core.commands import Conflict, LOCAL_OWNER
 from docsrc.core.installation import initialize, open_installation
 from docsrc.core.library import Library
 from test_twitter_timeline import ARTICLE, ARTICLE_URL, NOW, node, page, public_profile
@@ -79,6 +79,70 @@ class TwitterHistoryTest(unittest.TestCase):
         self.now+=timedelta(minutes=minutes,seconds=seconds)
         s.run_due(LOCAL_OWNER)
         return s.list(LOCAL_OWNER)[0]["authors"][0]["archive"]
+
+    def test_bounded_archive_extension_reuses_boundary_across_restart(self):
+        with open_installation(self.root) as (i,db):
+            s=self.scheduler(Library(i,db))
+            item=self.configure(s,thread=False)
+            def control(action,options):
+                current=s.list(LOCAL_OWNER)[0]["authors"][0]["archive"] or {}
+                return s.archives.control(LOCAL_OWNER,item["id"],"https://x.com/Fixture",action,
+                    item["revision"],item["generation"],current.get("revision"),current.get("job_id"),
+                    archive_options=options)["authors"][0]["archive"]
+            begin=lambda days:(NOW-timedelta(days=days)).isoformat()
+            job=control("archive_start",{"begin":begin(1)})
+            self.step(s)
+            with self.assertRaises(Conflict):
+                control("archive_update",{"begin":(NOW-timedelta(minutes=30)).isoformat()})
+            updated=control("archive_update",{"begin":begin(2)})
+            self.assertEqual(updated["job_id"],job["job_id"])
+            for _ in range(10):
+                done=self.step(s,5)
+                if done["status"]!="running":
+                    break
+            self.assertTrue(done["target_reached"],done)
+            self.assertEqual(done["counts"]["saved"],1)
+            self.assertEqual(done["pending"],0)
+            self.assertEqual(len(self.calls),2)
+        with open_installation(self.root) as (i,db):
+            s=self.scheduler(Library(i,db))
+            resumed=control("archive_update",{})
+            self.assertEqual(resumed["job_id"],job["job_id"])
+            self.assertEqual(resumed["pending"],1)
+            for _ in range(6):
+                done=self.step(s,5)
+                if done["status"]!="running":
+                    break
+            self.assertEqual(done["status"],"completed",done)
+            self.assertEqual(done["counts"]["saved"],2)
+            self.assertEqual(len(self.calls),2)
+
+    def test_initial_archive_live_first_and_separate_normal_intake(self):
+        with open_installation(self.root) as (i,db):
+            s=self.scheduler(Library(i,db))
+            item=s.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",admission_default="stage",
+                settings={"adaptive_polling":False,"accounts":[{"author_url":"https://x.com/Fixture",
+                    "media":"none","include_thread":False,"initial_archive":{"normal_processing":True,
+                    "begin":(NOW-timedelta(days=30)).isoformat()}}]}))
+            job=item["authors"][0]["archive"]
+            self.assertTrue(job["options"]["normal_processing"])
+            self.assertNotIn("initial_archive",item["definition"]["settings"]["accounts"][0])
+            s.control(LOCAL_OWNER,item["id"],item["revision"],enabled=True)
+            self.now+=timedelta(minutes=1)
+            s.get=lambda *_:page(node(43,date=NOW+timedelta(seconds=10)))
+            s.run_due(LOCAL_OWNER)
+            live=s.list(LOCAL_OWNER)[0]["authors"][0]
+            self.assertTrue(live["last_completed_end"],live)
+            self.assertEqual(live["archive"]["pages"],0)
+            self.assertEqual(live["intake_totals"]["staged"],1)
+            s.get=self.get
+            for _ in range(8):
+                done=self.step(s,5)
+                if done["status"]!="running":
+                    break
+            self.assertEqual(done["counts"].get("staged"),1,done)
+            self.assertTrue(done["target_reached"],done)
+            self.assertEqual(s.list(LOCAL_OWNER)[0]["authors"][0]["last_completed_end"],live["last_completed_end"])
 
     def test_history_replays_article_lookup_with_threads_disabled(self):
         self.focal=node(42,text=ARTICLE_URL)

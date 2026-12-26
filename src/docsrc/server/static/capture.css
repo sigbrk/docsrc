@@ -163,6 +163,13 @@ pre.source-preview{font:14px/1.7 -apple-system,BlinkMacSystemFont,"Segoe UI",sys
 .provider-row>label,.provider-rows>fieldset>label{display:flex;flex-direction:column;align-items:stretch;gap:5px;min-width:0}
 .provider-row>label:has(input[type=checkbox]),.provider-rows>fieldset>label:has(input[type=checkbox]){flex-direction:row;align-items:center;justify-content:flex-start}
 .provider-rows :is(.provider-wide,.monitoring-reason-field,.classifier-policy-editor){grid-column:1/-1;min-width:0;width:100%}
+.provider-rows .history-fields{padding-top:12px;border-top:1px solid var(--border)}
+.history-fields>.form-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,250px),1fr));gap:12px;margin-block:12px}
+.history-fields>.form-grid[hidden],.history-fields label[hidden]{display:none}
+.history-fields label{display:grid;gap:6px;min-width:0}
+.history-fields label:has(input[type=checkbox]){grid-column:1/-1;display:flex;align-items:center;gap:9px;flex-direction:row-reverse;justify-content:flex-end}
+.history-fields :is(input[type=date],select){width:100%;min-width:0}
+.history-fields .form-grid>p{grid-column:1/-1;margin:0}
 .provider-rows .monitoring-reason-field textarea{width:100%}
 .member-draft-heading{max-width:100%}
 .member-draft-heading>button{margin-inline-start:8px}

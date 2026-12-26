@@ -1537,8 +1537,18 @@ async function assertArchiveHttpInspector(page,publication){
         await page.evaluate(key=>confirmArchive({definition:{kind:"twitter"},enabled:true},
           {[key]:new Date().toISOString()},{}),key);
         const dialog=page.getByRole("dialog",{name:"Archive history",exact:true});
-        assert.equal(await dialog.getByRole("checkbox").isChecked(),checked);
-        if(!checked)await dialog.getByText(/15 credits per result/).waitFor();
+        assert.equal(await dialog.getByLabel("Apply normal source processing").isChecked(),false);
+        assert.equal(await dialog.getByLabel(/Continue from saved position/).count(),checked?1:0);
+        if(checked)assert.ok(await dialog.getByLabel(/Continue from saved position/).isChecked());
+        else{
+          await dialog.getByText(/15 credits per result/).waitFor();
+          assert.equal(await dialog.getByLabel("Search before the oldest saved post").isChecked(),false);
+        }
+        assert.equal(await dialog.getByLabel("Archive scope").inputValue(),"all");
+        await dialog.getByLabel("Archive scope").selectOption("date");
+        await dialog.getByLabel("Archive back to").fill("2020-05-15");
+        await dialog.getByLabel("Apply normal source processing").check();
+        await dialog.getByText(/Historical items may be forwarded/).waitFor();
         await dialog.getByRole("button",{name:"Cancel"}).click();
       }
       await page.evaluate(()=>confirmArchive({definition:{kind:"twitter"},enabled:true},
@@ -3011,12 +3021,13 @@ async function assertArchiveHttpInspector(page,publication){
     assert.equal(await editor.getByLabel("Replies",{exact:true}).inputValue(),"normal");
     assert.equal(await editor.getByLabel("Pages per account",{exact:true}).count(),0);
     assert.equal(await editor.getByLabel("Posts per page",{exact:true}).count(),0);
-    assert.equal(await editor.getByLabel("Author backfill days",{exact:true}).isVisible(),false);
-    await editor.getByLabel("Author initial collection",{exact:true}).selectOption("backfill");
-    await editor.getByLabel("Author backfill days",{exact:true}).fill("1");
-    await editor.getByLabel("Author initial collection",{exact:true}).selectOption("from_now");
-    assert.equal(await editor.getByLabel("Author backfill days",{exact:true}).isVisible(),false);
-    await editor.getByLabel("Author initial collection",{exact:true}).selectOption("backfill");
+    assert.equal(await editor.getByLabel("Author initial collection",{exact:true}).count(),0);
+    const history=editor.getByLabel("Start historical archival",{exact:true});
+    assert.equal(await history.isChecked(),false);
+    await history.check();
+    await editor.getByLabel("Archive scope").selectOption("date");
+    await editor.getByLabel("Archive back to").fill("2020-05-15");
+    await history.uncheck();
     await editor.getByLabel("Monitoring reason (used by classifier)",{exact:true}).fill("Fixture hardware specialist");
     await editor.getByLabel("Author processing",{exact:true}).selectOption("automatic");
     await editor.getByLabel("Download media",{exact:true}).selectOption("all");
@@ -3061,7 +3072,7 @@ async function assertArchiveHttpInspector(page,publication){
     assert.equal(twitter.definition.settings.accounts[0].policy.admission,"automatic");
     assert.equal(twitter.definition.settings.accounts[0].image_max_bytes,2*mib);
     assert.equal(twitter.definition.settings.accounts[0].video_max_bytes,16*mib);
-    assert.equal(twitter.definition.settings.accounts[0].backfill_days,1);
+    assert.equal(twitter.definition.settings.accounts[0].initial_mode,"from_now");
     assert.equal(twitter.definition.settings.accounts[0].monitoring_reason,"Fixture hardware specialist");
     // Canonical source management uses the same real connector definitions.
     // Cosmetic profile lookups must not contact live fixture accounts or
@@ -3308,7 +3319,7 @@ async function assertArchiveHttpInspector(page,publication){
     const priorityCard=twitterRow.locator(".watched-author").first();
     await priorityCard.getByLabel("Archive options").selectOption("full");
     const xArchiveDialog=page.getByRole("dialog",{name:"Archive history"});
-    await xArchiveDialog.getByText("Save available historical posts and replies locally, without classification or delivery.",{exact:true}).waitFor();
+    await xArchiveDialog.getByText("Archive only. Save locally without classification or delivery.",{exact:true}).waitFor();
     await xArchiveDialog.getByRole("button",{name:"Start archive",exact:true}).click();
     await priorityCard.getByRole("heading",{name:"Historical archival",exact:true}).waitFor();
     const authorActions=priorityCard.locator(".panel-stat-section").filter({hasText:"Historical archival"});
@@ -3383,7 +3394,7 @@ async function assertArchiveHttpInspector(page,publication){
     assert.equal(await authorInline.getByLabel("Priority poll interval (minutes)",{exact:true}).isVisible(),false);
     assert.equal(await authorInline.locator(".author-provider-fields").evaluate(el=>getComputedStyle(el).borderTopWidth),"0px");
     for(const name of ["Author initial collection","Author backfill days"])
-      assert.equal(await authorInline.getByLabel(name,{exact:true}).isDisabled(),true,name+" is locked");
+      assert.equal(await authorInline.getByLabel(name,{exact:true}).count(),0,name+" removed");
     assert.equal(await authorInline.getByLabel("Replies",{exact:true}).isDisabled(),false);
     assert.equal(await authorInline.getByLabel("Replies",{exact:true}).inputValue(),"normal");
     assert.equal(await authorInline.getByLabel("Monitor author",{exact:true}).count(),0);
@@ -3477,8 +3488,9 @@ async function assertArchiveHttpInspector(page,publication){
     assert.equal(await authorAddInline.getByText("Provider settings",{exact:true}).count(),0);
     assert.equal(await authorAddInline.locator(".author-provider-fields").evaluate(el=>getComputedStyle(el).borderTopWidth),"0px");
     await newAuthor.getByLabel("Author profile URL",{exact:true}).fill("https://x.com/second");
-    await newAuthor.getByLabel("Author initial collection",{exact:true}).selectOption("backfill");
-    await newAuthor.getByLabel("Author backfill days",{exact:true}).fill("3");
+    await newAuthor.getByLabel("Start historical archival").check();
+    await newAuthor.getByLabel("Archive scope").selectOption("date");
+    await newAuthor.getByLabel("Archive back to").fill("2020-01-01");
     await newAuthor.getByLabel("Monitoring reason (used by classifier)",{exact:true}).fill("AI model testing");
     assert.equal(await newAuthor.getByLabel("Monitor author",{exact:true}).count(),0);
     await authorAddInline.getByRole("button",{name:"Add author",exact:true}).click();
@@ -3639,7 +3651,7 @@ async function assertArchiveHttpInspector(page,publication){
     assert.equal(corrected.generation,twitter.generation);
     assert.equal(corrected.definition.settings.accounts[0].author_url,"https://x.com/Fixture");
     assert.equal(corrected.definition.settings.accounts[0].monitoring_reason,"AI hardware and accelerator research");
-    assert.equal(corrected.definition.settings.accounts[1].backfill_days,3);
+    assert.equal(corrected.definition.settings.accounts[1].initial_mode,"from_now");
     assert.equal(corrected.definition.settings.accounts[1].enabled,false);
     await twitterRow.locator(".monitoring-reason").filter({hasText:"AI model testing"}).waitFor();
     await page.getByRole("button",{name:"New connector",exact:true}).click();

@@ -45,6 +45,14 @@ class Config(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
+class ArchiveOptions(Config):
+    """A regular timeline scan. The lower bound is inclusive."""
+    begin: datetime | None = None
+    normal_processing: bool = Field(default=False, strict=True)
+    backend: Literal["fxtwitter", "twexapi", "adaptive"] | None = None
+    hybrid_threads: bool | None = Field(default=None, strict=True)
+
+
 class SourceSelection(Config):
     """Request/view-only fence for the collection source identity."""
     id: str = Field(pattern=r"^[0-9a-f]{32}$")
