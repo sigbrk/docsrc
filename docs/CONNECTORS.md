@@ -257,8 +257,11 @@ shows per-author routes, free pages, fallbacks, checks and late discoveries.
 Estimated savings use 5 credits per free result before extra checks and retries.
 These counts cannot predict the bill or distinguish every edit from a missed post.
 
-**Prefer FxTwitter for thread lookups** (`hybrid_threads = true`) is optional
-with either paid backend. **Thread lookup backend** overrides it per author.
+In **Connector settings → Backend and polling**, enable **Prefer FxTwitter
+for thread lookups** (`hybrid_threads = true`) and click **Save connector**.
+This works with either TwexAPI or Adaptive during live polling, backfill and
+full archival. The adjacent **Adaptive polling** checkbox adjusts timing.
+**Thread lookup backend** overrides the lookup preference per author.
 Supported thread and status requests try FxTwitter first and can retry on
 TwexAPI. Slow or unavailable FxTwitter responses can delay processing.
 The service can fetch threads and statuses for different posts from the same

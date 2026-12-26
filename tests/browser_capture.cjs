@@ -1429,6 +1429,28 @@ async function assertArchiveHttpInspector(page,publication){
       });
       assert.match(wait,/FxTwitter.*Archive request spacing.*120\/h.*TwexAPI HTTP 403.*Eligible in 18 s/);
       const backend=card.getByLabel("Default X backend",{exact:true});
+      const defaults=card.locator(".x-defaults:visible");
+      await defaults.waitFor({timeout:4000});
+      await defaults.evaluate(root=>{
+        for(const width of [796,520,340]){
+          root.style.flex="0 0 "+width+"px";
+          const fields=[...root.querySelectorAll(".x-fields")];
+          const toggles=root.querySelector(".x-toggles");
+          if(toggles.querySelectorAll("input[type=checkbox]").length!==2)throw Error("Missing polling toggle");
+          if(root.scrollWidth>root.clientWidth+1)throw Error("Overflow at "+width);
+          const [,initial,maximum]=root.querySelectorAll(".x-backoff input");
+          if(width>440&&initial.getBoundingClientRect().top!==maximum.getBoundingClientRect().top)
+            throw Error("Backoff inputs misaligned at "+width);
+          if(width>630){
+            for(const row of fields){
+              const boxes=[...row.querySelectorAll("input,select")].map(el=>el.getBoundingClientRect());
+              if(boxes.some(box=>Math.abs(box.y+box.height/2-boxes[0].y-boxes[0].height/2)>1))
+                throw Error("Misaligned controls "+row.innerText);
+            }
+          }
+        }
+        root.style.flex="";
+      });
       const option=backend.locator('option[value="twexapi"]');
       assert.equal(await option.evaluate(el=>el.disabled),true);
       assert.equal(await backend.locator('option[value="adaptive"]').evaluate(el=>el.disabled),true);
@@ -1504,7 +1526,7 @@ async function assertArchiveHttpInspector(page,publication){
         period.value="gap-1";period.dispatchEvent(new Event("change",{bubbles:true}));
         return [summary.textContent,first.begin,first.end,read().begin,read().end];
       });
-      assert.match(gapCheck[0],/Unexplored .*Pending regular backfill.*Unverified interval/);
+      assert.match(gapCheck[0],/Unexplored.*Pending regular backfill.*Unverified.*Manual recovery costs extra/);
       assert.deepEqual(gapCheck.slice(1),["2026-01-01T00:00:00.123456Z","2026-01-02T00:00:00Z",
         "2026-01-03T00:00:00.654321Z","2026-01-04T00:00:00Z"]);
       const retryText=await page.evaluate(()=>{
@@ -1585,6 +1607,7 @@ async function assertArchiveHttpInspector(page,publication){
       });
       assert.match(ladder.find(r=>r.error?.response_id==="failed").detail,/TwexAPI 403/);
       assert.ok(ladder.some(r=>r.label==="Fallback"));
+      assert.ok(ladder.some(r=>r.detail.startsWith("FxTwitter · GET api.fxtwitter.com")));
       assert.ok(ladder.some(r=>r.label==="HTTP 200"));
       assert.equal(new Set(ladder.map(r=>r.key)).size,ladder.length);
       let balance=0,showFallback=true,throttled=false;
@@ -1615,6 +1638,7 @@ async function assertArchiveHttpInspector(page,publication){
             fallback_reason:reason,fallback_error:failure,last_backend:"twexapi"};
           item.live_polls=[{id:"test-fallback",source:source.author_url,origin:"archive",outcome:"complete",pages:0,
             pending:0,started_at:failure.at,finished_at:failure.at,steps:[
+              {phase:"archive_prepare",workload:"archive",lookahead:true,thread_policy:"free_first",at:failure.at},
               {phase:"timeline",host:"api.twexapi.io",at:failure.at,ended_at:failure.at,status:200,duration_ms:780,timeline},
               {at:failure.at,phase:"fallback",target:"twitter",detail:reason,failure}]}];
           if(throttled){
@@ -1647,6 +1671,7 @@ async function assertArchiveHttpInspector(page,publication){
       const sourceDialog=card.locator("dialog.source-inspector[open]");
       await sourceDialog.waitFor({timeout:4000});
       await sourceDialog.getByText(/Joined .*2020/).waitFor({timeout:4000});
+      await sourceDialog.locator(".window-progress").getByText("50%",{exact:true}).waitFor({timeout:4000});
       await sourceDialog.getByText(/<1% of account lifespan/).waitFor({timeout:4000});
       await sourceDialog.getByRole("button",{name:"Resume backfill"}).waitFor({timeout:4000});
       await sourceDialog.getByText(/Repeated page #0123456789ab/).waitFor({timeout:4000});
@@ -1718,6 +1743,8 @@ async function assertArchiveHttpInspector(page,publication){
         await modal.getByText("TwexAPI rejected authentication.").waitFor({timeout:4000});
         await page.keyboard.press("Escape");
       };
+      await card.locator(".poll-history").getByText("Archive lookahead",{exact:true}).waitFor({timeout:4000});
+      await card.locator(".poll-history").getByText(/Threads · FxTwitter first/).waitFor({timeout:4000});
       await card.locator(".poll-history").getByText(expectedPage).waitFor({timeout:4000});
       await checkFailure(card.locator(".poll-history").getByRole("button",{name:/TwexAPI HTTP 401/}));
       await providerView(card,"details");

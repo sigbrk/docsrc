@@ -113,6 +113,13 @@ class TwitterSettings(Config):
     def adaptive(self,account: TwitterAccount) -> bool:
         return (account.backend or self.backend)=="adaptive"
 
+    def lookup_policy(self,account: TwitterAccount,*,free_timeline=False) -> str:
+        if not account.include_thread:
+            return "off"
+        if not self.uses_twex(account):
+            return "free"
+        return "free_first" if self.hybrid(account) or free_timeline else "paid_first"
+
     def hybrid(self,account: TwitterAccount) -> bool:
         return self.uses_twex(account) and (self.hybrid_threads if account.hybrid_threads is None else account.hybrid_threads)
 

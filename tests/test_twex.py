@@ -1142,7 +1142,11 @@ class TwexTest(unittest.TestCase):
             "accounts":[{"author_url":"https://x.com/Fixture","media":"none"}]}))
         with patch("docsrc.acquisition.tweet.live_http",return_value=json.dumps(
                 {"code":200,"status":node(42),"thread":[node(42)]}).encode()) as free:
-            self.poll()
+            item=self.poll()
+        self.assertEqual(item["authors"][0]["thread_policy"],"free_first")
+        run=self.s.live_polls.view("reference",item["generation"])[0]
+        start=next(step for step in run["steps"] if step["phase"]=="discovery")
+        self.assertEqual((start["workload"],start["thread_policy"]),("backfill","free_first"))
         self.assertEqual(self.calls,[twex.BALANCE,twex.PAGE])
         free.assert_called_once()
         self.assertIn("/thread/42",free.call_args.args[0])
@@ -1381,6 +1385,8 @@ class TwexTest(unittest.TestCase):
             for _ in range(4):
                 job=self.archive_slice("twexapi")
         self.assertEqual(cursors,[None,"next1"])
+        run=self.s.live_polls.view("reference",item["generation"])[0]
+        self.assertTrue(run["steps"][0]["lookahead"])
         self.assertEqual(job["status"],"paused")
         self.assertTrue(job["replay_pause"])
         self.assertEqual(job["pending"],1)

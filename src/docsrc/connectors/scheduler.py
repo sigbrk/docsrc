@@ -828,6 +828,7 @@ class Scheduler:
                 for source,account in zip(authors,config.accounts):
                     member=schedules[ws.member_key(account)]
                     source["timeline_checked"]=member.get("timeline_checked",{})
+                    source["thread_policy"]=config.lookup_policy(account)
                     if "backfill_range" in member:
                         source["backfill_range"]=member["backfill_range"]
                     if config.adaptive(account):
@@ -2729,8 +2730,13 @@ class Scheduler:
             self.library.require_promotion_fence(lease.definition.collection)
             resumed=self._batch(lease) is not None
             if not resumed:
-                live.step("discovery")
                 _,adapter,config=validate(lease.definition,self.registry)
+                if lease.definition.kind=="twitter":
+                    workload="gap" if lease.reconcile else "backfill" if lease.usage_lane=="history" else "live"
+                    live.step("discovery",workload=workload,
+                              thread_policy=config.lookup_policy(config.accounts[0],free_timeline=lease.free_timeline))
+                else:
+                    live.step("discovery")
                 limits=PollLimits(**lease.definition.budget.model_dump())
                 queried=False
                 subscriber = lease.definition.kind=="substack" and config.feeds[0].acquisition=="subscriber"

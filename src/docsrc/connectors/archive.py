@@ -780,7 +780,11 @@ class ArchiveManager:
             def start():
                 run=self.scheduler.live_polls.start(scope,row["generation"],definition.kind,row["source_key"],"archive",mutate=mutate)
                 run.range_listing=bool(row["range_listing"])
-                run.step("archive_prepare")
+                if definition.kind=="twitter":
+                    run.step("archive_prepare",workload="recovery" if recovery else "archive",
+                             lookahead=slot==pipeline.PAGE,thread_policy=config.lookup_policy(publication))
+                else:
+                    run.step("archive_prepare")
                 return run
             try:
                 provider_failure=False

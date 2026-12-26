@@ -245,6 +245,13 @@ class LivePoll:
             slot = (phase,self.services.get(host))
             previous = self.steps.get(slot, {})
             entry = dict(id=uuid4().hex, phase=phase, at=self.owner.now(), host=host, seconds=seconds, number=previous.get("number", 0)+1)
+            if self.kind=="twitter":
+                if path=="/balance":
+                    entry["operation"]="balance"
+                elif path=="/twitter/advanced_search/page":
+                    entry["operation"]="dated_search"
+                elif path=="/twitter/tweets/lookup" or path.startswith("/i/status/"):
+                    entry["operation"]="status"
             if previous:
                 failed = previous.get("status", 0) >= 400 or "api_status" in previous or "error" in previous
                 entry["failed"] = previous.get("failed", 0) + int(failed)
