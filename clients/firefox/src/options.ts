@@ -13,6 +13,21 @@ function tokenField(access?: 'trusted'|'token') {
 function show(s: ViewState) {
     state=s;
     const profiles=s.profiles??[], current=profiles.find(p=>p.id===s.activeProfile);
+    const list=$('containerDefaults');
+    list.textContent=s.mappings?.length?'':'No container defaults saved.';
+    for(const mapping of s.mappings??[]) {
+        const row=document.createElement('p'),remove=document.createElement('button');
+        const server=profiles.find(p=>p.id===mapping.profileId);
+        row.textContent=mapping.store+' · '+(server?.label??'Missing server')+' / '+mapping.destination+' ';
+        remove.type='button';
+        remove.textContent='Remove';
+        remove.onclick=async()=>{
+            try {show(await call<ViewState>('removeMapping',{revision:mapping.revision}));}
+            catch(e){notice(failure('Remove container default',e),true);}
+        };
+        row.append(remove);
+        list.append(row);
+    }
     setChoices(servers,[['','New server'],...profiles.map(p=>[p.id,p.label+' · '+p.base] as const)],current?.id??'');
     $('removeProfile').hidden=!current;
     $<HTMLInputElement>('profile-name').value=current?.label??'';

@@ -14,7 +14,7 @@ function area(){
   remove:async k=>{for(const key of Array.isArray(k)?k:[k])delete data[key];},
   clear:async()=>{for(const key of Object.keys(data))delete data[key];}};
 }
-const local=area(),session=area();let listener,tabRemoved,commandListener,activeTab,revoked=false;
+const local=area(),session=area();let listener,tabRemoved,commandListener,menuListener,activeTab,revoked=false;
 const noop={addListener(){}},ext='moz-extension://test/';
 const version=JSON.parse(readFileSync(new URL('../dist/manifest.json',import.meta.url),'utf8')).version;
 const titles=new Map();
@@ -28,7 +28,7 @@ globalThis.browser={storage:{local,session},runtime:{id:'test',getManifest:()=>(
  action:{setTitle:async ({tabId,title})=>{titles.set(tabId,title);},setBadgeText:async()=>{},setIcon:async()=>{}},
  commands:{onCommand:{addListener:f=>commandListener=f}},
  tabs:{query:async()=>activeTab?[activeTab]:[],get:async()=>activeTab,onRemoved:{addListener:f=>tabRemoved=f}},
- permissions:{getAll:async()=>({data_collection:DATA_TYPES}),contains:async()=>!revoked,remove:async()=>true,onRemoved:noop},menus:{onClicked:noop}};
+ permissions:{getAll:async()=>({data_collection:DATA_TYPES}),contains:async()=>!revoked,remove:async()=>true,onRemoved:noop},menus:{onClicked:{addListener:f=>menuListener=f}}};
 await import('../dist/js/background.js');
 const sender={id:'test',url:ext+'popup.html'};
 async function msg(type,args={}){const r=await listener({type,...args},sender);if(!r.ok)throw Error(r.error);return r.value;}
@@ -94,6 +94,48 @@ test('Shortcuts submit the active article directly and preserve a lost receipt f
  assert.equal(savedPending(pending.id).body,m.requests[0].body);
  await msg('checkPending',{id:pending.id});
  assert.deepEqual((await msg('popupState')).pendingCaptures,[]);
+});
+
+test('Container defaults isolate shortcuts, temporary overrides and unavailable servers',async t=>{
+ await clean();
+ const home=await fixture(t,{trusted:true,collections:['biology','finance']});
+ const office=await fixture(t,{trusted:true,collections:['history']});
+ home.controls.compatibility.forward=true;
+ const article={id:7,url:'https://example.org/article',cookieStoreId:'firefox-container-4'};
+ activeTab=article;
+ browser.scripting={executeScript:async ({args:[url]})=>[{frameId:0,result:{url,privateSignals:false,
+  observed_at:'2026-12-06T06:30:00Z',text:'Visible article body',scope:'article_extract'}}]};
+ const view=await select(await connect(home,'Home'),'biology');
+ const profileId=view.activeProfile;
+ const mapped=await msg('mapContainer',{route:await msg('openRoute'),profileId,viewBinding:view.viewBinding});
+ const global=await connect(office,'Office');
+ const popup=new Promise(resolve=>{browser.tabs.create=async({url})=>resolve(new URL(url).hash.slice(1));});
+ menuListener({menuItemId:'capture-link',linkUrl:'https://example.org/link'},article);
+ const context=await popup;
+ activeTab={id:8,cookieStoreId:'firefox-default'};
+ const route=await msg('openRoute',{context});
+ assert.equal((await msg('popupState',{route})).options.destination,'biology');
+ assert.equal((await msg('target',{context,route})).url,'https://example.org/link');
+ assert.equal((await msg('popupState',{route:await msg('openRoute')})).options.destination,'history');
+ activeTab=article;
+ const once=await msg('remember',{route:mapped.route,profileId,destination:'finance'});
+ const result=await msg('submit',{route:once.route,profileId,viewBinding:once.viewBinding,draft:draft(once)});
+ assert.equal(result.last.destination,'finance');
+ assert.equal((await msg('popupState')).activeProfile,global.activeProfile);
+ const changed=await msg('switchProfile',{route:once.route,id:global.activeProfile});
+ assert.equal(changed.options.destination,'history');
+ for(const command of ['save-article','forward-article'])await commandListener(command,article);
+ assert.deepEqual(home.requests.map(r=>JSON.parse(r.body).requested_destination),['finance','biology','biology']);
+ const reopened=await msg('popupState',{route:await msg('openRoute')});
+ assert.equal(reopened.options.destination,'biology');
+ await msg('removeProfile',{id:profileId});
+ await commandListener('save-article',article);
+ assert.equal(office.requests.length,0);
+ assert.equal((await msg('popupState',{route:await msg('openRoute')})).connected,false);
+ await msg('removeMapping',{revision:mapped.route.mapping.revision});
+ await assert.rejects(msg('popupState',{route:once.route}),/default changed/);
+ await commandListener('save-article',article);
+ assert.equal(office.requests.length,1);
 });
 
 test('Shortcut rejects a changed tab, changed collection, incompatible server and private page',async t=>{

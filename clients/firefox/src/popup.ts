@@ -6,7 +6,7 @@ import { syncTagPicker } from './tag-picker.js';
 import { syncMonitoring } from './monitor-editor.js';
 import { monitorProfile, profileTitle } from './monitoring.js';
 import { contentObservation, locatorObservation } from './extraction.js';
-import { $, val, notice, action, call, choose, choiceValue, setChoices, text, hide, failure, renderCompatibility, type CaptureProgress, type PendingCapture, type ViewState } from './ui.js';
+import { useRoute, type PopupRoute, $, val, notice, action, call, choose, choiceValue, setChoices, text, hide, failure, renderCompatibility, type CaptureProgress, type PendingCapture, type ViewState } from './ui.js';
 let state: ViewState = {connected:false};
 let target: Target = { mode: 'auto' };
 let targetReady = false;
@@ -334,16 +334,27 @@ function renderReceipts(s: ViewState) {
 }
 function show(s: ViewState) {
     state = s;
+    if(s.route) useRoute(s.route);
     const profiles=s.profiles??[], selected=profiles.find(p=>p.id===s.activeProfile);
     text('connection',checkingConnection?'Checking connection…':s.connected?'Connected · '+(selected?.label??'Docsrc'):
         selected?'Disconnected · '+selected.label:'Choose a server in Settings');
     text('connectionError',s.connectionError?failure('Connect to server',s.connectionError,selected?.label,'Check this server in Settings.'): '');
     hide('connectionError',!s.connectionError);
     renderCompatibility(s);
-    hide('profileSelect',profiles.length<=1);
+    hide('profileSelect',!profiles.length||profiles.length===1&&!!selected);
     setChoices(group('profileSelect'),profiles.map(p=>[p.id,p.label]),s.activeProfile??'');
     group('profileSelect').disabled=busy;
     const dest=s.options?.destination??'',available=s.capabilities?.destinations??[];
+    const mapping=s.route?.mapping;
+    const mapped=!!mapping&&mapping.profileId===s.activeProfile&&mapping.destination===dest;
+    const container=s.route?.store;
+    const label=container==='firefox-default'?'Default browsing':container?.replace(/^firefox-container-/,'Container ');
+    const saved=profiles.find(p=>p.id===mapping?.profileId);
+    hide('containerStatus',!container);
+    text('containerStatus',mapping?label+' default · '+(saved?.label??'Missing server')+' / '+mapping.destination+
+        (mapped?'':dest?' · Current choice applies once':''):label+' · Using global defaults');
+    hide('mapContainer',!container||!s.viewBinding||mapped);
+    text('mapContainer',mapping?'Update container default':'Remember for this container');
     const activeDestination=$('activeDestination');
     activeDestination.textContent=s.options?.base??'';
     activeDestination.title=dest?'Collection ID: '+dest:'';
@@ -689,7 +700,23 @@ function refreshRecentOnOpen() {
 action('refresh',()=>refreshRecent(true));
 action('dashboard',async()=>{if(!state.dashboard)throw Error('The dashboard URL is unavailable.');
     await browser.tabs.create({url:state.dashboard});},undefined,()=>({item:serverLabel(),next:'Check the dashboard path in Settings.'}));
+action('mapContainer',async()=>{
+    if(busy||!state.viewBinding)return;
+    const recheck=checkingConnection;
+    stopConnectionCheck();
+    busy=true;
+    show(state);
+    try {
+        show(await call<ViewState>('mapContainer',{profileId:state.activeProfile,viewBinding:state.viewBinding}));
+    } finally {
+        busy=false;
+        if(recheck)void refreshConnection();
+        else show(state);
+    }
+});
 async function init() {
+    const context = location.hash.slice(1);
+    useRoute(await call<PopupRoute>('openRoute',{context}));
     const connection=call<ViewState>('popupState').then(s=>{
         show(s);
         void refreshConnection();
@@ -697,7 +724,6 @@ async function init() {
         checkingConnection=false;
         show({...state,connectionError:(e as Error).message});
     });
-    const context = location.hash.slice(1);
     try {
         target = await call<Target>('target', context ? { context } : {});
     }

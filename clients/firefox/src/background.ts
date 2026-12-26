@@ -7,7 +7,7 @@ import { attachArticleImages, captureDraft } from './capture-draft.js';
 import { monitorProfile, monitoringPath, monitoringResult } from './monitoring.js';
 import { RECENT_LIMIT, outcome, redactReceipt, type ReceiptEntry } from './receipt-status.js';
 import { setToolbarProgress } from './toolbar-progress.js';
-import type { CaptureProgress } from './ui.js';
+import type { CaptureProgress, PopupRoute, ContainerDefault } from './ui.js';
 
 type Pin = { collection: string; principalId: string };
 type Server = {
@@ -38,7 +38,29 @@ const shortcutTabs=new Set<number>();
 async function get<T>(area: StorageArea,key: string): Promise<T|undefined> { return (await area.get(key))[key] as T|undefined; }
 async function servers(): Promise<Server[]> { return await get<Server[]>(local,'servers')??[]; }
 async function activeId(): Promise<string|undefined> { return get<string>(local,'activeServer'); }
-async function active(): Promise<Server|undefined> { const id=await activeId(); return (await servers()).find(s=>s.id===id); }
+async function mappings():Promise<ContainerDefault[]> {
+    return await get<ContainerDefault[]>(local,'containerDefaults')??[];
+}
+async function routeFor(tab?:Tab):Promise<PopupRoute> {
+    const store=tab?.cookieStoreId;
+    const defaults=await mappings();
+    if(!store&&defaults.length) fail('Firefox could not identify this container. Reopen capture from the original tab.');
+    const mapping=defaults.find(m=>m.store===store);
+    return {store,tabId:tab?.id,mapping};
+}
+async function verifyRoute(route?:PopupRoute) {
+    if(!route?.store)return;
+    const current=(await mappings()).find(m=>m.store===route.store);
+    if(current?.revision!==route.mapping?.revision)
+        fail('Container default changed. Reopen the popup or retry the shortcut.');
+}
+async function active(route?:PopupRoute):Promise<Server|undefined> {
+    const id=route?.profileId??route?.mapping?.profileId??await activeId();
+    const server=(await servers()).find(s=>s.id===id);
+    const destination=route?.profileId?route.destination:route?.mapping?.destination;
+    return server&&destination?{...server,lastCollection:destination}:server;
+}
+
 function indexPending(p:Pending) {
     const {body,requestDigest,failureDetail,...summary}=p;
     let label='Captured content',submittedAt='',operation='Capture';
@@ -187,17 +209,17 @@ async function refreshServer(server:Server):Promise<string|undefined> {
     await publishConnections(server,discovery);
     return discovery.error;
 }
-async function refreshPopupConnection(profileId:unknown) {
-    const server=await active();
-    if(!server||server.id!==profileId) return state();
-    if(server.locked) return state('Server locked. Reconnect in Settings.');
+async function refreshPopupConnection(profileId:unknown,route?:PopupRoute) {
+    const server=await active(route);
+    if(!server||server.id!==profileId) return state(undefined,route);
+    if(server.locked) return state('Server locked. Reconnect in Settings.',route);
     const mark=++popupDiscovery, revision=connectionRevision;
     const discovery=await discoverConnections(server);
     return locked(async()=>{
-        const current=await active();
-        if(mark!==popupDiscovery||revision!==connectionRevision||current?.id!==server.id||current.locked) return state();
+        const current=await active(route);
+        if(mark!==popupDiscovery||revision!==connectionRevision||current?.id!==server.id||current.locked) return state(undefined,route);
         await publishConnections(current,discovery);
-        return state(discovery.error);
+        return state(discovery.error,route);
     });
 }
 async function reconnectActive() {
@@ -205,8 +227,8 @@ async function reconnectActive() {
     const error=server?await refreshServer(server):undefined;
     return state(error);
 }
-async function requireConnection() {
-    const server=await active();
+async function requireConnection(route?:PopupRoute) {
+    const server=await active(route);
     if(!server) fail('Connect to a server in Settings.');
     const a=(await connections(server)).find(c=>c.opts.destination===server.lastCollection);
     if(!a) fail('Choose an authorized collection or reconnect this server in Settings.');
@@ -242,8 +264,8 @@ async function recentFor(server:Server,a:Connection):Promise<HistoryEntry[]> {
 async function saveRecent(server:Server,a:Connection,entries:HistoryEntry[]) {
     await session.set({[historyKey(server.id,a.opts.destination)]:entries.slice(0,RECENT_LIMIT).map(e=>'rejection' in e?e:{...e,receipt:redactReceipt(e.receipt)})});
 }
-async function state(connectionError?:string) {
-    const all=await servers(),server=await active();
+async function state(connectionError?:string,route?:PopupRoute) {
+    const all=await servers(),server=await active(route);
     const live=server?await connections(server):[];
     const selected=live.find(c=>c.opts.destination===server?.lastCollection);
     const recent=server&&selected?(await recentFor(server,selected)).map(publicReceipt):[];
@@ -253,7 +275,9 @@ async function state(connectionError?:string) {
     const capabilities=cap?{...cap,destinations:live.flatMap(c=>c.capabilities.destinations.filter(d=>d.id===c.opts.destination))}:undefined;
     const compatibility=cap?.compatibility??(server?await get<CaptureCompatibility|null>(session,compatibilityKey(server.id)):undefined)??undefined;
     const dashboard=opts&&dashboardUrl(opts.base,opts.dashboardPath);
-    return {options:opts,connected:live.length>0,connectionError,capabilities,compatibility,pendingCaptures:pendingCaptures(),last:recent[0],recent,
+    if(route?.mapping&&!route.profileId&&!selected&&!connectionError)
+        connectionError='Container default unavailable. Reconnect in Settings or choose another destination.';
+    return {route,mappings:route?undefined:await mappings(),options:opts,connected:live.length>0,connectionError,capabilities,compatibility,pendingCaptures:pendingCaptures(),last:recent[0],recent,
         profiles:all.map(s=>({id:s.id,label:s.label,base:s.options.base,destination:s.lastCollection,access:s.access})),
         activeProfile:server?.id,viewBinding:selected?.binding,
         dashboard:dashboard&&opts?.destination?dashboard+'#collection='+encodeURIComponent(opts.destination):dashboard};
@@ -340,18 +364,20 @@ async function saveServer(raw:unknown,rawToken:unknown,rawName:unknown,profileId
     return {...await state(discovery.error),statusMessage:moved&&access==='token'&&server.pins.length>1?
         'Server address saved. Re-enter the other collection tokens for this address.':'Server settings saved.'};
 }
-async function switchServer(id:string,deferDiscovery=false) {
+async function switchServer(id:string,deferDiscovery=false,route?:PopupRoute) {
     const server=(await servers()).find(s=>s.id===id);
     if(!server) fail('Unknown server.');
-    await local.set({activeServer:id});
-    return state(deferDiscovery?undefined:await refreshServer(server));
+    if(route?.mapping) route={...route,profileId:id,destination:id===route.mapping.profileId?route.mapping.destination:server.lastCollection};
+    else await local.set({activeServer:id});
+    return state(deferDiscovery?undefined:await refreshServer(server),route);
 }
-async function selectCollection(id:unknown,collection:unknown) {
-    const server=await active(),dest=safeId(collection);
+async function selectCollection(id:unknown,collection:unknown,route?:PopupRoute) {
+    const server=await active(route),dest=safeId(collection);
     if(!server||server.id!==id) fail('Server selection changed. Reopen the popup.');
     if(!(await connections(server)).some(c=>c.opts.destination===dest)) fail('Collection is not authorized on this server.');
-    await putServer({...server,lastCollection:dest});
-    return state();
+    if(route?.mapping) route={...route,profileId:server.id,destination:dest};
+    else await putServer({...server,lastCollection:dest});
+    return state(undefined,route);
 }
 async function pendingConnection(p:Pending) {
     const server=(await servers()).find(s=>s.id===p.profileId&&s.options.base===p.base);
@@ -374,26 +400,26 @@ async function acceptReceipt(server:Server,a:Connection,p:Pending,r:Receipt) {
     await removePending(p.id,true);
     return outcome(r.items[0]!,last.requestedRetrieval);
 }
-async function checkPending(id:string) {
+async function checkPending(id:string,route?:PopupRoute) {
     const p=await pending(id);
-    if(!p||sending.has(id)) return state();
+    if(!p||sending.has(id)) return state(undefined,route);
     const {opts,a}=await pendingConnection(p);
     const result=await byRequest(opts,a.token,p.id,p.destination,p.requestDigest);
-    if(!result)return {...await state(),statusMessage:'Docsrc has no receipt for this exact submission.'};
+    if(!result)return {...await state(undefined,route),statusMessage:'Docsrc has no receipt for this exact submission.'};
     const item=result.items[0]!;
     const forward=item.handling_intent==='forward'||item.handling_intent==='save_and_forward';
     return locked(async()=>{
         const current=await pending(id);
-        if(!current||current.requestDigest!==p.requestDigest||current.attempts!==p.attempts||sending.has(id)) return state();
+        if(!current||current.requestDigest!==p.requestDigest||current.attempts!==p.attempts||sending.has(id)) return state(undefined,route);
         const connection=await pendingConnection(current);
         if(item.state==='needs_reconciliation'){
-            if(!forward)return {...await state(),statusMessage:'Docsrc has the request, but it has no confirmed result yet.'};
+            if(!forward)return {...await state(undefined,route),statusMessage:'Docsrc has the request, but it has no confirmed result yet.'};
             if(item.reason==='capture_in_progress'){
                 if(!current.blocked){
                     await savePending({...current,blocked:true,message:forwardInProgress});
                     outboxChanged();
                 }
-                return {...await state(),statusMessage:forwardInProgress};
+                return {...await state(undefined,route),statusMessage:forwardInProgress};
             }
             const previous=current.failureDetail?current.failureDetail+' ':'';
             const serverRevision=connection.a.capabilities.compatibility?.serverRevision;
@@ -404,15 +430,15 @@ async function checkPending(id:string) {
                     await savePending({...current,blocked:false,message});
                     outboxChanged();
                 }
-                return {...await state(),statusMessage:message};
+                return {...await state(undefined,route),statusMessage:message};
             }
-            return {...await state(),statusMessage:previous+'Docsrc has no confirmed delivery for this request.'};
+            return {...await state(undefined,route),statusMessage:previous+'Docsrc has no confirmed delivery for this request.'};
         }
         const confirmed=await acceptReceipt(connection.server,connection.a,current,result);
-        return {...await state(),statusMessage:forward?confirmed.label+'. '+confirmed.detail:'Durable receipt verified.'};
+        return {...await state(undefined,route),statusMessage:forward?confirmed.label+'. '+confirmed.detail:'Durable receipt verified.'};
     });
 }
-async function attempt(id:string) {
+async function attempt(id:string,route?:PopupRoute) {
     const {p,server,opts,a}=await locked(async()=>{
         const p=await pending(id);
         if(!p) fail('This submission is no longer pending.');
@@ -444,14 +470,14 @@ async function attempt(id:string) {
     return locked(async()=>{
         sending.delete(id);
         setToolbarProgress(sending.size>0);
-        if(!outbox.has(id)) return state();
+        if(!outbox.has(id)) return state(undefined,route);
         if(receipt){
             try{
                 // Settings may have been locked or changed while the network
                 // request was in flight. Keep the outbox entry in that case.
                 await pendingConnection(p);
                 await acceptReceipt(server,a,p,receipt);
-                return {...await state(),completedCapture:id};
+                return {...await state(undefined,route),completedCapture:id};
             }catch(e){error=e;}
         }
         const e=error instanceof ApiError?error:new ApiError('Receipt not confirmed. Check this attempt before discarding.');
@@ -470,7 +496,7 @@ async function attempt(id:string) {
                 await savePending({...p,blocked:true,message:e.message});
                 outboxChanged();
             }
-            return {...await state(),submissionError:e.message};
+            return {...await state(undefined,route),submissionError:e.message};
         }
         p.blocked=![0,401,403,429,500,502,503,504].includes(e.status)||p.attempts>=5;
         p.nextAt=Date.now()+Math.max(e.retryAfter,Math.min(60000,1000*2**p.attempts)+Math.floor(Math.random()*1000));
@@ -486,7 +512,7 @@ async function attempt(id:string) {
         p.message=message+(p.blocked?' Replay blocked.':' Retry sends identical bytes.');
         await savePending(p);
         outboxChanged();
-        return {...await state(),statusMessage:p.message};
+        return {...await state(undefined,route),statusMessage:p.message};
     });
 }
 
@@ -536,8 +562,9 @@ async function sendWithProgress(p:Pending,opts:Options,a:Connection):Promise<Rec
         clearTimeout(timer);
     }
 }
-async function submit(input:unknown,profileId:unknown,binding:unknown) {
-    const {server,opts,a}=await requireConnection();
+async function submit(input:unknown,profileId:unknown,binding:unknown,route?:PopupRoute) {
+    await verifyRoute(route);
+    const {server,opts,a}=await requireConnection(route);
     if(profileId!==server.id||binding!==a.binding) fail('Destination changed. Reopen the capture before submitting.');
     const draft=obj(input);
     if(draft.destination!==opts.destination) fail('Collection selection changed. Reopen capture.');
@@ -547,8 +574,8 @@ async function submit(input:unknown,profileId:unknown,binding:unknown) {
     const requestDigest=await sha(body);
     if(previous) {
         if(previous.requestDigest!==requestDigest) fail('Request key conflict. Start a new capture to submit a different input.');
-        if('rejection' in previous)return {...await state(),submissionError:previous.rejection};
-        return {...await state(),completedCapture:key};
+        if('rejection' in previous)return {...await state(undefined,route),submissionError:previous.rejection};
+        return {...await state(undefined,route),completedCapture:key};
     }
     const p:Pending={profileId:server.id,base:opts.base,binding:a.binding,destination:opts.destination,
         id:key,body,requestDigest,captureRevision:CAPTURE_CONTRACT_REVISION,
@@ -558,25 +585,26 @@ async function submit(input:unknown,profileId:unknown,binding:unknown) {
     catch{fail('Firefox could not store this capture. Check browser storage or resolve entries under Pending submissions.');}
     return undefined;
 }
-async function targetForPopup(): Promise<Target> {
+async function targetForPopup(route?:PopupRoute): Promise<Target> {
     const [tab] = await browser.tabs.query({active:true,currentWindow:true});
+    if(route&&(route.tabId!==tab?.id||route.store!==tab?.cookieStoreId)) fail('Active tab changed. Reopen the popup.');
     return tab ? inspectTab(tab,'auto') : {mode:'auto',error:'No active page.'};
 }
-async function shortcutConnection() {
-    const server=await active();
+async function shortcutConnection(route?:PopupRoute) {
+    const server=await active(route);
     if(!server) fail('Connect to a server in Docsrc Settings.');
     if(server.locked) fail('Reconnect this server in Docsrc Settings.');
     const revision=connectionRevision;
     const discovery=await discoverConnections(server);
     return locked(async()=>{
-        const current=await active();
+        const current=await active(route);
         if(!current||current.locked||current.id!==server.id||current.options.base!==server.options.base||
             current.lastCollection!==server.lastCollection||current.installationId!==server.installationId)
             fail('Destination changed. Press the shortcut again.');
         if(revision===connectionRevision) await publishConnections(current,discovery);
         if(discovery.compatibility) throw new CompatibilityError(discovery.compatibility);
         if(discovery.error) fail(discovery.error);
-        const bound=await requireConnection();
+        const bound=await requireConnection(route);
         if(!discovery.live.some(a=>a.binding===bound.a.binding&&a.token===bound.a.token))
             fail('Destination changed. Press the shortcut again.');
         return bound;
@@ -604,7 +632,10 @@ async function captureShortcut(command: string, tab?: Tab) {
         if(target.error||!target.url) fail(target.error||'Open an article tab first.');
         if(monitorProfile(target.url)) fail('Author profiles are monitoring-only. Open an article or an individual post.');
         if(target.privateSignals) fail('This page may be private. Open the popup to review the capture.');
-        const {server,opts,a}=await shortcutConnection();
+        if(tab.cookieStoreId&&current.cookieStoreId!==tab.cookieStoreId)
+            fail('Tab container changed. Retry the shortcut.');
+        const route=await routeFor(current);
+        const {server,opts,a}=await shortcutConnection(route);
         const collection=a.capabilities.destinations.find(d=>d.id===opts.destination);
         if(!collection?.handling.includes(handling)) fail(operation+' is unavailable in the selected collection.');
         destination=' · '+server.label+' / '+collection.label;
@@ -622,9 +653,10 @@ async function captureShortcut(command: string, tab?: Tab) {
         await locked(async()=>{
             const current=await browser.tabs.get(tabId);
             if(current.url!==url||current.incognito) fail('The article tab changed. Press the shortcut again.');
-            await submit({...draft,clientKey},server.id,a.binding);
+            if(current.cookieStoreId!==route.store) fail('Tab container changed. Retry the shortcut.');
+            await submit({...draft,clientKey},server.id,a.binding,route);
         });
-        const result=await attempt(clientKey);
+        const result=await attempt(clientKey,route);
         if('completedCapture' in result && result.completedCapture===clientKey) {
             const receipt=result.last?.id===clientKey?result.last:undefined;
             const label=receipt?.outcome.label??'Receipt received';
@@ -676,21 +708,44 @@ async function contextAction(info: MenuInfo, tab?: Tab) {
         }
     }
     const id = crypto.randomUUID();
-    await session.set({ context: { id, target: t, expires: Date.now() + 10 * 60 * 1000 } });
+    await session.set({ context: { id, target: t, store:tab.cookieStoreId, expires: Date.now() + 10 * 60 * 1000 } });
     await browser.tabs.create({ url: browser.runtime.getURL('popup.html') + '#' + id });
 }
 
 async function dispatch(message:unknown,sender:Sender) {
     await init;
     const m=obj(message);
+    const route=m.route as PopupRoute|undefined;
+    await verifyRoute(route);
     switch(m.type) {
+        case 'openRoute': {
+            if(m.context) {
+                const c=await get<{id:string;store?:string;expires:number}>(session,'context');
+                if(!c||c.id!==m.context||Date.now()>c.expires) fail('Context capture expired. Reinvoke the context menu.');
+                return routeFor({cookieStoreId:c.store});
+            }
+            return routeFor((await browser.tabs.query({active:true,currentWindow:true}))[0]);
+        }
+        case 'mapContainer': {
+            if(!route?.store) fail('Firefox did not provide a container for this tab.');
+            const {server,opts,a}=await requireConnection(route);
+            if(m.viewBinding!==a.binding||server.id!==m.profileId) fail('Destination changed. Reopen the popup.');
+            const mapping={store:route.store,profileId:server.id,destination:opts.destination,revision:crypto.randomUUID()};
+            await local.set({containerDefaults:[...(await mappings()).filter(d=>d.store!==route.store),mapping]});
+            return state(undefined,{...route,mapping,profileId:undefined,destination:undefined});
+        }
+        case 'removeMapping': {
+            await local.set({containerDefaults:(await mappings()).filter(d=>d.revision!==m.revision)});
+            return state();
+        }
+
         case 'state': return reconnectActive();
-        case 'popupState': return state();
+        case 'popupState': return state(undefined,route);
         case 'pendingCaptures': return pendingCaptures();
-        case 'refreshConnection': return refreshPopupConnection(m.profileId);
+        case 'refreshConnection': return refreshPopupConnection(m.profileId,route);
         case 'saveServer': return saveServer(m.options,m.token,m.profile,m.profileId);
-        case 'switchProfile': return switchServer(String(m.id),m.deferDiscovery===true);
-        case 'remember': return selectCollection(m.profileId,m.destination);
+        case 'switchProfile': return switchServer(String(m.id),m.deferDiscovery===true,route);
+        case 'remember': return selectCollection(m.profileId,m.destination,route);
         case 'removeProfile': {
             const id=String(m.id),all=await servers(),selected=all.find(s=>s.id===id);
             if(!selected) fail('Unknown server.');
@@ -718,12 +773,12 @@ async function dispatch(message:unknown,sender:Sender) {
                 await browser.permissions.remove({origins:[permissionPattern(base)]}).catch(()=>false);
             if(m.clear===true) await local.clear();
             else await local.set({servers:all.map(s=>({...s,locked:true}))});
-            return state();
+            return state(undefined,route);
         }
         case 'logout': {
-            const server=await active();
+            const server=await active(route);
             if(server) await clearConnection(server.id);
-            return state();
+            return state(undefined,route);
         }
         case 'target': {
             if(m.context) return locked(async()=>{
@@ -733,17 +788,17 @@ async function dispatch(message:unknown,sender:Sender) {
                 await session.remove('context');
                 return c.target;
             });
-            return targetForPopup();
+            return targetForPopup(route);
         }
         case 'extract': {
-            const {a}=await requireConnection(),target=obj(m.target),mode=m.mode,s=m.sensitivity;
+            const {a}=await requireConnection(route),target=obj(m.target),mode=m.mode,s=m.sensitivity;
             if(typeof target.tabId!=='number'||!Number.isInteger(target.tabId)||typeof target.url!=='string') fail('Invalid tab target.');
             if(mode!=='auto'&&mode!=='page'&&mode!=='selection') fail('Invalid extraction mode.');
             if(s!=='public'&&s!=='restricted'&&s!=='unknown') fail('Invalid sensitivity.');
             return extract(target as unknown as Target,mode,s,a.capabilities.limits);
         }
         case 'captureTags': {
-            const {server,opts,a}=await requireConnection();
+            const {server,opts,a}=await requireConnection(route);
             if(m.profileId!==server.id||m.viewBinding!==a.binding) fail('Destination changed. Reopen tag suggestions.');
             if(!a.capabilities.captureTags) fail('Update the Docsrc server to enable tag suggestions.');
             const r=obj((await request(opts,a.token,'/api/v2/capture-tags')).data);
@@ -752,7 +807,7 @@ async function dispatch(message:unknown,sender:Sender) {
             return {tags:r.tags.map(safeCaptureTag),truncated:r.truncated};
         }
         case 'captureLookup': {
-            const {server,opts,a}=await requireConnection();
+            const {server,opts,a}=await requireConnection(route);
             if(m.profileId!==server.id||m.viewBinding!==a.binding||!a.capabilities.captureLookup)
                 fail('Capture lookup requires the selected destination.');
             const r=obj((await request(opts,a.token,ROUTES.captureLookup,JSON.stringify({locator:locator(m.locator)}))).data);
@@ -764,7 +819,7 @@ async function dispatch(message:unknown,sender:Sender) {
         }
         case 'inspectAuthor':
         case 'saveAuthor': {
-            const {server,opts,a}=await requireConnection();
+            const {server,opts,a}=await requireConnection(route);
             if(m.profileId!==server.id||m.viewBinding!==a.binding) fail('Destination changed. Reopen author settings.');
             if(!a.capabilities.authorMonitoring||a.token) fail('Author monitoring requires a trusted Docsrc server.');
             const tab=(await browser.tabs.query({active:true,currentWindow:true}))[0];
@@ -776,23 +831,23 @@ async function dispatch(message:unknown,sender:Sender) {
             if(result.status!==200) fail('Author settings were not confirmed. Reopen to inspect current settings.');
             return monitoringResult(result.data,profile,opts.destination);
         }
-        case 'submit': return await locked(()=>submit(m.draft,m.profileId,m.viewBinding))??await attempt(uuid(obj(m.draft).clientKey));
-        case 'checkPending': return checkPending(uuid(m.id));
-        case 'retry': return attempt(uuid(m.id));
+        case 'submit': return await locked(()=>submit(m.draft,m.profileId,m.viewBinding,route))??await attempt(uuid(obj(m.draft).clientKey),route);
+        case 'checkPending': return checkPending(uuid(m.id),route);
+        case 'retry': return attempt(uuid(m.id),route);
         case 'discard': {
             if(m.confirmed!==true) fail('Explicit confirmation required.');
             const id=uuid(m.id);
             if(sending.has(id)) fail('Wait for this submission to finish sending.');
             await removePending(id);
-            return state();
+            return state(undefined,route);
         }
         case 'refresh': {
-            const server=await active();
-            if(!server) return state();
+            const server=await active(route);
+            if(!server) return state(undefined,route);
             const a=(await connections(server)).find(c=>c.opts.destination===server.lastCollection);
-            if(!a||m.profileId!==server.id||m.viewBinding!==a.binding) return state();
+            if(!a||m.profileId!==server.id||m.viewBinding!==a.binding) return state(undefined,route);
             const history=(await recentFor(server,a)).filter(e=>'receipt' in e);
-            if(!history.length)return state();
+            if(!history.length)return state(undefined,route);
             const refreshed=await Promise.allSettled(history.map(async e=>{
                 const r=await status(a.opts,a.token,e.receipt.id,e.receipt.destination,e.clientKey);
                 const old=e.receipt.items[0]!,item=r.items[0]!;
@@ -801,13 +856,13 @@ async function dispatch(message:unknown,sender:Sender) {
                 return {...e,receipt:r,checkedAt:Date.now(),stale:false};
             }));
             return locked(async()=>{
-                const current=await active();
+                const current=await active(route);
                 const connection=current?.id===server.id
                     ?(await connections(current)).find(c=>c.opts.destination===current.lastCollection):undefined;
-                if(connection?.binding!==a.binding||connection.token!==a.token) return state();
+                if(connection?.binding!==a.binding||connection.token!==a.token) return state(undefined,route);
                 if(refreshed.some(r=>r.status==='rejected'&&r.reason instanceof ApiError&&r.reason.status===401)) {
                     await clearConnection(server.id);
-                    return state();
+                    return state(undefined,route);
                 }
                 // Keep captures added by a submit while the status reads were in flight.
                 const recent=await recentFor(server,connection);
@@ -819,14 +874,14 @@ async function dispatch(message:unknown,sender:Sender) {
                     const reply=refreshed[i]!;
                     return reply.status==='fulfilled'?reply.value:{...entry,stale:true};
                 }));
-                return state();
+                return state(undefined,route);
             });
         }
         default: fail('Unsupported extension message.');
     }
 }
 const trusted = new Set([browser.runtime.getURL('popup.html'), browser.runtime.getURL('options.html')]);
-const independentMessages=new Set(['popupState','refreshConnection','target','extract','captureTags','captureLookup','inspectAuthor','refresh',
+const independentMessages=new Set(['openRoute','popupState','refreshConnection','target','extract','captureTags','captureLookup','inspectAuthor','refresh',
     'submit','retry','checkPending','pendingCaptures']);
 browser.runtime.onMessage.addListener((m, sender) => {
     if (sender.id !== browser.runtime.id || !sender.url || !trusted.has(sender.url.split('#')[0]!) ||

@@ -1,4 +1,5 @@
 interface Tab {
+    cookieStoreId?: string;
     id?: number;
     url?: string;
     title?: string;

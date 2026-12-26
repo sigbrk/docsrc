@@ -25,7 +25,13 @@ export type PendingCapture = {
     progress?: CaptureProgress;
     message: string;
 };
+export type ContainerDefault = { store:string; profileId:string; destination:string; revision:string };
+export type PopupRoute = { store?:string; tabId?:number; mapping?:ContainerDefault; profileId?:string; destination?:string };
+let popupRoute:PopupRoute|undefined;
+export function useRoute(route?:PopupRoute) { popupRoute=route; }
 export type ViewState = {
+    route?:PopupRoute;
+    mappings?:ContainerDefault[];
     profiles?: {id:string;label:string;base:string;destination:string;access:'trusted'|'token'}[];
     activeProfile?: string;
     viewBinding?: string;
@@ -56,11 +62,11 @@ export function renderCompatibility(state: ViewState) {
     text('captureVersions',info ? compatibilityVersions(info) : '');
     text('compatibilityNotice',advice);
     hide('compatibilityNotice',!advice);
-    hide('captureCompatibility',!info);
+    hide('captureCompatibility',!info||document.body.classList.contains('popup')&&!advice);
 }
 export async function call<T>(type: string, args: Record<string, unknown> = {}): Promise<T> {
     let response: {ok:boolean;value:T;error?:string};
-    try { response=await browser.runtime.sendMessage({type,...args}) as typeof response; }
+    try { response=await browser.runtime.sendMessage({type,...args,route:popupRoute}) as typeof response; }
     catch { throw Error('Firefox could not reach the Docsrc add-on. Reopen the add-on before trying again.'); }
     if(!response?.ok)throw Error(response?.error||'Firefox did not get a result from the Docsrc add-on. Reopen it and check the latest status.');
     return response.value;

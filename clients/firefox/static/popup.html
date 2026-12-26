@@ -30,8 +30,13 @@
 <section id="capturePanel" aria-label="Capture notes">
   <p id="captureLookup" class="hint" role="status" hidden></p>
   <div id="annotations">
-    <label class="check" id="bookmarkOnSaveOption" hidden><input id="bookmarkOnSave" type="checkbox" disabled> Bookmark when saved</label>
-    <label for="tags">Tags</label><input id="tags" placeholder="Comma-separated tags" role="combobox" aria-autocomplete="list" aria-controls="tagSuggestions" aria-expanded="false" autocomplete="off" spellcheck="false">
+    <div class="tag-heading"><label for="tags">Tags</label>
+      <label id="bookmarkOnSaveOption" title="Bookmark when saved" hidden>
+        <input id="bookmarkOnSave" aria-label="Bookmark when saved" type="checkbox" disabled>
+        <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M5 3h10v14l-5-3-5 3z"/></svg>
+      </label>
+    </div>
+    <input id="tags" placeholder="Comma-separated tags" role="combobox" aria-autocomplete="list" aria-controls="tagSuggestions" aria-expanded="false" autocomplete="off" spellcheck="false">
     <div id="tagSuggestions" class="topic-suggestions" role="listbox" hidden></div><p id="tagFeedback" class="hint" role="status" hidden></p>
     <label for="note">User context</label><textarea id="note" class="fit-textarea" rows="2" maxlength="2000" placeholder="Add context (optional)" title="Save to library and Send to staging keep this private. Forward and Save &amp; forward share it with matching consumers in this collection."></textarea>
   </div>
@@ -43,6 +48,8 @@
     <fieldset id="destination" class="choices" hidden><legend>Collection</legend></fieldset>
   </div>
   <p id="activeDestination" class="hint value" hidden></p>
+  <p id="containerStatus" class="hint" hidden></p>
+  <button id="mapContainer" type="button" hidden>Remember for this container</button>
   <p id="connectionError" class="hint warning" hidden></p>
 </section>
 <section id="sourcePanel" hidden>

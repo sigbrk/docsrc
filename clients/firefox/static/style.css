@@ -61,7 +61,15 @@ label.check input{margin:0}
 #captureSteps{margin:4px 0 0;max-height:min(160px,36vh);overflow-y:auto}
 #captureSteps>li>strong{font-weight:550;overflow-wrap:anywhere}
 #capturePhase.current-in-ladder{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
-#bookmarkOnSaveOption{margin-top:0}
+.tag-heading{display:flex;align-items:center;justify-content:space-between}
+.tag-heading label{margin:0}
+#bookmarkOnSaveOption{display:grid;place-items:center;position:relative;width:32px;height:32px;border-radius:6px;color:var(--muted)}
+#bookmarkOnSaveOption input{position:absolute;inset:0;width:100%;height:100%;opacity:0;cursor:pointer;margin:0}
+#bookmarkOnSaveOption svg{width:22px;height:22px;fill:none;stroke:currentColor;stroke-width:1.6;stroke-linejoin:round;pointer-events:none}
+#bookmarkOnSaveOption:hover,#bookmarkOnSaveOption:focus-within{background:var(--surface-2)}
+#bookmarkOnSaveOption:focus-within{outline:2px solid currentColor}
+#bookmarkOnSaveOption input:checked+svg{fill:currentColor;color:var(--accent)}
+#bookmarkOnSaveOption[hidden]{display:none}
 #monitorStatus:empty,#receiptFeedback:empty{display:none}
 .preview{white-space:pre-wrap;overflow-wrap:anywhere;border-left:2px solid var(--border-strong);padding:8px 12px;background:var(--surface-2);font-size:13px;margin:8px 0}
 .receipt-list{list-style:none;margin:6px 0 0;padding:0}

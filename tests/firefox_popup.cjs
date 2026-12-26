@@ -150,7 +150,7 @@ serve(state, 0)
   const local=area(),session=area();
   let listener,commandListener,toolbarTitle;
   let tabUrl="https://example.org/article",tabTitle="Synthetic reference";
-  const activeTab=()=>({id:1,url:tabUrl,title:tabTitle});
+  const activeTab=()=>({id:1,url:tabUrl,title:tabTitle,cookieStoreId:"firefox-container-9"});
   const ext="moz-extension://fixture/",noop={addListener(){}};
   global.matchMedia=()=>({matches:false});
   global.browser={storage:{local,session},runtime:{id:"fixture",getManifest:()=>({version:addonVersion}),getURL:p=>ext+p,sendMessage:async()=>{},onMessage:{addListener:f=>listener=f},onInstalled:noop},
@@ -513,7 +513,7 @@ serve(state, 0)
    img.replaceWith(link);
    link.append(img);
   },chartUrl);
-  global.browser.tabs.get=async()=>({id:1,url:tabUrl,title:"Alex on X"});
+  global.browser.tabs.get=async()=>({...activeTab(),title:"Alex on X"});
   global.browser.scripting={executeScript:async({func,args,world})=>{
    assert.equal(world,"ISOLATED");
    return [{frameId:0,result:await article.evaluate(`(${func.toString()})(...${JSON.stringify(args)})`)}];
@@ -660,6 +660,14 @@ serve(state, 0)
   assert.equal(biologyCaptures.at(-1).items[0].handling_intent,"save_and_forward");
   assert.equal(biologyCaptures.at(-1).items[0].bookmark_on_save,true);
   assert.deepEqual(biologyCaptures.at(-1).context,{tags:[],user_context:"Send this context with the archive."});
+  assert.equal(await page.locator("#captureVersions").isVisible(),false);
+  await page.getByRole("button",{name:"Remember for this container"}).click();
+  await page.locator("#containerStatus").filter({hasText:"Container 9 default · Home / biology"}).waitFor();
+  await pick(collection,"finance");
+  await page.locator("#containerStatus").filter({hasText:"Current choice applies once"}).waitFor();
+  await page.reload();
+  await page.locator("#submit:enabled").waitFor();
+  assert.equal(await chosen(collection),"biology");
   await page.close();
   for(const [command,handling,outcome] of [["save-article","retain","Saved"],["forward-article","forward","Forward queued"]]){
    tabUrl=`https://example.org/${command}`;
