@@ -345,6 +345,7 @@ class SearchInput(Strict):
     reposts: bool = False
     sort: Literal["default","newest","oldest","captured-newest","captured-oldest","title"] = "default"
     bookmarked: bool = False
+    noted: bool = False
     monitored_source: str = Field(default="",pattern=r"^(?:[0-9a-f]{32})?$")
     query: str | None=Field(default=None,max_length=4096)
     topics: list[str]=Field(default_factory=list,max_length=32)
@@ -1570,7 +1571,7 @@ class Handler(BaseHTTPRequestHandler):
                 preview=library_preview
             result=Catalog(lib).search(actor,Selection(tuple(m.author),tuple(m.tags),tuple(m.kind),m.since,m.until,tuple(m.topics)),collection,
                                                query=m.query,limit=m.limit,offset=m.offset,dashboard_preview=preview,tag_origin=m.tag_origin,
-                                               monitored_source=m.monitored_source,bookmarked=m.bookmarked,website=m.website,
+                                               monitored_source=m.monitored_source,bookmarked=m.bookmarked,noted=m.noted,website=m.website,
                                                indexed=m.indexed,sort=m.sort,reposts=m.reposts)
             if m.dashboard_previews:
                 result["library_sequence"]=library_sequence(lib,collection)
@@ -1598,6 +1599,7 @@ class Handler(BaseHTTPRequestHandler):
             from docsrc.core.source_directory import document_research_priorities
             priorities=document_research_priorities(lib.db,collection,(match[1],))
             self._json(200,{"items":items,"research_priority":priorities.get(match[1]),
+                            "notes":Catalog(lib).dashboard_notes(actor,collection,(match[1],)).get(match[1],[]),
                             **Catalog(lib).dashboard_state(collection,match[1])})
             return
         match=re.fullmatch(r"/api/v2/library/("+HEX+r")/versions/("+HEX+r")/(markdown|preview|body-preview)",path)

@@ -209,6 +209,35 @@ def write_projection(db: sqlite3.Connection, p: Projection) -> None:
                 normalized(" ".join(p.tags)),normalized(p.body)))
 
 
+# Resolve notes through the same receipts as capture_status. A reviewed
+# capture uses the reviewer's promotion request, potentially with child outputs.
+_CAPTURE_NOTES = """
+WITH receipts AS (
+    SELECT c.collection, c.note, c.received_at,
+           coalesce(sc.promotion_actor,c.actor) AS actor,
+           coalesce(sc.promotion_id,c.core_id) AS id
+    FROM capture_requests c
+    LEFT JOIN stage_requests sr ON (sr.actor,sr.collection,sr.id)=(c.actor,c.collection,c.core_id)
+    LEFT JOIN stage_candidates sc ON (sc.collection,sc.id)=(sr.collection,sr.candidate_id)
+    WHERE c.collection=? AND c.note IS NOT NULL AND trim(c.note,char(9,10,13,32))!=''
+      AND (sr.id IS NULL OR sc.state='promoted')
+)
+SELECT v.document_id,v.id AS version_id,n.note AS text,n.received_at AS created_at,'capture' AS kind
+FROM receipts n
+LEFT JOIN acquisition_groups g ON (g.actor,g.collection,g.id)=(n.actor,n.collection,n.id)
+LEFT JOIN acquisition_requests a ON (a.actor,a.collection,a.parent_id)=(g.actor,g.collection,g.id)
+JOIN requests r ON (r.actor,r.collection,r.id)=(n.actor,n.collection,coalesce(a.id,n.id))
+JOIN versions v ON v.id=r.version_id
+WHERE g.id IS NULL OR g.completed_at IS NOT NULL
+"""
+_DELIVERY_NOTES = """
+SELECT e.document_id,e.version_id,json_extract(a.assessment,'$._delivery_context.text') AS text,
+       e.occurred_at AS created_at,'forward' AS kind
+FROM delivery_events e JOIN delivery_ext_assessments a ON (a.collection,a.event_id)=(e.collection,e.id)
+WHERE e.collection=? AND e.kind='accepted' AND json_extract(a.assessment,'$._delivery_context.text') IS NOT NULL
+"""
+
+
 class Catalog:
     def __init__(self, library: Library):
         self.library=library
@@ -228,6 +257,19 @@ class Catalog:
                 self.db.execute("DELETE FROM library_bookmarks WHERE collection=? AND document_id=?",
                                 (collection,document))
         return {"bookmarked":marked}
+
+    def dashboard_notes(self, actor: Actor, collection: str, documents: tuple[str,...]) -> dict[str,list[dict]]:
+        actor.require(collection)
+        if not documents or not (actor.can_manage_identity and actor.can_review):
+            return {}
+        ids=json.dumps(documents)
+        sql=f"""SELECT * FROM ({_CAPTURE_NOTES}) WHERE document_id IN (SELECT value FROM json_each(?))
+            UNION ALL {_DELIVERY_NOTES} AND e.document_id IN (SELECT value FROM json_each(?))
+            ORDER BY created_at DESC,version_id,kind,text"""
+        notes: dict[str,list[dict]]={}
+        for row in self.db.execute(sql,(collection,ids,collection,ids)):
+            notes.setdefault(row["document_id"],[]).append(dict(row))
+        return notes
 
     def recent_bookmarks(self, actor: Actor, collection: str, limit: int) -> list[dict]:
         actor.require(collection)
@@ -486,7 +528,7 @@ class Catalog:
              *, query: str | None = None, limit: int = 100, offset: int = 0,
              semantic_unindexed: bool = False,
              version_ids: tuple[str, ...] | None = None, tag_origin: str = "all", source_filter: SourceFilter | None = None,
-             bookmarked: bool = False, website: str = "", indexed: bool | None = None, sort: str = "default", reposts: bool = False, fields=None):
+             bookmarked: bool = False, noted: bool = False, website: str = "", indexed: bool | None = None, sort: str = "default", reposts: bool = False, fields=None):
         actor.require(collection)
         if not 1 <= limit <= 10001 or not 0 <= offset <= 1_000_000:
             raise ValueError("invalid library page")
@@ -575,6 +617,12 @@ class Catalog:
             # Multiple independent signals outrank isolated hits. Preserve
             # ordinary FTS BM25 ordering when no semantic metadata matches.
             order="(2*topic_match+summary_match+lexical_match) DESC,score,s.id"
+        if noted:
+            if not (actor.can_manage_identity and actor.can_review):
+                raise CoreError("library notes require owner access")
+            conditions.append(f"""s.id IN (SELECT document_id FROM ({_CAPTURE_NOTES}
+                UNION ALL {_DELIVERY_NOTES}))""")
+            args.extend((collection,collection))
         if bookmarked:
             joins+=" JOIN library_bookmarks b ON (b.collection,b.document_id)=(s.collection,s.id)"
             order="b.marked_at DESC,s.id"
@@ -622,7 +670,7 @@ class Catalog:
                *, query: str | None = None, limit: int = 50, offset: int = 0,
                dashboard_preview: Callable[[bytes,str,list[dict[str,str]]],dict] | None = None,
                tag_origin: str = "all", monitored_source: str = "",
-               bookmarked: bool = False, website: str = "", include_source_priority: bool = False,
+               bookmarked: bool = False, noted: bool = False, website: str = "", include_source_priority: bool = False,
                indexed: bool | None = None, sort: str = "default", reposts: bool = False) -> dict:
         if not 1<=limit<=100:
             raise ValueError("search limit must be 1–100")
@@ -651,13 +699,14 @@ class Catalog:
         if (authors and not selection.author) or (tags and not selection.tags):
             raise ValueError("Invalid author or tag")
         sql,args,count_sql,count_args=self._rows_sql(actor,selection,collection,query=query,fields=fields,
-            limit=limit+1,offset=offset,tag_origin=tag_origin,source_filter=source_filter,bookmarked=bookmarked,website=website,
+            limit=limit+1,offset=offset,tag_origin=tag_origin,source_filter=source_filter,bookmarked=bookmarked,noted=noted,website=website,
             indexed=indexed,sort=sort,reposts=reposts)
         rows=self._page_rows(sql,args)
         total=len(rows) if not offset and len(rows)<=limit else self.db.execute(count_sql,count_args).fetchone()[0]
         images={}
         temporary_videos={}
         if dashboard_preview is not None:
+            notes=self.dashboard_notes(actor,collection,tuple(row["document_id"] for row in rows[:limit]))
             preview_versions=tuple(row["version_id"] for row in rows[:limit] if row["kind"]!="book")
             images=self.library.saved_images(actor,collection,preview_versions)
             temporary_videos=self.library.temporary_videos(actor,collection,preview_versions)
@@ -669,6 +718,7 @@ class Catalog:
             if row["document_id"] in priorities:
                 row["research_priority"]=priorities[row["document_id"]]
             if dashboard_preview is not None:
+                row["notes"]=notes.get(row["document_id"],[])
                 row.update(self.dashboard_state(collection,row["document_id"]))
                 row["temporary_videos"]=temporary_videos.get(row["version_id"],[])
                 row["version_count"]=self.db.execute(

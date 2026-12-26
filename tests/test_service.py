@@ -2156,6 +2156,44 @@ serve(Path(sys.argv[1]),port=0,authentication="required")
         self.assertTrue(bookmarks["items"][0]["bookmarked"])
         self.assertEqual(self.owner_call("GET","/api/v2/navigation-counts")["library"],1)
 
+    def test_library_notes_follow_saved_documents_and_promotion(self):
+        from docsrc.core.catalog import Catalog
+        from docsrc.core.commands import ReviewCommand
+        from docsrc.core.staging import Staging
+        from docsrc.server.markdown_preview import library_preview
+
+        def capture(text,context,handling="retain"):
+            value=envelope(text,context=context,handling=handling)
+            submit(library,LOCAL_OWNER,json.dumps(value).encode())
+
+        with open_installation(self.state) as (installed,db):
+            library=Library(installed,db)
+            catalog=Catalog(library)
+            def notes(**filters):
+                return catalog.search(LOCAL_OWNER,noted=True,dashboard_preview=library_preview,**filters)
+
+            capture("Plain",{"user_note":"   "})
+            capture("Alpha",{"user_note":"First <script>note</script>"})
+            capture("Alpha",{"user_note":"Second"})
+            capture("Beta",{"user_note":"Review first"},"stage")
+            self.assertEqual(notes()["total"],1)
+            alpha,=notes()["items"]
+            self.assertEqual({n["text"] for n in alpha["notes"]},{"First <script>note</script>","Second"})
+            self.assertNotIn("notes",catalog.search(LOCAL_OWNER)["items"][0])
+            staging=Staging(library)
+            candidate,=staging.list(LOCAL_OWNER)["items"]
+            staging.review(LOCAL_OWNER,ReviewCommand("save-noted",candidate["candidate_id"],candidate["revision"],"promote"))
+            self.assertEqual(notes(query="Beta")["items"][0]["notes"][0]["text"],"Review first")
+            capture("Gamma",{"user_context":"Investigate"},"save_and_forward")
+            gamma,=notes(query="Gamma")["items"]
+            self.assertEqual([(n["kind"],n["text"]) for n in gamma["notes"]],[("forward","Investigate")])
+            self.assertEqual(notes(limit=1)["total"],3)
+            self.assertEqual(notes(limit=1,offset=1)["next_offset"],2)
+            self.assertEqual(notes(query="Plain")["items"],[])
+            from docsrc.core.deletion import withdraw
+            withdraw(library,LOCAL_OWNER,alpha["document_id"],alpha["version_id"])
+            self.assertEqual(notes()["total"],2)
+
     def test_capture_bookmark_applies_on_save_and_exact_retry_respects_removal(self):
         self.start()
         self.login()

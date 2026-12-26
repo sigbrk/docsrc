@@ -637,7 +637,7 @@ def check_reader_tab_headers(page):
             header=section.locator(".reader-heading")
             tabs=header.locator(tab_selector)
             if page_id=="library":
-                assert tabs.all_text_contents()==["Documents","Bookmarks","Tags","Withdrawn"]
+                assert tabs.all_text_contents()==["Documents","Bookmarks","Notes","Tags","Withdrawn"]
             page.evaluate("window.scrollTo(0,0)")
             original=header.bounding_box()
             positions=[tab.bounding_box() for tab in tabs.all()]
@@ -666,7 +666,9 @@ def check_library_refresh(page, browser, origin):
     try:
         writer.goto(origin)
         expect(writer.locator("#dashboard-nav")).to_be_visible()
-        writer.evaluate("(capture) => call('/api/v2/captures',capture)",envelope("Live Library arrival"))
+        arrival=envelope("Live Library arrival")
+        arrival["items"][0]["metadata"]={"title":"Live Library arrival"}
+        writer.evaluate("(capture) => call('/api/v2/captures',capture)",arrival)
     finally:
         writer.close()
     page.bring_to_front()
@@ -692,6 +694,16 @@ def check_library_refresh(page, browser, origin):
     date.click()
     expect(rows).to_have_count(1)
     expect(rows.first).to_contain_text("Entry 04")
+
+    page.goto(origin+"/#collection=reference&page=library-page&library=sources")
+    page.locator('[data-library-tab="notes"]').click()
+    expect(page).to_have_url(re.compile("library=notes"))
+    rows.get_by_role("button",name="Read Live Library arrival").click()
+    note=page.locator("#library-results .current-item .library-note")
+    expect(note).to_contain_text("Private review note <script>never()</script>")
+    expect(note.locator("script")).to_have_count(0)
+    page.reload()
+    expect(page.locator('[data-library-tab="notes"]')).to_have_attribute("aria-pressed","true")
 
 
 def check_staging_refresh(page, browser, origin):

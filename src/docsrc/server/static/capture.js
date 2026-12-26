@@ -2734,13 +2734,13 @@ function restoreDashboardParameters(page,route){
     if(libraryBatchBusy)throw Error("Finish the library operation first.");
     const view=route.get("library");
     resetTagSelection();
-    activeLibraryTab=["tags","bookmarks","withdrawn"].includes(view)?view:"sources";
+    activeLibraryTab=["tags","bookmarks","notes","withdrawn"].includes(view)?view:"sources";
     if(activeLibraryTab==="tags"){
       librarySelectedTag=(route.get("tag-path")||"").slice(0,512);
       restoreRouteOption("library-tag-origin",route.get("tag-origin"));
       libraryTagsLoaded=false;
     }
-    if(activeLibraryTab==="sources"||activeLibraryTab==="bookmarks"){
+    if(["sources","bookmarks","notes"].includes(activeLibraryTab)){
       const origin=route.get("library-origin");
       librarySearch={...readSearchRoute(route,"library"),origin:dashboardTagOrigins.includes(origin)?origin:"all",
         sort:restoreRouteOption("library-sort",route.get("library-sort")??desk.preference("library-sort")),
@@ -2814,7 +2814,7 @@ function rememberNavigation(mode="push") {
   if(activePage==="connectors-page")route.set("connector",activeConnectorTab);
   if(activePage==="library-page"){
     route.set("library",activeLibraryTab);
-    if(activeLibraryTab==="sources"||activeLibraryTab==="bookmarks"){
+    if(["sources","bookmarks","notes"].includes(activeLibraryTab)){
       for(const [name,value] of Object.entries(librarySearch))
         if(value&&(name!=="origin"||value!=="all"))route.set("library-"+name,value);
     }else if(activeLibraryTab==="tags"){
@@ -8001,7 +8001,7 @@ async function openCapturedDocument(source,version){
     const epoch=libraryLoadEpoch,collection=selectedCollection;
     const value=chosen.kind==="book"?null:await call("/api/v2/library/"+source+"/versions/"+chosen.version_id+"/preview");
     if(epoch!==libraryLoadEpoch||collection!==selectedCollection||activePage!=="library-page")return;
-    const record={...chosen,source_id:source,bookmarked:data.bookmarked,forwarding_state:data.forwarding_state,
+    const record={...chosen,source_id:source,notes:data.notes,bookmarked:data.bookmarked,forwarding_state:data.forwarding_state,
       research_priority:data.research_priority,
       preview:value?{nodes:value.nodes,truncated:value.body_truncated??value.truncated,images:value.images}:null};
     clearLibrarySelection();results.replaceChildren();
@@ -10163,7 +10163,7 @@ const libraryTagOrigin=()=>field("library-tag-origin").value;
 let libraryTagUpdateRoot="",libraryTagMatchingPaths=[];
 let libraryTagBranches=new Set();
 function syncLibraryTabs(){
-  const tags=activeLibraryTab==="tags",searchable=["sources","bookmarks"].includes(activeLibraryTab);
+  const tags=activeLibraryTab==="tags",searchable=["sources","bookmarks","notes"].includes(activeLibraryTab);
   field("library-layout").dataset.mode=activeLibraryTab;
   field("library-tag-browser").hidden=!tags;
   field("library-tag-context").hidden=!tags;
@@ -10478,7 +10478,7 @@ function operatorToken({facet,value,negative}){
   return (negative?"-":"")+operatorNames[facet]+":"+(/[\s"\\]/.test(value)?JSON.stringify(value):value);
 }
 function queueOptions(prefix){
-  const options={in:["library","staging","bookmarks","inbox","filtered"],sort:[...field(prefix+"-sort").options].map(o=>o.value).filter(Boolean)};
+  const options={in:["library","staging","bookmarks","notes","inbox","filtered"],sort:[...field(prefix+"-sort").options].map(o=>o.value).filter(Boolean)};
   if(prefix==="stage"&&stageView==="audit"){
     options.period=["1d","7d","14d","30d","all"];
     options.outcome=[...field("classifier-audit-outcome").options].map(o=>o.value);
@@ -10590,8 +10590,8 @@ function commitQueue(prefix){
       }
     }
   }
-  const targetView=input.value.match(/(?:^|\s)in:(library|bookmarks|staging|inbox|filtered)(?=\s|$)/i)?.[1]?.toLowerCase();
-  const parsePrefix=targetView?(["library","bookmarks"].includes(targetView)?"library":"stage"):prefix;
+  const targetView=input.value.match(/(?:^|\s)in:(library|bookmarks|notes|staging|inbox|filtered)(?=\s|$)/i)?.[1]?.toLowerCase();
+  const parsePrefix=targetView?(["library","bookmarks","notes"].includes(targetView)?"library":"stage"):prefix;
   const parsed=splitQuery(parsePrefix,input.value,chips,parsePrefix!==prefix);
   const destination=parsed.chips.find(c=>c.facet==="in")?.value;
   parsed.chips=parsed.chips.filter(c=>c.facet!=="in");
@@ -10605,7 +10605,7 @@ function commitQueue(prefix){
   const query=[...parsed.chips.map(operatorToken),parsed.text].filter(Boolean).join(" ");
   if(new TextEncoder().encode(query).length>4096)throw Error("Search exceeds 4096 bytes.");
   if(destination){
-    const libraryView=["library","bookmarks"].includes(destination);
+    const libraryView=["library","bookmarks","notes"].includes(destination);
     const target=libraryView?"library":"stage";
     const route=new URLSearchParams({collection:selectedCollection,page:libraryView?"library-page":"staging-page"});
     route.set(target,({library:"sources",staging:"all"})[destination]||destination);
@@ -10782,7 +10782,7 @@ async function refreshOpenLibrary(sequence){
   const current=()=>activePage==="library-page"&&activeLibraryTab===mode&&
     scope===undoScope()&&libraryApplied===applied&&epoch===libraryLoadEpoch&&
     !document.hidden&&!sessionSuspended&&!librarySelectionLocked()&&!document.querySelector("dialog[open]");
-  if(!["sources","bookmarks"].includes(mode)||!applied||!Number.isSafeInteger(applied.sequence)||
+  if(!["sources","bookmarks","notes"].includes(mode)||!applied||!Number.isSafeInteger(applied.sequence)||
       sequence===applied.sequence||libraryRefreshInFlight||!current())return;
   libraryRefreshInFlight=true;
   try{
@@ -10816,7 +10816,7 @@ async function refreshOpenLibrary(sequence){
       cards.forEach((card,index)=>{
         if(panel.children[index]!==card)panel.insertBefore(card,panel.children[index]||null);
       });
-      if(!cards.length)emptyLibraryResults(panel,mode==="bookmarks");
+      if(!cards.length)emptyLibraryResults(panel,mode);
       if(first.unindexed)append(panel,"p",first.unindexed+" unindexed documents require reconciliation.");
       panel.scrollTop=scroll;
       libraryRows=items;
@@ -10829,9 +10829,10 @@ async function refreshOpenLibrary(sequence){
   finally{libraryRefreshInFlight=false;}
 }
 
-function emptyLibraryResults(panel,bookmarkMode){
+function emptyLibraryResults(panel,mode){
   const filtered=Object.entries(librarySearch).some(([key,value])=>key==="origin"?value!=="all":value);
-  emptyState(panel,bookmarkMode?(filtered?"No matching bookmarks.":"No bookmarks yet."):"No matching saved documents.");
+  if(mode==="notes")return emptyState(panel,filtered?"No matching documents with notes.":"No saved documents with notes yet.");
+  emptyState(panel,mode==="bookmarks"?(filtered?"No matching bookmarks.":"No bookmarks yet."):"No matching saved documents.");
 }
 
 async function library(offset=0,keepSelection=false,refreshTags=true) {
@@ -10847,7 +10848,7 @@ async function library(offset=0,keepSelection=false,refreshTags=true) {
   // Pagination uses the last submitted filter, not unfinished edits in the search form.
   const filters=appendPage?libraryApplied.filters:tagMode?{query:null,author:[],tags:librarySelectedTag?[librarySelectedTag]:[],since:null,until:null,tag_origin:origin}:
     {query:librarySearch.query||null,
-    ...(bookmarkMode?{bookmarked:true}:librarySourceScope?{monitored_source:librarySourceScope.id}:{}),
+    ...(bookmarkMode?{bookmarked:true}:mode==="notes"?{noted:true}:librarySourceScope?{monitored_source:librarySourceScope.id}:{}),
     author:librarySearch.author?[librarySearch.author]:[],
     kind:librarySearch.kind?[librarySearch.kind]:[],
     website:librarySearch.website,sort:librarySearch.sort||"default",
@@ -10891,7 +10892,7 @@ async function library(offset=0,keepSelection=false,refreshTags=true) {
         librarySelection.delete(row.source_id);
       libraryRows.push(row);existing.add(row.source_id);panel.append(renderLibraryCard(row,origin));
     }
-    if(!appendPage&&!libraryRows.length)emptyLibraryResults(panel,bookmarkMode);
+    if(!appendPage&&!libraryRows.length)emptyLibraryResults(panel,mode);
     if(!appendPage&&data.unindexed)append(panel,"p",data.unindexed+" unindexed documents require reconciliation.");
     // The sentinel moves as rows are inserted above it; never follow that movement.
     if(scrollPosition!==null&&window.scrollY!==scrollPosition)window.scrollTo({top:scrollPosition,behavior:"instant"});
@@ -10973,6 +10974,13 @@ function renderLibraryCard(row,origin,historical=false){
     libraryBookmarkControl(controls,row);
   }
   if(row.kind!=="book")documentMetaLine(section,"library",row.metadata.authors,row.date_key||row.metadata.published_at);
+  for(const note of row.notes||[]){
+    if(historical&&note.version_id!==row.version_id)continue;
+    const label=note.kind==="forward"?"User context for forwarding":"Capture note";
+    const block=append(section,"div","");block.className="library-note";
+    append(block,"strong",label+(note.version_id!==row.version_id?" · Earlier version":""));
+    expandableSource(block,target=>append(target,"p",note.text).className="staged-tweet-text reading-text");
+  }
   if(row.semantic_summary&&row.kind!=="book")append(section,"p",row.semantic_summary).className="source-summary";
   const automated=new Set(row.metadata.automated_tags||[]);
   const assigned=(row.metadata.tags||[]).filter(tag=>origin==="all"||

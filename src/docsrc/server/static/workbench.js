@@ -549,7 +549,7 @@ const desk=(()=>{
     return pending;
   }
   function layout(q){
-    const special=!q.stage&&!["sources","bookmarks"].includes(activeLibraryTab);
+    const special=!q.stage&&!["sources","bookmarks","notes"].includes(activeLibraryTab);
     const mode=special?"feed":q.mode.value;
     const split=mode==="split"&&!mobileReader();
     const full=!!active(q)&&q.full;
