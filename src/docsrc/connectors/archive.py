@@ -15,6 +15,7 @@ from uuid import uuid4
 
 from docsrc.core.commands import Actor, Conflict
 from docsrc.core import admission_classifier as classifier
+from docsrc.core.admission_policy import disposition, uncertain
 from docsrc.core.io_steps import IO
 from docsrc.core.retention import identity_digest
 from docsrc.core.staging import Staging, StagingCapacityExceeded
@@ -72,19 +73,37 @@ def archive_account(account, options):
                                       if options.get(k) is not None})
 
 
-def needs_staging(state):
-    """Check the frozen work first, including migrated, date-split X archives."""
-    if state["pending"] and state["pending"][0].get("admission"):
-        return True
-    if not state["pending"] and state.get("exhausted") and not state.get("prefetched"):
+def needs_staging(db,row,state,definition,publication):
+    """Use the same admission policy as intake, including retained and lookahead pages."""
+    if state["pending"]:
+        entry=state["pending"][0].get("admission")
+        if entry:
+            return classifier.may_need_staging(db,row["collection"],"connector-"+row["generation"],
+                                               entry,state["admission_plan"])
+        # X freezes admission at discovery. Substack resolves the byline after retrieval.
+        if definition.kind=="twitter":
+            return False
+    elif state.get("prefetched") or (state.get("exhausted") and "verify_cursor" not in state):
+        # Promote already paid pages locally. Check their frozen head on the next step.
         return False
-    if (state.get("recovery") or state.get("options",{})).get("normal_processing"):
-        return True
+    return listing_needs_staging(db,row,state,definition,publication)
+
+
+def listing_needs_staging(db,row,state,definition,publication):
+    """A new page uses current rules, which can differ from the frozen head."""
+    normal=(state.get("recovery") or state.get("options",{})).get("normal_processing")
     shared=state.get("shared_backfill")
-    if shared and not state["pending"]:
+    if not normal:
+        if not shared or not publication.enabled:
+            return False
         reached=state.get("oldest_at") or state.get("resumed_from")
-        return not reached or datetime.fromisoformat(reached)>=datetime.fromisoformat(shared["begin"])
-    return False
+        if reached and datetime.fromisoformat(reached)<datetime.fromisoformat(shared["begin"]):
+            return False
+    if definition.kind=="substack" and (publication.author_overrides or publication.author_policies):
+        return True
+    _,config=classifier.settings(db,row["collection"])
+    policy=publication.resolve_policy(definition.resolve_policy(config.defaults))
+    return disposition(policy,uncertain())!="archive"
 
 
 def checkpoint(kind, now, options):
@@ -568,6 +587,7 @@ class ArchiveManager:
             json_extract(state,'$.quota_endpoint') AS quota_endpoint,
             json_extract(state,'$.anchor') AS started_at,
             json_extract(state,'$.oldest_at') AS oldest_at,
+            json_extract(state,'$.last_page') AS last_page,
             json_extract(state,'$.resumed_from') AS resumed_from,
             json_extract(state,'$.replay_pause') AS replay_pause,
             json_extract(state,'$.options') AS options,
@@ -599,6 +619,7 @@ class ArchiveManager:
             return None
         fields=dict(row)
         fields["options"]=json.loads(fields["options"] or "{}")
+        fields["last_page"]=json.loads(fields["last_page"]) if fields["last_page"] else None
         if fields["target_reached"]:
             fields["pending"]=0
         fields["shared_backfill"]=json.loads(fields["shared_backfill"]) if fields["shared_backfill"] else None
@@ -630,8 +651,10 @@ class ArchiveManager:
         if (row["status"]=="running" and row["last_error"] and not row["waiting_for_quota"]
                 and row["due_at"]>stamp(now)):
             blocking={"reason":"archive_retry","until":row["due_at"]}
-        if fields.pop("waiting_for_staging") and row["status"]=="running":
+        if (capacity:=fields.pop("waiting_for_staging")) and row["status"]=="running":
             blocking={"reason":"staging_capacity","until":row["due_at"]}
+            if isinstance(capacity,str):  # Older checkpoints stored only a flag.
+                blocking["capacity"]=json.loads(capacity)
         return {**fields, "counts":json.loads(row["counts"]),
                 "last_error":current_http_reference(json.loads(row["last_error"]),now) if row["last_error"] else None,
                 "waiting_for_quota":bool(row["waiting_for_quota"]),
@@ -893,14 +916,17 @@ class ArchiveManager:
                     pending=len(latest["pending"]),pages=latest["pages"],counts=latest["counts"])
         return self.scheduler._view(self.scheduler._row(row["instance_id"]))
 
-    def _wait_for_staging(self,row,live):
+    def _wait_for_staging(self,row,live,usage):
         # Update only the scheduling fields. Preserve paid pages, cursors,
         # frozen decisions and any parallel work already checkpointed.
         due=stamp(self.clock()+timedelta(seconds=30))
+        capacity={k:usage[k] for k in ("capacity_reasons","items","max_items","inbox_items",
+                                       "set_aside_items","transient_items","other_candidate_items")}
         with self.db:
             self.db.execute("""UPDATE connector_archives SET due_at=?,
-                state=json_set(json_remove(state,'$.waiting_for_quota'),'$.waiting_for_staging',1)
-                WHERE job_id=? AND revision=? AND status='running'""",(due,row["job_id"],row["revision"]))
+                state=json_set(json_remove(state,'$.waiting_for_quota'),'$.waiting_for_staging',json(?))
+                WHERE job_id=? AND revision=? AND status='running'""",
+                (due,encoded(capacity),row["job_id"],row["revision"]))
         if live:
             live.finish("deferred",code="staging_capacity",wait_reason="staging_capacity",due_at=due)
 
@@ -1033,11 +1059,12 @@ class ArchiveManager:
                     self.scheduler._owner(actor, scope)
                     self.library.recover()
                     self.library.require_promotion_fence(scope)
-                    if needs_staging(state) and Staging(self.library).capacity(actor,scope)["backpressure"]:
+                    check_capacity=needs_staging(self.db,row,state,definition,publication)
+                    if check_capacity and (usage:=Staging(self.library).capacity(actor,scope))["backpressure"]:
                         if not active:
                             # Publish one ladder entry on transition, not on
                             # every local check while the queue remains full.
-                            self._wait_for_staging(row,None if state.get("waiting_for_staging") else start())
+                            self._wait_for_staging(row,None if state.get("waiting_for_staging") else start(),usage)
                         continue
                     state.pop("waiting_for_staging",None)
                     if recovery:
@@ -1047,6 +1074,10 @@ class ArchiveManager:
                     phase="lookahead"
                     ahead=(adapter.prefetch(state) if backend and pipeline.PAGE not in active
                            and getattr(adapter,"prefetch_backend",None)==backend else None)
+                    if (ahead and not check_capacity and listing_needs_staging(self.db,row,state,definition,publication)
+                            and Staging(self.library).capacity(actor,scope)["backpressure"]):
+                        # Let the direct save finish without paying for a page we cannot process.
+                        ahead=None
                     if lookahead and candidate["due_at"]>current and not ahead:
                         continue
                     if (overlap or listings_only) and state["pending"] and not ahead:
@@ -1206,10 +1237,11 @@ class ArchiveManager:
                         return None
                     if not self.matches(row):
                         return None
-                    if isinstance(error,StagingCapacityExceeded) and Staging(self.library).capacity(actor,scope)["backpressure"]:
+                    if (isinstance(error,StagingCapacityExceeded)
+                            and (usage:=Staging(self.library).capacity(actor,scope))["backpressure"]):
                         # A live poll can fill the last slot while the classifier
                         # runs. No new stage receipt was created in this case.
-                        self._wait_for_staging(row,live)
+                        self._wait_for_staging(row,live,usage)
                         continue
                     from .scheduler import _poll_error_code, _poll_error_detail
                     from docsrc.acquisition.network import NetworkFailure

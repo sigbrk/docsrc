@@ -1659,6 +1659,17 @@ def classify_staged_steps(library,actor: Actor,collection: str,items: list[tuple
     return {"classified":classified,"skipped":len(items)-classified,"reasons":dict(reasons),"dispositions":dict(routed)}
 
 
+def may_need_staging(db,collection: str,principal: str,entry: dict,plan: dict) -> bool:
+    """Conservative capacity preflight. Admission still validates the binding at commit."""
+    prior=_read(db,collection,principal,entry["request_id"])
+    if prior is not None:
+        # Review, Set aside and delivery copies all consume Staging space.
+        return prior["outcome"]!="archive"
+    policy,_=_policy(plan,entry)
+    revision,_=settings(db,collection)
+    return disposition(policy,uncertain(),stale=revision!=plan["classifier"]["revision"])!="archive"
+
+
 def decision(db,collection: str,principal: str,entry: dict,plan: dict) -> dict|None:
     if "classifier" not in plan:
         return None

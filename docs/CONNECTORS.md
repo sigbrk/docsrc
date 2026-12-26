@@ -852,12 +852,22 @@ On an existing source card, open **Historical archival**. Choose **Archive histo
 - On X, inherit or override the timeline and post/thread lookup backends for this scan. The normal hybrid page buffer applies.
 - **Edit archive** extends an active or paused scan to an earlier date or all available history. A paused job stays paused. **Extend archive** saves an earlier cutoff for a completed scan that reached its previous cutoff. The extension stays paused until you choose **Resume archive**, which continues with the unprocessed portion of the boundary page. A provider that ran out of pages has no continuation. Starting a new scan can repeat paid page requests.
 
-With **Apply normal source processing**, a full Staging queue puts archival
-and date recovery on hold. The source card and progress ladder show **Staging
-full**. The scheduler checks for space every 30 seconds and resumes from the
-retained item. The archive keeps its cursor and buffered pages. It cannot
-evict other candidates to make room, even under the oldest-first policy.
-**Archive only** and live polling keep their usual behavior.
+**Automatic · Archive everything** saves directly to the Library, even when
+Staging is full. This also applies within the normal processing dates of a
+converted backfill. Items already fetched keep their original processing rules.
+If a page may require review, Set aside or a delivery copy, a full Staging
+queue holds that archive or date recovery. The source card shows **Staging
+full**, the limit reached, retained item counts and a **Space recheck** timer.
+The scheduler checks locally every 30 seconds and resumes from the retained
+item when space is available. The archive keeps its cursor and buffered pages.
+It cannot evict other candidates to make room, even under the oldest-first
+policy. **Archive only** and live polling keep their usual behavior.
+
+On X, **Pages** counts timeline pages, including pages with no eligible posts.
+The latest page summary shows its fingerprint, dates, estimated credits and
+how many posts were selected before checking for existing saves. Pages with
+only reposts or posts outside the archive dates can advance pagination while
+**Oldest processed** stays empty.
 
 The card shows separate live and archive progress. **Telemetry → Overview** combines the ladders. Pausing live monitoring for a source leaves its archive running. Pausing the connector stops both. Cancelling an archive discards its checkpoint and keeps accepted items. **Skip failed post & resume** records an omission when a pending item cannot be recovered.
 

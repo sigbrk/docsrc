@@ -325,6 +325,7 @@ class TwitterHistory:
             state["counts"]["skipped"]+=page["counts"]["skipped"]
             state.pop("admission_plan",None)
             state["page_newest"]=page.get("page_newest")
+            state["last_page"]=page.get("last_page")
             for key in ("pending","cursor","seen","pages","exhausted","admission_plan"):
                 if key in page:
                     state[key]=page[key]
@@ -578,6 +579,11 @@ class TwitterHistory:
             return
         if phase=="page":
             page,current=value
+            # Keep one compact explanation of what the committed cursor crossed,
+            # including pages that selected no author posts for processing.
+            summary=dict(page.metrics,number=state["pages"]+1,
+                outside_window=page.skipped_outside_window,other_authors=page.skipped_other_author,
+                selected=0) if page.metrics else None
             if (not current and not state.get("search_until") and not page.scanned
                     and not page.filtered_page and not state.get("confirm_empty")):
                 state["check_profile"]=True
@@ -601,6 +607,7 @@ class TwitterHistory:
                     # A wholly empty profile needs an explicit operator check.
                     if not state.get("confirm_empty"):
                         state["confirm_empty"]=True
+                        state["last_page"]=summary
                         state["pages"]+=1
                         return
                     if not current:
@@ -652,8 +659,10 @@ class TwitterHistory:
             if admissions:
                 self.scheduler.freeze_recovery_page(self,state,admissions)
             state["counts"]["skipped"]+=skipped
+            if summary:
+                summary["selected"]=len(pending)
             remember_page(state,page.signature)
-            state.update(pending=pending,cursor=page.next_cursor,seen=seen,pages=state["pages"]+1,
+            state.update(last_page=summary,pending=pending,cursor=page.next_cursor,seen=seen,pages=state["pages"]+1,
                          exhausted=page.next_cursor is None)
             state.pop("retry_page",None)
             if state["exhausted"] and not pending and "verify_cursor" not in state:

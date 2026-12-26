@@ -3748,6 +3748,7 @@ function archiveStatus(parent,item,source,desired){
   }
   if(job.has_paused_archive)quietText(section,"Finish or cancel recovery to restore the saved archive position.");
   const status=source.protected&&job.status==="running"?"On hold · protected":archiveProgressStatus(item,job);
+  const capacityWait=job.wait?.reason==="staging_capacity";
   const next=job.wait?job.wait.until:job.last_error||job.verification_pending?job.due_at:null;
   const failure=archiveErrorInfo(item.definition.kind,source);
   const error=failure&&{...failure,retry_at:job.status==="running"?next:null};
@@ -3770,13 +3771,26 @@ function archiveStatus(parent,item,source,desired){
        detail:job.fallback_reason,warning:true,...job.fallback_error}):"—"]]:[]),
     (run||job.shared_backfill||job.options?.normal_processing)?["Results",recoverySummary(job.counts)]:["Archived",formatNumber(job.counts.saved)+" saved · "+formatNumber(job.counts.existing)+" already saved · "+formatNumber(job.counts.skipped)+" skipped"],
     ["Oldest processed",job.oldest_at?compactStamp(job.oldest_at):"—"],
-    ["Next check",job.status==="running"&&item.enabled?(Date.parse(next)>Date.now()?slotStamp(next):"Now"):"—"],
+    [capacityWait?"Space recheck":"Next check",job.status==="running"&&item.enabled?(Date.parse(next)>Date.now()?slotStamp(next):"Now"):"—"],
     ...(item.definition.kind==="twitter"?[
       ["Resumed from",job.resumed_from?compactStamp(job.resumed_from):"—"],
       ["History verification",job.verification_pending?"TwexAPI will recheck FxTwitter pages when available":"—"],
       ["Pagination",job.cursor_restarted?"Restarted after a rejected cursor · saved posts are reused":"—"]]:[])]);
 
+  if(capacityWait){
+    const capacity=job.wait.capacity;
+    const detail=capacity?[stagingCapacityReasons(capacity),
+      formatNumber(capacity.items)+" / "+formatNumber(capacity.max_items)+" retained items",
+      retainedCapacityBreakdown(capacity)].filter(Boolean).join(" · "):"";
+    const action=capacity?.capacity_reasons?.includes("free_disk")?"Free disk space on the server.":
+      "Free space in Staging or raise the applicable limit.";
+    quietText(section,[detail,action+" The archive checks for space every 30 seconds and resumes automatically."].filter(Boolean).join(". ")).classList.add("warning-text");
+  }
   if(item.definition.kind==="twitter"){
+    const page=job.last_page;
+    if(page)quietText(section,[timelineDetails(page),page.other_authors?formatNumber(page.other_authors)+" from other authors":"",
+      page.outside_window?formatNumber(page.outside_window)+" outside the archive dates":"",
+      formatNumber(page.selected)+" selected for processing"].filter(Boolean).join(" · "));
     const begin=run?.begin||job.options?.begin||sourceProfile(twitterEndpoint(source)).joined_at;
     timelineCoverage(section,source,begin,run?.end||job.started_at,job.oldest_at||job.resumed_from,
       run?"Recovery":job.options?.begin?"Archive":"Since account creation");
@@ -3817,14 +3831,14 @@ function archiveWaitLabel(reason,backend,limit){
     provider_cooldown:"Provider rate-limit cooldown",
     provider_backoff:"Waiting after a provider error",
     archive_retry:"Waiting to retry",
-    staging_capacity:"Staging full · Free space in Inbox or Set aside to resume automatically",
+    staging_capacity:"Staging full",
     provider_pacing:"Waiting for provider request spacing",
     archive_pacing:"Archive request spacing"+spacing,
     live_poll:"Next slot reserved for a scheduled poll",
     live_poll_due:"Live polling has the next turn",
     live_poll_active:"Live poll in progress",
     live_batch:"Waiting for live intake to finish"
-  })[reason]||"Waiting to continue";
+  })[reason]||(reason?"Waiting · "+humanLabel(reason):"Waiting for archive scheduler");
   return [provider,message].filter(Boolean).join(" · ");
 }
 function connectorFailureLine(parent,message,error,record=null){
@@ -5573,7 +5587,7 @@ function livePollView(item,run,history=false){
     if(spacing)tone="neutral";
     row("end",ended,archive?"Archive waiting":run.code==="provider_pacing"?pollWaitLabel(item,run):"No source due",
         [waiting?"Manual poll waiting":reason||(run.fallback_reason?"":"No request sent"),run.fallback_reason,
-         timed&&Date.parse(run.due_at)>now?"Eligible "+pollDue(run.due_at,now):""].filter(Boolean).join(" · "),tone,null,
+         timed&&Date.parse(run.due_at)>now?(run.wait_reason==="staging_capacity"?"Space recheck ":"Eligible ")+pollDue(run.due_at,now):""].filter(Boolean).join(" · "),tone,null,
         run.fallback_reason?{step:"Fallback",detail:run.fallback_reason,warning:true,...run.fallback_error}:null);
   }else if(run.outcome==="interrupted"){
     state="Interrupted";tone="warn";

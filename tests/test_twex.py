@@ -1209,11 +1209,71 @@ class TwexTest(unittest.TestCase):
         for t in (0,1,30,60):
             job=self.step(t)
             self.assertEqual(job["wait"]["reason"],"staging_capacity",job)
+            capacity=job["wait"]["capacity"]
+            self.assertEqual(capacity["capacity_reasons"],["items"])
+            self.assertEqual((capacity["items"],capacity["max_items"],capacity["inbox_items"]),(1,1,1))
             self.assertEqual(job["pages"],0)
         self.assertEqual(self.calls,[])
         self.assertEqual(stage.capacity(LOCAL_OWNER)["evicted_count"],0)
         stage.review(LOCAL_OWNER,action("free-slot",existing,"discard"))
         self.assertEqual(self.complete_range()["counts"]["staged"],1)
+
+    def test_full_staging_allows_normal_direct_save(self):
+        self.start_range(normal=True,admission="auto_save")
+        stage,existing=self.fill_staging()
+        self.assertEqual(self.complete_range()["counts"]["saved"],1)
+        self.assertEqual(self.db.execute("SELECT disposition FROM connector_items").fetchone()[0],"saved")
+        self.assertEqual(stage.show(LOCAL_OWNER,existing.candidate_id)["state"],"inbox")
+        self.assertEqual(stage.capacity(LOCAL_OWNER)["evicted_count"],0)
+
+    def test_full_staging_allows_frozen_direct_save_but_holds_new_review_pages(self):
+        from test_staging import action
+        item=self.s.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",admission_default="auto_save",
+            settings={"backend":"twexapi","hybrid_threads":True,"accounts":[{"author_url":"https://x.com/Fixture",
+            "media":"none","enabled":False,"include_thread":True,"initial_archive":{"normal_processing":True}}]}))
+        item=self.s.control(LOCAL_OWNER,item["id"],item["revision"],enabled=True)
+        self.archive_slice()  # balance
+        self.s.get=lambda *_:json.dumps({"code":200,"status":node(42),"thread":[node(42)]}).encode()
+        first=json.dumps({"data":[tweet()],"has_next_page":True,"next_cursor":"next"}).encode()
+        second=json.dumps({"data":[tweet("43")],"has_next_page":False}).encode()
+        with patch.object(twex.network,"fetch",side_effect=[first,second]) as fetch:
+            self.assertEqual(self.archive_slice()["pending"],1)
+            stage,existing=self.fill_staging()
+            definition=ScheduleDefinition.model_validate({**item["definition"],"admission_default":"stage"})
+            self.s.configure(LOCAL_OWNER,definition,expected_revision=item["revision"])
+            self.assertEqual(self.archive_slice("twexapi")["queued_pages"],0)
+            for _ in range(6):
+                job=self.archive_slice()
+                if job["wait"]:
+                    break
+            self.assertEqual(job["counts"]["saved"],1,job)
+            self.assertEqual(job["wait"]["reason"],"staging_capacity",job)
+            self.assertEqual(fetch.call_count,1)
+            stage.review(LOCAL_OWNER,action("free-slot",existing,"discard"))
+            self.assertEqual(self.archive_slice()["pages"],2)
+            self.assertEqual(fetch.call_args.kwargs["json_body"]["next_cursor"],"next")
+
+    def test_full_staging_respects_frozen_page_after_settings_change(self):
+        from docsrc.core import admission_classifier as classifier
+        from test_staging import action
+        self.start_range(normal=True,admission="auto_save")
+        self.step(0)
+        data=json.dumps({"data":[tweet()],"has_next_page":False}).encode()
+        with patch.object(twex.network,"fetch",return_value=data) as fetch:
+            self.assertEqual(self.step(10)["pending"],1)
+            stage,existing=self.fill_staging()
+            # A classifier revision change sends an undecided frozen item to review,
+            # even if the current source would otherwise save automatically.
+            revision,config=classifier.settings(self.db,"reference")
+            classifier.configure(self.s.library,LOCAL_OWNER,"reference",revision,config)
+            waiting=self.step(20)
+            self.assertEqual(waiting["wait"]["reason"],"staging_capacity",waiting)
+            self.assertEqual(waiting["pending"],1)
+            stage.review(LOCAL_OWNER,action("free-slot",existing,"discard"))
+            resumed=self.step(51)
+            self.assertEqual(resumed["counts"]["staged"],1)
+            self.assertEqual(fetch.call_count,1)
+            self.assertEqual(stage.capacity(LOCAL_OWNER)["evicted_count"],0)
 
     def test_full_staging_does_not_block_archive_only(self):
         self.start_range(normal=False)
@@ -1741,6 +1801,8 @@ class TwexTest(unittest.TestCase):
                 self.assertEqual(len(lookups),2)
                 self.assertEqual(state()["cursor"],"twexapi:next1")
                 self.assertEqual([p["cursor"] for p in state()["prefetched"]],["twexapi:next2","twexapi:next3"])
+                self.assertEqual(state()["last_page"]["number"],1)
+                self.assertEqual([p["last_page"]["number"] for p in state()["prefetched"]],[2,3])
                 self.assertTrue(state()["pending"][1]["responses"])
             finally:
                 release.set()
@@ -1751,6 +1813,7 @@ class TwexTest(unittest.TestCase):
             self.s=Scheduler(self.s.library,get=thread,clock=lambda:self.now)
             for _ in range(35):
                 job=self.archive_slice()
+                self.assertEqual(job["last_page"]["number"],job["pages"])
                 if job["status"]!="running":
                     break
             self.assertEqual(job["status"],"completed",job)
@@ -1984,7 +2047,13 @@ class TwexTest(unittest.TestCase):
             job=self.step(5)
             self.assertEqual(job["pending"],0)
             self.assertEqual(job["status"],"running")
-            self.assertEqual(self.step(10)["pending"],1)
+            metrics=job["last_page"]
+            self.assertEqual((metrics["number"],metrics["returned"],metrics["filtered_reposts"],metrics["selected"]),(1,2,2,0))
+            self.assertEqual(metrics["estimated_credits"],10)
+            next_job=self.step(10)
+            self.assertEqual(next_job["pending"],1)
+            self.assertEqual(next_job["last_page"]["selected"],1)
+            self.assertNotEqual(metrics["signature"],next_job["last_page"]["signature"])
             services=self.s.list(LOCAL_OWNER)[0]["backend_telemetry"]
             recent=next(b["recent"] for b in services if b["id"]=="twexapi")
             self.assertEqual([r["timeline"]["number"] for r in recent if r["phase"]=="timeline"],[2,1])

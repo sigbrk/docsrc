@@ -1422,6 +1422,81 @@ serve(Path(sys.argv[1]),0,authentication="required")
 """)
         self.login()
 
+    def test_resume_date_split_archive_with_full_staging(self):
+        """An old capacity wait must drain via the service without a manual poll."""
+        from datetime import timedelta
+        from docsrc.connectors.archive import stamp
+        from docsrc.connectors.base import ScheduleDefinition
+        from docsrc.connectors.scheduler import Scheduler
+        from docsrc.core.staging import Staging
+        from test_staging import command,packet
+        from test_twex import tweet
+        from test_twitter_timeline import node
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            stage=Staging(lib)
+            stage.configure_limits(LOCAL_OWNER,"reference",max_items=1,max_bytes=1048576,overflow="oldest-first")
+            existing=stage.stage(LOCAL_OWNER,command("inbox",packet("inbox")))
+            scheduler=Scheduler(lib)
+            item=scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",settings={
+                "backend":"twexapi","hybrid_threads":True,"accounts":[{"author_url":"https://x.com/Fixture",
+                "media":"none","include_thread":True,"initial_archive":{},
+                "policy":{"admission":"automatic","archive":"all","delivery_enabled":False}}]}))
+            scheduler.control(LOCAL_OWNER,item["id"],item["revision"],enabled=True)
+            now=scheduler.clock()
+            date=now.replace(microsecond=0)-timedelta(days=10)
+            later=stamp(now+timedelta(hours=1))
+            counts=json.loads(db.execute("SELECT counts FROM connector_runtime").fetchone()[0])
+            member,=counts["author_schedule"].values()
+            member.update(due_at=later,last_completed_end=stamp(now))
+            state=json.loads(db.execute("SELECT state FROM connector_archives").fetchone()[0])
+            state.update(joined=True,shared_backfill={"begin":stamp(now-timedelta(days=180)),"end":stamp(now)},
+                pages=290,cursor="twexapi:resume",waiting_for_staging=1,resumed_from=stamp(now-timedelta(days=9)),
+                selected_backend="twexapi",last_backend="twexapi",balance_checked=True)
+            with db:
+                db.execute("UPDATE connector_runtime SET counts=?,due_at=?",(json.dumps(counts),later))
+                db.execute("UPDATE connector_archives SET state=?,due_at=?",(json.dumps(state),stamp(now)))
+        page=json.dumps({"data":[dict(tweet(),created_at=date.isoformat())],"has_next_page":False}).encode()
+        thread=json.dumps({"code":200,"status":node(42,date=date),"thread":[node(42,date=date)]}).encode()
+        self.start(launcher=f"""import sys
+from pathlib import Path
+from docsrc.server import runtime
+from docsrc.acquisition import twex
+root=Path(sys.argv[1])
+twex.key=lambda state:"synthetic"
+def fetch(url,size,host,**kw):
+    assert url==twex.PAGE and kw["json_body"]["next_cursor"]=="resume"
+    with (root/"calls").open("a") as f: f.write("page\\n")
+    return {page!r}
+def fx(url,size,host):
+    assert host==twex.FX and "/2/thread/42" in url
+    with (root/"calls").open("a") as f: f.write("lookup\\n")
+    return {thread!r}
+twex.network.fetch=fetch
+scheduler=runtime.Scheduler
+runtime.Scheduler=lambda lib:scheduler(lib,get=fx)
+runtime.serve(root,0,authentication="required")""")
+        self.login()
+        deadline=time.monotonic()+12
+        while True:
+            item,=self.owner_call("GET","/api/v2/collections/reference/connectors/status")["items"]
+            job=item["authors"][0]["archive"]
+            if job["status"]!="running" or ((job["wait"] or {}).get("reason")=="staging_capacity"
+                    and datetime.fromisoformat(job["due_at"])>now+timedelta(seconds=10)):
+                break
+            self.assertLess(time.monotonic(),deadline,job)
+            time.sleep(.1)
+        self.assertEqual(job["status"],"completed",job)
+        self.assertEqual((job["pages"],job["counts"]["saved"]),(291,1))
+        self.assertEqual(datetime.fromisoformat(job["oldest_at"]),date)
+        self.assertEqual((self.state/"calls").read_text().splitlines(),["page","lookup"])
+        self.stop()
+        with open_installation(self.state) as (i,db):
+            self.assertEqual(db.execute("SELECT disposition FROM connector_items").fetchone()[0],"saved")
+            stage=Staging(Library(i,db))
+            self.assertEqual(stage.show(LOCAL_OWNER,existing.candidate_id)["state"],"inbox")
+            self.assertEqual(stage.capacity(LOCAL_OWNER)["evicted_count"],0)
+
     def test_backend_parallelism_reaches_service_workers(self):
         from docsrc.connectors import archive
         from docsrc.connectors.base import ScheduleDefinition

@@ -1749,7 +1749,9 @@ async function assertArchiveHttpInspector(page,publication){
           if(stagingFull){
             item.enabled=true;
             const due_at=new Date(Date.now()+30000).toISOString();
-            source.archive={...source.archive,fallback_reason:null,due_at,wait:{reason:"staging_capacity",until:due_at}};
+            source.archive={...source.archive,fallback_reason:null,due_at,
+              last_page:{...timeline,selected:0,outside_window:1},wait:{reason:"staging_capacity",until:due_at,
+                capacity:{items:50,max_items:50,inbox_items:12,set_aside_items:38,capacity_reasons:["items"]}}};
             item.live_polls=[{...item.live_polls[0],id:"test-capacity",buffered:false,outcome:"deferred",due_at,
               wait_reason:"staging_capacity",steps:[item.live_polls[0].steps[0]]}];
           }else if(throttled){
@@ -1997,7 +1999,11 @@ async function assertArchiveHttpInspector(page,publication){
       await checkFailure(card.getByRole("button",{name:"TwexAPI HTTP 401",exact:true}));
       stagingFull=true;
       await page.evaluate(()=>refreshConnectors());
-      await card.locator(".watched-author:visible").getByText(/Staging full .*Free space in Inbox or Set aside/).first().waitFor({timeout:4000});
+      const waitingAuthor=card.locator(".watched-author:visible");
+      await waitingAuthor.getByText("Staging full",{exact:true}).first().waitFor({timeout:4000});
+      await waitingAuthor.getByText("Space recheck",{exact:true}).waitFor({timeout:4000});
+      await waitingAuthor.getByText(/50 \/ 50 retained items.*12 Inbox.*38 set aside.*30 seconds/).waitFor({timeout:4000});
+      await waitingAuthor.getByText(/Page 149.*24 RTs filtered.*1 outside the archive dates.*0 selected/).waitFor({timeout:4000});
       stagingFull=false;
       throttled=true;
       await page.evaluate(()=>refreshConnectors());
