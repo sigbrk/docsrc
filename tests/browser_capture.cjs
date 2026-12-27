@@ -2178,7 +2178,22 @@ async function assertArchiveHttpInspector(page,publication){
           const gap=parent.querySelector("[data-kind=catchup]").textContent;
           for(const label of ["Open gap · TwexAPI catch-up","Cursor saved","3 posts","#feedfacefeedface"])
             if(!gap.includes(label))throw Error(gap);
-          if(!parent.querySelector("[data-kind=verified]").textContent.includes("Checked by TwexAPI"))throw Error("Missing paid span");
+          if(!parent.querySelector("[data-kind=verified]").textContent.includes("TwexAPI verified"))throw Error("Missing paid span");
+          const dates=[0,1,2,3,4,5].map(h=>new Date(Date.parse(begin)+h*3600000).toISOString());
+          const checks=[
+            {kind:"inferred",evidence:"inferred"},{kind:"live",evidence:"unknown"},
+            {kind:"live",evidence:"fxtwitter"},{kind:"live",evidence:"twexapi"},
+            {kind:"archive",method:"search",evidence:"twexapi"}];
+          renderAuthorTimeline(parent,item,source,{head:dates[0],cursors:[],segments:checks.map((r,i)=>({
+            ...r,begin:dates[i],end:dates[i+1],posts:3}))});
+          const ladder=parent.querySelector(".xt-flow");
+          const tags=Array.from(ladder.querySelectorAll(".xt-interval .state-pill"),n=>n.innerText);
+          if(tags.join("|")!=="Inferred|Provider unknown|FxTwitter only|TwexAPI verified|TwexAPI verified")
+            throw Error("Unexpected evidence labels "+tags);
+          const marks=[...ladder.children].map(li=>getComputedStyle(li.querySelector("i"),"::before").background);
+          if(new Set([marks[0],marks[2],marks[3]]).size!==3||marks[3]!==marks[4])throw Error("Coverage markers are ambiguous");
+          ladder.style.width="300px";
+          if(ladder.scrollWidth>ladder.clientWidth+1)throw Error("Coverage markers overflow");
           delete source.freshness;
           item.live_polls=["archive","scheduled"].map((origin,i)=>({origin,source_ref:"demo",started_at:end,
             steps:[{phase:i?"thread":"timeline",host:i?"api.fxtwitter.com":"api.twexapi.io",seconds:40,at:end}]}));

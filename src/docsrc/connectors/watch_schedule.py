@@ -118,7 +118,7 @@ def new_state(definition: ScheduleDefinition,config: WatchSettings,account: Watc
               created: str,due: str) -> dict:
     initial_floor(definition,account,created)
     return {"created_at":created,"cursor":None,"due_at":due,"window_begin":None,
-            **({"live_totals":{},"coverage_intervals":{}} if definition.kind=="twitter" else {}),
+            **({"live_totals":{},"coverage_intervals":{},"coverage_providers_seeded":True} if definition.kind=="twitter" else {}),
             "window_end":None,"last_completed_end":None,"last_attempt":None,"last_success":None,
             "failure_count":0,"coverage":None,"error_code":None,"counts":{"page":{},"window":None},
             "rate_per_day":None,"interval_seconds":interval(definition,config,account,{})}

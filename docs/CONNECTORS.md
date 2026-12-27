@@ -625,8 +625,20 @@ action under **Live monitoring**.
 Completed intervals stay with the author after older recovery reports expire.
 A compatible search covering part of a gap leaves the remaining dates open.
 On upgrade Docsrc reconstructs coverage from retained live windows, archive
-checkpoints, verification positions and completed recoveries. **Live monitoring
-· inferred** marks older dates supported only by a rolling checkpoint.
+checkpoints, verification positions and completed recoveries. The ladder
+splits a row where the evidence changes, even within a single live interval.
+
+| Label | Evidence for those dates |
+| --- | --- |
+| **Inferred** | Only a rolling checkpoint survives. The gray dotted line marks this estimate. |
+| **Provider unknown** | A scan was recorded, but the retained records cannot identify its provider for the whole interval. |
+| **FxTwitter only** | FxTwitter scanned this period and there is no recorded TwexAPI check. |
+| **TwexAPI verified** | A TwexAPI timeline scan, catch-up, dated search or recovery checked the interval. |
+
+A later FxTwitter scan preserves the TwexAPI label on overlapping dates.
+Thread and media requests do not change the labels. Upgrading an existing
+author uses local records and costs no credits.
+
 An unconfirmed gap can contain saved posts. A quiet period alone does not
 establish a gap, and a completed scan cannot guarantee the provider returned
 every post. **Copy debug info** includes the intervals under

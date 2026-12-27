@@ -529,7 +529,7 @@ def _decode_page(raw: bytes, response: dict, metrics: dict, *, handle: str, begi
     # that fresh request with the parked paid cursor.
     from .twex import PREFIX
     actual=None if cursor and cursor.startswith(PREFIX) and provider=="fxtwitter" else cursor
-    metrics.update(window_begin=begin.isoformat(), window_end=end.isoformat(),
+    metrics.update(listing_backend=provider,window_begin=begin.isoformat(), window_end=end.isoformat(),
                    request_cursor_id=fingerprint(actual)[:16] if actual else None,
                    next_cursor_id=fingerprint(bottom)[:16] if bottom else None)
     # A failover may legitimately cover the same IDs at the other service.

@@ -314,6 +314,7 @@ class TwexTest(unittest.TestCase):
             self.assertEqual(next(s["total"] for s in run["steps"] if s["phase"]=="page"),0)
             self.assertEqual(debug["live"]["trace"]["pages"][0]["decision"],"crossed_window")
             self.assertEqual(debug["live"]["trace"]["credits"],130)
+            self.assertEqual([s["evidence"] for s in self.timeline(item)["segments"] if s["kind"]=="live"],["twexapi"])
             self.assertEqual(item["authors"][0]["coverage"],"provider_window")
 
     def test_live_sample_counts_included_reposts_once_across_restarts(self):
@@ -815,6 +816,8 @@ class TwexTest(unittest.TestCase):
         self.assertNotIn(twex.THREAD,self.calls)
         self.assertTrue(any("/statuses" in url for url in self.calls))
         self.assertTrue(any("/2/thread/42" in url for url in self.calls),self.calls)
+        self.assertEqual([(s["kind"],s["evidence"]) for s in self.timeline(item)["segments"] if s.get("evidence")],
+                         [("archive","twexapi"),("live","fxtwitter")])
         self.assertEqual(self.s.list(LOCAL_OWNER)[0]["authors"][0]["effective_backend"],"twitter")
         # The newer live discovery awaiting review can't supersede this archived save.
         self.assertEqual(datetime.fromisoformat(self.timeline(item)["latest_saved_published_at"]),NOW-timedelta(hours=1))
@@ -931,6 +934,62 @@ class TwexTest(unittest.TestCase):
         self.assertEqual(gaps(),[])
         self.assertEqual(len(state["coverage_intervals"]["recovered"]),1)
 
+    def test_coverage_provider_boundaries_and_rechecks(self):
+        def t(hour):
+            return (NOW+timedelta(hours=hour)).isoformat()
+        state=dict(created_at=t(0),counts={"window":None},coverage_intervals={})
+        for a,b,provider in [(0,3,"twitter"),(2,4,"twexapi"),(3,5,"twitter"),(5,6,"mixed")]:
+            twitter_coverage.settle_window(state,dict(begin=t(a),end=t(b),backend=provider))
+        twitter_coverage.settle_window(state,dict(begin=t(0),end=t(6),spot_check=True,sample_limited=True))
+        twitter_coverage.record(state,"recovered",t(0),t(1))
+        rows=_segments(state,{},{})[1]
+        self.assertEqual([(r["begin"],r["end"],r["evidence"]) for r in rows[1:-1]],[
+            (t(0),t(1),"twexapi"),(t(1),t(2),"fxtwitter"),(t(2),t(4),"twexapi"),
+            (t(4),t(5),"fxtwitter"),(t(5),t(6),"unknown")])
+
+    def test_coverage_upgrade_existing_merged_intervals_once(self):
+        item=self.s.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="from_now",
+            settings={"backend":"twexapi","accounts":[{"author_url":"https://x.com/Fixture","media":"none"}]}))
+        def t(hour):
+            return archive.stamp(NOW+timedelta(hours=hour))
+        def run(a,b,host,number=1,cursor=None,next_id=None):
+            page=dict(number=number,window_begin=t(a),window_end=t(b),request_cursor_id=cursor,next_cursor_id=next_id)
+            return dict(source="https://x.com/fixture",started_at=t(b),outcome="complete",
+                        coverage="continuation" if next_id else "provider_window",
+                        steps=[dict(phase="discovery",workload="live"),dict(phase="timeline",status=200,host=host,timeline=page),
+                               dict(phase="thread",status=200,host=twex.FX)])
+        root=json.loads(self.db.execute("SELECT counts FROM connector_runtime").fetchone()[0])
+        member=root["author_schedule"]["https://x.com/fixture"]
+        member.pop("coverage_providers_seeded")
+        member.update(last_completed_end=t(6),last_timeline_backend="twexapi",
+                      coverage_intervals={"live":[[t(0),t(6)]],"recovered":[[t(-2),t(-1)]]})
+        member["counts"]["window"]=dict(begin=t(5),end=t(6),pages=1,backend="twitter")
+        root["live_polls"]=[run(4,5,twex.HOST,2,"a"),run(4,5,twex.HOST,next_id="a"),run(3,4,twex.FX),
+                            run(2,3,twex.HOST,2,"missing"),dict(run(1,2,twex.HOST),outcome="failed"),
+                            dict(run(0,1,twex.FX),source="https://x.com/other")]
+        with self.db:
+            self.db.execute("UPDATE connector_runtime SET counts=?",(json.dumps(root),))
+        for _ in range(2):
+            recover_interrupted_polls(self.db)
+            rows=self.timeline(item)["segments"]
+            self.assertEqual([(archive.stamp(datetime.fromisoformat(r["begin"])),r["evidence"]) for r in rows if r.get("evidence")],
+                [(t(-2),"twexapi"),(t(0),"unknown"),(t(3),"fxtwitter"),(t(4),"twexapi"),(t(5),"fxtwitter")])
+            with self.db:
+                self.db.execute("UPDATE connector_runtime SET counts=json_remove(counts,'$.live_polls')")
+        self.assertEqual(self.calls,[])
+
+    def test_coverage_archive_listing_ignores_lookup_backend(self):
+        def t(n):
+            return (NOW-timedelta(days=n)).isoformat()
+        state=dict(created_at=t(0),counts={"window":None},coverage_intervals={})
+        job=dict(anchor=t(0),oldest_at=t(2),last_backend="fxtwitter",
+                 last_page=dict(returned=3,estimated_credits=15,oldest_eligible=t(2),request_cursor_id=None))
+        twitter_coverage.settle_archive(state,job)
+        job.update(oldest_at=t(4),last_backend="twexapi",last_page=dict(returned=4,oldest_eligible=t(4),
+                   listing_backend="fxtwitter",listing_end=t(2),request_cursor_id="next"))
+        twitter_coverage.settle_archive(state,job)
+        self.assertEqual([r["evidence"] for r in _segments(state,{},{})[1][1:-1]],["fxtwitter","twexapi"])
+
     def test_coverage_uses_only_settled_windows_and_matching_recoveries(self):
         def t(n):
             return (NOW-timedelta(days=n)).isoformat()
@@ -950,7 +1009,8 @@ class TwexTest(unittest.TestCase):
         self.complete_range()
         def recovered():
             return [r for r in self.timeline(item)["segments"] if r["kind"]=="recovered"]
-        self.assertEqual(recovered(),[dict(begin=self.params["begin"],end=self.params["end"],posts=1,kind="recovered")])
+        self.assertEqual(recovered(),[dict(begin=self.params["begin"],end=self.params["end"],posts=1,
+                                           kind="recovered",evidence="twexapi")])
         key='$.author_schedule."https://x.com/fixture".coverage_intervals'
         before=list(self.calls)
         with self.db:
@@ -976,6 +1036,7 @@ class TwexTest(unittest.TestCase):
         self.assertEqual([r.get("method",r["kind"]) for r in rows],[
             "earlier","search","pagination","inferred","unverified","inferred","unverified","inferred","pending"])
         self.assertEqual([r["begin"] for r in rows if r.get("handoff")],[t(-3)])
+        self.assertEqual([r.get("evidence") for r in rows[1:4]],["twexapi","unknown","inferred"])
 
     def test_archive_ladder_uses_method_cutoff_and_preserves_recovery(self):
         head=NOW.isoformat()
@@ -2501,6 +2562,8 @@ class TwexTest(unittest.TestCase):
         self.assertEqual(self.poll()["authors"][0]["live_totals"],expected)
         self.s.get=lambda *_:page()
         self.assertEqual(self.poll()["authors"][0]["live_totals"],expected)
+        rows=self.timeline(self.s.list(LOCAL_OWNER)[0])["segments"]
+        self.assertEqual([r["evidence"] for r in rows if r["kind"]=="live"],["fxtwitter"])
         root=json.loads(self.db.execute("SELECT counts FROM connector_runtime").fetchone()[0])
         root["author_schedule"]["https://x.com/fixture"].pop("live_totals")
         with self.db:

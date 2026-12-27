@@ -50,6 +50,14 @@ class TwitterArchiveError(ValueError):
     """Locally generated, safe diagnostic for an archive acquisition failure."""
 
 
+def _link_listing(previous,page):
+    """Keep an exact date boundary for a settled timeline continuation."""
+    if (previous and page and page.get("request_cursor_id") and
+            page["request_cursor_id"]==previous.get("next_cursor_id") and
+            page.get("listing_backend")==previous.get("listing_backend") and previous.get("oldest_eligible")):
+        page["listing_end"]=previous["oldest_eligible"]
+
+
 def search_boundary(job):
     """Exclusive end. Include the last processed second for equal timestamps."""
     if job.get("searched_to"):
@@ -508,6 +516,8 @@ class TwitterHistory:
             state["counts"]["skipped"]+=page["counts"]["skipped"]
             state.pop("admission_plan",None)
             state["page_newest"]=page.get("page_newest")
+            if not page.get("search"):
+                _link_listing(state.get("last_page"),page.get("last_page"))
             state["last_page"]=page.get("last_page")
             for key in ("pending","cursor","seen","pages","exhausted","admission_plan","empty_probe"):
                 if key in page:
@@ -827,6 +837,8 @@ class TwitterHistory:
             # Raw rows matter here. A page made entirely of filtered RTs
             # carries real timeline evidence and can safely advance.
             prior=state.get("last_page") or {}
+            if not recovery:
+                _link_listing(prior,summary)
             # Older versions advanced through raw empty pages. Even the
             # first empty after upgrading may already be a repeat.
             legacy=(current and current.startswith(twex.PREFIX) and prior.get("returned")==0

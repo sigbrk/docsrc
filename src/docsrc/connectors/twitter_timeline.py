@@ -48,7 +48,7 @@ def _segments(state, job, parked):
     def saved(method):
         for left,right in intervals.get(method,[]):
             cover(left,right,method)
-    for method in ("inferred","pagination","search","live","verified","recovered"):
+    for method in ("inferred","pagination","search","live","verified","recovered","fx_scan","twex_scan"):
         saved(method)
     # Exception ranges override a rolling live watermark. Only the part
     # actually repaired by a compatible search can supersede a shortfall.
@@ -79,28 +79,37 @@ def _segments(state, job, parked):
     for start,end in zip([None,*boundaries],[*boundaries,None]):
         for label in ends.get(start,()):
             active.remove(label)
-            previous=True
+            if label in priority:
+                previous=True
         active.extend(starts.get(start,()))
-        if active:
-            status=max(active,key=priority.index)
-        elif not end:
-            status="pending"
-        elif not start:
-            status="earlier"
-        else:
-            status="gap" if previous or start>=head else "unexplored"
+        # Scan evidence can split a range, never create coverage on its own.
+        status=next((label for label in reversed(priority) if label in active),None)
+        if not status:
+            if not end:
+                status="pending"
+            elif not start:
+                status="earlier"
+            else:
+                status="gap" if previous or start>=head else "unexplored"
         row=dict(begin=start.isoformat() if start else None,end=end.isoformat() if end else None,
                  kind=status,posts=0)
+        if status in ("search","recovered","verified"):
+            row["evidence"]="twexapi"
+        elif status in ("live","pagination"):
+            row["evidence"]="twexapi" if "twex_scan" in active else "fxtwitter" if "fx_scan" in active else "unknown"
+        elif status=="unverified" and "fx_scan" in active and "twex_scan" not in active:
+            row["evidence"]="fxtwitter"
         if status=="gap":
             row["reason"]="No completed scan recorded"
         elif status=="unverified":
             row["reason"]="History ended early" if shortfall.get("begin") and instant(shortfall["begin"])<=start<instant(shortfall["end"]) else "Awaiting verification"
         elif status=="inferred":
+            row["evidence"]="inferred"
             row["reason"]="Estimated from the last completed live check"
         if status in ("gap","unexplored","unverified") and recovery and repair_begin<=start and end<=repair_end:
             row.update(kind="gap",reason="Date recovery "+job["status"])
         if (rows and start not in (floor,head) and rows[-1].get("method",rows[-1]["kind"])==row["kind"]
-                and rows[-1].get("reason")==row.get("reason")):
+                and rows[-1].get("reason")==row.get("reason") and rows[-1].get("evidence")==row.get("evidence")):
             rows[-1]["end"]=row["end"]
             continue
         if status in ("pagination","search"):
@@ -164,7 +173,7 @@ def _upgrade_limits(definition):
 def _archived_dates(db,instance,key):
     # Project dates and summaries only. An archive can contain several pages
     # of private, buffered media, including another parked checkpoint.
-    fields=("anchor","oldest_at","resumed_from","searched_to","search","search_until",
+    fields=("anchor","oldest_at","resumed_from","searched_to","search","search_until","last_page",
             "options","target_reached","skipped_failed","recovery","recovery_history")
     paths=[prefix+"."+k for prefix in ("$","$.paused_archive.state") for k in fields]
     row=db.execute("""SELECT json_extract(state,"""+",".join("?" for _ in paths)+"""),
@@ -203,9 +212,10 @@ def seed_freshness(db: sqlite3.Connection) -> None:
         for key,state in states.items():
             if twitter_freshness.upgrade_tail(state):
                 changed=True
-            if "coverage_intervals" not in state:
+            if "coverage_intervals" not in state or not state.get("coverage_providers_seeded"):
                 job,parked=_archived_dates(db,row["id"],key)
-                twitter_coverage.reconstruct(state,job,parked,by_key.get(key))
+                runs=[r for r in root.get("live_polls",()) if isinstance(r,dict) and r.get("source")==key]
+                twitter_coverage.reconstruct(state,job,parked,by_key.get(key),runs)
                 changed=True
         seed_totals={key for key,s in states.items() if "live_totals" not in s}
         members={key:s["created_at"] for key,s in states.items()

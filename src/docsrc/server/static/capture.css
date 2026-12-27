@@ -1216,10 +1216,15 @@ time:is([data-relative="compact"],[data-relative="slot"]){white-space:nowrap;fon
 .xt-flow i:before{content:"";position:absolute;top:15px;bottom:-15px;width:2px;background:var(--mark)}
 .xt-flow li:last-child i:before{bottom:10px}
 .xt-flow i:after{content:"";position:absolute;top:10px;width:10px;height:10px;border-radius:50%;background:var(--mark);box-shadow:0 0 0 3px var(--surface)}
-.xt-flow [data-kind=live]{--mark:var(--good)}
+.xt-flow .xt-interval{display:flex;align-items:center;flex-wrap:wrap;gap:3px 9px}
+.xt-flow .xt-interval .state-pill{font-size:11px;line-height:1.45;padding:2px 6px;max-width:100%;white-space:normal}
+.xt-flow [data-evidence=twexapi]{--mark:var(--good)}
+.xt-flow [data-evidence=fxtwitter] .state-pill{color:var(--accent);background:color-mix(in srgb,var(--accent) 12%,transparent)}
+.xt-flow :is([data-evidence=inferred],[data-evidence=unknown]){--mark:var(--muted)}
+.xt-flow :is([data-evidence=inferred],[data-evidence=fxtwitter]) i:after{background:var(--surface);border:2px solid var(--mark);box-sizing:border-box}
+.xt-flow [data-evidence=inferred] i:before{background:repeating-linear-gradient(var(--mark) 0 2px,transparent 2px 6px)}
 .xt-flow [data-kind=checking]{--mark:var(--info,var(--accent))}
 .xt-flow [data-kind=checking] i:after{outline:2px solid var(--mark);outline-offset:2px}
-.xt-flow :is([data-kind=recovered],[data-kind=verified]){--mark:var(--info,var(--good))}
 .xt-flow :is([data-kind=earlier],[data-kind=unexplored],[data-kind=pending]){--mark:var(--muted)}
 .xt-flow :is([data-kind=gap],[data-kind=unverified],[data-kind=catchup]){--mark:var(--warn)}
 .xt-flow :is([data-kind=gap],[data-kind=unverified],[data-kind=catchup]) strong{color:var(--warn)}

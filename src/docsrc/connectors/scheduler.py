@@ -2187,6 +2187,8 @@ class Scheduler:
         if lease.reconcile or lease.definition.initial_mode=="backfill" or lease.definition.kind=="youtube":
             plan["backfill_reached"]=oldest
         if isinstance(result,TwitterPage):
+            if result.listing_backend:
+                plan["listing_backend"]="twitter" if result.listing_backend=="fxtwitter" else result.listing_backend
             if lease.definition.initial_mode=="backfill":
                 plan["backfill_page"]={"has_older":result.has_older,"oldest":plan["backfill_reached"]}
             if result.live_page:
@@ -2649,8 +2651,9 @@ class Scheduler:
                     state.pop("freshness_catchup",None)
                 if window.get("initial_backfill"):
                     remember_page(state,plan.get("page_signature"))
-                    twitter_coverage.settle_window(state,window)
-                provider=state.get("last_timeline_backend")
+                # A buffered page can settle after another listing or thread
+                # request. Attribute it to the transport that decoded it.
+                provider=plan.get("listing_backend") or state.get("last_timeline_backend")
                 if page:=plan.get("live_page"):
                     trace=state.get("live_trace",{})
                     if trace.get("end")!=window["end"] or trace.get("begin")!=window["begin"]:
@@ -2670,6 +2673,8 @@ class Scheduler:
                     window.setdefault("backend",provider)
                     if window["backend"]!=provider:
                         window["backend"]="mixed"
+                if window.get("initial_backfill"):
+                    twitter_coverage.settle_window(state,window)
                 if provider=="twitter":
                     ts.note_fallback(state,window,ws.settings(lease.definition),
                                      previous=previous_reached,continuation=continuation,cursor=lease.cursor)

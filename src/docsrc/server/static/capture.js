@@ -5413,8 +5413,13 @@ function renderAuthorTimeline(host,item,source,data,error=false){
     const joined=estimated?job.account_joined:confirmed;
     const full=job&&!job.options?.begin&&(!job.dated||job.search)&&!job.recovery||data.full_history;
     const labels={earlier:full?"Start of full archive":"Before monitoring",unexplored:"Unexplored",gap:"Unconfirmed gap",recovered:"Manual recovery",
-      catchup:"Open gap · TwexAPI catch-up",verified:"Checked by TwexAPI",inferred:"Live monitoring · inferred",
+      catchup:"Open gap · TwexAPI catch-up",verified:"Live verification",inferred:"Live monitoring",
       backfill:"Backfill",archive:"Archive",unverified:"Unverified interval",live:"Live monitoring",checking:"Open live window",pending:"Since last check"};
+    const evidenceLabels={
+      inferred:["Inferred","Only the last completed checkpoint survives for this period."],
+      unknown:["Provider unknown","A scan was recorded, but the retained data cannot identify a single provider for these dates."],
+      fxtwitter:["FxTwitter only","FxTwitter scanned this interval. No completed TwexAPI check is recorded."],
+      twexapi:["TwexAPI verified","TwexAPI checked these dates. The provider may still have omitted posts."]};
     const day=new Intl.DateTimeFormat(undefined,{dateStyle:"medium"});
     const clock=new Intl.DateTimeFormat(undefined,{timeStyle:"medium"});
     const total=data.segments.reduce((sum,s)=>sum+s.posts,0);
@@ -5449,7 +5454,17 @@ function renderAuthorTimeline(host,item,source,data,error=false){
         kind==="pending"?(source.live_checked_at?"Since last check":"Awaiting first check"):method||labels[kind];
       const missing=["gap","unverified"].includes(kind);
       const showReason=missing||kind==="catchup";
-      append(detail,"strong",showReason?note:marker||note);
+      const heading=append(detail,"div","");
+      heading.className="xt-interval";
+      append(heading,"strong",showReason?note:marker||note);
+      const evidence=segment.evidence||(kind==="inferred"?"inferred":
+        kind==="verified"||kind==="recovered"||segment.method==="search"?"twexapi":
+        kind==="live"||kind==="archive"?"unknown":null);
+      if(evidenceLabels[evidence]){
+        line.dataset.evidence=evidence;
+        const [label,hint]=evidenceLabels[evidence];
+        badge(heading,label,evidence==="twexapi"?"good":"neutral").title=hint;
+      }
       const count=append(line,"span",plural(posts,"post"));
       if(begin&&end&&(missing||["unexplored","inferred","live","verified","recovered","archive"].includes(kind))){
         const recheck=!missing&&kind!=="unexplored";
@@ -5470,7 +5485,7 @@ function renderAuthorTimeline(host,item,source,data,error=false){
       const duration=minutes>=1440?Math.floor(minutes/1440)+" d "+Math.floor(minutes/60%24)+" h":
         Math.floor(minutes/60)+" h "+minutes%60+" min";
       const gap=kind==="catchup"&&source.freshness?.catchup;
-      append(detail,"small",[marker&&marker!==note?(showReason?marker:note):"",segment.handoff?"Switched to dated search here":"",
+      append(detail,"small",[marker&&!marker.startsWith(note)?(showReason?marker:note):"",segment.handoff?"Switched to dated search here":"",
         end?"Until "+exactDateFormat.format(new Date(end)):"To now",
         showReason?duration:"",segment.reason,
         gap&&freshnessInfo(source).label,gap&&"Cursor saved",
@@ -5491,7 +5506,7 @@ function renderAuthorTimeline(host,item,source,data,error=false){
       }
       if(!data.cursors.length)append(content,"small","No saved cursors.").className="xt-cursor";
     }
-    quietText(content,"Coverage shows completed scans. Counts use distinct dated posts in this source’s intake records. Gaps may contain saved posts."+
+    quietText(content,"TwexAPI verified means the provider checked those dates. Any provider can miss posts. Counts show distinct dated posts in local intake, including posts in gaps."+
       (data.undated_receipts?" "+plural(data.undated_receipts,"undated receipt")+" excluded.":""));
     if(job?.status==="paused"&&job.replay_pause==="empty_pages")
       quietText(content,"An empty page stopped the archive. The cursor was kept, but that page had no posts to date.").classList.add("warning-text");
