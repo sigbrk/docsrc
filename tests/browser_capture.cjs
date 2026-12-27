@@ -1778,6 +1778,7 @@ async function assertArchiveHttpInspector(page,publication){
         if(showFallback){
           const item=data.items[0],source=item.authors[0],reason="TwexAPI HTTP 401";
           source.freshness={status:"suspected",reason:"empty",can_verify:!!balance,samples:32};
+          source.discovery={latest_published_at:new Date(Date.now()-330*60000).toISOString()};
           const timeline={number:149,returned:25,filtered_reposts:24,signature:"0123456789ab",estimated_credits:125,
             oldest:"2026-01-02T12:00:00Z",newest:"2026-01-03T12:00:00Z"};
           source.timeline_sample={pages:1,returned:timeline.returned,reposts:timeline.filtered_reposts};
@@ -1865,9 +1866,10 @@ async function assertArchiveHttpInspector(page,publication){
         await sourceDialog.evaluate(panel=>{
           const {host,item,source,data}=panel.timeline;
           renderAuthorTimeline(host,item,source,{...data,latest_saved_published_at:"2025-12-25T11:58:00Z"});
-          const saved=panel.querySelector(".author-latest-saved");
-          if(saved.scrollWidth>saved.clientWidth+1||saved.offsetHeight>parseFloat(getComputedStyle(saved).lineHeight)+1)
-            throw Error("Saved post date exceeded one line");
+          const latest=panel.querySelector(".author-latest-discovered");
+          if(latest.innerText!=="Latest 5 h 30 min ago"||latest.scrollWidth>latest.clientWidth+1||
+             latest.offsetHeight>parseFloat(getComputedStyle(latest).lineHeight)+1)
+            throw Error("Missing inline discovery time: "+latest.innerText);
           renderAuthorTimeline(host,item,source,data);
         });
       }
@@ -1878,11 +1880,12 @@ async function assertArchiveHttpInspector(page,publication){
         const date="2026-01-02T10:30:00Z";
         renderAuthorTimeline(host,item,source,{...data,latest_saved_published_at:date});
         const latest=panel.querySelector(".sheet-pair .author-latest-saved");
-        if(latest.innerText!=="Latest "+shortDate(date)||!latest.offsetHeight)throw Error("Missing saved post publication time");
+        if(latest.innerText!=="Latest saved "+shortDate(date)||!latest.closest(".sheet-note")||!latest.offsetHeight)
+          throw Error("Missing saved post publication time");
         const recent=new Date(Date.now()-330*60000).toISOString();
         renderAuthorTimeline(host,item,source,{...data,latest_saved_published_at:recent});
-        if(latest.innerText!=="Latest 5 h 30 min ago"||!latest.querySelector("time")?.title||
-           latest.offsetHeight>parseFloat(getComputedStyle(latest).lineHeight)+1)throw Error("Missing inline relative saved time");
+        if(latest.innerText!=="Latest saved 5 h 30 min ago"||!latest.querySelector("time")?.title)
+          throw Error("Missing relative saved time");
         if(!panel.querySelector('[data-author-command="verify"]')||!panel.innerText.includes("Post freshness"))
           throw Error("Missing post freshness controls");
         renderAuthorTimeline(host,item,source,data);

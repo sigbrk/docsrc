@@ -104,6 +104,7 @@ class TwitterHistory:
         self.actor=actor
         self.collection=definition.collection
         self.author=canonical_author(account.author_url).rsplit("/",1)[-1]
+        self.sample_times=()
 
     @staticmethod
     def initial_checkpoint():
@@ -895,6 +896,11 @@ class TwitterHistory:
                 admissions=[(item,e) for item,e in admissions if e in pending]
             if admissions:
                 self.scheduler.freeze_recovery_page(self,state,admissions)
+            # A recovery can request a different subset than live monitoring.
+            live=next(a for a in self.config.accounts if canonical_author(a.author_url)==canonical_author(self.account.author_url))
+            self.sample_times=tuple(int(item.published_at.timestamp()) for item in page.items
+                                    if (live.include_replies or not item.is_reply)
+                                    and (live.include_reposts or not item.is_repost))
             state["counts"]["skipped"]+=skipped
             if summary:
                 summary["selected"]=len(pending)

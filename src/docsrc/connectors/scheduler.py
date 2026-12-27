@@ -614,6 +614,8 @@ def recover_interrupted_polls(db: sqlite3.Connection) -> None:
             WHERE lease_until IS NOT NULL AND instance_id IN (
                 SELECT i.id FROM connector_instances i WHERE NOT EXISTS (
                     SELECT 1 FROM collection_transfers t WHERE t.collection=i.collection))""")
+        from .twitter_timeline import seed_freshness
+        seed_freshness(db)
 
 
 def recover_batches(library: Library, *, instance_id: str | None = None, now: datetime | None = None) -> None:
@@ -2185,18 +2187,21 @@ class Scheduler:
                     (result.coverage!="continuation" or
                      lease.page==1 and getattr(self.registry[lease.definition.kind],"newest_first",False))):
                 target["live_checked_at"]=_stamp(lease.end)
-            discovery=target.setdefault("discovery",{})
-            if latest:
-                discovery["latest_published_at"]=max(discovery.get("latest_published_at") or latest,latest)
-            if entries:
-                discovery["last_new_at"]=_stamp(self.clock())
             if isinstance(result,TwitterPage):
                 if lease.usage_lane!="history":
                     cached=self.twitter_counts(lease.definition.collection) if self.twitter_counts else {}
                     twitter_freshness.observe(target,accounting["window"],result,cached.get(lease.author_key),
                                               self.clock(),late=late)
+                else:
+                    twitter_freshness.add_history(target.setdefault("freshness",{}),result.eligible_times)
                 twitter_health.record_efficiency(accounting,self.clock(),pages=1,new_posts=len(fresh),
                                                  usable=result.usable)
+            # Compare the live head against the prior discovery before advancing it.
+            discovery=target.setdefault("discovery",{})
+            if latest:
+                discovery["latest_published_at"]=max(discovery.get("latest_published_at") or latest,latest)
+            if entries:
+                discovery["last_new_at"]=_stamp(self.clock())
             self.db.execute("UPDATE connector_runtime SET counts=? WHERE instance_id=?",(_json(accounting),lease.instance_id))
             self.db.execute("UPDATE connector_batches SET state='ready' WHERE work_id=? AND state='writing'",
                             (work_id,))

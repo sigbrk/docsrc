@@ -1,11 +1,13 @@
-"""Date segments and cursor markers for the open X author inspector only."""
+"""X publication history for the author inspector and posting cadence."""
 from bisect import bisect_right
 from datetime import datetime, timedelta
 import json
+import sqlite3
 
 from docsrc.acquisition.tweet_identity import live_status_id
 from docsrc.core.staging import _status_date
 from .scheduler import _routed_intake
+from . import twitter_freshness, watch_schedule
 from .twitter_debug import _POST_FIELDS, author_state, _token
 
 
@@ -111,12 +113,18 @@ def _segments(state, job, parked):
     return edges,rows,head,base.get("begin")
 
 
-def _count_posts(db,row,root,key,since,edges,rows):
+def _records(db,row,root,members):
     # Read the full source ledger, not the clipboard's bounded receipt sample.
     # One ID can have multiple revisions and both staged and saved receipts.
     sql,args=_routed_intake(row,root)
-    records=db.execute(sql+f"""
-        SELECT {_POST_FIELDS},s.saved AND d.id IS NOT NULL AS saved
+    if len(members)==1:
+        where="s.author_key=? AND s.observed_at>=?"
+        params=next(iter(members.items()))
+    else:
+        where="s.author_key IN (SELECT key FROM json_each(?))"
+        params=(json.dumps(members),)
+    return db.execute(sql+f"""
+        SELECT {_POST_FIELDS},s.saved AND d.id IS NOT NULL AS saved,s.author_key,s.post_type,s.observed_at
         FROM routed s
         LEFT JOIN stage_candidates c ON c.id=s.candidate_id AND c.collection=s.collection
         LEFT JOIN stage_payloads p ON p.id=c.input_payload AND p.collection=s.collection AND p.candidate_id=c.id
@@ -127,16 +135,59 @@ def _count_posts(db,row,root,key,since,edges,rows):
         LEFT JOIN versions v ON v.id=r.version_id
         LEFT JOIN documents d ON d.id=v.document_id AND d.collection=s.collection
              AND d.visibility='active' AND d.namespace='tweet_status'
-        WHERE s.author_key=? AND s.observed_at>=?""",(*args,key,since))
+        WHERE {where}""",(*args,*params))
+
+
+def _publication(ident,published,locator):
+    ident=ident or live_status_id(locator)
+    instant=datetime.fromisoformat(published or _status_date("https://x.com/i/web/status/"+ident))
+    if instant.utcoffset() is None:
+        raise ValueError("Undated publication")
+    return ident,instant
+
+
+def seed_freshness(db: sqlite3.Connection) -> None:
+    """Once per membership, reuse dated receipts without advancing live coverage."""
+    for row in db.execute("""SELECT i.*,r.counts FROM connector_instances i
+            JOIN connector_runtime r ON r.instance_id=i.id
+            WHERE json_extract(i.definition,'$.kind')='twitter' AND json_valid(r.counts)
+              AND NOT EXISTS (SELECT 1 FROM collection_transfers t WHERE t.collection=i.collection)"""):
+        root=json.loads(row["counts"])
+        states=root.get("author_schedule",{})
+        members={key:s["created_at"] for key,s in states.items()
+                 if not s.get("freshness",{}).get("history_seeded")}
+        if not members:
+            continue
+        accounts=json.loads(row["definition"])["settings"]["accounts"]
+        skip_replies={watch_schedule.watch_key(a["author_url"],"twitter") for a in accounts
+                      if a.get("include_replies") is False}
+        batches={key:set() for key in members}
+        for ident,published,locator,_,key,kind,observed in _records(db,row,root,members):
+            if observed<members[key] or (kind=="reply" and key in skip_replies):
+                continue
+            try:
+                instant=_publication(ident,published,locator)[1]
+                batches[key].add(int(instant.timestamp()))
+            except (ValueError,TypeError,OverflowError,OSError):
+                continue
+            if len(batches[key])>=twitter_freshness.MAX_SAMPLE:
+                twitter_freshness.add_history(states[key].setdefault("freshness",{}),batches[key])
+                batches[key].clear()
+        for key,batch in batches.items():
+            model=states[key].setdefault("freshness",{})
+            twitter_freshness.add_history(model,batch)
+            model["history_seeded"]=True
+        db.execute("UPDATE connector_runtime SET counts=? WHERE instance_id=?",
+                   (json.dumps(root,separators=(",",":")),row["id"]))
+
+
+def _count_posts(db,row,root,key,since,edges,rows):
     missing=0
     seen=set()
     latest_saved=None
-    for ident,published,locator,saved in records:
+    for ident,published,locator,saved,*_ in _records(db,row,root,{key:since}):
         try:
-            if not ident:
-                ident=live_status_id(locator)
-            date=published or _status_date("https://x.com/i/web/status/"+ident)
-            instant=datetime.fromisoformat(date)
+            ident,instant=_publication(ident,published,locator)
             index=bisect_right(edges,instant)
         except (ValueError,TypeError,OverflowError):
             missing+=1

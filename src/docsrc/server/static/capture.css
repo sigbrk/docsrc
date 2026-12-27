@@ -1363,7 +1363,7 @@ time:is([data-relative="compact"],[data-relative="slot"]){white-space:nowrap;fon
 .inspection-sheet .sheet-head h3 a{color:inherit;text-decoration:none}
 .inspection-sheet :is(.sheet-value,.sheet-rows,.sheet-split,.sheet-title h4,.sheet-head h3,.sheet-note,.author-log h5,.author-log summary>span:last-child,.xt-flow li>div:nth-child(3)){font-family:var(--desk-prose)}
 .inspection-sheet .sheet-value{min-height:1.2em}
-.inspection-sheet .author-latest-saved{white-space:nowrap;font-size:clamp(16px,2.6cqi,28px)}
+.inspection-sheet .author-latest-discovered{white-space:nowrap;font-size:clamp(16px,2.6cqi,28px)}
 .inspection-sheet .sheet-rows dd,.inspection-sheet .sheet-value time{font-variant-numeric:tabular-nums}
 .inspection-sheet .sheet-head h3 a:hover{text-decoration:underline}
 .sheet-head .status-title>svg{color:var(--accent)}
@@ -1409,7 +1409,7 @@ time:is([data-relative="compact"],[data-relative="slot"]){white-space:nowrap;fon
 .author-positions .xt-lanes{margin-top:12px}
 .author-positions small{display:block;color:var(--muted);font-size:12px}
 @container inspection (max-width:650px){
-  .inspection-sheet .author-latest-saved{font-size:clamp(14px,5cqi,20px)}
+  .inspection-sheet .author-latest-discovered{font-size:clamp(14px,5cqi,20px)}
   #dashboard .author-log>h5 .sheet-tabs{margin:0;flex-basis:100%;justify-content:space-between}
   .author-log .sheet-split>div{min-height:4em}
   #dashboard .author-log summary{grid-template-columns:7.2em minmax(0,1fr) 1em}

@@ -5352,7 +5352,7 @@ function renderAuthorTimeline(host,item,source,data,error=false){
   if(sheet){
     const latest=sheet.querySelector(".author-latest-saved");
     const published=data?.latest_saved_published_at;
-    latest.replaceChildren(published?dateStamp(published,"Latest "):error?"Latest unavailable":data?"No dated saves":"Latest …");
+    latest.replaceChildren(published?dateStamp(published,"Latest saved "):error?"Latest saved unavailable":data?"Latest saved —":"Latest saved …");
     latest.title="Newest saved post by publication date"+(published?" · "+exactDateFormat.format(new Date(published)):"");
     latest.setAttribute("aria-label",latest.title);
     const diagnostics=sheet.querySelector(".author-positions");
@@ -5912,10 +5912,13 @@ function freshnessSummary(health){
 function freshnessInfo(source){
   const f=source.freshness||{};
   const [label,tone,reason]=({
-    learning:["Learning","neutral","Waiting for 21 distinct publication times spanning at least a day."],
+    learning:["Learning","neutral",f.intervals<20?"Observed "+plural(f.intervals,"posting interval")+". Estimates need 20 intervals and at least a day of history.":
+      "Observed "+connectorMinutes(Math.floor((f.span_seconds||0)/60))+" of posting history. Estimates need at least 24 hours."],
+    waiting:["Awaiting live data","neutral","Posting intervals are available. Waiting for a dated post from live monitoring."],
     normal:["Typical","good","The gap since the latest eligible post fits this author's recent posting pattern."],
     quiet:["Unusually quiet","neutral","This gap exceeds 95% of recent posting intervals."],
     suspected:["Possible gap","warn",({empty:"Repeated empty timeline responses.",silence:"Longer silence than 99% of recent posting intervals.",
+      unchanged:"No new activity since the previous TwexAPI check.",
       profile:"The cached post count rose while the eligible timeline stood still. Reposts can also raise this count."})[f.reason]],
     verified:["Checked","good","The TwexAPI sample found no late posts. A single page cannot prove complete coverage."],
     inconclusive:["Inconclusive","warn","TwexAPI returned no eligible posts. The previous live checkpoint was kept."],
@@ -7179,7 +7182,8 @@ function inspectXAuthor(panel,card,item,source,{poll,pause,remove,tier,status,in
   const checked=source.live_checked_at?compactStamp(source.live_checked_at,"Checked "):"No live check yet";
   const next=document.createDocumentFragment();
   next.append(!item.enabled?"Connector paused":!source.enabled?"Monitoring paused":"Next poll ",
-    item.enabled&&source.enabled?nextLivePoll(item,source,inProgress):""," · ",source.discovery?.latest_published_at?"Latest discovered ":"",latestPostValue(source));
+    item.enabled&&source.enabled?nextLivePoll(item,source,inProgress):""," · ");
+  append(next,"span","Latest saved …").className="author-latest-saved";
   const info=freshnessInfo(source),f=source.freshness||{};
   const live=authorSnapshot(pair,"Live monitoring",status==="Monitoring"&&source.live_checked_at?"On schedule":status,
     identity.querySelector(".state-pill")?.dataset.tone,inProgress?"Checking timeline…":checked,next,[
@@ -7191,9 +7195,12 @@ function inspectXAuthor(panel,card,item,source,{poll,pause,remove,tier,status,in
       ["Timeline / threads",[timelineProvider(source.effective_backend)||"—",threadPreference(source.thread_policy)].filter(Boolean).join(" / ")]]);
   live.querySelector(".sheet-value").title=liveCheckHelp(source);
   live.querySelector(".sheet-rows dd").title=info.reason;
-  const saved=append(live,"div","Latest …");
-  saved.className="author-latest-saved sheet-value";
-  live.querySelector(".sheet-value").after(saved);
+  const discovered=source.discovery?.latest_published_at;
+  const latest=append(live,"div",discovered?dateStamp(discovered,"Latest "):latestPostValue(source));
+  latest.className="author-latest-discovered sheet-value";
+  latest.title="Newest discovered post by publication date"+(discovered?" · "+exactDateFormat.format(new Date(discovered)):"");
+  latest.setAttribute("aria-label",latest.title);
+  live.querySelector(".sheet-value").after(latest);
   const controls=panelActions(live);controls.classList.add("sheet-controls");
   poll.classList.add("primary");poll.dataset.authorCommand="poll";pause.dataset.authorCommand=pause.textContent.startsWith("Pause")?"pause":"resume";
   controls.append(poll,pause);
@@ -7296,10 +7303,10 @@ function inspectXAuthor(panel,card,item,source,{poll,pause,remove,tier,status,in
     ["Newest eligible post",f.latest_at?dateStamp(f.latest_at):"—"],
     ["Typical gap",gap(f.p50_seconds)],["95% of gaps within",gap(f.p95_seconds)],["99% of gaps within",gap(f.p99_seconds)],
     ["Sample",plural(f.samples||0,"post")],["Profile count change",f.profile_delta==null?"—":"+"+formatNumber(f.profile_delta)],
-    ["Suspected since",f.status==="suspected"?dateStamp(f.suspect_since):"—"],
+    ["Suspected since",f.suspect_since?dateStamp(f.suspect_since):"—"],
     ["Last TwexAPI check",f.verified_at?dateStamp(f.verified_at):"—"],
     ["Late posts found",f.missed==null?"—":formatNumber(f.missed)],["Automatic paid check",verificationDue(item,source)]]);
-  quietText(freshness,"Based on eligible posts seen during live polling, including staged and filtered items. Profile totals include reposts. A quiet period alone cannot prove a gap.");
+  quietText(freshness,"Posting intervals use live polls and dated local and archived posts. Only live checks advance monitoring. Profile totals include reposts. A quiet period alone cannot prove a gap.");
   const results=authorFold(content,key+"outcomes","Collection outcomes",accepted?[ratio+" accepted",percent].filter(Boolean).join(" · "):"");
   results.append(metrics);
   // A live batch can also contain counts and pending-item links that aren't ladder steps.
@@ -8868,7 +8875,7 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
     const verification=choiceSlider(fields(routing,1),"Adaptive paid verification",[0,24,48,72,168],
       wait?Math.max(24,wait):0,v=>!v?"Off":"After "+v+" h");
     numericFields.push({key:"verification_hours",...verification});
-    help(verification.input,"Check one TwexAPI page only after a possible gap persists this long. Off disables automatic checks. Failure fallback and historical requests can still use credits.");
+    help(verification.input,"Check one TwexAPI page after a possible gap persists for at least a day. Quiet checks double the wait up to a week. Profile growth can shorten the wait. Off disables automatic checks. Failure fallback and historical requests can still use credits.");
     help(backend,backendHelp);
     const toggles=fields(routing,1);toggles.classList.add("x-toggles");
     const adaptive=control(toggles,"Adaptive polling",values.adaptive_polling??true,{type:"checkbox"});

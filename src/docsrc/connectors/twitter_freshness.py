@@ -1,29 +1,74 @@
 """Live X publication evidence, independent of scheduler deadlines and saves."""
 from datetime import datetime, timedelta, timezone
 from math import ceil
+from collections.abc import Iterable
 
 from .watch_schedule import stamp
 
 
-def _cadence(dates, now):
-    age=max(0,int(now.timestamp())-dates[-1]) if dates else None
-    # A single burst says little about the author's normal overnight gap.
-    if len(dates)<21 or dates[-1]-dates[0]<86400:
-        return age,{}
-    gaps=sorted(b-a for a,b in zip(dates,dates[1:]))
-    return age,{f"p{p}_seconds":gaps[ceil(p*len(gaps)/100)-1] for p in (50,95,99)}
+MAX_SAMPLE=256
+
+
+def add_history(model: dict, times: Iterable[int]) -> None:
+    """Historical publications inform the gap distribution, never the live head."""
+    history=sorted(set(model.get("history",())).union(times))
+    if history:
+        model["sample_start"]=min(model.get("sample_start",history[0]),history[0])
+        model["history"]=history[-MAX_SAMPLE:]
+
+
+def _cadence(model: dict) -> tuple[int,int,int,dict]:
+    live=model.get("dates",[])
+    history=model.get("history",[])
+    dates=sorted(set(live).union(history))[-MAX_SAMPLE:]
+    # Remember the observed span even if one prolific day fills the entire buffer.
+    span=dates[-1]-min(dates[0],model.get("sample_start",dates[0])) if dates else 0
+    # Do not treat a hole between an old archive and the live head as silence.
+    gaps=sorted(b-a for a,b in zip(dates,dates[1:])
+                if not (history and live and a==history[-1] and b==live[0]))
+    limits={}
+    if len(gaps)>=20 and span>=86400:
+        limits={f"p{p}_seconds":gaps[ceil(p*len(gaps)/100)-1] for p in (50,95,99)}
+    return len(dates),len(gaps),span,limits
+
+
+def _head(state):
+    dates=state.get("freshness",{}).get("dates")
+    published=state.get("discovery",{}).get("latest_published_at")
+    known=int(datetime.fromisoformat(published).timestamp()) if published else None
+    return max(dates[-1],known or 0) if dates else known
+
+
+def _profile_total(model):
+    if "profile_count" in model:
+        return model["profile_count"]+model.get("profile_delta",0)
+    return None
+
+
+def _upgrade(model):
+    # The old flag was set even for a productive check. Only a quiet result
+    # counts as the first unsuccessful verification of an existing episode.
+    if model.pop("checked_episode",False) and model.get("quiet") and model.get("verified_at"):
+        model["quiet_checks"]=1
+        model["suspect_since"]=min(model.get("suspect_since",model["verified_at"]),model["verified_at"])
+        model.setdefault("reason","unchanged")
+        model["verified_count"]=_profile_total(model)
 
 
 def observe(state, window, page, profile_count, now, *, late):
     """Commit a validated live page with its ready batch. Never sample archive work."""
     model=state.setdefault("freshness",{})
+    _upgrade(model)
     dates=model.get("dates",[])
-    previous=dates[-1] if dates else None
-    dates=sorted(set(dates).union(page.eligible_times))[-256:]
-    model["dates"]=dates
-    advanced=bool(dates and dates[-1]!=previous)
-    if advanced:
-        for key in ("suspect_since","reason","checked_episode","profile_delta","quiet","empty","unchanged"):
+    previous=_head(state)
+    dates=sorted(set(dates).union(page.eligible_times))
+    if dates:
+        model["sample_start"]=min(model.get("sample_start",dates[0]),dates[0])
+    model["dates"]=dates[-MAX_SAMPLE:]
+    advanced=bool(dates and (previous is None or dates[-1]>previous))
+    checking=window.get("spot_check")
+    if advanced or (checking and late):
+        for key in ("suspect_since","reason","quiet_checks","verified_count","profile_rise","profile_delta","quiet","empty","unchanged"):
             model.pop(key,None)
         if profile_count is not None:
             model["profile_count"]=profile_count
@@ -32,6 +77,11 @@ def observe(state, window, page, profile_count, now, *, late):
         model["profile_delta"]=max(0,profile_count-base)
         if profile_count<base:
             model["profile_count"]=profile_count
+        if model.get("quiet_checks"):
+            if model.get("verified_count") is None:
+                model["verified_count"]=profile_count
+            elif profile_count>model["verified_count"]:
+                model["profile_rise"]=True
     if window["pages"]:
         return
     # IDs, unlike revisions, survive edits and provider-specific normalization.
@@ -42,17 +92,21 @@ def observe(state, window, page, profile_count, now, *, late):
         model.setdefault("empty_since",window["begin"])
     elif page.eligible_times and not page.live_page.get("sample_limited"):
         model.pop("empty_since",None)
-    if window.get("spot_check"):
+    if checking:
         model.update(verified_at=stamp(now),missed=late,quiet=not late and not advanced,
-                     inconclusive=not page.eligible_times,checked_episode=True)
-        model.pop("suspect_since",None)
-        model.pop("reason",None)
+                     inconclusive=not page.eligible_times)
+        if model["quiet"] and model.get("suspect_since"):
+            model["quiet_checks"]=min(3,model.get("quiet_checks",0)+1)
+            model["verified_count"]=_profile_total(model)
+            model.pop("profile_rise",None)
         return
     if advanced:
         return
     model["unchanged"]=model.get("unchanged",0)+1
     model["empty"]=model.get("empty",0)+1 if empty else 0
-    age,limits=_cadence(dates,now)
+    head=_head(state)
+    age=max(0,int(now.timestamp())-head) if head is not None else None
+    _,_,_,limits=_cadence(model)
     reason=None
     if model["empty"]>=2 and (dates or state.get("discovery",{}).get("latest_published_at")):
         reason="empty"
@@ -63,7 +117,7 @@ def observe(state, window, page, profile_count, now, *, late):
     if reason:
         model.setdefault("suspect_since",stamp(now))
         model["reason"]=reason
-    else:
+    elif not model.get("quiet_checks"):
         model.pop("suspect_since",None)
         model.pop("reason",None)
 
@@ -76,20 +130,25 @@ def available(state, pending):
 
 def check_at(state, config):
     model=state.get("freshness",{})
+    _upgrade(model)
     since=model.get("suspect_since")
-    if not since or not config.verification_hours or model.get("checked_episode"):
+    if not since or not config.verification_hours:
         return None
-    # A legacy shorter interval must never reduce the observation period.
-    start=max(since,model.get("attempted_at",""),state.get("routing",{}).get("check_start",""))
-    return stamp(datetime.fromisoformat(start)+timedelta(hours=max(24,config.verification_hours)))
+    # Profile growth is a hint, not permission to bypass the configured minimum.
+    step=0 if model.get("profile_rise") else model.get("quiet_checks",0)
+    hours=min(168,max(24,config.verification_hours)*2**step)
+    start=max(since,model.get("attempted_at",""),model.get("verified_at",""),state.get("routing",{}).get("check_start",""))
+    return stamp(datetime.fromisoformat(start)+timedelta(hours=hours))
 
 
 def describe(state, now):
     model=state.get("freshness",{})
-    dates=model.get("dates",[])
-    age,limits=_cadence(dates,now)
-    status="normal" if limits else "learning"
-    if limits and age>max(4*3600,limits["p95_seconds"]):
+    _upgrade(model)
+    head=_head(state)
+    age=max(0,int(now.timestamp())-head) if head is not None else None
+    count,intervals,span,limits=_cadence(model)
+    status="learning" if not limits else "waiting" if head is None else "normal"
+    if limits and age is not None and age>max(4*3600,limits["p95_seconds"]):
         status="quiet"
     recent=model.get("verified_at") and now-datetime.fromisoformat(model["verified_at"])<timedelta(days=1)
     if model.get("quiet") and recent:
@@ -102,7 +161,7 @@ def describe(state, now):
         status="behind"
     if state.get("protected"):
         status="protected"
-    return dict(status=status,samples=len(dates),age_seconds=age,
-                latest_at=stamp(datetime.fromtimestamp(dates[-1],timezone.utc)) if dates else None,
+    return dict(status=status,samples=count,intervals=intervals,span_seconds=span,age_seconds=age,
+                latest_at=stamp(datetime.fromtimestamp(head,timezone.utc)) if head is not None else None,
                 **limits,**{key:model[key] for key in ("reason","suspect_since","profile_delta","verified_at","empty_since",
                     "attempted_at","missed","inconclusive") if key in model})

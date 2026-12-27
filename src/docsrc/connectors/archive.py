@@ -19,7 +19,7 @@ from docsrc.core.admission_policy import disposition, uncertain
 from docsrc.core.io_steps import IO
 from docsrc.core.retention import identity_digest
 from docsrc.core.staging import Staging, StagingCapacityExceeded
-from . import watch_schedule as ws, twitter_schedule as ts
+from . import watch_schedule as ws, twitter_schedule as ts, twitter_freshness
 from .base import ArchiveOptions, PollBudgetExceeded, ScheduleDefinition, history_request_id
 from .http_diagnostics import current_http_reference, http_failure
 from .substack_archive import SubstackHistory, entry_identities
@@ -1119,6 +1119,14 @@ class ArchiveManager:
             ts.recovered_range(member,run["begin"],run["end"],config.recovery_history_limit)
         self.db.execute("UPDATE connector_runtime SET counts=? WHERE instance_id=?",(encoded(root),row["instance_id"]))
 
+    def _record_cadence(self,row,adapter):
+        if not isinstance(adapter,TwitterHistory) or not adapter.sample_times:
+            return
+        root=json.loads(self.scheduler._row(row["instance_id"])["counts"])
+        member=root["author_schedule"][row["source_key"]]
+        twitter_freshness.add_history(member.setdefault("freshness",{}),adapter.sample_times)
+        self.db.execute("UPDATE connector_runtime SET counts=? WHERE instance_id=?",(encoded(root),row["instance_id"]))
+
     def _background(self, row, adapter, slot, result, live, error=None):
         # No writer suspension between re-reading the checkpoint and committing.
         current=self.row(row["instance_id"],row["source_key"])
@@ -1135,6 +1143,7 @@ class ArchiveManager:
         if status=="paused":
             latest.setdefault("paused_at",latest["last_step_at"])
         with self.db:
+            self._record_cadence(row,adapter)
             self.db.execute("""UPDATE connector_archives SET status=?,state=?
                 WHERE instance_id=? AND source_key=? AND job_id=? AND revision=?""",
                 (status,encoded(latest),row["instance_id"],row["source_key"],row["job_id"],row["revision"]))
@@ -1289,7 +1298,7 @@ class ArchiveManager:
                                         (encoded(state),row["instance_id"],row["source_key"]))
             scope = row["collection"]
             worker = Actor("archive-" + row["job_id"], frozenset({scope}), can_save=True, can_manage_identity=True)
-            live=slot=None
+            live=slot=adapter=None
             def start():
                 run=self.scheduler.live_polls.start(scope,row["generation"],definition.kind,row["source_key"],"archive",mutate=mutate)
                 run.listing=row.get("listing",False)
@@ -1568,6 +1577,8 @@ class ArchiveManager:
                         state.setdefault("paused_at",state["last_step_at"])
                     protected=definition.kind=="twitter" and state.pop("profile_protected",False)
                     with self.db:
+                        if not failure:
+                            self._record_cadence(row,adapter)
                         if protected:
                             self.scheduler.record_protection(row["instance_id"],row["source_key"],True)
                         if status=="completed" and recovery:

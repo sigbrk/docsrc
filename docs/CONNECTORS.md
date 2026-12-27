@@ -229,7 +229,7 @@ API word counts are only corroborating evidence. Until a live paid session is te
 
 Open an author from **Sources** in the X connector or follow a source link in **Telemetry**. The author card separates **Live monitoring** from **Historical archive**. Each shows its own actions, current state and latest receipt. The **•••** menu holds additional actions, including removal, cancellation during an archive and date recovery when available. For an idle source, choose **Archive options** to start a new job.
 
-The header shows **Accepted / discovered** across live and historical intake. Accepted includes posts forwarded without saving. **Checked** gives the last successful live check. **Latest discovered** can include posts awaiting review. **Latest saved post** shows the newest publication date and time among posts this source saved to the library. Archiving older posts leaves that date unchanged.
+The header shows **Accepted / discovered** across live and historical intake. Accepted includes posts forwarded without saving. **Checked** gives the last successful live check. **Latest** gives the publication time of the newest discovered post, including posts awaiting review or filtered by classification. **Latest saved** shows the newest publication time among posts this source saved to the library. Archiving older posts leaves that date unchanged.
 
 **Activity** combines recent and running polls, archives and recoveries. Expand a run for request and processing details. Scrolling down holds the list in place until you return to the top or select the new runs button. The two status lines above the list continue updating. During buffered search they show TwexAPI pagination and thread lookups separately. The buffer count includes the page being processed.
 
@@ -280,9 +280,11 @@ local budget without changing the profile page gap. Save to apply across
 collections. Requests already made this hour still count.
 
 **Post freshness** compares the time since the latest eligible post with
-the gaps between up to 256 recent publication times from live pages. The
-sample includes posts sent to review or filtered by classification. At least
-21 timestamps spanning a day are needed to learn the usual gaps. Repeated
+the gaps between up to 256 recent distinct publication times. On upgrade,
+the scheduler reuses dated intake records for each current author. Live and
+archive pages contribute to the estimate without extra requests. Historical
+pages never advance the live check. Learning needs at least 20 intervals
+and a day of history, even if the newest 256 posts span less time. Repeated
 empty pages or a rising cached profile count can also indicate a problem.
 A profile count includes reposts. No additional profile request is made for this signal.
 
@@ -290,8 +292,12 @@ A profile count includes reposts. No additional profile request is made for this
 hours by default. Lengthen this in Connector settings or set `verification_hours`
 in `[settings]` (24–168 hours, older positive values below 24 use 24).
 **Off** (`0`) disables automated verification. Failure fallback and archival
-can still use credits. When a free retry is due it goes first. A successful
-sample suppresses repeat checks until a newer eligible post appears.
+can still use credits. When a free retry is due it goes first. If a check
+finds no new activity, the wait doubles up to a week. With the default,
+the next checks are eligible after 48 hours, then 4 days, then every 7 days.
+Previously suppressed quiet checks count as the first such check. An increase
+in the cached profile count can shorten the wait to the configured interval.
+Newer eligible posts reset the sequence. Checks run on eligible live polls.
 Use **Verify freshness** on an author to explicitly check one TwexAPI page
 even with FxTwitter-only monitoring. New posts go through normal processing.
 If late posts indicate more work, catch-up uses the configured live backend.
@@ -701,7 +707,7 @@ The source table, source card, telemetry and Overview use the same live check fo
 
 - **Last live check** shows the cutoff of the most recent validated live scan, including an empty result. A newest-first timeline can establish this on its first live page. Other adapters must reach the end of the live window. A retained intake retry cannot advance the cutoff.
 - **Next live poll** shows when the scheduler expects to check for new posts. An active window may still have pages or intake work to finish. Its retry time appears in the window details.
-- **Latest post** uses the newest publication timestamp observed during discovery. A quiet account can have an old post and a fresh live check. In the X author card, **Latest** shows when the newest successfully saved library post was published. Hover for the exact time. **Post freshness** shows whether recent posting activity looks unusual, independently of review and save decisions.
+- **Latest post** and the X author card’s **Latest** use the newest publication timestamp observed during discovery. **Latest saved** tracks library saves separately. Hover for the exact time. A quiet account can have an old post and a fresh live check. **Post freshness** shows whether recent posting activity looks unusual, independently of review and save decisions.
 - **Historical coverage** shows backfill or archive progress and unverified dates. New sources monitor from now, even when an archive is requested at creation. Archive lookups and dated gap searches leave the live clock alone.
 
 The live deadline uses the source override, priority interval, tier maximum or connector interval. Until the first check it runs from the start of monitoring. Older installations use the last completed polling window as the initial checkpoint. Hover over relative times for the exact date and time.

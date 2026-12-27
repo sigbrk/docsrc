@@ -8,9 +8,9 @@ from unittest.mock import patch
 from urllib.error import HTTPError
 
 from docsrc.acquisition import twex, pacing
-from docsrc.connectors import archive, rate_limits, twitter_schedule
+from docsrc.connectors import archive, rate_limits, twitter_freshness, twitter_schedule
 from docsrc.connectors.base import ScheduleDefinition
-from docsrc.connectors.scheduler import Scheduler
+from docsrc.connectors.scheduler import Scheduler, recover_interrupted_polls
 from docsrc.connectors.twitter_debug import author_debug
 from docsrc.connectors.twitter_timeline import _segments, author_timeline
 from docsrc.core.commands import Actor, CoreError, LOCAL_OWNER
@@ -2125,7 +2125,10 @@ class TwexTest(unittest.TestCase):
         job=self.complete_range()
         self.assertEqual(job["counts"]["staged"],1)
         self.assertEqual(self.db.execute("SELECT disposition FROM connector_items").fetchone()[0],"staged")
-        self.assertIsNone(self.s.list(LOCAL_OWNER)[0]["authors"][0]["last_completed_end"])
+        source=self.s.list(LOCAL_OWNER)[0]["authors"][0]
+        self.assertIsNone(source["last_completed_end"])
+        self.assertEqual(source["freshness"]["samples"],1)
+        self.assertIsNone(source["freshness"]["latest_at"])
 
     def test_manual_range_normal_auto_save(self):
         self.start_range(normal=True,admission="auto_save")
@@ -2269,6 +2272,77 @@ class TwexTest(unittest.TestCase):
         self.poll()
         self.assertFalse(self.calls)
 
+    def test_freshness_remembers_a_day_even_if_the_latest_256_posts_are_recent(self):
+        now=int(NOW.timestamp())
+        model={"dates":[now-i*60 for i in reversed(range(256))]}
+        state={"freshness":model}
+        self.assertEqual(twitter_freshness.describe(state,NOW)["status"],"learning")
+        twitter_freshness.add_history(model,[now-86400])
+        result=twitter_freshness.describe(state,NOW)
+        self.assertEqual(result["status"],"normal")
+        self.assertEqual(result["samples"],256)
+        self.assertEqual(result["p99_seconds"],60)
+
+    def test_freshness_recovers_saved_history_once_without_advancing_live_state(self):
+        self.s.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="from_now",admission_default="auto_save",
+            settings={"backend":"adaptive","accounts":[{"author_url":"https://x.com/Fixture",
+                "media":"none","include_thread":False}]}))
+        self.now+=timedelta(hours=26)
+        self.s.get=lambda *_:page(*(node(100+i,date=NOW+timedelta(hours=i+1)) for i in range(25)))
+        source=self.poll()["authors"][0]
+        root=json.loads(self.db.execute("SELECT counts FROM connector_runtime").fetchone()[0])
+        root["author_schedule"]["https://x.com/fixture"].pop("freshness")
+        with self.db:
+            self.db.execute("UPDATE connector_runtime SET counts=?",(json.dumps(root),))
+        recover_interrupted_polls(self.db)
+        recovered=self.s.list(LOCAL_OWNER)[0]["authors"][0]
+        self.assertEqual(recovered["freshness"]["samples"],25)
+        self.assertEqual(recovered["freshness"]["p99_seconds"],3600)
+        self.assertEqual(recovered["freshness"]["status"],"normal")
+        self.assertEqual(recovered["last_completed_end"],source["last_completed_end"])
+        self.assertEqual(recovered["discovery"],source["discovery"])
+        with patch("docsrc.connectors.twitter_timeline._records",side_effect=AssertionError):
+            recover_interrupted_polls(self.db)
+        self.assertFalse(self.calls)
+
+    def test_freshness_reuses_staged_publication_times_for_the_right_author(self):
+        self.s.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="from_now",
+            settings={"backend":"adaptive","accounts":[{"author_url":"https://x.com/"+name,
+                "media":"none","include_thread":False} for name in ("Fixture","Other")]}))
+        published=NOW+timedelta(minutes=1)
+        ident=(int(published.timestamp()*1000)-1288834974657)<<22
+        self.s.get=lambda *_:page(node(ident,date=published))
+        self.poll()
+        self.assertEqual(self.db.execute("SELECT disposition FROM connector_items").fetchone()[0],"staged")
+        root=json.loads(self.db.execute("SELECT counts FROM connector_runtime").fetchone()[0])
+        for member in root["author_schedule"].values():
+            member.pop("freshness",None)
+        with self.db:
+            self.db.execute("UPDATE connector_runtime SET counts=?",(json.dumps(root),))
+        recover_interrupted_polls(self.db)
+        sources=self.s.list(LOCAL_OWNER)[0]["authors"]
+        self.assertEqual([s["freshness"]["samples"] for s in sources],[1,0])
+        self.assertFalse(self.calls)
+
+    def test_freshness_existing_suppression_retries_from_old_verification(self):
+        self.s.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="from_now",
+            settings={"backend":"adaptive","accounts":[{"author_url":"https://x.com/Fixture",
+                "media":"none","include_thread":False}]}))
+        self.s.get=lambda *_:page(node(81,date=NOW+timedelta(minutes=2)))
+        self.poll()
+        root=json.loads(self.db.execute("SELECT counts FROM connector_runtime").fetchone()[0])
+        member=root["author_schedule"]["https://x.com/fixture"]
+        member["freshness"].update(checked_episode=True,verified_at=archive.stamp(self.now),quiet=True,
+                                   inconclusive=True,missed=0)
+        with self.db:
+            self.db.execute("UPDATE connector_runtime SET counts=?",(json.dumps(root),))
+        due=self.now+timedelta(hours=48)
+        self.now=due-timedelta(hours=1)
+        self.assertEqual(self.poll()["authors"][0]["routing"]["check_at"],archive.stamp(due))
+        self.assertFalse(self.calls)
+        self.poll()
+        self.assertEqual(self.calls.count(twex.PAGE),1)
+
     def test_freshness_cached_count_and_inconclusive_check_hold_watermark_and_spend(self):
         self.s.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="from_now",
             settings={"backend":"adaptive","accounts":[{"author_url":"https://x.com/Fixture",
@@ -2293,10 +2367,21 @@ class TwexTest(unittest.TestCase):
             checked=self.poll()["authors"][0]
         self.assertEqual(checked["freshness"]["status"],"inconclusive")
         self.assertEqual(checked["last_completed_end"],prior["last_completed_end"])
-        self.now+=timedelta(days=3)
-        for _ in range(2):
-            self.assertNotIn("check_at",self.poll()["authors"][0]["routing"])
-        self.assertEqual(self.calls.count(twex.PAGE),1)
+        with patch.object(twex.network,"fetch",side_effect=empty):
+            for i,hours in enumerate((48,96,168,168),1):
+                due=self.now+timedelta(hours=hours)
+                self.assertEqual(checked["routing"]["check_at"],archive.stamp(due))
+                self.now=due-timedelta(hours=1)
+                self.poll()
+                self.assertEqual(self.calls.count(twex.PAGE),i)
+                checked=self.poll()["authors"][0]
+                self.assertEqual(self.calls.count(twex.PAGE),i+1)
+        earliest=self.now+timedelta(days=1)
+        counts["https://x.com/fixture"]+=1
+        self.assertEqual(self.poll()["authors"][0]["routing"]["check_at"],archive.stamp(earliest))
+        self.s.get=lambda *_:page(node(82,date=self.now-timedelta(minutes=2)))
+        self.assertNotIn("check_at",self.poll()["authors"][0]["routing"])
+        self.assertEqual(self.calls.count(twex.PAGE),5)
 
     def test_freshness_free_recovery_processes_posts_hidden_by_empty_heads(self):
         self.s.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="from_now",
