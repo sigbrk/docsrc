@@ -375,6 +375,10 @@ def remember_page(state, signature):
 class TimelinePaginationStalled(ProviderResponseError):
     """The provider returned a nonterminal page without a usable continuation."""
 
+    def __init__(self,message,*,page=None):
+        super().__init__(message)
+        self.page=page
+
 
 @dataclass(frozen=True)
 class TimelinePage:
@@ -406,7 +410,7 @@ class TimelinePage:
         """
         if self.scanned==0 or self.all_before_window:
             return replace(self,next_cursor=None)
-        raise TimelinePaginationStalled("Timeline pagination stalled; collection window incomplete.")
+        raise TimelinePaginationStalled("Timeline pagination stalled; collection window incomplete.",page=self)
 
 
 def page_metrics(rows, include_reposts, *, credits=0):
@@ -655,6 +659,8 @@ def _decode_page(raw: bytes, response: dict, metrics: dict, *, handle: str, begi
         metrics["filtered_replies"]=sum(item.is_reply for item in entries)
     if oldest_eligible is not None:
         metrics["oldest_eligible"]=oldest_eligible.isoformat()
+    if metrics.get("dated_search") and any(a.published_at<b.published_at for a,b in zip(entries,entries[1:])):
+        metrics["out_of_order"]=True
     all_before=bool(dates) and all(date<begin for date in dates)
     metrics.update(before_window=before,at_or_after_end=outside-before,all_before_window=all_before)
     page=TimelinePage(tuple(entries),bottom,len(results),other,outside,page_digest,

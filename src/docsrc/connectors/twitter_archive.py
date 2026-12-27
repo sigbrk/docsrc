@@ -99,6 +99,60 @@ def search_window(state, end):
         state.pop(key,None)
 
 
+def _retry_until(state):
+    """Use only the accepted tail of this exact Latest search, never a saved post or the rejected page."""
+    tail=state["prefetched"][-1] if state.get("prefetched") else state
+    run=tail.get("search") or tail.get("recovery")
+    page=tail.get("last_page") or {}
+    cursor=tail.get("cursor")
+    if (not run or tail.get("exhausted") or not cursor or not cursor.startswith(twex.PREFIX)
+            or state.get("replay_pause") in ("empty_pages","cursor_rejected")
+            or not page.get("dated_search") or not page.get("oldest_eligible") or page.get("out_of_order")
+            or page.get("next_cursor_id")!=fingerprint(cursor)[:16]):
+        return None
+    begin,end=(datetime.fromisoformat(run.get("window_"+k,run[k])) for k in ("begin","end"))
+    if (state.get("narrowed_search",{}).get("begin")==begin.isoformat()
+            or page.get("window_begin")!=begin.isoformat() or page.get("window_end")!=end.isoformat()):
+        return None
+    # Older paused jobs may have lost the rejection details during a concurrent
+    # lookup. The retained page still binds the cursor to the original query.
+    replay=state.get("replay_page")
+    if replay and (replay.get("request_cursor_id")!=page["next_cursor_id"]
+                   or replay.get("window_begin")!=page["window_begin"] or replay.get("window_end")!=page["window_end"]):
+        return None
+    oldest=datetime.fromisoformat(page["oldest_eligible"])
+    # until_time is exclusive and only accepts whole seconds. Re-read the
+    # boundary second so multiple posts at the same time cannot be skipped.
+    until=oldest.replace(microsecond=0)+timedelta(seconds=1)
+    return until.isoformat() if begin<=oldest and until<end else None
+
+
+def settle_pagination(state,now):
+    """Stop new listings on a loop. Keep the intake lane alive until the paid queue settles."""
+    if "pagination_pause" not in state:
+        state["pagination_pause"]={"at":state.get("paused_at") or now,"retry_until":_retry_until(state)}
+    if state["pending"] or state.get("prefetched"):
+        return "running"
+    until=state["pagination_pause"]["retry_until"]
+    if not until or until!=_retry_until(state):
+        return "paused"
+    run=state.get("search") or state["recovery"]
+    begin=run.get("window_begin",run["begin"])
+    page=state["pages"] if state["replay_pause"]=="cursor_loop" else state["pages"]+1
+    state["narrowed_search"]={"at":now,"begin":datetime.fromisoformat(begin).isoformat(),
+        "end":until,"previous_end":run.get("window_end",run["end"]),"reason":state["replay_pause"],
+        "page":(state.get("replay_page") or {}).get("number",page)}
+    # Keep the original floor, overall range, replay guard and accounting.
+    # Only completion of this smaller query may advance searched_to.
+    run.update(window_begin=begin,window_end=until)
+    state.update(search_until=int(datetime.fromisoformat(until).timestamp()),cursor=None,seen=[],exhausted=False,
+                 quota_provider="twexapi")
+    for key in ("pagination_pause","replay_pause","replay_page","empty_probe","retry_page",
+                "cursor_restarted","prefetch_failed","retry_fx"):
+        state.pop(key,None)
+    return "running"
+
+
 class TwitterHistory:
     prefetch_backend="twexapi"
 
@@ -206,6 +260,12 @@ class TwitterHistory:
                     max_results=self.definition.budget.items,retry_not_found=False)
             except TimelineReplay as error:
                 return ("replay",error.metrics)
+            except TimelinePaginationStalled as error:
+                # Unlike a duplicated page, a valid page with a looping token
+                # may contain new posts. Keep them and stop at its lower edge.
+                if not recovery or not error.page:
+                    raise
+                return ("page",(error.page,current))
             except twex.RetryFx as error:
                 return ("retry_fx",str(error))
             except HTTPError as error:
@@ -332,7 +392,7 @@ class TwitterHistory:
         search=state.get("search")
         # Manual recoveries keep their explicit range. Drain any outstanding
         # timeline pages before a method switch or a change of search floor.
-        if (not state["pending"] or state.get("recovery") or state.get("needs_join_date")
+        if (not state["pending"] or state.get("replay_pause") or state.get("recovery") or state.get("needs_join_date")
                 or (not search and (state.get("search_until") or state.get("options",{}).get("method")=="search"))
                 or "verify_cursor" in state
                 or state.get("retry_fx") or state.get("prefetch_failed")
@@ -539,6 +599,9 @@ class TwitterHistory:
                 state.setdefault("profile_cursors",{})["twexapi"]=state["cursor"]
             return None
         if not state["pending"]:
+            if state.get("replay_pause"):
+                # Deletion or an explicit skip may have settled the last item.
+                return None
             state.pop("prefetch_failed",None)
             if state.get("options",{}).get("method")=="search" and (
                     not state.get("search") or state.get("needs_join_date")):
@@ -782,7 +845,8 @@ class TwitterHistory:
                         state["search"][key]+=checkpoint["search"][key]
             if checkpoint.get("replay_pause"):
                 state["replay_pause"]=checkpoint["replay_pause"]
-                return
+                if checkpoint["replay_pause"]!="cursor_loop":
+                    return
             if checkpoint.get("confirm_empty"):
                 state["prefetch_failed"]="empty page awaiting confirmation"
                 return
@@ -864,7 +928,10 @@ class TwitterHistory:
                 state.setdefault("profile_cursors",{})[provider]=page.next_cursor
             seen=[*state["seen"],fingerprint(current)] if current else [fingerprint(None)]
             if page.next_cursor is not None and fingerprint(page.next_cursor) in seen:
-                page=page.finish_at_repeated_cursor()
+                if recovery and page.scanned and not page.all_before_window:
+                    state["replay_pause"]="cursor_loop"
+                else:
+                    page=page.finish_at_repeated_cursor()
             fallback=state.get("last_backend")=="fxtwitter" and self.config.uses_twex(self.account)
             if fallback:
                 self.remember_twex(state)

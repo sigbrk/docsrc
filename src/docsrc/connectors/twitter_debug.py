@@ -47,7 +47,7 @@ def _failure(error):
 def _checkpoint(state):
     result={**_position(state),**_pick(state,"""anchor last_step_at selected_backend last_backend quota_provider
         quota_endpoint waiting_for_quota waiting_for_staging oldest_at page_newest last_page resumed_from
-        search_since search_until searched_to target_reached retry_page retry_fx cursor_restarted
+        search_since search_until searched_to pagination_pause narrowed_search replay_page target_reached retry_page retry_fx cursor_restarted
         fallback_scan verification_retry empty_probe confirm_empty check_profile prefetch_failed
         paid_retries retry_failures counts options shared_backfill recovery search account_joined needs_join_date""")}
     result["last_error"]=_failure(state.get("last_error"))
@@ -139,7 +139,7 @@ def _runs(polls,collection,generation,ref,since):
     for run in polls.view(collection,generation)+polls.source_view(collection,generation,ref):
         if run.get("source_ref")!=ref or run["started_at"]<since:
             continue
-        result=_pick(run,"""id origin page started_at updated_at finished_at outcome archive_status replay_pause
+        result=_pick(run,"""id origin page started_at updated_at finished_at outcome archive_status replay_pause narrowed_search
                             pending pages counts coverage due_at wait_reason phase code response_id restart
                             failure_site item_index item_total intake_action failure_count retained buffered
                             quota_provider quota_endpoint request_limit queued_pages""")
@@ -177,7 +177,7 @@ def author_debug(scheduler,actor,collection,*,generation,source_ref,started_at):
             last_control last_step_at paused_at can_restore has_cursor checkpoint_retained
             last_page resumed_from searched_to restored_backfill replay_pause replay_page options target_reached dated
             shared_backfill search search_buffer account_joined join_estimated recovery has_paused_archive recovery_history verification_pending cursor_restarted
-            counts pending queued_pages paid_retries waiting_for_quota pages focal_only skipped_failed wait
+            counts pending queued_pages queued_items pagination_pause narrowed_search paid_retries waiting_for_quota pages focal_only skipped_failed wait
             can_skip search_before""")
         archive["fallback_error"]=_failure(source["archive"].get("fallback_error"))
         archive["checkpoint"]=_checkpoint(json.loads(job["state"]))

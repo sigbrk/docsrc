@@ -2065,6 +2065,27 @@ async function assertArchiveHttpInspector(page,publication){
             throw Error("Lost reading position, cursor toggle or filter during a height change");
           if(!get(".activity-listing").textContent.includes("2/3 pages buffered")||
               !get(".activity-lookup").textContent.includes("FxTwitter"))throw Error("Missing search or lookup status");
+          const beforeLoop=source.archive;
+          const retryEnd="2026-01-03T02:11:43Z";
+          source.archive={...beforeLoop,pages:51,pending:7,queued_pages:1,queued_items:20,wait:null,
+            replay_pause:"0123456789ab",search_buffer:{used:2,limit:3,state:"pagination_paused"},
+            pagination_pause:{retry_until:retryEnd,thread_policy:"free_first"}};
+          redraw();
+          const archiveCard=()=>get(".sheet-pair>section:last-child").innerText;
+          if(!archiveCard().includes("Pagination paused")||!archiveCard().includes("27 pending")||
+              !archiveCard().includes("Processing buffered posts · FxTwitter first")||
+              !get(".activity-listing").innerText.includes("Pagination paused")||
+              !get(".activity-lookup").innerText.includes("FxTwitter")||
+              !get(".activity-lookup").innerText.includes("27 items")||
+              get("[data-archive-primary]").innerText!=="Pause archive")throw Error(archiveCard());
+          source.archive={...beforeLoop,wait:null,search:{window_begin:"2026-01-03T00:00:00Z",window_end:retryEnd,
+            begin:"2026-01-01T00:00:00Z",end:"2026-01-04T00:00:00Z",estimated_credits:300,scanned:20},
+            narrowed_search:{page:53,reason:"0123456789ab",begin:"2026-01-03T00:00:00Z",end:retryEnd}};
+          redraw();
+          if(!archiveCard().includes("Narrowed search")||archiveCard().includes("Pagination paused")||
+              !panel.textContent.includes("Last automatic retry"))throw Error(archiveCard());
+          source.archive=beforeLoop;
+          redraw();
           refreshConnectors=async()=>{};
           call=(path,body)=>path.endsWith("/actions")||path.endsWith("/connectors/configure")?
             new Promise(resolve=>{reply=resolve;}):previousCall(path,body);

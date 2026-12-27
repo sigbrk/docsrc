@@ -478,14 +478,28 @@ Other discovery failures allow live polling to run before retrying. Rejected
 continuations and scan limits split the search into shorter periods. Neither
 provider guarantees a complete account history.
 
-If a dated search repeats the same set of post IDs and advertises another page,
-the archive pauses before accepting that page. The active window can be
-different from the failed lookahead window. The warning under **Historical
-archive** identifies the rejected page and dates when available. Pending items
-and buffered pages stay queued. **Resume archive** retries the saved search
-position and may cost credits. If the same post IDs return with another
-continuation, the archive pauses again even if that continuation changed.
-A repeated page alone does not prove the cursor is corrupt.
+**Pagination paused** on the author's **Historical archive** card means new
+pages have stopped while accepted posts finish processing. Pending includes
+both the active page and the pages ahead. **Activity** shows search and thread
+lookups separately. **Pause archive** stops both, including after restart.
+The scheduler also handles existing automatic replay pauses this way. Manual
+pauses, cancelled jobs and failed intake still require operator action.
+
+If a dated search returns the same post IDs and advertises another page, the
+duplicate is rejected. New posts returned with a looping cursor are retained.
+Once the queue drains, TwexAPI can start a fresh search for the older part of
+the same window. It keeps the original start and includes the oldest eligible
+second of the last accepted page. Known posts in the overlap are deduplicated.
+The failed page and the new query can both cost credits. See **Timeline
+coverage → Archive checkpoints → Last automatic retry** for the exact range
+with an exclusive end. Coverage advances only after the window settles.
+
+Only one automatic narrowing is allowed per original window. This prevents
+a cursor loop from repeatedly authorizing new searches. If the accepted page
+does not establish a safe, smaller range or the new search loops again, the
+archive stays paused after processing its buffer. **Resume archive** retries
+the saved position with duplicate detection still active. A repeated page
+alone does not prove the cursor is corrupt.
 
 **Archive recovery.** FxTwitter fallback preserves the last TwexAPI history
 cursor. After pending items settle, Docsrc can recheck fallback pages when

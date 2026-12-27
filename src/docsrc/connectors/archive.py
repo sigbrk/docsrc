@@ -28,7 +28,7 @@ from docsrc.acquisition import backend_rates, pacing as request_slots, twex
 from .registry import backend_lanes
 from . import archive_pipeline as pipeline, rate_limits
 from .rate_limits import quota, store_quota, retry_after_seconds, cooldown, live_gate
-from .twitter_archive import TwitterHistory, TwitterArchiveError, search_window, search_boundary
+from .twitter_archive import TwitterHistory, TwitterArchiveError, search_window, search_boundary, settle_pagination
 from docsrc.acquisition.tweet_timeline import TimelinePaginationStalled
 
 HISTORY_ADAPTERS = {"substack": SubstackHistory, "twitter": TwitterHistory}
@@ -640,6 +640,8 @@ class ArchiveManager:
         buffer=fields["search_buffer"]={"used":used,"limit":limit,"window_begin":begin,"window_end":end}
         if fields["status"]!="running":
             reason=fields["status"]
+        elif fields["pagination_pause"]:
+            reason="pagination_paused"
         elif any(job[0]==fields["job_id"] and pipeline.PAGE in slots for job,slots in self.flights.items()):
             reason="fetching"
         elif not enabled or fields["prefetch_failed"] or fields["needs_join_date"]:
@@ -687,6 +689,8 @@ class ArchiveManager:
             json_extract(state,'$.restored_backfill') AS restored_backfill,
             json_extract(state,'$.replay_pause') AS replay_pause,
             json_extract(state,'$.replay_page') AS replay_page,
+            json_extract(state,'$.pagination_pause') AS pagination_pause,
+            json_extract(state,'$.narrowed_search') AS narrowed_search,
             json_extract(state,'$.options') AS options,
             json_extract(state,'$.target_reached') AS target_reached,
             json_extract(state,'$.search_until') IS NOT NULL AS dated,
@@ -705,6 +709,8 @@ class ArchiveManager:
             json_extract(state,'$.last_error') AS last_error,
             json_array_length(state,'$.pending') AS pending,
             coalesce(json_array_length(state,'$.prefetched'),0) AS queued_pages,
+            (SELECT coalesce(sum(json_array_length(state,p.fullkey||'.pending')),0)
+                FROM json_each(state,'$.prefetched') p) AS queued_items,
             json_extract(state,'$.prefetched[#-1].search.window_begin') AS tail_begin,
             json_extract(state,'$.prefetched[#-1].search.window_end') AS tail_end,
             coalesce(json_extract(state,'$.prefetched[#-1].exhausted'),json_extract(state,'$.exhausted')) AS tail_end_of_window,
@@ -734,11 +740,19 @@ class ArchiveManager:
         fields["options"]=json.loads(fields["options"] or "{}")
         fields["last_page"]=json.loads(fields["last_page"]) if fields["last_page"] else None
         fields["replay_page"]=json.loads(fields["replay_page"]) if fields["replay_page"] else None
+        for key in ("pagination_pause","narrowed_search"):
+            fields[key]=json.loads(fields[key]) if fields[key] else None
         if fields["target_reached"]:
             fields["pending"]=0
+            fields["queued_items"]=0
         fields["shared_backfill"]=json.loads(fields["shared_backfill"]) if fields["shared_backfill"] else None
         fields["recovery"]=json.loads(fields["recovery"]) if fields["recovery"] else None
         fields["search"]=json.loads(fields["search"]) if fields["search"] else None
+        if fields["pagination_pause"] and config and account:
+            publication=archive_account(account,fields["options"])
+            if fields["recovery"]:
+                publication=publication.model_copy(update={"backend":"twexapi"})
+            fields["pagination_pause"]["thread_policy"]=config.lookup_policy(publication)
         fields["recovery_history"]=json.loads(fields["recovery_history"] or "[]")
         if row["status"]=="paused" and fields["replay_pause"] and fields["options"].get("method")!="search":
             fields["search_before"]=stalled_boundary(fields)
@@ -841,7 +855,7 @@ class ArchiveManager:
             if not twex.configured(self.library.installation.state):
                 raise Conflict("Add a TwexAPI key in Settings → Credentials before switching to search.")
             state["quota_provider"]="twexapi"
-            for key in ("replay_pause","replay_page","waiting_for_quota","quota_route","quota_endpoint","empty_probe",
+            for key in ("replay_pause","replay_page","pagination_pause","waiting_for_quota","quota_route","quota_endpoint","empty_probe",
                         "confirm_empty","retry_fx","fallback_scan","fallback_reason","fallback_error","check_profile",
                         "retry_page","balance_checked","cursor_restarted","verification_retry","prefetch_failed"):
                 state.pop(key,None)
@@ -1056,8 +1070,13 @@ class ArchiveManager:
                         repair_empty_history(state,members[source_key])
                     if state.get("last_error"):
                         state.pop("empty_probe",None)
-                    signature=state.pop("replay_pause",None)
-                    state.pop("replay_page",None)
+                    # A manual pause during a drain must not release the failed
+                    # cursor when the operator resumes the buffered work.
+                    signature=None
+                    if state.get("replay_pause") and settle_pagination(state,now)=="paused":
+                        signature=state.pop("replay_pause",None)
+                        state.pop("replay_page",None)
+                        state.pop("pagination_pause",None)
                     # Retry the same dated query with its duplicate guard intact,
                     # even if the provider rotates the advertised continuation.
                     if (signature and signature not in ("empty_pages","cursor_rejected")
@@ -1158,7 +1177,10 @@ class ArchiveManager:
         else:
             pipeline.accept_lookup(adapter,latest,slot,result,live.last_failure)
         latest["last_step_at"]=stamp(self.clock())
-        status="paused" if latest.get("replay_pause") else current["status"]
+        status=current["status"]
+        prior_retry=latest.get("narrowed_search")
+        if status=="running" and latest.get("replay_pause"):
+            status=settle_pagination(latest,latest["last_step_at"])
         if status=="paused":
             latest.setdefault("paused_at",latest["last_step_at"])
         with self.db:
@@ -1175,6 +1197,8 @@ class ArchiveManager:
         if slot==pipeline.PAGE:
             if latest.get("replay_pause"):
                 diagnostic["replay_pause"]=latest["replay_pause"]
+            elif latest.get("narrowed_search")!=prior_retry:
+                diagnostic["narrowed_search"]=latest["narrowed_search"]
             elif result and result[0]=="prefetch" and not latest.get("prefetch_failed"):
                 diagnostic["buffered"]=True
                 diagnostic["queued_pages"]=len(latest["prefetched"])
@@ -1211,7 +1235,7 @@ class ArchiveManager:
                 return None
         gates={}
         rows = self.db.execute("""SELECT a.instance_id,a.source_key,a.job_id,a.revision,i.collection,i.generation,i.config_revision,json_extract(i.definition,'$.kind') AS kind,
-            a.due_at, json_extract(a.state,'$.options') AS options, json_extract(a.state,'$.quota_provider') AS quota_provider,
+            a.due_at, a.status, json_extract(a.state,'$.options') AS options, json_extract(a.state,'$.quota_provider') AS quota_provider,
             json_type(a.state,'$.search')='object' AS search_active,
             json_extract(a.state,'$.waiting_for_quota') AS quota_wait,
             json_extract(a.state,'$.quota_route') AS quota_route,
@@ -1220,11 +1244,17 @@ class ArchiveManager:
              AND json_array_length(a.state,'$.pending')=0 AND coalesce(json_array_length(a.state,'$.prefetched'),0)=0
              AND (json_extract(a.state,'$.exhausted')=0 OR json_extract(a.state,'$.options.method')='search')) AS range_listing
             FROM connector_archives a JOIN connector_instances i ON i.id=a.instance_id
-            WHERE a.status='running' AND i.enabled=1
+            WHERE i.enabled=1 AND ((a.status='running'
             AND (a.due_at<=? OR (json_extract(i.definition,'$.kind')='twitter' AND
                 (quota_wait=1 OR (?='twexapi' AND search_active AND quota_provider='twitter'
                  AND json_array_length(a.state,'$.pending')>0 AND json_type(a.state,'$.last_error')='object'
-                 AND json_type(a.state,'$.waiting_for_staging') IS NULL))))
+                 AND json_type(a.state,'$.waiting_for_staging') IS NULL)))))
+            OR (a.status='paused' AND json_extract(i.definition,'$.kind')='twitter'
+                AND json_type(a.state,'$.replay_pause')='text' AND json_type(a.state,'$.pagination_pause') IS NULL
+                AND json_extract(a.state,'$.last_error') IS NULL
+                AND coalesce(json_extract(a.state,'$.last_control.action'),'') NOT IN ('archive_pause','archive_restore')
+                AND (search_active OR json_type(a.state,'$.recovery')='object'
+                     OR json_array_length(a.state,'$.pending')>0 OR json_array_length(a.state,'$.prefetched')>0)))
             AND NOT EXISTS (SELECT 1 FROM collection_transfers t WHERE t.collection=i.collection)
             ORDER BY coalesce(json_extract(a.state,'$.last_step_at'),a.due_at),a.instance_id,a.source_key""",
             (current,backend)).fetchall()
@@ -1274,7 +1304,7 @@ class ArchiveManager:
             publication=archive_account(publication,json.loads(candidate["options"] or "{}"))
             lookahead=(definition.kind=="twitter" and backend=="twexapi" and config.hybrid(publication)
                        and candidate["quota_provider"]=="twitter")
-            if candidate["due_at"]>current and not lookahead:
+            if candidate["status"]=="running" and candidate["due_at"]>current and not lookahead:
                 if not candidate["quota_wait"]:
                     continue
                 provider=candidate["quota_provider"]
@@ -1288,6 +1318,21 @@ class ArchiveManager:
                         continue
             row={**dict(candidate),**dict(self.row(candidate["instance_id"],candidate["source_key"]))}
             state = json.loads(row["state"])
+            if row["status"]=="paused":
+                # Adopt a legacy replay pause once on the writer. Only this
+                # local transition runs here. Actual work uses normal quotas,
+                # capacity checks, ownership checks and revision fences.
+                if active:
+                    continue
+                self.scheduler._owner(actor,row["collection"])
+                status=settle_pagination(state,current)
+                if status=="running":
+                    state.pop("paused_at",None)
+                with self.db:
+                    self.db.execute("""UPDATE connector_archives SET revision=revision+1,status=?,due_at=?,state=?
+                        WHERE job_id=? AND revision=? AND status='paused'""",
+                        (status,current,encoded(state),row["job_id"],row["revision"]))
+                return self.scheduler._view(connector)
             if (definition.kind=="twitter" and not state.get("account_joined") and
                     (joined:=members[row["source_key"]].get("account_joined")) and joined<state["anchor"]):
                 state["account_joined"]=joined
@@ -1592,9 +1637,16 @@ class ArchiveManager:
                             paid_run["estimated_credits"]+=(latest.get("recovery") or latest["search"])["estimated_credits"]-prior_credits
                             if state.get("search"):
                                 paid_run["scanned"]=latest["search"]["scanned"]
-                    if state.get("replay_pause"):
-                        status="paused"
                     state["last_step_at"]=stamp(self.clock())
+                    pagination={}
+                    if state.get("replay_pause") and not failure:
+                        prior_retry=state.get("narrowed_search")
+                        draining="pagination_pause" in state
+                        status=settle_pagination(state,state["last_step_at"])
+                        if state.get("narrowed_search")!=prior_retry:
+                            pagination["narrowed_search"]=state["narrowed_search"]
+                        elif status=="paused" or not draining:
+                            pagination["replay_pause"]=state["replay_pause"]
                     if status=="paused":
                         state.setdefault("paused_at",state["last_step_at"])
                     protected=definition.kind=="twitter" and state.pop("profile_protected",False)
@@ -1621,8 +1673,7 @@ class ArchiveManager:
                         live.finish("failed",code="protected_account",phase="discovery",
                                     detail="X profile is protected. Polling and archival paused.")
                     else:
-                        live.finish("failed" if failure else "complete",archive_status=status,
-                                replay_pause=state.get("replay_pause"),
+                        live.finish("failed" if failure else "complete",archive_status=status,**pagination,
                                 counts=dict(state["counts"]),pending=len(state["pending"]),pages=state["pages"],
                                 due_at=due if status=="running" else None,
                                 **({k:failure.get(k) for k in ("code","phase","detail","response_id")} if failure else {}))

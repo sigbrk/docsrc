@@ -1152,7 +1152,7 @@ class TwexTest(unittest.TestCase):
         self.archive_slice("twexapi")  # establish the exact first window
         self.archive_slice("twexapi")  # balance
 
-    def test_dated_buffer_replay_pauses_with_pending_intake_and_retries_same_cursor(self):
+    def test_dated_buffer_replay_stops_search_but_manual_pause_stops_all_work(self):
         self.start_buffered_search()
         requests=[]
         def read(url,*args,**kw):
@@ -1160,14 +1160,12 @@ class TwexTest(unittest.TestCase):
                 return self.read(url,*args,**kw)
             requests.append(kw["json_body"])
             posts=[dict(tweet(str(100+i)),created_at=(NOW-timedelta(hours=1,minutes=i)).isoformat()) for i in range(17)]
-            if len(requests)==3:
-                return json.dumps({"data":[dict(tweet("120"),created_at=(NOW-timedelta(hours=2)).isoformat())],
-                                   "has_next_page":False}).encode()
             return json.dumps({"data":posts,"has_next_page":True,"next_cursor":"private-continuation"}).encode()
         with patch.object(twex.network,"fetch",read):
             self.archive_slice("twexapi")
             paused=self.archive_slice("twexapi")
-            self.assertEqual(paused["status"],"paused",paused)
+            self.assertEqual(paused["status"],"running")
+            self.assertEqual(paused["search_buffer"]["state"],"pagination_paused")
             self.assertEqual(paused["pending"],17)
             self.assertEqual(paused["pages"],1)
             self.assertEqual(paused["queued_pages"],0)
@@ -1180,15 +1178,17 @@ class TwexTest(unittest.TestCase):
             self.assertEqual(paused["search"]["estimated_credits"],510)
             self.archive_slice("twexapi")
             self.assertEqual(len(requests),2)
-            self.stalled_control(paused,"archive_resume")
-            for _ in range(3):
-                job=self.archive_slice("twexapi")
-                if len(requests)==3:break
-            self.assertEqual(len(requests),3)
-            self.assertEqual(requests[1],requests[2])
+            held=self.stalled_control(paused,"archive_pause")
+            self.s=Scheduler(self.s.library,get=self.fx,clock=lambda:self.now)
+            for backend in ("twitter","twexapi",None):
+                job=self.archive_slice(backend)
+                self.assertEqual(job["status"],"paused")
             self.assertEqual(job["pending"],17)
-            self.assertEqual(job["queued_pages"],1)
-            self.assertIsNone(job["replay_page"])
+            self.assertEqual(len(requests),2)
+            job=self.stalled_control(held,"archive_resume")
+            self.assertEqual(job["pagination_pause"],paused["pagination_pause"])
+            self.assertEqual(job["replay_page"],replay)
+            self.assertEqual(job["search_buffer"]["state"],"pagination_paused")
 
     def test_dated_buffer_replay_survives_inflight_lookup_and_repeated_retry(self):
         self.start_buffered_search()
@@ -1203,7 +1203,8 @@ class TwexTest(unittest.TestCase):
             return json.dumps({"data":[row],"has_next_page":True,
                                "next_cursor":f"opaque-{len(requests)}"}).encode()
         def thread(url,*_):
-            post=node("80",date=NOW-timedelta(hours=1))
+            sid=url.split("/")[-1].split("?")[0]
+            post=node(sid,date=NOW-timedelta(hours=int(sid)-79))
             return json.dumps({"code":200,"status":post,"thread":[post]}).encode()
         self.s.get=thread
         with patch.object(twex.network,"fetch",read):
@@ -1215,7 +1216,8 @@ class TwexTest(unittest.TestCase):
                 request=next(active)
                 self.archive_slice("twexapi")
                 paused=self.archive_slice("twexapi")
-                self.assertEqual(paused["status"],"paused")
+                self.assertEqual(paused["status"],"running")
+                self.assertEqual(paused["queued_items"],1)
                 self.assertEqual(paused["replay_page"]["number"],3)
                 self.assertTrue(paused["replay_page"]["lookahead"])
                 self.now+=timedelta(seconds=2)
@@ -1225,19 +1227,124 @@ class TwexTest(unittest.TestCase):
                 active.close()
             job=self.s.list(LOCAL_OWNER)[0]["authors"][0]["archive"]
             self.assertEqual(job["replay_page"],paused["replay_page"])
-            self.assertEqual(job["paused_at"],paused["paused_at"])
+            self.assertEqual(job["pagination_pause"],paused["pagination_pause"])
             self.assertEqual(job["search"]["estimated_credits"],45)
             self.s=Scheduler(self.s.library,get=thread,clock=lambda:self.now)
-            self.stalled_control(job,"archive_resume")
-            for _ in range(3):
-                job=self.archive_slice("twexapi")
+            for _ in range(20):
+                job=self.archive_slice()
                 if len(requests)==4:break
-            self.assertEqual([q.get("next_cursor") for q in requests],[None,"opaque-1","opaque-2","opaque-2"])
-            self.assertEqual(requests[2],requests[3])
+            self.assertEqual([q.get("next_cursor") for q in requests],[None,"opaque-1","opaque-2",None])
+            self.assertEqual(requests[3]["searchTerms"],[requests[2]["searchTerms"][0].replace(
+                str(int(NOW.timestamp())),str(int((NOW-timedelta(hours=2)).timestamp())+1))])
             self.assertEqual(job["status"],"paused")
             self.assertEqual(job["replay_pause"],paused["replay_pause"])
-            self.assertEqual((job["pages"],job["pending"],job["queued_pages"]),(1,1,1))
+            self.assertEqual((job["pages"],job["pending"],job["queued_pages"]),(2,0,0))
+            self.assertEqual(job["counts"]["saved"],2)
             self.assertEqual(job["search"]["estimated_credits"],60)
+            self.assertIsNone(job["searched_to"])
+            self.s=Scheduler(self.s.library,get=thread,clock=lambda:self.now)
+            self.assertEqual(self.archive_slice()["status"],"paused")
+            self.assertEqual(len(requests),4)
+            self.stalled_control(job,"archive_resume")
+            for _ in range(3):
+                job=self.archive_slice()
+                if job["status"]=="paused":break
+            self.assertEqual(requests[3:], [requests[3],requests[3]])
+            self.assertEqual(job["status"],"paused")
+
+    def test_dated_buffer_old_pause_drains_then_narrows_and_reuses_boundary_second(self):
+        self.start_buffered_search(days=2,normal=True)
+        requests,lookups=[],[]
+        hours={"80":1,"81":2,"82":2,"83":3,"84":26}
+        def read(url,*args,**kw):
+            self.assertEqual(url,twex.SEARCH)
+            requests.append(kw["json_body"])
+            ids=[["80"],["81"],["80"],["81","82","83"],["84"]][len(requests)-1]
+            rows=[dict(tweet(sid),created_at=(NOW-timedelta(hours=hours[sid])).isoformat()) for sid in ids]
+            return json.dumps({"data":rows,"has_next_page":len(requests)<=3,
+                               "next_cursor":"private-"+str(len(requests))}).encode()
+        def thread(url,*_):
+            sid=url.split("/")[-1].split("?")[0]
+            lookups.append(sid)
+            post=node(sid,date=NOW-timedelta(hours=hours[sid]))
+            return json.dumps({"code":200,"status":post,"thread":[post]}).encode()
+        with patch.object(twex.network,"fetch",read):
+            for _ in range(3):
+                self.archive_slice("twexapi")
+            # Simulate a previous release, including the missing replay_page.
+            with self.db:
+                self.db.execute("""UPDATE connector_archives SET status='paused',
+                    state=json_remove(state,'$.pagination_pause','$.replay_page')""")
+            self.s=Scheduler(self.s.library,get=thread,clock=lambda:self.now)
+            job=self.archive_slice()
+            self.assertEqual(job["search_buffer"]["state"],"pagination_paused")
+            self.assertEqual(job["search_buffer"]["used"],2)
+            self.assertEqual(job["pending"]+job["queued_items"],2)
+            self.assertEqual(job["pagination_pause"]["retry_until"],(NOW-timedelta(hours=2)+timedelta(seconds=1)).isoformat())
+            for _ in range(16):
+                job=self.archive_slice()
+                self.assertEqual(len(requests),3)
+                if job["narrowed_search"]:break
+            self.assertEqual(lookups,["80","81"])
+            self.assertEqual(job["counts"]["staged"],2)
+            self.assertIsNone(job["searched_to"])
+            self.assertFalse(job["has_cursor"])
+            self.assertNotIn("private-",json.dumps(job))
+            self.s=Scheduler(self.s.library,get=thread,clock=lambda:self.now)
+            for _ in range(30):
+                job=self.archive_slice()
+                if job["status"]!="running":break
+            self.assertEqual(job["status"],"completed",job.get("last_error"))
+            self.assertEqual([r.get("next_cursor") for r in requests],[None,"private-1","private-2",None,None])
+            self.assertEqual(requests[3]["searchTerms"],[requests[0]["searchTerms"][0].replace(
+                str(int(NOW.timestamp())),str(int((NOW-timedelta(hours=2)).timestamp())+1))])
+            self.assertIn("until_time:"+str(int((NOW-timedelta(days=1)).timestamp())),requests[4]["searchTerms"][0])
+            self.assertEqual(lookups,list(hours))
+            self.assertEqual(job["counts"]["staged"],5)
+            self.assertEqual(job["counts"]["existing"],1)
+            self.assertEqual(job["search"]["estimated_credits"],105)
+            self.assertEqual(job["searched_to"],archive.stamp(NOW-timedelta(days=2)))
+
+    def test_dated_buffer_looping_cursor_retains_new_posts_and_narrows_only_once(self):
+        self.start_buffered_search(days=1)
+        requests=[]
+        def read(url,*args,**kw):
+            self.assertEqual(url,twex.SEARCH)
+            requests.append(kw["json_body"])
+            i=len(requests)
+            row=dict(tweet(str(80+i)),created_at=(NOW-timedelta(hours=i)).isoformat())
+            return json.dumps({"data":[row],"has_next_page":True,"next_cursor":"same"}).encode()
+        def thread(url,*_):
+            sid=url.split("/")[-1].split("?")[0]
+            post=node(sid,date=NOW-timedelta(hours=int(sid)-80))
+            return json.dumps({"code":200,"status":post,"thread":[post]}).encode()
+        self.s.get=thread
+        with patch.object(twex.network,"fetch",read):
+            self.archive_slice("twexapi")
+            job=self.archive_slice("twexapi")
+            self.assertEqual(job["replay_pause"],"cursor_loop")
+            self.assertEqual((job["pending"],job["queued_items"]),(1,1))
+            for _ in range(32):
+                job=self.archive_slice()
+                if job["status"]=="paused":break
+            self.assertEqual(job["status"],"paused")
+            self.assertEqual(job["counts"]["saved"],4)
+            self.assertEqual(job["search"]["estimated_credits"],60)
+            self.assertEqual([r.get("next_cursor") for r in requests],[None,"same",None,"same"])
+            self.assertEqual(job["replay_pause"],"cursor_loop")
+            self.assertIsNone(job["pagination_pause"]["retry_until"])
+            self.assertIsNone(job["searched_to"])
+
+    def test_dated_buffer_replay_wont_narrow_out_of_order_results(self):
+        self.start_buffered_search(days=1)
+        rows=[dict(tweet(str(80+i)),created_at=(NOW-timedelta(hours=i)).isoformat()) for i in (23,1)]
+        with patch.object(twex.network,"fetch",return_value=json.dumps(
+                {"data":rows,"has_next_page":True,"next_cursor":"repeated"}).encode()):
+            self.archive_slice("twexapi")
+            job=self.archive_slice("twexapi")
+        self.assertEqual(job["status"],"running")
+        self.assertIsNone(job["pagination_pause"]["retry_until"])
+        self.assertTrue(job["has_cursor"])
 
     def test_dated_buffer_advances_cursor_and_window_during_lookup_then_restarts(self):
         self.start_buffered_search(normal=True)
@@ -3433,7 +3540,7 @@ class TwexTest(unittest.TestCase):
             state=json.loads(self.db.execute("SELECT state FROM connector_archives").fetchone()[0])
             self.assertEqual(state["cursor"],"twexapi:next1")
 
-    def test_hybrid_replay_pauses_lookahead_with_pending_items(self):
+    def test_hybrid_replay_pauses_listing_then_drains_before_timeline_pause(self):
         item=self.s.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",settings={"backend":"twexapi",
             "hybrid_threads":True,"accounts":[{"author_url":"https://x.com/Fixture","enabled":False,"media":"none"}]}))
         item=self.s.control(LOCAL_OWNER,item["id"],item["revision"],enabled=True)
@@ -3451,9 +3558,17 @@ class TwexTest(unittest.TestCase):
         self.assertEqual(cursors,[None,"next1"])
         run=self.s.live_polls.view("reference",item["generation"])[0]
         self.assertTrue(run["steps"][0]["lookahead"])
-        self.assertEqual(job["status"],"paused")
+        self.assertEqual(job["status"],"running")
         self.assertTrue(job["replay_pause"])
         self.assertEqual(job["pending"],1)
+        self.s.get=lambda *_:json.dumps({"code":200,"status":node("42"),"thread":[node("42")]}).encode()
+        for _ in range(8):
+            job=self.archive_slice()
+            if job["status"]=="paused":break
+        self.assertEqual(job["status"],"paused")
+        self.assertEqual(job["pending"],0)
+        self.assertEqual(job["counts"]["saved"],1)
+        self.assertTrue(job["has_cursor"])
 
     def test_hybrid_queue_survives_restart_and_preserves_both_cursors(self):
         item=self.s.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",settings={"backend":"twexapi",

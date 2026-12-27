@@ -3938,6 +3938,21 @@ function archiveEstimatePanel(parent,item,source,desired){
 function latestArchiveEvent(job){
   return [job.last_control?.at,job.last_step_at].filter(Boolean).sort().at(-1);
 }
+function archivePending(job){
+  return (job.pending||0)+(job.queued_items||0);
+}
+function archiveDrain(job){
+  return job?.status==="running"&&!!job.pagination_pause;
+}
+function archiveLoopStopped(job){
+  return job?.status==="paused"&&!job.last_error&&job.last_control?.action!=="archive_pause"&&job.replay_pause;
+}
+function archiveLoopReason(signature){
+  return ({empty_pages:"empty page",cursor_rejected:"cursor rejected",cursor_loop:"repeated cursor"})[signature]||"repeated page";
+}
+function narrowedSearchRange(search){
+  return exactDateFormat.format(new Date(search.begin))+" – "+exactDateFormat.format(new Date(search.end));
+}
 function archiveSummary(item,source,confirmed=false){
   const job=source.archive,control=job?.last_control;
   const busy=archiveControlsBusy.get(item.generation+":"+source.author_url);
@@ -3954,8 +3969,8 @@ function archiveSummary(item,source,confirmed=false){
     if(control&&Date.parse(control.at)>=Date.parse(job.last_step_at))return "Queued · waiting for the first step";
     return job.pending?"Running · "+plural(job.pending,"item")+" pending":"Running · between steps";
   }
-  if(job.status==="paused"&&job.replay_pause)return "Paused · "+(job.replay_pause==="empty_pages"?"empty page":
-    job.replay_pause==="cursor_rejected"?"cursor rejected":"repeated page");
+  if(job.status==="paused"&&job.last_control?.action==="archive_pause")return "Paused manually";
+  if(archiveLoopStopped(job))return "Paused · "+archiveLoopReason(job.replay_pause);
   return humanLabel(job.status);
 }
 function archiveReceipt(node,item,source){
@@ -4000,7 +4015,18 @@ function archiveStatus(parent,item,source,desired){
     "Restore checkpoint keeps this job paused and makes no provider requests."
   ].join(" "));
   if(item.definition.kind==="twitter")archiveEstimatePanel(section,item,source,desired);
-  if(job?.status==="paused"&&job.replay_pause&&(job.search||job.recovery)&&/^[a-f0-9]{12}$/.test(job.replay_pause)){
+  if(archiveDrain(job)){
+    const retry=job.pagination_pause.retry_until;
+    const page=job.replay_page?.number||job.pages+job.queued_pages+(job.replay_pause==="cursor_loop"?0:1);
+    const reason=archiveLoopReason(job.replay_pause)+(/^[a-f0-9]{12}$/.test(job.replay_pause)?" #"+job.replay_pause:"");
+    quietText(section,"Pagination paused · "+reason+" on page "+page+". "+
+      (retry?"After the buffer clears, TwexAPI will retry the remaining range once, ending at "+
+        exactDateFormat.format(new Date(retry))+" (exclusive). This costs credits.":
+        "The archive will stay paused after the buffer clears.")).classList.add("warning-text");
+  }else if(job?.status==="paused"&&job.pagination_pause&&archivePending(job)){
+    quietText(section,"Pagination paused · "+plural(archivePending(job),"buffered post")+
+      " retained. Resume archive to continue processing.").classList.add("warning-text");
+  }else if(job?.status==="paused"&&job.replay_pause&&(job.search||job.recovery)&&/^[a-f0-9]{12}$/.test(job.replay_pause)){
     const page=job.replay_page;
     const lookahead=page?.lookahead??(job.pending>0&&!!job.search);
     const previous=page?.matches_previous||(page==null&&!job.queued_pages&&job.last_page?.signature===job.replay_pause);
@@ -4009,7 +4035,9 @@ function archiveStatus(parent,item,source,desired){
       page&&(page.request_cursor_id?"continuation":"first page")].filter(Boolean).join(" · ");
     const warning=quietText(section,context+". TwexAPI returned the same post IDs as "+(previous?"the previous":"an earlier")+
       " page (#"+job.replay_pause+") and advertised another page. The duplicate was rejected. "+
-      (job.pending?plural(job.pending,"pending item")+" retained. ":"")+"Resume retries the search and may cost credits.");
+      (archivePending(job)?plural(archivePending(job),"pending item")+" retained. ":"")+
+      (job.narrowed_search&&job.narrowed_search.end===page?.window_end?"The narrower search also repeated. ":"")+
+      "Resume retries the search and may cost credits.");
     warning.classList.add("warning-text");
   }else if(job?.status==="paused"&&job.replay_pause)
     quietText(section,job.search_before&&job.searched_to?"Search reached "+absoluteDate(job.searched_to)+". Retrying the original timeline may overlap these dates.":
@@ -4041,6 +4069,8 @@ function archiveStatus(parent,item,source,desired){
       ["Pages",formatNumber(job.pages||0)],["Processing",job.options?.normal_processing?"Normal source processing":job.shared_backfill?"By date":"Archive only"]]:[]),
     ...(job.shared_backfill&&!job.options?.normal_processing?[["Normal processing",connectorDateRange(job.shared_backfill.begin,job.shared_backfill.end)],["Older posts","Archive only"]]:[]),
     ...(item.definition.kind==="twitter"?[
+    ...(job.narrowed_search?[["Last automatic retry",narrowedSearchRange(job.narrowed_search)+
+      " · "+archiveLoopReason(job.narrowed_search.reason)+" on page "+job.narrowed_search.page]]:[]),
     ...(job.search_buffer?[["TwexAPI search",archiveBufferStatus(job)],
       ["Oldest buffered window",job.search_buffer.window_begin?
         connectorDateRange(job.search_buffer.window_begin,job.search_buffer.window_end):"—"]]:
@@ -4099,6 +4129,7 @@ function archiveBufferState(job){
   if(!b)return "";
   const message=({full:"Search waiting for processing",ready:"Search ready to fetch ahead",confirm:"Empty page retry queued",
     fetching:"Fetching next search page",draining:"Finishing retained pages",processing:"Loading buffered page",
+    pagination_paused:"Pagination paused",
     target:"Final window fetched",next:"No pages ahead",byte_limit:"Search waiting for buffer space",
     page_limit:"Archive page limit reached",staging_capacity:"Search waiting for Staging space",
     exhausted:"TwexAPI credits exhausted",auth_failed:"Check TwexAPI key",key_missing:"Add a TwexAPI key",
@@ -4112,6 +4143,13 @@ function archiveBufferStatus(job){
 function archiveProgressStatus(item,job){
   if(job.status!=="running")return humanLabel(job.status);
   if(!item.enabled)return "Waiting for connector resume";
+  if(archiveDrain(job)){
+    if(job.wait)return "Pagination paused · "+archiveWaitLabel(job.wait.reason,job.wait.backend,null,job.wait.endpoint);
+    if(job.last_error)return "Pagination paused · Waiting to retry processing";
+    const policy=job.pagination_pause.thread_policy;
+    const provider=policy!=="off"&&threadPreference(policy);
+    return "Processing buffered posts"+(provider?" · "+provider:"");
+  }
   if(job.wait?.reason==="live_poll_active"&&job.pending)return "Archive saves waiting for live intake";
   if(job.wait)return archiveWaitLabel(job.wait.reason,job.wait.backend,null,job.wait.endpoint);
   return job.last_error?"Waiting to retry":"Running";
@@ -4150,6 +4188,8 @@ function connectorFailureLine(parent,message,error,record=null){
   return control;
 }
 function replayWarning(signature,kind){
+  if(signature==="cursor_loop")
+    return "TwexAPI returned a previously used cursor. The posts were retained. Resume to retry the search. This may cost credits.";
   if(signature==="cursor_rejected")
     return "TwexAPI rejected the saved cursor. The archive paused to avoid paying to restart from the newest post.";
   if(signature==="empty_pages")
@@ -4174,7 +4214,7 @@ function syncConnectorProgressNotices(items){
     for(const source of item.authors||[]){
       const job=source.archive;
       for(const [kind,signature] of [["backfill",source.history_retry?.replay_pause],
-          ["archive",job?.status==="paused"&&!job.searched_to&&job.replay_pause]]){
+          ["archive",archiveLoopStopped(job)]]){
         if(!signature)continue;
         const at=kind==="archive"?job.paused_at:source.history_retry.paused_at;
         const key=["archive:replay",kind,item.generation,source.source_ref,signature,at].join(":");
@@ -4183,7 +4223,7 @@ function syncConnectorProgressNotices(items){
         progressNotice(key,connectorHandle(source)+" "+kind+" paused",{state:"blocked",detail:replayWarning(signature,kind),
           at,timeLabel:restored?"Previous pause":"Paused"});
       }
-      if(!job||job.status==="paused"&&job.replay_pause&&!job.searched_to)continue;
+      if(!job||archiveLoopStopped(job))continue;
       const key="archive:"+item.generation+":"+source.author_url;
       seenArchives.add(key);
       if(progressNotices.has(key)&&progressNotices.get(key).jobId!==job.job_id)removeProgressNotice(key);
@@ -5328,13 +5368,12 @@ function timelineActivity(parent,item,source,data){
   for(const archive of [false,true]){
     const lane=append(lanes,"div","");
     const runs=active.filter(run=>(run.origin==="archive")===archive);
-    const blocked=archive?(job?job.status==="paused"&&job.replay_pause:source.history_retry?.replay_pause):source.protected||source.error_code;
+    const blocked=archive?(job?archiveLoopStopped(job):source.history_retry?.replay_pause):source.protected||source.error_code;
     const paused=!item.enabled||(!archive&&!source.enabled);
     let status;
     if(runs.length)status="Working";
     else if(archive&&source.protected&&job?.status==="running")status="On hold · protected";
-    else if(archive)status=blocked?"Paused · "+(blocked==="empty_pages"?"stalled on empty pages":
-      blocked==="cursor_rejected"?"cursor rejected":"repeated page"):job?archiveSummary(item,source):
+    else if(archive)status=blocked?"Paused · "+(blocked==="empty_pages"?"stalled on empty pages":archiveLoopReason(blocked)):job?archiveSummary(item,source):
       source.history_retry?"Backfill pending":"Not started";
     else status=source.protected?"Protected":paused?"Paused":data?.empty_retry?"Empty page · retry pending":
       source.error_code?"Waiting to retry":source.window_begin?"Window in progress":"Idle";
@@ -6248,7 +6287,13 @@ function livePollView(item,run,history=false){
   if(run.code==="protected_account"){
     tone="warn";state="Protected";
     row("end",ended,state,run.detail,tone);
-  }else if(run.replay_pause){
+  }else if(run.narrowed_search){
+    tone="warn";state="Search narrowed";
+    row("end",ended,state,"Retrying "+narrowedSearchRange(run.narrowed_search)+" · Fresh search without a cursor",tone);
+  }else if(run.replay_pause&&archive&&run.archive_status==="running"&&run.outcome==="complete"){
+    tone="warn";state="Pagination paused";
+    row("end",ended,state,archiveLoopReason(run.replay_pause)+" · Processing buffered posts",tone);
+  }else if(run.replay_pause&&(!archive||run.outcome!=="failed")){
     tone="warn";state=archive?"Archive paused":"Backfill paused";
     row("end",ended,state,replayWarning(run.replay_pause,archive?"archive":"backfill"),tone);
   }else if(run.buffered){
@@ -7195,11 +7240,11 @@ function syncAuthorActivity(panel,item,source){
     const settings=item.definition.settings,account=settings.accounts.find(a=>a.author_url===source.author_url);
     const free=job.options?.hybrid_threads??account?.hybrid_threads??settings.hybrid_threads;
     const backend=timelineProvider(wait&&job.wait.backend)||timelineProvider(lookup?.steps.find(s=>s.phase==="thread")?.backend)||
-      (free?"FxTwitter first":"TwexAPI first");
+      threadPreference(job.pagination_pause?.thread_policy)||(free?"FxTwitter first":"TwexAPI first");
     update("lookup",["Thread lookups",backend].filter(Boolean).join(" · "),wait?
-      archiveProgressStatus(item,job).replace(/^Thread lookups waiting · /,"Waiting · "):
-      lookup?last(lookup):job.status!=="running"?humanLabel(job.status):job.pending?
-      plural(job.pending,"item")+" awaiting processing":"No lookups pending");
+      archiveWaitLabel(job.wait.reason,job.wait.backend,null,job.wait.endpoint).replace(/^Thread lookups waiting · /,"Waiting · "):
+      lookup?last(lookup):job.status!=="running"?humanLabel(job.status):job.wait||job.last_error?archiveProgressStatus(item,job):
+      archivePending(job)?plural(archivePending(job),"item")+" awaiting processing":"No lookups pending");
   }else{
     const progress=source.progress;
     update("listing","Live monitoring",last(live)||(progress?.total!=null?progress.completed+" of "+progress.total+" processed":
@@ -7341,17 +7386,19 @@ function inspectXAuthor(panel,card,item,source,{poll,pause,remove,tier,status,in
   const held=source.protected||!item.enabled;
   const running=job?.status==="running";
   const state=!job?"Not started":!running?humanLabel(job.status):held?"On hold":job.wait?.reason==="staging_capacity"?"Staging full":
+    archiveDrain(job)?"Pagination paused":
     b?.state==="full"?"Buffer full":job.wait?.endpoint==="lookup"?"Lookup waiting":job.wait?"Waiting":job.last_error?"Retry pending":"Running";
   const reached=job?.oldest_at;
   const frontier=job?.searched_to||reached||job?.resumed_from||source.history_retry?.reached_at||source.backfill_range?.reached_at;
   const start=job?.options?.begin||run?.begin||job?.account_joined||sourceJoinedAt(item,source);
   const day=value=>new Date(value).toLocaleDateString(undefined,{dateStyle:"medium"});
-  const position=run?.window_begin?(running&&!held&&!job.wait&&!job.last_error?"Processing ":"Window · ")+day(run.window_begin):
+  const narrowed=running&&job.narrowed_search&&run?.window_end===job.narrowed_search.end;
+  const position=run?.window_begin?(narrowed?"Narrowed search · ":running&&!held&&!job.wait&&!job.last_error?"Processing ":"Window · ")+day(run.window_begin):
     frontier?"Reached "+day(frontier):job?.recovery?"Date recovery":job?.options?.begin?"Date range":job?"Full history":"No archive yet";
   const buffer=b?formatNumber(b.used)+" / "+formatNumber(b.limit)+" pages":job?plural(job.queued_pages||0,"page")+" ahead":"—";
   const archive=authorSnapshot(pair,job?.recovery?"Date recovery":"Historical archive",state,
     state==="Running"||state==="Completed"?"good":running||job?.status==="paused"?"warn":"neutral",position,
-    job?recoverySummary(job.counts)+" · "+formatNumber(job.pending||0)+" pending":"Choose a date range or the entire available history.",[
+    job?recoverySummary(job.counts)+" · "+formatNumber(archivePending(job))+" pending":"Choose a date range or the entire available history.",[
       ["Oldest processed",reached?absoluteDate(reached):"—"],
       [job?"Target start":"Account created",start?day(start)+(job?.join_estimated&&!job.options?.begin?" · Estimated":""):"—"],
       [b?"Buffer incl. active page":"Page buffer",buffer]]);
