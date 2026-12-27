@@ -49,8 +49,10 @@ class Config(BaseModel):
 
 
 class ArchiveOptions(Config):
-    """A regular timeline scan. The lower bound is inclusive."""
+    """The lower bound is inclusive. Resolve the method once at creation."""
     begin: datetime | None = None
+    method: Literal["search", "timeline"] | None = Field(default=None, exclude_if=lambda v: v is None)
+    joined_at: datetime | None = Field(default=None, exclude_if=lambda v: v is None)
     normal_processing: bool = Field(default=False, strict=True)
     backend: Literal["fxtwitter", "twexapi", "adaptive"] | None = None
     hybrid_threads: bool | None = Field(default=None, strict=True)

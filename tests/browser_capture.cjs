@@ -1553,12 +1553,14 @@ async function assertArchiveHttpInspector(page,publication){
         await page.evaluate(key=>confirmArchive({definition:{kind:"twitter"},enabled:true},
           {[key]:new Date().toISOString()},{}),key);
         const dialog=page.getByRole("dialog",{name:"Archive history",exact:true});
+        assert.equal(await dialog.getByLabel("Archive method").inputValue(),"search");
+        assert.ok(await dialog.getByLabel("Archive timeline backend").isHidden());
         assert.equal(await dialog.getByLabel("Apply normal source processing").isChecked(),false);
         assert.equal(await dialog.getByLabel(/Continue from saved position/).count(),checked?1:0);
         if(checked)assert.ok(await dialog.getByLabel(/Continue from saved position/).isChecked());
         else{
           await dialog.getByText(/15 credits per result/).waitFor();
-          assert.equal(await dialog.getByLabel("Search before the oldest saved post").isChecked(),false);
+          assert.equal(await dialog.getByLabel("Search before the oldest saved post").isChecked(),true);
         }
         assert.equal(await dialog.getByLabel("Archive scope").inputValue(),"all");
         await dialog.getByLabel("Archive scope").selectOption("date");
@@ -1609,6 +1611,9 @@ async function assertArchiveHttpInspector(page,publication){
       const rangeAuthor=card.locator(".watched-author").filter({hasText:"Other"});
       const options=rangeAuthor.getByLabel("Archive options");
       await options.selectOption("full");
+      await rangeDialog.getByLabel("Archive method").selectOption("timeline");
+      await rangeDialog.getByLabel("Archive timeline backend").selectOption("twexapi");
+      await rangeDialog.getByLabel("Archive post/thread lookup backend").selectOption("true");
       await rangeDialog.getByRole("button",{name:"Start archive"}).click();
       await rangeAuthor.getByRole("button",{name:"Pause archive"}).waitFor();
       const recover=rangeAuthor.getByRole("button",{name:"Recover date range…"});
@@ -1692,6 +1697,8 @@ async function assertArchiveHttpInspector(page,publication){
       await rangeAuthor.getByRole("button",{name:"Pause archive"}).click();
       await rangeAuthor.getByRole("button",{name:"Edit archive…"}).click();
       await rangeDialog.getByText(/Saving keeps this archive paused/).waitFor();
+      assert.equal(await rangeDialog.getByLabel("Archive method").inputValue(),"timeline");
+      assert.equal(await rangeDialog.getByLabel("Archive post/thread lookup backend").inputValue(),"true");
       await rangeDialog.getByLabel("Archive timeline backend").selectOption("fxtwitter");
       await rangeDialog.getByRole("button",{name:"Save archive changes"}).click();
       await rangeAuthor.getByRole("button",{name:"Resume archive"}).waitFor();
@@ -1707,6 +1714,12 @@ async function assertArchiveHttpInspector(page,publication){
       await rangeAuthor.getByRole("button",{name:"Resume archive"}).waitFor();
       await rangeAuthor.getByText(/Recovery history · 1/).click({timeout:5000});
       await rangeAuthor.getByRole("region",{name:"Recovery history"}).getByText(/Cancelled/i).waitFor({timeout:5000});
+      await rangeAuthor.getByRole("button",{name:"Edit archive…"}).click();
+      await rangeDialog.getByLabel("Archive method").selectOption("search");
+      assert.ok(await rangeDialog.getByLabel("Archive timeline backend").isHidden());
+      await rangeDialog.getByRole("button",{name:"Save archive changes"}).click();
+      await rangeAuthor.getByText("Dated search · TwexAPI",{exact:true}).waitFor({timeout:5000});
+      assert.ok(await rangeAuthor.getByRole("button",{name:"Resume archive"}).isVisible());
       await providerView(card,"telemetry");
       const backendTabs=card.getByRole("navigation",{name:"Backend telemetry"});
       for(const label of ["TwexAPI","FxTwitter","Overview"]){
@@ -2125,7 +2138,7 @@ async function assertArchiveHttpInspector(page,publication){
       await waitingAuthor.getByText(/TwexAPI returned no posts.*saved cursor was kept/).waitFor({timeout:4000});
       await waitingAuthor.getByText(/Page 304.*0 posts returned.*More pages advertised.*5 est. credits/).waitFor({timeout:4000});
       await checkRecoveryRefresh(waitingAuthor.filter({hasText:"@Fixture"}));
-      const searchButton=waitingAuthor.getByRole("button",{name:"Continue with search…"});
+      const searchButton=waitingAuthor.getByRole("button",{name:"Search a limited range…"});
       const searchActions=[];
       const searchPath="**/connectors/reference-twitter/actions";
       const captureSearch=async route=>{

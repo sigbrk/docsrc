@@ -27,7 +27,7 @@ from docsrc.acquisition import backend_rates, pacing as request_slots, twex
 from .registry import backend_lanes
 from . import archive_pipeline as pipeline, rate_limits
 from .rate_limits import quota, store_quota, retry_after_seconds, cooldown, live_gate
-from .twitter_archive import TwitterHistory, TwitterArchiveError, search_window
+from .twitter_archive import TwitterHistory, TwitterArchiveError, search_window, search_boundary
 from docsrc.acquisition.tweet_timeline import TimelinePaginationStalled
 
 HISTORY_ADAPTERS = {"substack": SubstackHistory, "twitter": TwitterHistory}
@@ -56,9 +56,13 @@ def committed_definition(document):
 
 def archive_settings(kind, options, now):
     options=ArchiveOptions.model_validate(options or {})
-    if kind!="twitter" and (options.backend is not None or options.hybrid_threads is not None):
+    if kind!="twitter" and any(x is not None for x in (options.backend,options.hybrid_threads,options.method,options.joined_at)):
         raise ValueError("Backend overrides require an X archive.")
     data=options.model_dump(mode="json")
+    if options.joined_at is not None:
+        if options.joined_at.utcoffset() is None or not "2006-01-01"<=stamp(options.joined_at)<now:
+            raise ValueError("The account creation date must be within X history and before the archive starts.")
+        data["joined_at"]=stamp(options.joined_at)
     if options.begin is not None:
         if options.begin.utcoffset() is None:
             raise ValueError("Supply a time zone for the archive start date.")
@@ -69,8 +73,10 @@ def archive_settings(kind, options, now):
 
 
 def archive_account(account, options):
-    return account.model_copy(update={k:options[k] for k in ("backend","hybrid_threads")
-                                      if options.get(k) is not None})
+    overrides={k:options[k] for k in ("backend","hybrid_threads") if options.get(k) is not None}
+    if options.get("method")=="search":
+        overrides["backend"]="twexapi"
+    return account.model_copy(update=overrides)
 
 
 def needs_staging(db,row,state,definition,publication):
@@ -198,19 +204,12 @@ def repair_empty_history(state, member):
         state.pop("empty_probe",None)
 
 
-def search_boundary(job):
+def stalled_boundary(job):
     """Exclusive end for an explicitly requested continuation of a stalled timeline."""
     if (not job.get("replay_pause") or job.get("recovery") or job.get("dated") or job.get("search_until")
             or job.get("pending") or job.get("queued_pages") or job.get("prefetched")):
         return None
-    if job.get("searched_to"):
-        return job["searched_to"]
-    # Include the last processed second. Multiple statuses can share a timestamp.
-    anchor=datetime.fromisoformat(job.get("anchor") or job["started_at"])
-    reached=job.get("oldest_at") or job.get("resumed_from")
-    if reached:
-        anchor=min(anchor,datetime.fromisoformat(reached).replace(microsecond=0)+timedelta(seconds=1))
-    return stamp(anchor)
+    return search_boundary(job)
 
 
 def legacy_backfills(db,connector):
@@ -647,6 +646,8 @@ class ArchiveManager:
             json_extract(state,'$.search_until') IS NOT NULL AS dated,
             json_extract(state,'$.shared_backfill') AS shared_backfill,
             json_extract(state,'$.recovery') AS recovery,
+            json_extract(state,'$.search') AS search,
+            json_extract(state,'$.needs_join_date') AS needs_join_date,
             json_type(state,'$.paused_archive') IS NOT NULL AS has_paused_archive,
             json_extract(state,'$.recovery_history') AS recovery_history,
             json_type(state,'$.verify_cursor') IS NOT NULL AS verification_pending,
@@ -673,7 +674,7 @@ class ArchiveManager:
         fields["last_control"]=json.loads(fields["last_control"] or "null")
         fields["has_cursor"]=bool(fields["has_cursor"])
         fields["can_restore"]=(row["status"]=="cancelled" and not row["recovery"] and
-                               instance_id.endswith("-twitter") and not row["dated"])
+                               instance_id.endswith("-twitter") and (not row["dated"] or bool(row["search"])))
         if row["status"]=="paused" and not fields["paused_at"]:
             fields["paused_at"]=fields["last_step_at"] if row["replay_pause"] or row["last_error"] else None
         fields["options"]=json.loads(fields["options"] or "{}")
@@ -682,13 +683,14 @@ class ArchiveManager:
             fields["pending"]=0
         fields["shared_backfill"]=json.loads(fields["shared_backfill"]) if fields["shared_backfill"] else None
         fields["recovery"]=json.loads(fields["recovery"]) if fields["recovery"] else None
+        fields["search"]=json.loads(fields["search"]) if fields["search"] else None
         fields["recovery_history"]=json.loads(fields["recovery_history"] or "[]")
-        if row["status"]=="paused" and fields["replay_pause"]:
-            fields["search_before"]=search_boundary(fields)
+        if row["status"]=="paused" and fields["replay_pause"] and fields["options"].get("method")!="search":
+            fields["search_before"]=stalled_boundary(fields)
         pending_id=fields.pop("pending_id")
         pending_request_id=fields.pop("pending_request_id")
         pending_admission_id=fields.pop("pending_admission_id")
-        if fields["recovery"] and not row["pending"] and wait and wait["reason"] in {"live_poll_active","live_batch"}:
+        if (fields["recovery"] or fields["options"].get("method")=="search") and not row["pending"] and wait and wait["reason"] in {"live_poll_active","live_batch"}:
             wait=None
         now=self.clock()
         provider=fields.pop("quota_provider")
@@ -730,13 +732,22 @@ class ArchiveManager:
                 self.db.execute("DELETE FROM connector_archives WHERE instance_id=? AND source_key=?",
                                 (instance_id, row["source_key"]))
 
+    def new_settings(self,kind,options,now):
+        settings=archive_settings(kind,options,now)
+        if kind=="twitter":
+            ready=twex.configured(self.library.installation.state)
+            settings.setdefault("method","search" if ready and not settings["backend"] else "timeline")
+            if settings["method"]=="search" and not ready:
+                raise Conflict("Add a TwexAPI key in Settings → Credentials or choose timeline pagination.")
+        return settings
+
     def start_new(self, definition, config, existing, now):
         """Called in the configuration transaction, only for newly added sources."""
         for account in config.accounts:
             key=ws.member_key(account)
             if key in existing or account.initial_archive is None:
                 continue
-            options=archive_settings(definition.kind,account.initial_archive,now)
+            options=self.new_settings(definition.kind,account.initial_archive,now)
             state=checkpoint(definition.kind,now,options)
             if definition.kind=="twitter":
                 state.update(joined=True,quota_provider="twexapi" if config.uses_twex(
@@ -748,21 +759,56 @@ class ArchiveManager:
         if not row or row["status"] not in ("running","paused","completed") or options is None:
             raise Conflict("Select an existing historical archive to edit.")
         state=json.loads(row["state"])
-        if state.get("search_until") or state.get("recovery"):
+        if state.get("recovery") or (state.get("search_until") and not state.get("search")):
             raise Conflict("A dated search has a fixed range.")
-        settings=archive_settings(kind,options,state["anchor"])
         previous=state.get("options",{})
+        old_method=previous.get("method","timeline")
+        options=ArchiveOptions.model_validate(options)
+        if options.method=="search" and old_method=="timeline":
+            # A method-only switch keeps the original scope, routing and processing.
+            options={**previous,**options.model_dump(exclude_unset=True)}
+        settings=archive_settings(kind,options,state["anchor"])
+        if kind=="twitter":
+            settings.setdefault("method",old_method)
+        switching=settings.get("method",old_method)!=old_method
+        if switching:
+            if row["status"]=="running":
+                raise Conflict("Pause the archive before switching to dated search.")
+            if old_method=="search":
+                raise Conflict("A search cursor cannot resume timeline pagination. Keep this archive on dated search.")
+            if not twex.configured(self.library.installation.state):
+                raise Conflict("Add a TwexAPI key in Settings → Credentials before switching to search.")
+            state["quota_provider"]="twexapi"
+            for key in ("replay_pause","waiting_for_quota","quota_route","quota_endpoint","empty_probe",
+                        "confirm_empty","retry_fx","fallback_scan","fallback_reason","fallback_error","check_profile",
+                        "retry_page","balance_checked","cursor_restarted","verification_retry","prefetch_failed"):
+                state.pop(key,None)
+        if previous.get("joined_at"):
+            settings["joined_at"]=previous["joined_at"]
         begin=settings["begin"]
         floor=previous.get("begin")
-        if begin and (not floor or begin>floor):
+        if state.get("needs_join_date"):
+            floor=state["search"]["begin"]
+        missing_floor=old_method=="search" and not floor and not previous.get("joined_at") and not state.get("search")
+        if begin and not missing_floor and (not floor or begin>floor):
             raise Conflict("An archive can only be extended to an earlier date or all history.")
         if settings["normal_processing"]!=previous.get("normal_processing",False):
             raise Conflict("Processing is fixed for this archive. Start a new archive to change it.")
         status=row["status"]
+        if state.get("search") and (begin!=floor or state.get("needs_join_date")):
+            if status=="running":
+                raise Conflict("Pause the search before extending its date range.")
+            if begin or settings.get("joined_at") or state.get("account_joined"):
+                state["search"]["begin"]=begin or settings.get("joined_at") or state["account_joined"]
+                state.pop("needs_join_date",None)
+            else:
+                state["needs_join_date"]=True
         if status=="completed":
-            if not state.get("target_reached") or begin==floor:
+            # An exhausted provider can stop well before the chosen date.
+            exhausted=switching and not state.get("target_reached") and (state.get("oldest_at") or state.get("resumed_from"))
+            if not exhausted and (not state.get("target_reached") or begin==floor):
                 raise Conflict("This archive has no earlier continuation to resume.")
-            state.pop("target_reached")
+            state.pop("target_reached",None)
             state.pop("finished",None)
             status="paused"
         state["options"]=settings
@@ -822,7 +868,8 @@ class ArchiveManager:
                            and not previous.get("recovery") and "paused_archive" not in previous)
                 if row and row["status"] in {"running", "paused"} and not suspend:
                     raise Conflict("An archive already exists; resume or cancel it first.")
-                options=archive_settings(definition.kind,archive_options,now)
+                options=(self.new_settings(definition.kind,archive_options,now)
+                         if action in ("archive_start","archive_start_full") else archive_settings(definition.kind,None,now))
                 state=checkpoint(definition.kind,now,options)
                 state["last_control"]={"action":action,"at":now}
                 if definition.kind=="twitter":
@@ -830,7 +877,16 @@ class ArchiveManager:
                     account=next(a for a in config.accounts if ws.member_key(a)==source_key)
                     account=archive_account(account,options)
                     state["quota_provider"]="twexapi" if config.uses_twex(account) else "twitter"
-                    resume=history_resume(config,account,members[source_key])
+                    member=members[source_key]
+                    resume=history_resume(config,account,member)
+                    if options.get("method")=="search" and action=="archive_start":
+                        # Search consumes a date, never a foreign timeline token.
+                        boundary=member.get("history_boundary") or {}
+                        if boundary.get("oldest") and (not account.include_reposts or boundary.get("include_reposts")):
+                            state["resumed_from"]=boundary["oldest"]
+                        elif ("history_boundary" not in member and member.get("last_completed_end")
+                              and ws.effective_initial(definition,account)[0]=="backfill"):
+                            state["resumed_from"]=legacy_backfills(self.db,connector).get(source_key)
                     if row:
                         state["recovery_history"]=previous.pop("recovery_history",[])[:config.recovery_history_limit]
                     if suspend:
@@ -852,7 +908,7 @@ class ArchiveManager:
                             search_since=int(datetime.fromisoformat(begin).timestamp()),search_reposts=archive_range["include_reposts"],
                             recovery={**archive_range,"begin":begin,"end":end,"scanned":0,"estimated_credits":0})
                         if archive_range.get("continue_history"):
-                            if not suspend or row["status"]!="paused" or end!=search_boundary(previous):
+                            if not suspend or row["status"]!="paused" or end!=stalled_boundary(previous):
                                 raise Conflict("The stalled archive position changed. Refresh the source and try again.")
                             original=previous.get("options",{})
                             if original.get("begin") and begin<original["begin"]:
@@ -898,13 +954,14 @@ class ArchiveManager:
                 state = json.loads(row["state"])
                 # A regular X archive owns its cursor and already paid pages.
                 # Ending a date recovery instead returns to the parked archive.
-                timeline=definition.kind=="twitter" and not state.get("recovery") and "search_until" not in state
-                if action=="archive_restore" and not timeline:
-                    raise Conflict("Only a cancelled X timeline archive can restore its checkpoint.")
-                if timeline and action=="archive_cancel" and row["status"]!="running":
+                retainable=definition.kind=="twitter" and not state.get("recovery") and (
+                    "search_until" not in state or state.get("search"))
+                if action=="archive_restore" and not retainable:
+                    raise Conflict("Only a cancelled X archive can restore its checkpoint.")
+                if retainable and action=="archive_cancel" and row["status"]!="running":
                     raise Conflict("This archive has already paused. Its checkpoint is unchanged.")
                 state["last_control"]={"action":"archive_retry" if action=="archive_resume" and
-                                       state.get("replay_pause") else action,"at":now}
+                                       state.get("replay_pause") and not state.get("search_until") else action,"at":now}
                 if action=="archive_pause":
                     state["paused_at"]=now
                 if after=="running":
@@ -940,7 +997,7 @@ class ArchiveManager:
                 if after == "cancelled":
                     if state.get("recovery"):
                         finish_recovery(state,after,now,config.recovery_history_limit)
-                    if timeline:
+                    if retainable:
                         # Revision fencing stops workers. Keep the bounded queue
                         # with its cursor so restoring cannot skip paid items.
                         state["checkpoint_retained"]=True
@@ -1052,8 +1109,9 @@ class ArchiveManager:
             a.due_at, json_extract(a.state,'$.options') AS options, json_extract(a.state,'$.quota_provider') AS quota_provider,
             json_extract(a.state,'$.quota_route') AS quota_route,
             json_extract(a.state,'$.quota_endpoint') AS quota_endpoint,
-            (json_type(a.state,'$.recovery')='object' AND json_array_length(a.state,'$.pending')=0
-             AND json_extract(a.state,'$.exhausted')=0) AS range_listing
+            ((json_type(a.state,'$.recovery')='object' OR json_extract(a.state,'$.options.method')='search')
+             AND json_array_length(a.state,'$.pending')=0 AND coalesce(json_array_length(a.state,'$.prefetched'),0)=0
+             AND (json_extract(a.state,'$.exhausted')=0 OR json_extract(a.state,'$.options.method')='search')) AS range_listing
             FROM connector_archives a JOIN connector_instances i ON i.id=a.instance_id
             WHERE a.status='running' AND i.enabled=1
             AND (a.due_at<=? OR (json_extract(i.definition,'$.kind')='twitter'
@@ -1132,7 +1190,8 @@ class ArchiveManager:
                     return self.scheduler._view(self.scheduler._row(row["instance_id"]))
                 continue
             recovery=state.get("recovery")
-            prior_credits=recovery["estimated_credits"] if recovery else 0
+            paid_run=recovery or state.get("search")
+            prior_credits=paid_run["estimated_credits"] if paid_run else 0
             parallel=hasattr(HISTORY_ADAPTERS[definition.kind],"prepare_lookup")
             original=history_request_id(state["pending"][0]) if parallel and state["pending"] else None
             if active and (not backend or not original):
@@ -1174,6 +1233,9 @@ class ArchiveManager:
                     if recovery:
                         publication=publication.model_copy(update={"backend":"twexapi",
                             "include_reposts":recovery["include_reposts"],"include_replies":recovery["include_replies"]})
+                    elif paid_run:
+                        publication=publication.model_copy(update={"include_reposts":paid_run["include_reposts"],
+                            "include_replies":paid_run["source_replies"]})
                     adapter = HISTORY_ADAPTERS[definition.kind](self.scheduler, publication, definition, worker)
                     phase="lookahead"
                     ahead=(adapter.prefetch(state) if backend and pipeline.PAGE not in active
@@ -1302,8 +1364,8 @@ class ArchiveManager:
                         live.step("archive_process")
                         if slot!=pipeline.HEAD:
                             return self._background(row,adapter,slot,result,live)
-                        if recovery and task.provider_request and provider=="twexapi" and result[0]=="response":
-                            recovery["estimated_credits"]+=5
+                        if paid_run and task.provider_request and provider=="twexapi" and result[0]=="response":
+                            paid_run["estimated_credits"]+=5
                         if (result[0] in ("packet","focal_packet") and state["pending"]
                                 and state["pending"][0].get("admission")):
                             yield from self.scheduler.admit_recovered(row,state,adapter,result,live,mutate)
@@ -1409,8 +1471,8 @@ class ArchiveManager:
                     if original:
                         latest=json.loads(self.row(row["instance_id"],row["source_key"])["state"])
                         pipeline.merge_head(state,latest,original)
-                        if state.get("recovery"):
-                            state["recovery"]["estimated_credits"]+=latest["recovery"]["estimated_credits"]-prior_credits
+                        if paid_run:
+                            paid_run["estimated_credits"]+=(latest.get("recovery") or latest["search"])["estimated_credits"]-prior_credits
                     if state.get("replay_pause"):
                         status="paused"
                     state["last_step_at"]=stamp(self.clock())

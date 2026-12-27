@@ -19,9 +19,9 @@ from urllib.parse import urlsplit
 from docsrc.acquisition.dispatch import produce
 from docsrc.acquisition import twex
 from docsrc.acquisition.tweet_fetch import TweetRequestNeeded, check_api_retryable_status, live_check_http_url, live_http
-from docsrc.acquisition.tweet_identity import twitter_key_from_url, repost_text
+from docsrc.acquisition.tweet_identity import twitter_key_from_url, repost_text, live_date_fields
 from docsrc.acquisition.x_article import ArticleBodyUnavailable
-from docsrc.acquisition.tweet_timeline import TimelinePaginationStalled, TimelineReplay, remember_page, HOST, MAX_PAGE_BYTES, fetch_page, canonical_author, cursor_value, profile_protected
+from docsrc.acquisition.tweet_timeline import TimelinePaginationStalled, TimelineReplay, remember_page, HOST, MAX_PAGE_BYTES, fetch_page, canonical_author, cursor_value, profile_protected, matching_profile
 from docsrc.core.commands import IntakeRequest
 from docsrc.core.filesystem import artifact_limit
 from docsrc.core.models import AdmissionPolicy, DocumentIdentity, DocumentPacket, fingerprint, sha256
@@ -49,13 +49,25 @@ class TwitterArchiveError(ValueError):
     """Locally generated, safe diagnostic for an archive acquisition failure."""
 
 
+def search_boundary(job):
+    """Exclusive end. Include the last processed second for equal timestamps."""
+    if job.get("searched_to"):
+        return job["searched_to"]
+    anchor=datetime.fromisoformat(job.get("anchor") or job["started_at"])
+    reached=min(filter(None,(job.get("oldest_at"),job.get("resumed_from"))),key=datetime.fromisoformat,default=None)
+    if reached:
+        anchor=min(anchor,datetime.fromisoformat(reached).replace(microsecond=0)+timedelta(seconds=1))
+    return anchor.astimezone(timezone.utc).isoformat(timespec="microseconds")
+
+
 def search_window(state, end):
     """Page one day at a time, with a fresh cursor for each distinct query."""
-    run=state["recovery"]
+    run=state.get("search") or state["recovery"]
     floor=datetime.fromisoformat(run["begin"])
+    end=max(end,floor)
     # Cut the next query at a previously recovered interval. Reuse only
     # completed, matching filters with no omissions or outstanding intake.
-    for prior in sorted(state["recovery_history"],key=lambda r:r["end"],reverse=True):
+    for prior in sorted(state.get("recovery_history",[]),key=lambda r:r["end"],reverse=True):
         if (prior["status"]!="completed" or prior.get("skipped_failed") or not prior["include_replies"]
                 or prior["include_reposts"]!=run["include_reposts"] or prior.get("empty_ends")
                 or not prior["scanned"] or prior["counts"].get("saved",0)+prior["counts"].get("existing",0)<prior["scanned"]):
@@ -68,7 +80,9 @@ def search_window(state, end):
             break
         end=max(first,floor)
         run["reused_intervals"]+=1
-    begin=max(floor,end-timedelta(days=1))
+    # TwexAPI bounds use whole seconds. Adjacent requests share one cutoff
+    # without double billing each day's fractional boundary second.
+    begin=max(floor,datetime.fromtimestamp(ceil(end.timestamp()),timezone.utc)-timedelta(days=1))
     run.update(window_begin=begin.isoformat(),window_end=end.isoformat())
     state.update(search_since=int(begin.timestamp()),search_until=ceil(end.timestamp()),
                  cursor=None,seen=[],exhausted=begin==end)
@@ -144,9 +158,9 @@ class TwitterHistory:
 
     def _page(self, state):
         if state["pages"]>=self.config.archive_max_pages:
-            raise PollBudgetExceeded("Historical timeline page limit reached. Increase the maximum archive pages and resume.")
+            raise PollBudgetExceeded(f"Archive page limit reached ({self.config.archive_max_pages}). Increase the maximum archive pages in Connector settings and resume.")
         provider=self._provider(state)
-        recovery=state.get("recovery")
+        recovery=state.get("search") or state.get("recovery")
         if recovery and provider!="twexapi":
             raise TwitterArchiveError("Dated search requires TwexAPI. Check your key and credits, then resume this range.")
         current=cursor_value(state["cursor"])
@@ -174,7 +188,7 @@ class TwitterHistory:
                 page=fetch_page(self.account.author_url,begin=begin,
                     end=end,count=min(self.config.page_size,self.definition.budget.items),
                     cursor=current,page_number=state["pages"]+1,previous_pages=state.get("recent_pages",()),
-                    include_replies=not recovery or self.account.include_replies,include_thread=self.account.include_thread,
+                    include_replies=not recovery or recovery["include_replies"],include_thread=self.account.include_thread,
                     include_reposts=self.account.include_reposts,
                     media=self.account.media or self.config.default_media,image_max_bytes=self.account.image_max_bytes,
                     video_max_bytes=self.account.video_max_bytes,caption_language=self.account.caption_language,
@@ -276,7 +290,8 @@ class TwitterHistory:
             if state.get("empty_probe"):
                 return None
             # Keep the original anchor, settled identities and page budget.
-            state.get("profile_cursors",{}).pop(provider,None)
+            if not state.get("search_until"):
+                state.get("profile_cursors",{}).pop(provider,None)
             state.update(cursor=None,seen=[],cursor_restarted=True)
             state.pop("retry_page",None)
             return "Continuation rejected. Replaying from the original history boundary."
@@ -285,7 +300,7 @@ class TwitterHistory:
     def prefetch(self,state):
         """Use spare Twex slots for at most two pages behind the active page."""
         queue=state.get("prefetched",[])
-        if (not state["pending"] or state.get("search_until") or "verify_cursor" in state
+        if (not state["pending"] or state.get("search_until") or state.get("options",{}).get("method")=="search" or "verify_cursor" in state
                 or state.get("retry_fx") or state.get("prefetch_failed")
                 or self.quota_route(self.config,self.account,self.lib.installation.state)!="twexapi"):
             return None
@@ -339,8 +354,9 @@ class TwitterHistory:
 
     def accept_lookup(self,state,entry,result,failure):
         phase,value=result
-        if phase=="response" and state.get("recovery") and isinstance(value[1],twex.TweetResponse):
-            state["recovery"]["estimated_credits"]+=5
+        run=state.get("search") or state.get("recovery")
+        if phase=="response" and run and isinstance(value[1],twex.TweetResponse):
+            run["estimated_credits"]+=5
         if phase in ("response","unavailable","need"):
             # Reuse the same validation and evidence format as the head.
             isolated={**state,"pending":[entry],"counts":state["counts"].copy()}
@@ -351,6 +367,38 @@ class TwitterHistory:
             entry["lookup_done"]=True
             if phase in ("retry_paid","retry_fx"):
                 entry["lookup_fallback"]=[phase,value,failure]
+
+    def _start_search(self,state):
+        """Switch only after the paid timeline queue has settled, including lookahead."""
+        options=state["options"]
+        floor=options["begin"] or options.get("joined_at") or state.get("account_joined")
+        if not floor:
+            def profile():
+                user=matching_profile(self.account.author_url,self._get) or {}
+                if user.get("protected") is True:
+                    return "profile",True
+                _,joined=live_date_fields(user.get("joined") or user.get("created_at"),True)
+                return "joined",joined
+            return HistoricalStep(profile,quota_provider="twitter",listing=True)
+        if state.pop("needs_join_date",False):
+            state["search"]["begin"]=floor
+            return None
+        # Profile tokens cannot be sent to the search endpoint. Keep them in
+        # their own namespace even if a subsequent search cursor expires.
+        if token:=state.get("cursor"):
+            owner="twexapi" if token.startswith(twex.PREFIX) else "twitter"
+            state.setdefault("profile_cursors",{})[owner]=token
+        if verify:=state.pop("verify_cursor",None):
+            state.setdefault("profile_cursors",{}).setdefault("twexapi",verify)
+        end=search_boundary(state)
+        state["search"]={"begin":floor,"end":end,"continue_history":True,"include_replies":True,
+            "include_reposts":self.account.include_reposts,"source_replies":self.account.include_replies,
+            "normal_processing":options["normal_processing"],"estimated_credits":0,"scanned":0,
+            "empty_ends":0,"reused_intervals":0}
+        state.update(search_reposts=self.account.include_reposts,quota_provider="twexapi",recent_pages=[])
+        state.pop("page_newest",None)
+        search_window(state,datetime.fromisoformat(end))
+        return None
 
     def prepare(self,state,*,probe=False):
         if state.get("check_profile"):
@@ -371,6 +419,9 @@ class TwitterHistory:
             return None
         if not state["pending"]:
             state.pop("prefetch_failed",None)
+            if state.get("options",{}).get("method")=="search" and (
+                    not state.get("search") or state.get("needs_join_date")):
+                return self._start_search(state)
         selected="twexapi" if self.config.uses_twex(self.account) else "twitter"
         if state.get("selected_backend")!=selected:
             if not state.get("search_until") and state.get("cursor"):
@@ -403,12 +454,16 @@ class TwitterHistory:
                         state["waiting_for_credits"]=True
                         return None
                     raise TwitterArchiveError("FxTwitter history needs verification. Check the TwexAPI key and resume.")
-            run=state.get("recovery")
+            run=state.get("search") or state.get("recovery")
             if state["exhausted"] and run and run.get("continue_history"):
                 boundary=datetime.fromisoformat(run["window_begin"])
+                if state.get("search"):
+                    state["searched_to"]=boundary.isoformat(timespec="microseconds")
                 if boundary>datetime.fromisoformat(run["begin"]):
                     search_window(state,boundary)
                     return None
+                if state.get("search"):
+                    state["target_reached"]=True
             if state["exhausted"] and "verify_cursor" not in state:
                 state["finished"]=True
                 return None
@@ -567,6 +622,11 @@ class TwitterHistory:
 
     def accept(self,state,result):
         phase,value=result
+        if phase=="joined":
+            if not value or datetime.fromisoformat(value).year<2006 or datetime.fromisoformat(value)>=datetime.fromisoformat(state["anchor"]):
+                raise TwitterArchiveError("FxTwitter could not confirm the account creation date. Edit archive, choose Back to a date and resume.")
+            state["account_joined"]=datetime.fromisoformat(value).astimezone(timezone.utc).isoformat(timespec="microseconds")
+            return
         if phase=="profile":
             state.pop("check_profile",None)
             if value:
@@ -574,8 +634,8 @@ class TwitterHistory:
             return
         if phase=="replay":
             state["replay_pause"]=value["signature"]
-            if state.get("recovery"):
-                state["recovery"]["estimated_credits"]+=value["estimated_credits"]
+            if run:=state.get("search") or state.get("recovery"):
+                run["estimated_credits"]+=value["estimated_credits"]
             return
         if phase=="prefetch_failed":
             state["prefetch_failed"]=value
@@ -635,7 +695,7 @@ class TwitterHistory:
             probe=state.pop("empty_probe",None)
             if state.get("last_backend")!="twexapi":
                 probe=None
-            recovery=state.get("recovery")
+            recovery=state.get("search") or state.get("recovery")
             continuing=recovery and recovery.get("continue_history")
             if recovery:
                 recovery["scanned"]+=page.billable_rows

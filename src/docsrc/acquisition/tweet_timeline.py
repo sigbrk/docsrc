@@ -48,8 +48,8 @@ def author_handle(url: str) -> str:
     return _profile_handle(url).lower()
 
 
-def profile_protected(url: str, get: Fetcher) -> bool | None:
-    """Only a matching public profile can establish account-level protection."""
+def matching_profile(url: str, get: Fetcher) -> dict | None:
+    """Only a matching public profile can establish account-level facts."""
     handle = _profile_handle(url)
     try:
         raw = get(f"https://{HOST}/2/profile/{handle}", 128 * 1024, HOST)
@@ -61,9 +61,12 @@ def profile_protected(url: str, get: Fetcher) -> bool | None:
     user = response.get("user")
     if not isinstance(user, dict) or not isinstance(user.get("screen_name"), str):
         return None
-    if user["screen_name"].lower() != handle.lower() or type(user.get("protected")) is not bool:
-        return None
-    return user["protected"]
+    return user if user["screen_name"].lower() == handle.lower() else None
+
+
+def profile_protected(url: str, get: Fetcher) -> bool | None:
+    protected = (matching_profile(url, get) or {}).get("protected")
+    return protected if type(protected) is bool else None
 
 
 def canonical_author(url: str) -> str:

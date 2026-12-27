@@ -342,9 +342,9 @@ restarting the profile timer. These waits are independent of the credit balance.
 availability changes, preserving each provider's usage and cooldown.
 
 **Recovery after fallback.** Live monitoring and historical archival have
-separate windows and checkpoints. Starting historical archival uses ordinary
-profile pagination, including when you choose a cutoff date. Extending the
-scan never starts a paid date search. When FxTwitter takes over after a
+separate windows and checkpoints. New X archives default to TwexAPI dated
+search when a key is configured. Existing jobs retain their method until
+you change it. With **Timeline pagination**, when FxTwitter takes over after a
 TwexAPI failure, the archive retains its TwexAPI position for verification.
 Missing or expired cursors can require paging from the head, and known
 results still cost credits. A rejected cursor restarts once.
@@ -359,7 +359,7 @@ In TwexAPI mode, an **Unverified interval** during live polling marks potential 
 while FxTwitter handled discovery. After a fresh TwexAPI scan, Docsrc can
 automatically run a paid dated search for those gaps. It does not extend the
 search across the new successful poll. Separate gaps can also be selected
-under **Period**. FxTwitter-only sources never initiate paid searches.
+under **Period**. FxTwitter-only live polling never initiates paid searches.
 
 Existing open backfills use the oldest settled post date to narrow legacy
 whole-window gaps. For a completed initial scan, Docsrc separates the older
@@ -543,17 +543,17 @@ for the monitored account. An unavailable date leaves the target at full
 history. The source card timestamps control requests and subsequent pauses.
 Notifications with no recorded event time show when the dashboard displayed them.
 
-For an active X timeline job, **Cancel archive** stops processing and retains
+For an active X archive, **Cancel archive** stops processing and retains
 the cursor, buffered pages, pending items and counters. **Restore checkpoint**
 returns the same job to Paused without contacting a provider. Then choose
-**Resume archive**, **Retry timeline** or **Continue with search…** as available.
+**Resume archive**, **Retry timeline** or **Edit archive…** as available.
 Older cancellations cleared pending and buffered items. Restoring a legacy
 cursor cannot reconstruct those items. Use date recovery if needed. Starting
 a replacement timeline archive overwrites that checkpoint. Ending a date
 recovery returns to the suspended archive when one exists.
 
-**Continue with search…** lets you go further back when timeline pagination
-stalls. Choose **Search back to**, review the dates and processing rules, then
+**Search a limited range…** lets you try a shorter interval when timeline
+pagination stalls. Choose **Search back to**, review the dates and processing rules, then
 choose **Start paid search**. Docsrc searches backwards from the last processed
 post or inherited backfill position, including the boundary second. If neither
 exists, the archive start time is the upper bound. The selected date limits the
@@ -571,7 +571,7 @@ The search keeps the archive’s processing rules, including the original normal
 processing dates on converted backfills. **Recovery history** shows the search
 results, empty windows and estimated cost. On completion the original archive
 shows the date searched through and the combined item counts. It stays paused
-unless the archive cutoff was reached. **Continue with search…** picks up at
+unless the archive cutoff was reached. **Search a limited range…** picks up at
 that date. **Retry timeline** returns to the original timeline position and can
 overlap the searched dates. Cancelling the search retains saved posts and
 restores the previous archive position.
@@ -624,7 +624,7 @@ media = "none"
 
 **Include reposts** is off by default. Enable it for an individual author in the dashboard or Firefox to collect reposts from that author during polling and archival. To collect previously skipped reposts, start a new archive scan. A cursor saved with reposts filtered out cannot establish coverage when reposts are enabled.
 
-To request an archive when adding an account, include `initial_archive = { begin = "2025-01-01T00:00:00Z", normal_processing = false }` in that new account’s settings. Omit `begin` for all available history. This creation request is consumed once. Subsequent changes use **Historical archival** on the source card. **Oldest processed** shows the oldest settled publication time. Pinned and out-of-order posts can affect this estimate.
+To request an archive when adding an account, include `initial_archive = { method = "search", begin = "2025-01-01T00:00:00Z", normal_processing = false }` in that new account’s settings. Omit `begin` for all available history. For timeline pages with free-first lookups, use `initial_archive = { method = "timeline", backend = "twexapi", hybrid_threads = true }`. An explicit timeline backend implies timeline pagination when the method is omitted. This creation request is consumed once. Subsequent changes use **Historical archival** on the source card. **Oldest processed** shows the oldest settled publication time. Pinned and out-of-order posts can affect this estimate.
 
 Each page becomes an ordinary frozen connector batch. Persist the account position, page cursor, initial cutoff and fixed scheduler window only after every discovery settles. Live scans use the page boundary described above. Historical backfill and verification scans retain their two-consecutive-older-pages rule. Provider ordering is imperfect, so coverage remains provider_window. A repeated or cyclic cursor on an empty result array or a validated page wholly older than the requested window also ends the provider-limited scan successfully. Nonterminal repeated cursors remain a distinct pagination-stalled poll error (not a failed transport request). After three consecutive continuation failures (pagination stall, invalid page or HTTP 404), rewind only the opaque cursor to page one, preserving the original incomplete window, cutoff, watermark and admitted revisions. Never rewind a frozen batch; repeated content replays through the durable ledger. Invalid responses remain failures; filtered-out or future-dated posts alone do not establish exhaustion. The page_size setting is an optional advisory provider request hint, not a quota. The cursor history has a 900-page safety ceiling: exhaustion fails explicitly without advancing the window. FxTwitter HTTP 404 can indicate missing upstream timeline instructions as well as an unresolved handle. The shared timeline fetcher retries the exact request once after five seconds for connectors (one second for manual acquisition), within the existing request budget; persistent failure leaves the checkpoint unchanged and is reported as HTTP 404. The dashboard shows the current account/page, discovery phase, durable per-page disposition counts, accumulated checkpointed results for the current or most recent window, lifetime recorded intake dispositions, and specific safe network/HTTP failures. Already processed (the CLI replayed count) means the same provider item/revision was skipped, not backfill. Collection-level Run once polls a snapshot of all enabled authors, settling an existing frozen batch first, even if its author is paused. It continues past author-local discovery failures, stops with partial counts at an unresolved frozen batch or provider cooldown, and respects provider pacing. On a paused connector, continuation pages rotate among those authors while the dashboard stays open; enabled connectors continue pagination server-side. Individual Poll now retains its existing author-specific behavior. CLI poll --once still performs one bounded scheduler step. Repeated pages use native status ID and stable content revision evidence; volatile engagement counters and media/admission policy do not manufacture revisions. Duplicate IDs within a page with identical stable content are counted once. Distinct valid snapshots of the same native identity are retained as separate revisions, without guessing which content is authoritative. A duplicate ID with conflicting author or creation-time identity still fails validation. Ambiguous parent revisions are resolved through the existing bounded parent lookup. The legacy reserved classify policy maps to review unless explicitly replaced. For staged timeline requests, the inbox presents the already retained, verified focal post and available quoted text, author and date without external acquisition; explicit Save (or Save + media) approves the reviewed timeline candidate, runs the configured acquisition if needed, and promotes the prepared representation through the ordinary revision/baseline-fenced review path. Batch Save applies the same policy to selected candidates. Already prepared tweets can be saved without acquisition; existing unapproved items are never automatically promoted. Media none prevents media downloads; with include_thread disabled the retained focal record can be saved without network retrieval. Existing staged timeline records receive the same preview without re-fetching or rewriting evidence. Account selection is mutable. A single Twitter watch list is allowed per collection; each author has its own immutable initial cutoff, optional backfill days, pause flag, editable monitoring_reason, media/admission overrides, reply/thread options and durable checkpoint. Changing whether replies are discovered while an author window is open is rejected (Selective ↔ Normal changes only inference criteria and uses the normal configuration fence); remove and re-add to request a fresh initial window. Removal does not delete staged or accepted content. Collection transfer already carries the scoped definitions and runtime JSON; configuration export includes notes and options but not checkpoints. Monitoring reasons are owner-authored author-specific research context for the enabled classifier, supplied alongside inherited rubrics and examples. An author needs no duplicate research-interests field. Changing a reason alone does not trigger inference or historical reclassification. Default include_thread fetches the available self-reply chain through the shared tweet fetcher; include_replies controls replies written by the watched author. The **Replies** checkbox controls discovery. When replies are enabled and the account uses classification, **Reply criteria** offers Selective (the default, with a stronger relevance requirement for the parent and reply together) or Normal (ordinary criteria). Turning off Replies or switching to Archive everything hides this choice and preserves it for later. Neither mode overrides archive-all or manual review, changes confidence thresholds, or reclassifies past assessments. Explicit retries of already collected replies use the current classification criteria even if reply discovery was subsequently disabled. Independent third-party replies via the conversation API are a later explicit option, with pagination and separate source identities. Do not promise exhaustive threads or replies, or silently fetch content beyond configured budgets. No additional service or credential is required for currently public FxTwitter routes. Live endpoint availability/coverage still requires operator commissioning.
 
@@ -941,12 +941,14 @@ Owner CLI (use IDs and revision tokens from `doc sources list`):
 
 When adding an X author or a Substack publication, leave **Start historical archival** unchecked for live monitoring alone. Select it to queue a separate historical job with the new source. Live polling starts on its own schedule as soon as the connector is enabled. In Firefox, adding an author starts live monitoring only.
 
-On an existing source card, open **Historical archival**. Choose **Archive history** for Substack or **Archive options → Timeline archival** for X. Both use the same controls as source creation.
+On an existing source card, open **Historical archival**. Choose **Archive history** for Substack or **Archive options → Archive history** for X. Both use the same controls as source creation.
 
-- **Archive scope** offers the entire available history or **Back to a date**, inclusive from midnight in your browser’s time zone. Both use ordinary pagination. Provider history can end before your target.
+- **Archive scope** offers the entire available history or **Back to a date**, inclusive from midnight in your browser’s time zone. Provider history can end before your target.
+- **Archive method → Dated search · TwexAPI** is the default on X with a configured key. Full history uses the account creation date cached on the author card or requests it once from FxTwitter. If the date is unavailable, choose **Back to a date** and resume. Each search covers up to one day. TwexAPI receives `-filter:retweets` unless the author has **Include reposts** enabled. Search may miss posts. The card shows the current day, the last settled date, result count and estimated credits. **Maximum archive pages** applies across the job, including earlier timeline pages. Raise it in Connector settings and resume if the archive reaches the limit.
+- **Timeline pagination** remains available and is the default without a TwexAPI key. Choose **Archive timeline backend → TwexAPI with FxTwitter fallback** and **Archive post/thread lookup backend → FxTwitter first** to buffer timeline pages and use free lookups. Both archive methods allow separate lookup settings. For free live monitoring, set the author’s **Timeline backend** to **FxTwitter**. Live polling and archive discovery can run concurrently even for the same author. Intake remains serialized.
+- To switch an existing timeline job, choose **Pause archive** if running, then **Edit archive… → Archive method → Dated search · TwexAPI → Save archive changes → Resume archive**. A timeline that ran out of pages with a known position offers **Continue with dated search…**. The same job drains retained items and buffered pages first. Search starts at the last processed second or inherited archive position and reuses compatible completed ranges. The boundary second can overlap. Known posts are deduplicated before lookup. Both profile cursors remain parked. A dated search cannot generate a new profile cursor, so returning to timeline pagination requires a separate scan and can repeat paid requests.
 - **Archive only** is the default. It saves locally without classification or delivery. **Apply normal source processing** uses source rules, including possible classification, staging and forwarding. X respects the source’s reply setting in this mode. The processing choice stays fixed for this job.
-- On X, inherit or override the timeline and post/thread lookup backends for this scan. The normal hybrid page buffer applies.
-- **Edit archive** extends an active or paused scan to an earlier date or all available history. A paused job stays paused. **Extend archive** saves an earlier cutoff for a completed scan that reached its previous cutoff. The extension stays paused until you choose **Resume archive**, which continues with the unprocessed portion of the boundary page. A provider that ran out of pages has no continuation. Starting a new scan can repeat paid page requests.
+- **Edit archive** extends a scan to an earlier date or all available history. Pause dated search before extending it. **Extend archive** saves an earlier cutoff for a completed scan that reached its previous cutoff. The extension stays paused until you choose **Resume archive**, which continues at the saved boundary.
 
 **Automatic · Archive everything** saves directly to the Library, even when
 Staging is full. This also applies within the normal processing dates of a
@@ -965,7 +967,7 @@ how many posts were selected before checking for existing saves. Pages with
 only reposts or posts outside the archive dates can advance pagination while
 **Oldest processed** stays empty.
 
-The card shows separate live and archive progress. **Telemetry → Overview** combines the ladders. Pausing live monitoring for a source leaves its archive running. Pausing the connector stops both. Cancelling an archive discards its checkpoint and keeps accepted items. **Skip failed post & resume** records an omission when a pending item cannot be recovered.
+The card shows separate live and archive progress. **Telemetry → Overview** combines the ladders. Pausing live monitoring for a source leaves its archive running. Pausing the connector stops both. Cancelling an archive keeps accepted items. X archives also retain their checkpoint until replaced. **Skip failed post & resume** records an omission when a pending item cannot be recovered.
 
 **Recover a gap on X.** Choose **Archive options → Date range · TwexAPI** on the author card for an outage, even when live polling uses FxTwitter. This needs a TwexAPI key in Settings → Credentials. Choose the last 24 hours, 7 or 30 days, the last successful TwexAPI poll, an outstanding gap when available, or custom dates. Custom dates include both calendar days in the browser's time zone through the time of the request. The server freezes the resulting interval with an exclusive upper bound. Set replies and reposts for this run. The source's thread and media settings still apply.
 

@@ -159,7 +159,7 @@ class TwexTest(unittest.TestCase):
         item=self.configure(enabled=False)
         item=self.s.control(LOCAL_OWNER,item["id"],item["revision"],enabled=True)
         self.s.archives.control(LOCAL_OWNER,item["id"],"https://x.com/Fixture","archive_start",
-                                item["revision"],item["generation"],None,None)
+                                item["revision"],item["generation"],None,None,archive_options={"method":"timeline"})
         self.s.get=lambda *_:b'{"code":200,"user":{"screen_name":"Fixture","protected":true}}'
         self.archive_slice()
         with patch.object(twex.network,"fetch",return_value=b'{"code":200,"data":[],"has_next_page":false}') as paid:
@@ -769,10 +769,159 @@ class TwexTest(unittest.TestCase):
         self.poll()
         self.assertNotIn("history_retry",self.poll()["authors"][0])
 
+    def test_dated_archive_default_with_fx_live_and_threads(self):
+        item=self.s.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",settings={
+            "backend":"fxtwitter","hybrid_threads":True,"accounts":[{"author_url":"https://x.com/Fixture",
+            "media":"none","initial_archive":{}}]}))
+        item=self.s.control(LOCAL_OWNER,item["id"],item["revision"],enabled=True)
+        self.assertEqual(item["authors"][0]["archive"]["options"]["method"],"search")
+        joined=archive.stamp(NOW-timedelta(days=1,hours=1))
+        def fx(url,*_):
+            self.calls.append(url)
+            if "/statuses" in url:
+                return page(node(70,date=NOW+timedelta(minutes=5)))
+            if "/2/profile/" in url:
+                return json.dumps({"code":200,"user":{"screen_name":"Fixture","joined":joined}}).encode()
+            sid=url.split("/")[-1].split("?")[0]
+            return json.dumps({"code":200,"status":node(sid),"thread":[node(sid)]}).encode()
+        self.s.get=fx
+        self.poll()
+        self.calls.clear()
+        queries=[]
+        def read(url,*args,**kw):
+            if url!=twex.SEARCH:
+                return self.read(url,*args,**kw)
+            body=kw["json_body"]
+            queries.append(body)
+            first=len(queries)==1
+            rows=[tweet()] if first else []
+            return json.dumps({"data":rows,"has_next_page":first,"next_cursor":"dated" if first else None}).encode()
+        with patch.object(twex.network,"fetch",read):
+            for _ in range(25):
+                job=self.archive_slice()
+                if job["status"]!="running":
+                    break
+                self.s=Scheduler(self.s.library,get=fx,clock=lambda:self.now)
+                if len(queries)==1 and job["pending"] and not any("/statuses" in c for c in self.calls):
+                    self.poll()
+        self.assertEqual(job["status"],"completed",job)
+        self.assertEqual(job["counts"]["saved"],1)
+        self.assertEqual(job["searched_to"],joined)
+        self.assertEqual(job["search"]["empty_ends"],2)
+        self.assertEqual([q.get("next_cursor") for q in queries],[None,"dated","dated",None,None])
+        self.assertTrue(all("-filter:retweets" in q["searchTerms"][0] for q in queries))
+        self.assertNotIn(twex.PAGE,self.calls)
+        self.assertNotIn(twex.THREAD,self.calls)
+        self.assertTrue(any("/statuses" in url for url in self.calls))
+        self.assertTrue(any("/2/thread/42" in url for url in self.calls),self.calls)
+        self.assertEqual(self.s.list(LOCAL_OWNER)[0]["authors"][0]["effective_backend"],"twitter")
+
+    def test_switch_stalled_archive_to_search_keeps_checkpoint(self):
+        job=self.stalled_archive(normal=True)
+        item=self.stalled
+        end=job["search_before"]
+        begin=archive.stamp(NOW-timedelta(days=10))
+        job=self.s.archives.control(LOCAL_OWNER,item["id"],"https://x.com/Fixture","archive_update",
+            item["revision"],item["generation"],job["revision"],job["job_id"],
+            archive_options={"method":"search","joined_at":begin})["authors"][0]["archive"]
+        self.assertEqual(job["status"],"paused")
+        self.assertFalse(job["replay_pause"])
+        self.stalled_control(job,"archive_resume")
+        queries=[]
+        def read(url,*args,**kw):
+            if url==twex.BALANCE:
+                return self.read(url,*args,**kw)
+            self.assertEqual(url,twex.SEARCH)
+            queries.append(kw["json_body"])
+            return json.dumps({"data":[dict(tweet(),created_at=begin)],"has_next_page":False}).encode()
+        with patch.object(twex.network,"fetch",read):
+            for _ in range(12):
+                self.s=Scheduler(self.s.library,get=self.fx,clock=lambda:self.now)
+                result=self.archive_slice()
+                if result["status"]!="running":
+                    break
+        self.assertEqual(result["status"],"completed",result)
+        self.assertEqual(result["job_id"],job["job_id"])
+        self.assertEqual(result["pages"],305)
+        self.assertEqual(result["search"]["end"],end)
+        self.assertEqual(result["searched_to"],begin)
+        self.assertEqual(result["counts"]["staged"],1)
+        self.assertEqual(len(queries),1)
+        self.assertNotIn("next_cursor",queries[0])
+        self.assertIn("until_time:"+str(int((NOW-timedelta(days=9)).timestamp())),queries[0]["searchTerms"][0])
+        state=json.loads(self.s.archives.row(item["id"],"https://x.com/fixture")["state"])
+        self.assertEqual(state["profile_cursors"],{"twexapi":"twexapi:drifted","twitter":"free"})
+
+    def test_dated_archive_runs_while_fx_live_request_is_outstanding(self):
+        item=self.s.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",settings={
+            "backend":"fxtwitter","accounts":[{"author_url":"https://x.com/Fixture",
+            "include_thread":False,"initial_archive":{"begin":archive.stamp(NOW-timedelta(days=1))}}]}))
+        self.s.control(LOCAL_OWNER,item["id"],item["revision"],enabled=True)
+        self.now+=timedelta(minutes=30)
+        live=self.s.poll_steps(LOCAL_OWNER,item["id"])
+        try:
+            request=next(live)
+            self.archive_slice("twexapi")
+            self.archive_slice("twexapi")
+            with patch.object(twex.network,"fetch",return_value=json.dumps(
+                    {"data":[tweet()],"has_next_page":False}).encode()) as paid:
+                job=self.archive_slice("twexapi")
+                self.assertEqual(paid.call_args.args[0],twex.SEARCH)
+            self.assertEqual(job["pending"],1,job)
+            self.assertEqual(job["counts"]["saved"],0)
+            self.assertNotIn(twex.PAGE,self.calls)
+            self.assertIn("twexapi",self.s.list(LOCAL_OWNER)[0])
+            with self.assertRaises(StopIteration):
+                while True:
+                    request=live.send(request.work())
+        finally:
+            live.close()
+
+    def test_dated_archive_switch_drains_paid_lookahead_before_search(self):
+        item=self.s.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",settings={
+            "backend":"fxtwitter","hybrid_threads":True,"accounts":[{"author_url":"https://x.com/Fixture",
+            "enabled":False,"media":"none","initial_archive":{"method":"timeline","backend":"twexapi",
+            "begin":archive.stamp(NOW-timedelta(days=1))}}]}))
+        self.stalled=item=self.s.control(LOCAL_OWNER,item["id"],item["revision"],enabled=True)
+        pages=[]
+        def read(url,*args,**kw):
+            if url==twex.BALANCE:
+                return self.read(url,*args,**kw)
+            pages.append((url,kw["json_body"]))
+            n=len(pages)
+            if url==twex.SEARCH:
+                return json.dumps({"data":[dict(tweet("82"),created_at=(NOW-timedelta(hours=2)).isoformat())],
+                                   "has_next_page":False}).encode()
+            return json.dumps({"data":[dict(tweet(str(80+n)),created_at=(NOW-timedelta(hours=n)).isoformat())],
+                "has_next_page":True,"next_cursor":f"paid{n}"}).encode()
+        def thread(url,*_):
+            sid=url.split("/")[-1].split("?")[0]
+            post=node(sid,date=NOW-timedelta(hours=int(sid)-80))
+            return json.dumps({"code":200,"status":post,"thread":[post]}).encode()
+        with patch.object(twex.network,"fetch",read):
+            for _ in range(3):
+                job=self.archive_slice("twexapi")
+            self.assertEqual(job["queued_pages"],1,job)
+            job=self.stalled_control(job,"archive_pause")
+            job=self.s.archives.control(LOCAL_OWNER,item["id"],"https://x.com/Fixture","archive_update",
+                item["revision"],item["generation"],job["revision"],job["job_id"],
+                archive_options={"method":"search"})["authors"][0]["archive"]
+            self.stalled_control(job,"archive_resume")
+            for _ in range(25):
+                self.s=Scheduler(self.s.library,get=thread,clock=lambda:self.now)
+                job=self.archive_slice()
+                if job["status"]!="running":
+                    break
+        self.assertEqual(job["status"],"completed",job)
+        self.assertEqual([u for u,b in pages],[twex.PAGE,twex.PAGE,twex.SEARCH])
+        self.assertNotIn("next_cursor",pages[-1][1])
+        self.assertIn("until_time:"+str(int((NOW-timedelta(hours=2)).timestamp())+1),pages[-1][1]["searchTerms"][0])
+        self.assertEqual((job["counts"]["saved"],job["counts"]["existing"]),(2,1))
+
     def stalled_archive(self,*,normal=False):
         item=self.s.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",admission_default="stage",
             settings={"backend":"twexapi","accounts":[{"author_url":"https://x.com/Fixture",
-            "media":"none","include_thread":False,"initial_archive":{"normal_processing":normal}}]}))
+            "media":"none","include_thread":False,"initial_archive":{"method":"timeline","normal_processing":normal}}]}))
         item=self.s.control(LOCAL_OWNER,item["id"],item["revision"],enabled=True)
         self.poll()
         # The legacy job advanced through empty pages without processing a single status.
@@ -1285,7 +1434,7 @@ class TwexTest(unittest.TestCase):
         item=self.configure("fxtwitter",enabled=False)
         item=self.s.control(LOCAL_OWNER,item["id"],item["revision"],enabled=True)
         self.s.archives.control(LOCAL_OWNER,item["id"],"https://x.com/Fixture","archive_start",
-                                item["revision"],item["generation"],None,None)
+                                item["revision"],item["generation"],None,None,archive_options={"method":"timeline"})
         self.s.get=lambda *_:page()
         self.assertEqual(self.step(0)["status"],"running")
         self.assertEqual(self.step(60)["status"],"running")  # separate profile quota slice
@@ -1347,7 +1496,7 @@ class TwexTest(unittest.TestCase):
         item=self.configure(enabled=False)
         item=self.s.control(LOCAL_OWNER,item["id"],item["revision"],enabled=True)
         self.s.archives.control(LOCAL_OWNER,item["id"],"https://x.com/Fixture","archive_start",
-                                item["revision"],item["generation"],None,None)
+                                item["revision"],item["generation"],None,None,archive_options={"method":"timeline"})
         return item
 
     def step(self, seconds):
@@ -1643,7 +1792,7 @@ class TwexTest(unittest.TestCase):
         from test_staging import action
         item=self.s.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",admission_default="auto_save",
             settings={"backend":"twexapi","hybrid_threads":True,"accounts":[{"author_url":"https://x.com/Fixture",
-            "media":"none","enabled":False,"include_thread":True,"initial_archive":{"normal_processing":True}}]}))
+            "media":"none","enabled":False,"include_thread":True,"initial_archive":{"method":"timeline","normal_processing":True}}]}))
         item=self.s.control(LOCAL_OWNER,item["id"],item["revision"],enabled=True)
         self.archive_slice()  # balance
         self.s.get=lambda *_:json.dumps({"code":200,"status":node(42),"thread":[node(42)]}).encode()
@@ -2035,7 +2184,7 @@ class TwexTest(unittest.TestCase):
             first=self.poll()["authors"][0]
             self.assertTrue(first["window_begin"])
             self.s.archives.control(LOCAL_OWNER,item["id"],"https://x.com/Fixture","archive_start",
-                                    item["revision"],item["generation"],None,None)
+                                    item["revision"],item["generation"],None,None,archive_options={"method":"timeline"})
             self.s.get=lambda *_:page(node(82,date=NOW+timedelta(minutes=31)))
             fresh=self.poll()["authors"][0]
             self.assertEqual(fresh["window_summary"]["begin"],first["window_end"])
@@ -2054,7 +2203,7 @@ class TwexTest(unittest.TestCase):
                 {"author_url":"https://x.com/Fixture","media":"none","include_thread":False}]}))
         item=self.s.control(LOCAL_OWNER,item["id"],item["revision"],enabled=True)
         self.s.archives.control(LOCAL_OWNER,item["id"],"https://x.com/Fixture","archive_start",
-                                item["revision"],item["generation"],None,None)
+                                item["revision"],item["generation"],None,None,archive_options={"method":"timeline"})
         first=self.poll()["authors"][0]
         self.assertEqual(first["window_summary"]["begin"],archive.stamp(NOW))
         self.assertFalse(first["window_summary"]["initial_backfill"])
@@ -2107,7 +2256,7 @@ class TwexTest(unittest.TestCase):
         item=configure("twexapi")
         item=self.s.control(LOCAL_OWNER,item["id"],item["revision"],enabled=True)
         self.s.archives.control(LOCAL_OWNER,item["id"],"https://x.com/Fixture","archive_start",
-                                item["revision"],item["generation"],None,None)
+                                item["revision"],item["generation"],None,None,archive_options={"method":"timeline"})
         def read(url,*args,**kw):
             if url!=twex.PAGE:
                 return self.read(url,*args,**kw)
@@ -2142,7 +2291,7 @@ class TwexTest(unittest.TestCase):
             "accounts":[{"author_url":"https://x.com/Fixture","enabled":False,"media":"none","hybrid_threads":True}]}))
         item=self.s.control(LOCAL_OWNER,item["id"],item["revision"],enabled=True)
         self.s.archives.control(LOCAL_OWNER,item["id"],"https://x.com/Fixture","archive_start",
-                                item["revision"],item["generation"],None,None)
+                                item["revision"],item["generation"],None,None,archive_options={"method":"timeline"})
         def unavailable(url,*_):
             self.calls.append("free")
             if code==429:
@@ -2165,7 +2314,7 @@ class TwexTest(unittest.TestCase):
             "hybrid_threads":True,"accounts":[{"author_url":"https://x.com/Fixture","enabled":False,"media":"none"}]}))
         item=self.s.control(LOCAL_OWNER,item["id"],item["revision"],enabled=True)
         self.s.archives.control(LOCAL_OWNER,item["id"],"https://x.com/Fixture","archive_start",
-                                item["revision"],item["generation"],None,None)
+                                item["revision"],item["generation"],None,None,archive_options={"method":"timeline"})
         pages,lookups=[],[]
         started,release=Event(),Event()
         def read(url,*args,**kw):
@@ -2237,7 +2386,7 @@ class TwexTest(unittest.TestCase):
     def test_hybrid_empty_lookahead_keeps_the_paid_position_and_drains_pending(self):
         item=self.s.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",settings={"backend":"twexapi",
             "hybrid_threads":True,"accounts":[{"author_url":"https://x.com/Fixture","enabled":False,"media":"none",
-                                             "initial_archive":{}}]}))
+                                             "initial_archive":{"method":"timeline"}}]}))
         self.s.control(LOCAL_OWNER,item["id"],item["revision"],enabled=True)
         cursors=[]
         def read(url,*args,**kw):
@@ -2268,7 +2417,7 @@ class TwexTest(unittest.TestCase):
             "hybrid_threads":True,"accounts":[{"author_url":"https://x.com/Fixture","enabled":False,"media":"none"}]}))
         item=self.s.control(LOCAL_OWNER,item["id"],item["revision"],enabled=True)
         self.s.archives.control(LOCAL_OWNER,item["id"],"https://x.com/Fixture","archive_start",
-                                item["revision"],item["generation"],None,None)
+                                item["revision"],item["generation"],None,None,archive_options={"method":"timeline"})
         cursors=[]
         def read(url,*args,**kw):
             if url!=twex.PAGE:
@@ -2290,7 +2439,7 @@ class TwexTest(unittest.TestCase):
             "hybrid_threads":True,"accounts":[{"author_url":"https://x.com/Fixture","enabled":False,"media":"none"}]}))
         item=self.s.control(LOCAL_OWNER,item["id"],item["revision"],enabled=True)
         self.s.archives.control(LOCAL_OWNER,item["id"],"https://x.com/Fixture","archive_start",
-                                item["revision"],item["generation"],None,None)
+                                item["revision"],item["generation"],None,None,archive_options={"method":"timeline"})
         cursors=[]
         def read(url,*args,**kw):
             if url!=twex.PAGE:
@@ -2350,7 +2499,7 @@ class TwexTest(unittest.TestCase):
         item=self.configure(enabled=False)
         item=self.s.control(LOCAL_OWNER,item["id"],item["revision"],enabled=True)
         self.s.archives.control(LOCAL_OWNER,item["id"],"https://x.com/Fixture","archive_start",
-                                item["revision"],item["generation"],None,None)
+                                item["revision"],item["generation"],None,None,archive_options={"method":"timeline"})
         for _ in range(10):
             self.now+=timedelta(minutes=5)
             self.s.run_due(LOCAL_OWNER)
@@ -2387,7 +2536,7 @@ class TwexTest(unittest.TestCase):
             self.s=Scheduler(self.s.library,get=self.fx,clock=lambda:self.now)
             item=self.s.control(LOCAL_OWNER,item["id"],item["revision"],enabled=True)
             self.s.archives.control(LOCAL_OWNER,item["id"],"https://x.com/Fixture","archive_start",
-                                    item["revision"],item["generation"],None,None)
+                                    item["revision"],item["generation"],None,None,archive_options={"method":"timeline"})
             self.step(130)
             job=self.step(140)
             self.assertEqual(cursors,[None,"private-boundary","private-boundary"])
@@ -2412,7 +2561,7 @@ class TwexTest(unittest.TestCase):
             self.assertIsNone(result["error_code"])
         item=self.s.control(LOCAL_OWNER,item["id"],item["revision"],enabled=True)
         self.s.archives.control(LOCAL_OWNER,item["id"],"https://x.com/Fixture","archive_start",
-                                item["revision"],item["generation"],None,None)
+                                item["revision"],item["generation"],None,None,archive_options={"method":"timeline"})
         job=self.step(180)
         self.assertEqual(pages,[None,"fx-boundary","fx-boundary"])
         self.assertEqual(job["pending"],2)
@@ -2455,7 +2604,7 @@ class TwexTest(unittest.TestCase):
             self.assertEqual(result["counts"]["saved"],2)
             item=self.s.control(LOCAL_OWNER,item["id"],item["revision"],enabled=True)
             self.s.archives.control(LOCAL_OWNER,item["id"],"https://x.com/Fixture","archive_start_full",
-                                    item["revision"],item["generation"],None,None)
+                                    item["revision"],item["generation"],None,None,archive_options={"method":"timeline"})
             self.step(70)
             self.assertEqual(self.step(80)["pending"],2)
         def search(url,*args,**kw):
@@ -2530,7 +2679,7 @@ class TwexTest(unittest.TestCase):
         item=self.configure("fxtwitter","twexapi",enabled=False)
         item=self.s.control(LOCAL_OWNER,item["id"],item["revision"],enabled=True)
         self.s.archives.control(LOCAL_OWNER,item["id"],"https://x.com/Fixture","archive_start",
-                                item["revision"],item["generation"],None,None)
+                                item["revision"],item["generation"],None,None,archive_options={"method":"timeline"})
         with self.db:
             self.db.execute("""UPDATE connector_archives SET state=json_set(state,'$.cursor','old-fx',
                 '$.pages',1,'$.seen',json_array('old'))""")
@@ -2613,7 +2762,7 @@ class TwexTest(unittest.TestCase):
         accounts=[{"author_url":"https://x.com/Live"+str(i),"media":"none","include_thread":False}
                   for i in range(16)]
         accounts.append({"author_url":"https://x.com/Fixture","enabled":False,
-                         "initial_archive":{},"include_thread":False,"media":"none"})
+                         "initial_archive":{"method":"timeline"},"include_thread":False,"media":"none"})
         item=self.s.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",
             settings={"backend":"twexapi","accounts":accounts}))
         self.s.control(LOCAL_OWNER,item["id"],item["revision"],enabled=True)
@@ -2671,7 +2820,7 @@ class TwexTest(unittest.TestCase):
         import time
         accounts=[{"author_url":"https://x.com/Fixture","media":"none","poll_tier":"high"}]
         accounts.extend({"author_url":f"https://x.com/Other{i}","media":"none"} for i in range(39))
-        accounts[0 if same else 1]["initial_archive"]={"normal_processing":True}
+        accounts[0 if same else 1]["initial_archive"]={"method":"timeline","normal_processing":True}
         item=self.s.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",admission_default="auto_save",
             settings={"backend":"twexapi","hybrid_threads":True,"archive_buffer_pages":3,
                       "accounts":accounts}))
@@ -2821,7 +2970,7 @@ class TwexTest(unittest.TestCase):
                 if author["enabled"]:
                     continue
                 self.s.archives.control(LOCAL_OWNER,item["id"],author["author_url"],"archive_start",
-                                        item["revision"],item["generation"],None,None)
+                                        item["revision"],item["generation"],None,None,archive_options={"method":"timeline"})
         self.now+=timedelta(minutes=30)
         dispatch=WriterDispatch(self.db)
         self.addCleanup(dispatch.close)
@@ -2911,7 +3060,7 @@ class TwexTest(unittest.TestCase):
         item=self.configure(enabled=False)
         item=self.s.control(LOCAL_OWNER,item["id"],item["revision"],enabled=True)
         self.s.archives.control(LOCAL_OWNER,item["id"],"https://x.com/Fixture","archive_start",
-                                item["revision"],item["generation"],None,None)
+                                item["revision"],item["generation"],None,None,archive_options={"method":"timeline"})
         for count in range(1,4):
             self.now+=timedelta(minutes=5)
             self.s.run_due(LOCAL_OWNER)

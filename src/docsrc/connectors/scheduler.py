@@ -860,7 +860,8 @@ class Scheduler:
                 providers=set()
                 timings={}
                 legacy=None
-                key_ready=any(config.uses_twex(a) for a in config.accounts) and twex.configured(self.library.installation.state)
+                # Archive routing is independent of each author's live backend.
+                key_ready=twex.configured(self.library.installation.state)
                 buffered=dict(self.db.execute("""SELECT json_extract(plan,'$.buffered_for'),count(*)
                     FROM connector_batches WHERE instance_id=? AND state='ready'
                     AND json_extract(plan,'$.buffered_for') IS NOT NULL GROUP BY 1""",(row["id"],)))
@@ -885,7 +886,10 @@ class Scheduler:
                     if resume:
                         source["archive_resume_at"]=resume["oldest"]
                         source["archive_exhausted"]=resume["exhausted"]
-                    elif (key_ready and config.uses_twex(account) and source["initial_mode"]=="backfill"
+                    elif (boundary:=member.get("history_boundary")) and boundary.get("oldest"):
+                        if not account.include_reposts or boundary.get("include_reposts"):
+                            source["archive_search_before"]=boundary["oldest"]
+                    elif (key_ready and source["initial_mode"]=="backfill"
                           and member["last_completed_end"] and "history_boundary" not in member):
                         if legacy is None:
                             legacy=archive.legacy_backfills(self.db,row)
@@ -931,7 +935,9 @@ class Scheduler:
             SubstackCookieDiagnostics(self.library.installation.state).apply(view)
         if definition["kind"]=="twitter":
             settings=definition["settings"]
-            if any((a.get("backend") or settings.get("backend")) in ("twexapi","adaptive") for a in settings["accounts"]):
+            if (any((a.get("backend") or settings.get("backend")) in ("twexapi","adaptive") for a in settings["accounts"])
+                    or any(a["archive"] and (a["archive"]["dated"] or config.uses_twex(
+                        archive.archive_account(account,a["archive"]["options"]))) for a,account in zip(authors,config.accounts))):
                 view["twexapi"]=twex.usage.summary(self.library.installation.state)
                 if not key_ready:
                     view["twexapi"]["problem"]="key"
@@ -1081,7 +1087,8 @@ class Scheduler:
         if definition.kind in archive.PROVIDERS:
             for account in config.accounts:
                 if account.initial_archive is not None:
-                    archive.archive_settings(definition.kind,account.initial_archive,_stamp(self.clock()))
+                    account.initial_archive=archive.ArchiveOptions.model_validate(
+                        self.archives.new_settings(definition.kind,account.initial_archive,_stamp(self.clock())))
                     if account.initial_mode not in (None,"from_now"):
                         raise ValueError("Historical archival requires live monitoring from now.")
                     account.initial_mode="from_now"

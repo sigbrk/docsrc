@@ -19,6 +19,10 @@ def before_target(state, entry):
 
 def at_target(state):
     """Leave the boundary page and its continuation intact for an extension."""
+    if state.get("search"):
+        # Each paid query already enforces both dates. Advance only after the
+        # entire window settles, even if a provider returns an old pinned post.
+        return False
     if state["pending"]:
         return before_target(state,state["pending"][0])
     newest=state.get("page_newest")

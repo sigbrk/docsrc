@@ -48,7 +48,7 @@ def _checkpoint(state):
         quota_endpoint waiting_for_quota waiting_for_staging oldest_at page_newest last_page resumed_from
         search_since search_until searched_to target_reached retry_page retry_fx cursor_restarted
         fallback_scan verification_retry empty_probe confirm_empty check_profile prefetch_failed
-        paid_retries retry_failures counts options shared_backfill recovery""")}
+        paid_retries retry_failures counts options shared_backfill recovery search account_joined needs_join_date""")}
     result["last_error"]=_failure(state.get("last_error"))
     result["profile_cursors"]={name:_token(value) for name,value in state.get("profile_cursors",{}).items()}
     if "verify_cursor" in state:
@@ -166,7 +166,7 @@ def author_debug(scheduler,actor,collection,*,generation,source_ref,started_at):
         archive=_pick(archive,"""job_id revision status due_at last_backend fallback_reason started_at oldest_at
             last_control last_step_at paused_at can_restore has_cursor checkpoint_retained
             last_page resumed_from searched_to restored_backfill replay_pause options target_reached dated
-            shared_backfill recovery has_paused_archive recovery_history verification_pending cursor_restarted
+            shared_backfill search recovery has_paused_archive recovery_history verification_pending cursor_restarted
             counts pending queued_pages paid_retries waiting_for_quota pages focal_only skipped_failed wait
             can_skip search_before""")
         archive["fallback_error"]=_failure(source["archive"].get("fallback_error"))
