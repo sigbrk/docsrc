@@ -1058,7 +1058,10 @@ class ArchiveManager:
                         state.pop("empty_probe",None)
                     signature=state.pop("replay_pause",None)
                     state.pop("replay_page",None)
-                    if signature and signature not in ("empty_pages","cursor_rejected"):
+                    # Retry the same dated query with its duplicate guard intact,
+                    # even if the provider rotates the advertised continuation.
+                    if (signature and signature not in ("empty_pages","cursor_rejected")
+                            and not state.get("search") and not state.get("recovery")):
                         state["recent_pages"]=[s for s in state.get("recent_pages",[]) if not s.endswith(":"+signature)]
                     for field in ("balance_checked","retry_fx","fallback_scan","cursor_restarted"):
                         state.pop(field,None)

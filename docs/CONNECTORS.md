@@ -480,10 +480,12 @@ provider guarantees a complete account history.
 
 If a dated search repeats the same set of post IDs and advertises another page,
 the archive pauses before accepting that page. The active window can be
-different from the failed lookahead window. The warning identifies the rejected
-page and dates when available. Pending items stay queued. **Resume archive**
-allows a retry, which may cost credits. A repeated page alone does not prove
-the cursor is corrupt.
+different from the failed lookahead window. The warning under **Historical
+archive** identifies the rejected page and dates when available. Pending items
+and buffered pages stay queued. **Resume archive** retries the saved search
+position and may cost credits. If the same post IDs return with another
+continuation, the archive pauses again even if that continuation changed.
+A repeated page alone does not prove the cursor is corrupt.
 
 **Archive recovery.** FxTwitter fallback preserves the last TwexAPI history
 cursor. After pending items settle, Docsrc can recheck fallback pages when

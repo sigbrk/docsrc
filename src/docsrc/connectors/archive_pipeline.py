@@ -56,7 +56,8 @@ def merge_head(state, latest, original):
     updates = {history_request_id(e): e for e in latest["pending"]}
     state["pending"] = [e if history_request_id(e) == original else updates[history_request_id(e)]
                         for e in state["pending"]]
-    for field in ("prefetched", "prefetch_failed", "recent_pages", "replay_pause"):
+    # A lookahead may have paused the job while the head was in flight.
+    for field in ("prefetched", "prefetch_failed", "recent_pages", "replay_pause", "replay_page", "paused_at"):
         if field in latest:
             state[field] = latest[field]
 
