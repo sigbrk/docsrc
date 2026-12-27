@@ -936,9 +936,15 @@ class TwexTest(unittest.TestCase):
         self.assertEqual(state["profile_cursors"],{"twexapi":"twexapi:drifted","twitter":"free"})
 
     def test_dated_archive_runs_while_fx_live_request_is_outstanding(self):
+        self.dated_archive_during_live(hybrid=False)
+
+    def test_dated_buffer_fills_during_same_author_live_request(self):
+        self.dated_archive_during_live(hybrid=True)
+
+    def dated_archive_during_live(self,*,hybrid):
         item=self.s.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",settings={
-            "backend":"fxtwitter","accounts":[{"author_url":"https://x.com/Fixture",
-            "include_thread":False,"initial_archive":{"begin":archive.stamp(NOW-timedelta(days=1))}}]}))
+            "backend":"fxtwitter","hybrid_threads":hybrid,"accounts":[{"author_url":"https://x.com/Fixture",
+            "include_thread":hybrid,"initial_archive":{"begin":archive.stamp(NOW-timedelta(days=1))}}]}))
         self.s.control(LOCAL_OWNER,item["id"],item["revision"],enabled=True)
         self.now+=timedelta(minutes=30)
         live=self.s.poll_steps(LOCAL_OWNER,item["id"])
@@ -946,9 +952,15 @@ class TwexTest(unittest.TestCase):
             request=next(live)
             self.archive_slice("twexapi")
             self.archive_slice("twexapi")
-            with patch.object(twex.network,"fetch",return_value=json.dumps(
-                    {"data":[tweet()],"has_next_page":False}).encode()) as paid:
+            pages=[json.dumps({"data":[tweet(str(i))],"has_next_page":hybrid,"next_cursor":"more"+str(i)
+                                if hybrid else None}).encode() for i in range(42,45)]
+            with patch.object(twex.network,"fetch",side_effect=pages) as paid:
                 job=self.archive_slice("twexapi")
+                if hybrid:
+                    for _ in range(3):
+                        job=self.archive_slice("twexapi")
+                    self.assertEqual(job["queued_pages"],2)
+                    self.assertEqual(paid.call_count,3)
                 self.assertEqual(paid.call_args.args[0],twex.SEARCH)
             self.assertEqual(job["pending"],1,job)
             self.assertEqual(job["counts"]["saved"],0)
@@ -959,6 +971,141 @@ class TwexTest(unittest.TestCase):
                     request=live.send(request.work())
         finally:
             live.close()
+
+    def start_buffered_search(self,*,days=3,width=3,normal=False):
+        item=self.s.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",admission_default="stage",settings={
+            "backend":"fxtwitter","hybrid_threads":True,"archive_buffer_pages":width,
+            "accounts":[{"author_url":"https://x.com/Fixture","enabled":False,"media":"none",
+                         "initial_archive":{"method":"search","normal_processing":normal,
+                         "begin":archive.stamp(NOW-timedelta(days=days))}}]}))
+        self.stalled=self.s.control(LOCAL_OWNER,item["id"],item["revision"],enabled=True)
+        self.archive_slice("twexapi")  # establish the exact first window
+        self.archive_slice("twexapi")  # balance
+
+    def test_dated_buffer_advances_cursor_and_window_during_lookup_then_restarts(self):
+        self.start_buffered_search(normal=True)
+        requests,lookups=[],[]
+        dates={"80":1,"81":2,"82":27,"83":51}
+        def read(url,*args,**kw):
+            if url==twex.BALANCE:
+                return self.read(url,*args,**kw)
+            self.assertEqual(url,twex.SEARCH)
+            requests.append(kw["json_body"])
+            sid=str(79+len(requests))
+            row=dict(tweet(sid),created_at=(NOW-timedelta(hours=dates[sid])).isoformat())
+            return json.dumps({"data":[row],"has_next_page":sid=="80",
+                               "next_cursor":"first-day" if sid=="80" else None}).encode()
+        def thread(url,*_):
+            sid=url.split("/")[-1].split("?")[0]
+            lookups.append(sid)
+            post=node(sid,date=NOW-timedelta(hours=dates[sid]))
+            return json.dumps({"code":200,"status":post,"thread":[post]}).encode()
+        def state():
+            return json.loads(self.db.execute("SELECT state FROM connector_archives").fetchone()[0])
+        self.s.get=thread
+        with patch.object(twex.network,"fetch",read):
+            self.archive_slice("twexapi")
+            self.archive_slice("twitter")  # produce the lookup plan
+            self.now+=timedelta(seconds=45)
+            active=self.s.archives.run_step(LOCAL_OWNER,backend="twitter")
+            try:
+                request=next(active)
+                for _ in range(3):
+                    job=self.archive_slice("twexapi")
+                self.assertEqual(job["search_buffer"]["state"],"full",job)
+                self.assertEqual([q.get("next_cursor") for q in requests],[None,"first-day",None])
+                self.assertEqual(requests[0]["searchTerms"],requests[1]["searchTerms"])
+                self.assertNotEqual(requests[0]["searchTerms"],requests[2]["searchTerms"])
+                self.assertTrue(all("-filter:retweets" in q["searchTerms"][0] for q in requests))
+                self.assertEqual(job["pages"],1)
+                self.assertIsNone(job["searched_to"])
+                self.assertEqual(state()["cursor"],"twexapi:first-day")
+                self.assertTrue(all(p["pending"][0]["admission"] for p in state()["prefetched"]))
+                self.assertEqual(state()["prefetched"][1]["search_until"],state()["search_since"])
+                with self.assertRaises(StopIteration):
+                    active.send(request.work())
+            finally:
+                active.close()
+            self.assertEqual(state()["search"]["scanned"],3)
+            self.assertEqual(state()["search"]["estimated_credits"],45)
+            job=self.stalled_control(job,"archive_pause")
+            self.s=Scheduler(self.s.library,get=thread,clock=lambda:self.now)
+            self.stalled_control(job,"archive_resume")
+            for _ in range(35):
+                job=self.archive_slice()
+                if job["status"]!="running":
+                    break
+            self.assertEqual(job["status"],"completed",job)
+            self.assertEqual(job["counts"]["staged"],4)
+            self.assertEqual(lookups,list(dates))
+            self.assertEqual(len(requests),4)
+            self.assertEqual(job["search"]["estimated_credits"],60)
+            self.assertEqual(job["searched_to"],archive.stamp(NOW-timedelta(days=3)))
+            self.assertFalse(state().get("profile_cursors"))
+
+    def test_dated_buffer_retries_empty_at_saved_cursor_and_respects_end(self):
+        self.start_buffered_search(days=1,width=2)
+        cursors=[]
+        def read(url,*args,**kw):
+            self.assertEqual(url,twex.SEARCH)
+            cursors.append(kw["json_body"].get("next_cursor"))
+            return json.dumps({"data":[tweet()] if len(cursors)==1 else [],"has_next_page":True,
+                               "next_cursor":"kept" if len(cursors)==1 else "unverified"}).encode()
+        with patch.object(twex.network,"fetch",read):
+            self.archive_slice("twexapi")
+            job=self.archive_slice("twexapi")
+            self.assertEqual(job["queued_pages"],1)
+            self.s=Scheduler(self.s.library,get=self.fx,clock=lambda:self.now)
+            for _ in range(3):
+                job=self.archive_slice("twexapi")
+            self.assertEqual(job["search_buffer"]["state"],"target",job)
+            self.assertEqual(cursors,[None,"kept","kept"])
+            self.assertIsNone(job["searched_to"])
+            self.assertEqual(job["search"]["estimated_credits"],45)
+            self.assertEqual(job["queued_pages"],1)
+            for _ in range(10):
+                job=self.archive_slice()
+                if job["status"]!="running":
+                    break
+            self.assertEqual(job["status"],"completed",job)
+            self.assertEqual(job["search"]["empty_ends"],1)
+            self.assertEqual(job["search"]["estimated_credits"],45)
+            self.assertEqual(job["pages"],2)
+            self.assertEqual(len(cursors),3)
+
+    def test_dated_buffer_respects_search_limit_while_live_has_fx_turn(self):
+        self.start_buffered_search(width=2)
+        def read(url,*args,**kw):
+            self.assertEqual(url,twex.SEARCH)
+            sid=str(len(requests)+70)
+            requests.append(kw["json_body"])
+            return json.dumps({"data":[tweet(sid)],"has_next_page":True,"next_cursor":"next"+sid}).encode()
+        requests=[]
+        with patch.object(twex.network,"fetch",read),patch.object(archive,"_next_live_poll",
+                side_effect=lambda db,before,provider,**kw:kw["current"] if provider=="twitter" else None):
+            self.archive_slice("twexapi")
+            self.archive_slice("twitter")
+            job=self.archive_slice("twitter")
+            self.assertEqual(job["wait"]["reason"],"live_poll_due")
+            self.assertEqual(job["wait"]["endpoint"],"lookup")
+            self.assertEqual(job["search_buffer"]["state"],"ready")
+            with patch.object(archive,"quota_view",wraps=archive.quota_view) as quota:
+                from docsrc.core.io_steps import run_inline
+                run_inline(self.s.archives.run_step(LOCAL_OWNER,backend="twexapi"),provider_reads=True)
+                self.assertTrue(any(c.kwargs.get("endpoint")=="search" for c in quota.call_args_list))
+            job=self.s.list(LOCAL_OWNER)[0]["authors"][0]["archive"]
+            self.assertEqual(job["search_buffer"]["state"],"full",job)
+            self.assertEqual(job["wait"]["reason"],"live_poll_due")
+            self.assertEqual(len(requests),2)
+
+    def test_dated_buffer_disabled(self):
+        self.start_buffered_search(width=1)
+        with patch.object(twex.network,"fetch",return_value=json.dumps(
+                {"data":[tweet()],"has_next_page":True,"next_cursor":"keep"}).encode()) as paid:
+            for _ in range(4):
+                job=self.archive_slice("twexapi")
+            self.assertEqual(job["queued_pages"],0)
+            paid.assert_called_once()
 
     def test_dated_archive_switch_drains_paid_lookahead_before_search(self):
         item=self.s.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",settings={

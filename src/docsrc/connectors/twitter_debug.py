@@ -132,7 +132,7 @@ def _runs(polls,collection,generation,ref,since):
         result=_pick(run,"""id origin page started_at updated_at finished_at outcome archive_status replay_pause
                             pending pages counts coverage due_at wait_reason phase code response_id restart
                             failure_site item_index item_total intake_action failure_count retained buffered
-                            quota_provider request_limit queued_pages""")
+                            quota_provider quota_endpoint request_limit queued_pages""")
         result["steps"]=[_pick(step,"""id phase at ended_at workload lookahead during_live_intake thread_policy
             boundary_check host seconds number duration_ms status api_status timeline resumed total replayed
             processed index action counts pending assessed failed backend target response_id code due_at""")
@@ -166,7 +166,7 @@ def author_debug(scheduler,actor,collection,*,generation,source_ref,started_at):
         archive=_pick(archive,"""job_id revision status due_at last_backend fallback_reason started_at oldest_at
             last_control last_step_at paused_at can_restore has_cursor checkpoint_retained
             last_page resumed_from searched_to restored_backfill replay_pause options target_reached dated
-            shared_backfill search account_joined join_estimated recovery has_paused_archive recovery_history verification_pending cursor_restarted
+            shared_backfill search search_buffer account_joined join_estimated recovery has_paused_archive recovery_history verification_pending cursor_restarted
             counts pending queued_pages paid_retries waiting_for_quota pages focal_only skipped_failed wait
             can_skip search_before""")
         archive["fallback_error"]=_failure(source["archive"].get("fallback_error"))

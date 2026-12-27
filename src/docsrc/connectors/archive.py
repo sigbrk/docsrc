@@ -620,7 +620,49 @@ class ArchiveManager:
             (parked["job_id"], parked["revision"] + 1, parked.get("status","paused"), now, encoded(checkpoint),
              row["instance_id"], row["source_key"], row["job_id"], row["revision"]))
 
-    def view(self, instance_id, source_key, wait=None):
+    def _search_buffer(self, instance_id, fields, config, account, budget, now, blocked):
+        """Project the independent listing position without exposing buffered evidence."""
+        begin,end,exhausted,probe,size=(fields.pop(key) for key in
+            ("tail_begin","tail_end","tail_end_of_window","tail_probe","queued_bytes"))
+        run=fields["search"]
+        if not run or not config:
+            return
+        publication=archive_account(account,fields["options"])
+        limit=config.archive_buffer_pages
+        queued=fields["queued_pages"]
+        enabled=config.hybrid(publication) and publication.include_thread and limit>1
+        if not (enabled or queued):
+            return
+        used=int(bool(fields["pending"]))+queued
+        buffer=fields["search_buffer"]={"used":used,"limit":limit,"window_begin":begin,"window_end":end}
+        if fields["status"]!="running":
+            reason=fields["status"]
+        elif any(job[0]==fields["job_id"] and pipeline.PAGE in slots for job,slots in self.flights.items()):
+            reason="fetching"
+        elif not enabled or fields["prefetch_failed"] or fields["needs_join_date"]:
+            reason="draining"
+        elif exhausted and datetime.fromisoformat(begin or run["window_begin"])<=datetime.fromisoformat(run["begin"]):
+            reason="target"
+        elif blocked and blocked["reason"]=="staging_capacity":
+            reason="staging_capacity"
+        elif not fields["pending"]:
+            reason="processing" if used else "next"
+        elif fields["pages"]+queued-bool(probe)>=config.archive_max_pages:
+            reason="page_limit"
+        elif used-int(bool(probe))>=limit:
+            reason="full"
+        elif not config.can_buffer(publication,used-int(bool(probe)),size or 0,budget):
+            reason="byte_limit"
+        elif (route:=TwitterHistory.quota_route(config,publication,self.library.installation.state))!="twexapi":
+            reason=route
+        elif pause:=self.wait(instance_id,"twexapi",now,"search"):
+            reason="waiting"
+            buffer["wait"]=pause
+        else:
+            reason="confirm" if probe else "ready"
+        buffer["state"]=reason
+
+    def view(self, instance_id, source_key, wait=None, *, config=None, account=None, budget=None):
         # Status polling must not load or serialize the private checkpoint's
         # potentially large pending timeline/API bytes on every refresh.
         row = self.db.execute("""SELECT job_id,revision,status,due_at,
@@ -659,6 +701,11 @@ class ArchiveManager:
             json_extract(state,'$.last_error') AS last_error,
             json_array_length(state,'$.pending') AS pending,
             coalesce(json_array_length(state,'$.prefetched'),0) AS queued_pages,
+            json_extract(state,'$.prefetched[#-1].search.window_begin') AS tail_begin,
+            json_extract(state,'$.prefetched[#-1].search.window_end') AS tail_end,
+            coalesce(json_extract(state,'$.prefetched[#-1].exhausted'),json_extract(state,'$.exhausted')) AS tail_end_of_window,
+            json_extract(state,'$.prefetched[#-1].empty_probe') AS tail_probe,
+            CASE WHEN json_type(state,'$.search')='object' THEN length(json_extract(state,'$.prefetched')) END AS queued_bytes,
             json_extract(state,'$.prefetch_failed') AS prefetch_failed,
             coalesce(json_extract(state,'$.paid_retries'),0) AS paid_retries,
             json_extract(state,'$.pending[0].id') AS pending_id,
@@ -702,7 +749,11 @@ class ArchiveManager:
             endpoint=None
         if fields["fallback_error"]:
             fields["fallback_error"]=current_http_reference(json.loads(fields["fallback_error"]),now)
-        if ((provider=="twexapi" or endpoint) and row["status"]=="running"
+        if (fields["search"] and row["pending"] and not fields["waiting_for_quota"] and
+                (not wait or wait["reason"] not in {"live_batch","live_poll_active"})):
+            # The previous backend may be idle while a post is being saved.
+            wait=None
+        elif ((provider=="twexapi" or endpoint) and row["status"]=="running"
                 and (not wait or wait["reason"] not in {"live_batch","live_poll_active"})):
             wait=self.wait(instance_id,provider,now,endpoint)
         # A live lease or batch for this source prevents its archive step. Other waits apply to
@@ -713,6 +764,8 @@ class ArchiveManager:
         ) else None
         if blocking and provider in ("twitter","twexapi") and blocking["reason"] not in {"live_poll_active","live_batch"}:
             blocking={**blocking,"backend":"twexapi" if provider=="twexapi" else "fxtwitter"}
+            if endpoint:
+                blocking["endpoint"]=endpoint
         if (row["status"]=="running" and row["last_error"] and not row["waiting_for_quota"]
                 and row["due_at"]>stamp(now)):
             blocking={"reason":"archive_retry","until":row["due_at"]}
@@ -720,6 +773,7 @@ class ArchiveManager:
             blocking={"reason":"staging_capacity","until":row["due_at"]}
             if isinstance(capacity,str):  # Older checkpoints stored only a flag.
                 blocking["capacity"]=json.loads(capacity)
+        self._search_buffer(instance_id,fields,config,account,budget,now,blocking)
         return {**fields, "counts":json.loads(row["counts"]),
                 "last_error":current_http_reference(json.loads(row["last_error"]),now) if row["last_error"] else None,
                 "waiting_for_quota":bool(row["waiting_for_quota"]),
@@ -799,8 +853,10 @@ class ArchiveManager:
             # Preserve the current paid search query and any retained items.
             edges=[state.get("oldest_at"),state.get("resumed_from"),state.get("searched_to"),
                    (state.get("search") or {}).get("window_begin")]
+            if ahead:=state.get("prefetched"):
+                edges.append((ahead[-1].get("search") or {}).get("window_begin"))
             if any(edge and datetime.fromisoformat(begin)>datetime.fromisoformat(edge) for edge in edges):
-                raise Conflict("Choose an archive start on or before the saved position and current search window.")
+                raise Conflict("Choose an archive start on or before the saved position and all retained search windows.")
         elif begin and (not floor or begin>floor):
             raise Conflict("An archive can only be extended to an earlier date or all history.")
         if settings["normal_processing"]!=previous.get("normal_processing",False):
@@ -1128,6 +1184,8 @@ class ArchiveManager:
         gates={}
         rows = self.db.execute("""SELECT a.instance_id,a.source_key,a.job_id,a.revision,i.collection,i.generation,i.config_revision,json_extract(i.definition,'$.kind') AS kind,
             a.due_at, json_extract(a.state,'$.options') AS options, json_extract(a.state,'$.quota_provider') AS quota_provider,
+            json_type(a.state,'$.search')='object' AS search_active,
+            json_extract(a.state,'$.waiting_for_quota') AS quota_wait,
             json_extract(a.state,'$.quota_route') AS quota_route,
             json_extract(a.state,'$.quota_endpoint') AS quota_endpoint,
             ((json_type(a.state,'$.recovery')='object' OR json_extract(a.state,'$.options.method')='search')
@@ -1135,11 +1193,13 @@ class ArchiveManager:
              AND (json_extract(a.state,'$.exhausted')=0 OR json_extract(a.state,'$.options.method')='search')) AS range_listing
             FROM connector_archives a JOIN connector_instances i ON i.id=a.instance_id
             WHERE a.status='running' AND i.enabled=1
-            AND (a.due_at<=? OR (json_extract(i.definition,'$.kind')='twitter'
-                AND json_extract(a.state,'$.waiting_for_quota')=1))
+            AND (a.due_at<=? OR (json_extract(i.definition,'$.kind')='twitter' AND
+                (quota_wait=1 OR (?='twexapi' AND search_active AND quota_provider='twitter'
+                 AND json_array_length(a.state,'$.pending')>0 AND json_type(a.state,'$.last_error')='object'
+                 AND json_type(a.state,'$.waiting_for_staging') IS NULL))))
             AND NOT EXISTS (SELECT 1 FROM collection_transfers t WHERE t.collection=i.collection)
             ORDER BY coalesce(json_extract(a.state,'$.last_step_at'),a.due_at),a.instance_id,a.source_key""",
-            (current,)).fetchall()
+            (current,backend)).fetchall()
         if contended and rows:
             # The inline scheduler can serve several backends. Only
             # preempt a due poll for the service that earned a turn.
@@ -1158,12 +1218,12 @@ class ArchiveManager:
             if any(k[0]==job[0] and k!=job for k in self.flights):
                 continue
             active=self.flights.get(job,{})
-            # Live and historical intake are mutually exclusive. Listing
-            # work is safe only after live discovery has frozen its batch.
+            # A frozen dated query needs no live timeline position. Only the
+            # listing can overlap here. Intake still requires exclusive access.
             busy=self.live_busy(candidate["instance_id"],candidate["source_key"],now)
             overlap=busy and not candidate["range_listing"]
-            if overlap and (backend not in PREFETCH_PROVIDERS or
-                    candidate["source_key"] not in self.scheduler._pending_sources(candidate["instance_id"])):
+            if overlap and (backend not in PREFETCH_PROVIDERS or (not candidate["search_active"] and
+                    candidate["source_key"] not in self.scheduler._pending_sources(candidate["instance_id"]))):
                 continue
             if not active and self.scheduler.live_polls.busy(candidate["generation"],candidate["source_key"],
                     archive=True,listing=busy or candidate["range_listing"]):
@@ -1187,6 +1247,8 @@ class ArchiveManager:
             lookahead=(definition.kind=="twitter" and backend=="twexapi" and config.hybrid(publication)
                        and candidate["quota_provider"]=="twitter")
             if candidate["due_at"]>current and not lookahead:
+                if not candidate["quota_wait"]:
+                    continue
                 provider=candidate["quota_provider"]
                 route=TwitterHistory.quota_route(config,publication,self.library.installation.state)
                 if candidate["quota_route"]==route and provider in ("twitter","twexapi"):
@@ -1325,7 +1387,7 @@ class ArchiveManager:
                                 self.db.execute("UPDATE connector_archives SET due_at=?,state=? WHERE instance_id=? AND source_key=?",
                                     (available,encoded(state),row["instance_id"],row["source_key"]))
                             live.finish("deferred",code="archive_quota",due_at=available,
-                                        quota_provider=provider,wait_reason=quota_info["wait_reason"],
+                                        quota_provider=provider,quota_endpoint=task.endpoint,wait_reason=quota_info["wait_reason"],
                                         request_limit=quota_info["effective_requests_per_hour"],
                                         fallback_reason=state.get("fallback_reason"),fallback_error=fallback)
                             continue
@@ -1497,6 +1559,8 @@ class ArchiveManager:
                         pipeline.merge_head(state,latest,original)
                         if paid_run:
                             paid_run["estimated_credits"]+=(latest.get("recovery") or latest["search"])["estimated_credits"]-prior_credits
+                            if state.get("search"):
+                                paid_run["scanned"]=latest["search"]["scanned"]
                     if state.get("replay_pause"):
                         status="paused"
                     state["last_step_at"]=stamp(self.clock())

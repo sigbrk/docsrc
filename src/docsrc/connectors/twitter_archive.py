@@ -299,27 +299,51 @@ class TwitterHistory:
         return None
 
     def prefetch(self,state):
-        """Use spare Twex slots for at most two pages behind the active page."""
+        """Use the tail's exact continuation, independently of head intake."""
         queue=state.get("prefetched",[])
-        if (not state["pending"] or state.get("search_until") or state.get("options",{}).get("method")=="search" or "verify_cursor" in state
+        search=state.get("search")
+        # Manual recoveries keep their explicit range. Drain any outstanding
+        # timeline pages before a method switch or a change of search floor.
+        if (not state["pending"] or state.get("recovery") or state.get("needs_join_date")
+                or (not search and (state.get("search_until") or state.get("options",{}).get("method")=="search"))
+                or "verify_cursor" in state
                 or state.get("retry_fx") or state.get("prefetch_failed")
                 or self.quota_route(self.config,self.account,self.lib.installation.state)!="twexapi"):
             return None
         tail=queue[-1] if queue else state
-        if (any(before_target(state,entry) for entry in tail["pending"])
+        if tail["pages"]>=self.config.archive_max_pages:
+            return None
+        if not search and (tail.get("exhausted") or tail.get("empty_probe")
+                or not (tail.get("cursor") or "").startswith(twex.PREFIX)
+                or any(before_target(state,entry) for entry in tail["pending"])
                 or tail.get("page_newest") and before_target(state,{"date":tail["page_newest"]})):
             return None
-        if (tail.get("exhausted") or tail.get("empty_probe") or not (tail.get("cursor") or "").startswith(twex.PREFIX)
-                or tail["pages"]>=self.config.archive_max_pages):
-            return None
         # Keep the active request's byte budget independent of lookahead.
-        if not self.config.can_buffer(self.account,len(queue)+1,len(json.dumps(queue)),self.definition.budget.bytes):
+        # An empty search probe is retried in the same slot, including after restart.
+        replace_probe=bool(search and queue and tail.get("empty_probe"))
+        if not self.config.can_buffer(self.account,len(queue)+1-int(replace_probe),len(json.dumps(queue)),self.definition.budget.bytes):
             return None
         checkpoint={k:tail[k] for k in ("cursor","seen","pages","exhausted")}
         checkpoint["recent_pages"]=state.get("recent_pages",[])
         checkpoint.update(options=state.get("options",{}),anchor=state["anchor"],pending=[],counts={"skipped":0},last_backend="twexapi")
         if state.get("shared_backfill"):
             checkpoint["shared_backfill"]=state["shared_backfill"]
+        if search:
+            # Copy only the listing position. A paid response is accounted for
+            # once at receipt, even if the active thread finishes concurrently.
+            checkpoint["search"]={**tail["search"],"begin":search["begin"],"scanned":0,"estimated_credits":0}
+            for key in ("search_since","search_until","search_reposts","cursor_restarted","retry_page","empty_probe"):
+                if key in tail:
+                    checkpoint[key]=tail[key]
+            if tail["exhausted"]:
+                boundary=datetime.fromisoformat(tail["search"]["window_begin"])
+                if boundary<=datetime.fromisoformat(search["begin"]):
+                    return None
+                checkpoint["recovery_history"]=state.get("recovery_history",[])
+                search_window(checkpoint,boundary)
+                checkpoint.pop("recovery_history")
+                if checkpoint["exhausted"]:
+                    return None
         task=self._page(checkpoint)
         def work():
             try:
@@ -329,7 +353,7 @@ class TwitterHistory:
                 reason=(f"HTTP {error.code}" if isinstance(error,HTTPError) else
                         "network error" if isinstance(error,OSError) else "invalid timeline response")
                 return "prefetch_failed",reason
-        return HistoricalStep(work,quota_provider="twexapi",listing=True)
+        return replace(task,work=work)
 
     def prepare_lookup(self,state,entry,backend):
         # Reuse the producer to discover the exact next URL and request budget.
@@ -468,7 +492,21 @@ class TwitterHistory:
             for key in ("pending","cursor","seen","pages","exhausted","admission_plan","empty_probe"):
                 if key in page:
                     state[key]=page[key]
-            state.setdefault("profile_cursors",{})["twexapi"]=state["cursor"]
+            if run:=page.get("search"):
+                # Never insert a dated cursor in the profile cursor map. The
+                # bound may have been extended since this page was fetched.
+                active=state["search"]
+                if run["window_end"]!=active["window_end"]:
+                    state["searched_to"]=datetime.fromisoformat(active["window_begin"]).isoformat(timespec="microseconds")
+                for key in ("window_begin","window_end","empty_ends","reused_intervals"):
+                    active[key]=run[key]
+                for key in ("search_since","search_until","search_reposts","retry_page","cursor_restarted","empty_probe"):
+                    if key in page:
+                        state[key]=page[key]
+                    else:
+                        state.pop(key,None)
+            else:
+                state.setdefault("profile_cursors",{})["twexapi"]=state["cursor"]
             return None
         if not state["pending"]:
             state.pop("prefetch_failed",None)
@@ -700,6 +738,8 @@ class TwitterHistory:
         if phase=="prefetch":
             checkpoint,page=value
             if page[0]=="replay":
+                if checkpoint.get("search"):
+                    state["search"]["estimated_credits"]+=page[1]["estimated_credits"]
                 state["replay_pause"]=page[1]["signature"]
                 return
             if page[0]!="page":
@@ -710,6 +750,10 @@ class TwitterHistory:
             except (TimelinePaginationStalled,PollBudgetExceeded,TwitterArchiveError) as error:
                 state["prefetch_failed"]=str(error)
                 return
+            finally:
+                if checkpoint.get("search"):
+                    for key in ("scanned","estimated_credits"):
+                        state["search"][key]+=checkpoint["search"][key]
             if checkpoint.get("replay_pause"):
                 state["replay_pause"]=checkpoint["replay_pause"]
                 return
@@ -717,7 +761,11 @@ class TwitterHistory:
                 state["prefetch_failed"]="empty page awaiting confirmation"
                 return
             state["recent_pages"]=checkpoint.pop("recent_pages",[])
-            state.setdefault("prefetched",[]).append(checkpoint)
+            queue=state.setdefault("prefetched",[])
+            if checkpoint.get("search") and queue and queue[-1].get("empty_probe"):
+                queue[-1]=checkpoint
+            else:
+                queue.append(checkpoint)
             return
         if phase=="retry_paid":
             state["pending"][0]["next_request"]["paid_retry"]=True

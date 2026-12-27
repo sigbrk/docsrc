@@ -3720,7 +3720,7 @@ function historyFields(parent,{job,route,optional=false,joined}={}){
   const target=connectorControl(box,"Archive scope",options.begin?"date":"all",
     {choices:[["all","Entire available history"],["date","Back to a date"]]});
   const latest=options.begin||Math.min(Date.now(),...[job?.oldest_at,job?.resumed_from,job?.searched_to,
-    job?.search?.window_begin,job?.started_at].map(Date.parse).filter(Number.isFinite));
+    job?.search?.window_begin,job?.search_buffer?.window_begin,job?.started_at].map(Date.parse).filter(Number.isFinite));
   const date=connectorControl(box,"Archive back to",options.begin?day(options.begin):"",{
     type:"date",min:route?"2006-01-01":undefined,max:day(latest)});
   const normal=connectorControl(box,"Apply normal source processing",!!options.normal_processing,{type:"checkbox"});
@@ -4003,7 +4003,7 @@ function archiveStatus(parent,item,source,desired){
     ...(item.definition.kind==="twitter"&&!job.recovery?[["Archive method",search?"Dated search · TwexAPI":job.dated?"Dated search":"Timeline pagination"]]:[]),
     ...(run?[[job.search?"Archive range":"Recovery range",connectorDateRange(run.begin,run.end)],
       ["Processing",run.normal_processing?"Normal source processing":run.by_date||job.shared_backfill?"By date":"Archive only"],
-      ...(run.continue_history?[["Search window",connectorDateRange(run.window_begin,run.window_end)],
+      ...(run.continue_history?[[job.search_buffer?"Processing window":"Search window",connectorDateRange(run.window_begin,run.window_end)],
         ["Empty after retry",formatNumber(run.empty_ends)],["Reused intervals",formatNumber(run.reused_intervals)]]:[]),
       ["Search",formatNumber(run.scanned)+" results · "+formatNumber(job.pages)+" pages"+(job.search?" total":"")],
       ["Estimated credits",formatNumber(run.estimated_credits)]]:[]),
@@ -4011,7 +4011,10 @@ function archiveStatus(parent,item,source,desired){
       ["Pages",formatNumber(job.pages||0)],["Processing",job.options?.normal_processing?"Normal source processing":job.shared_backfill?"By date":"Archive only"]]:[]),
     ...(job.shared_backfill&&!job.options?.normal_processing?[["Normal processing",connectorDateRange(job.shared_backfill.begin,job.shared_backfill.end)],["Older posts","Archive only"]]:[]),
     ...(item.definition.kind==="twitter"?[
-    ["Pages buffered",job.prefetch_failed?"Paused · "+job.prefetch_failed:formatNumber(job.queued_pages||0)+" ahead"],
+    ...(job.search_buffer?[["TwexAPI search",archiveBufferStatus(job)],
+      ["Oldest buffered window",job.search_buffer.window_begin?
+        connectorDateRange(job.search_buffer.window_begin,job.search_buffer.window_end):"—"]]:
+      [["Pages buffered",job.prefetch_failed?"Paused · "+job.prefetch_failed:formatNumber(job.queued_pages||0)+" ahead"]]),
     ["Paid lookup retries",formatNumber(job.paid_retries||0)],
     ["Last request",!job.last_backend?"—":job.last_backend==="twexapi"?"TwexAPI":"FxTwitter"],
     ["Backend fallback",job.fallback_reason?connectorFailureLine(document.createDocumentFragment(),job.fallback_reason,
@@ -4019,7 +4022,8 @@ function archiveStatus(parent,item,source,desired){
        detail:job.fallback_reason,warning:true,...job.fallback_error}):"—"]]:[]),
     (run||job.shared_backfill||job.options?.normal_processing)?["Results",recoverySummary(job.counts)]:["Archived",formatNumber(job.counts.saved)+" saved · "+formatNumber(job.counts.existing)+" already saved · "+formatNumber(job.counts.skipped)+" skipped"],
     ["Oldest processed",job.oldest_at?compactStamp(job.oldest_at):"—"],
-    [capacityWait?"Space recheck":"Next check",job.status==="running"&&item.enabled?(Date.parse(next)>Date.now()?slotStamp(next):"Now"):"—"],
+    [capacityWait?"Space recheck":"Next check",job.status==="running"&&item.enabled?
+      (Date.parse(next)>Date.now()?slotStamp(next):job.wait?"Waiting":"Now"):"—"],
     ...(item.definition.kind==="twitter"?[
       ["Resumed from",job.resumed_from?compactStamp(job.resumed_from):"—"],
       ["History verification",job.verification_pending?"TwexAPI will recheck FxTwitter pages when available":"—"],
@@ -4037,6 +4041,8 @@ function archiveStatus(parent,item,source,desired){
   }
   if(item.definition.kind==="twitter"){
     const page=job.last_page;
+    if(job.search_buffer&&job.prefetch_failed)quietText(section,"Lookahead stopped · "+job.prefetch_failed+
+      ". Retained pages will finish before retrying.").classList.add("warning-text");
     if(page)quietText(section,[timelineDetails(page,true),
       formatNumber(page.selected)+" selected for processing"].filter(Boolean).join(" · "));
   }
@@ -4058,14 +4064,25 @@ function archiveStatus(parent,item,source,desired){
   if(job.skipped_failed)quietText(section,formatNumber(job.skipped_failed)+" failed "+(job.skipped_failed===1?"post":"posts")+" skipped manually.");
   if(error)connectorFailureLine(section,connectorDiagnostic(error.code,error.detail),error);
 }
+function archiveBufferStatus(job){
+  const b=job.search_buffer;
+  if(!b)return "";
+  const message=({full:"Search waiting for processing",ready:"Search ready to fetch ahead",confirm:"Empty page retry queued",
+    fetching:"Fetching next search page",draining:"Finishing retained pages",processing:"Loading buffered page",
+    target:"Final window fetched",next:"No pages ahead",byte_limit:"Search waiting for buffer space",
+    page_limit:"Archive page limit reached",staging_capacity:"Search waiting for Staging space",
+    exhausted:"TwexAPI credits exhausted",auth_failed:"Check TwexAPI key",key_missing:"Add a TwexAPI key",
+    waiting:archiveWaitLabel(b.wait?.reason,"twexapi")})[b.state]||humanLabel(b.state);
+  return message+" · "+b.used+"/"+b.limit+" pages buffered";
+}
 function archiveProgressStatus(item,job){
   if(job.status!=="running")return humanLabel(job.status);
   if(!item.enabled)return "Waiting for connector resume";
   if(job.wait?.reason==="live_poll_active"&&job.pending)return "Archive saves waiting for live intake";
-  if(job.wait)return archiveWaitLabel(job.wait.reason,job.wait.backend);
+  if(job.wait)return archiveWaitLabel(job.wait.reason,job.wait.backend,null,job.wait.endpoint);
   return job.last_error?"Waiting to retry":"Running";
 }
-function archiveWaitLabel(reason,backend,limit){
+function archiveWaitLabel(reason,backend,limit,endpoint){
   const provider=backend==="twexapi"?"TwexAPI":backend==="fxtwitter"||backend==="twitter"?"FxTwitter":backend==="substack"?"Substack":"";
   const spacing=limit&&["twitter","fxtwitter","twexapi"].includes(backend)?" ("+formatNumber(limit)+"/h)":"";
   const message=({
@@ -4085,6 +4102,10 @@ function archiveWaitLabel(reason,backend,limit){
     live_poll_active:"Live poll in progress",
     live_batch:"Waiting for live intake to finish"
   })[reason]||(reason?"Waiting · "+humanLabel(reason):"Waiting for archive scheduler");
+  if(endpoint==="lookup"&&provider){
+    if(reason==="live_poll_due"||reason==="live_poll")return "Thread lookups waiting · "+provider+" reserved for live polling";
+    return "Thread lookups waiting · "+provider+" · "+message;
+  }
   return [provider,message].filter(Boolean).join(" · ");
 }
 function connectorFailureLine(parent,message,error,record=null){
@@ -5275,9 +5296,13 @@ function timelineActivity(parent,item,source,data){
       append(lane,"small",[run.page?"Page "+run.page:"",step?.label,typeof step?.detail==="string"&&step.detail].filter(Boolean).join(" · "));
     }
     if(archive&&job){
+      if(job.search_buffer){
+        append(lane,"small",archiveBufferStatus(job));
+        if(runs.length&&job.wait?.endpoint==="lookup")append(lane,"small",archiveProgressStatus(item,job));
+      }
       const frontier=job.searched_to||job.oldest_at||job.resumed_from;
       append(lane,"small",[frontier?"Reached "+absoluteDate(frontier):"No processing date yet",plural(job.pages,"page"),
-        job.queued_pages?job.queued_pages+" buffered":"",job.pending?job.pending+" pending":""].filter(Boolean).join(" · "));
+        !job.search_buffer&&job.queued_pages?job.queued_pages+" buffered":"",job.pending?job.pending+" pending":""].filter(Boolean).join(" · "));
       const when=job.status==="paused"?job.paused_at:job.status==="cancelled"?job.last_control?.at||job.due_at:
         latestArchiveEvent(job)||data?.last_step;
       if(when)append(lane,"small",(job.status==="paused"?(job.last_control?.action==="archive_restore"?"Previous pause ":"Paused "):
@@ -5970,7 +5995,8 @@ function livePollView(item,run,history=false){
   const preference=threadPreference(route?.thread_policy);
   const buffer=!run.outcome&&route?.workload==="backfill"&&watched?.backfill_queued_pages!=null&&
     route.thread_policy==="free_first"&&item.definition.settings?.archive_buffer_pages;
-  const occupancy=buffer>1?watched.backfill_queued_pages+" of "+(buffer-1)+" pages buffered ahead":"";
+  const occupancy=archive&&!run.outcome&&watched?.archive?.search_buffer?archiveBufferStatus(watched.archive):
+    buffer>1?watched.backfill_queued_pages+" of "+(buffer-1)+" pages buffered ahead":"";
   row("start",run.started_at,task||(archive?"Archive step":checking?"Scheduler check":run.outcome==="deferred"?"Poll requested":"Poll started"),
       [history?context:"",route?.during_live_intake?"During live intake":"",occupancy,page?.resumed?"Resuming a retained batch":"",
         route?.empty_retry?"Retrying empty page at the same cursor":route?.boundary_check?"Checking for out-of-order posts after an older page":"",
@@ -6103,7 +6129,7 @@ function livePollView(item,run,history=false){
   }else if(run.outcome==="deferred"){
     const waiting=connectorBusy.has(item.generation)&&!history&&!archive;
     state=waiting?"Waiting":archive?"Archive waiting":"Deferred";tone="warn";
-    const reason=archive?archiveWaitLabel(run.wait_reason,run.quota_provider,run.request_limit):"";
+    const reason=archive?archiveWaitLabel(run.wait_reason,run.quota_provider,run.request_limit,run.quota_endpoint):"";
     const timed=!["allocation_disabled","allocation_too_small","live_poll_due"].includes(run.wait_reason);
     const spacing=archive&&["archive_pacing","provider_pacing"].includes(run.wait_reason);
     if(spacing)tone="neutral";

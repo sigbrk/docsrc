@@ -1950,6 +1950,15 @@ async function assertArchiveHttpInspector(page,publication){
           for(const label of ["Live ↓ · Working","Archive ↑ · Working","Thread request","Timeline request"])
             if(!parent.textContent.includes(label))throw Error("Missing timeline activity "+label);
           if(parent.textContent.includes("stalled on empty pages"))throw Error("Stale stall marker");
+          item.live_polls=[];
+          source.archive.wait={reason:"live_poll_due",backend:"fxtwitter",endpoint:"lookup"};
+          source.archive.search_buffer={used:2,limit:3,state:"ready"};
+          renderAuthorTimeline(parent,item,source,data);
+          if(!parent.innerText.includes("Thread lookups waiting · FxTwitter reserved for live polling")||
+              !parent.innerText.includes("Search ready to fetch ahead · 2/3 pages buffered"))throw Error(parent.innerText);
+          source.archive.search_buffer={used:3,limit:3,state:"full"};
+          renderAuthorTimeline(parent,item,source,data);
+          if(!parent.innerText.includes("Search waiting for processing · 3/3 pages buffered"))throw Error(parent.innerText);
           source.window_begin=source.window_end=null;
           source.author_url="https://x.com/legacy_fixture";
           source.window_summary={begin:middle,end,pages:1,counts:{}};

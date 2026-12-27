@@ -296,12 +296,17 @@ The service can fetch threads and statuses for different posts from the same
 author concurrently. Each post follows its own chain of parent requests in order.
 **Telemetry → Edit request limit → Concurrent requests** bounds the work across
 all authors on that backend. Setting it to one serializes that backend.
-During timeline archival, Docsrc can use spare TwexAPI slots to buffer two more
-profile pages behind the active page. Each page respects the connector byte
+During timeline or dated search archival, Docsrc can use spare TwexAPI slots to
+buffer two more pages behind the active page. Each page respects the connector byte
 budget. **Hybrid page buffer** (`archive_buffer_pages`) sets the total
 from 1 to 3 pages, including the active page. Choose 1 to disable lookahead
 while keeping free lookups. In **Historical archival**, **Pages buffered** counts
-the extra pages. The ladder shows **During live intake** on overlapping work
+extra timeline pages. **TwexAPI search** counts the active and buffered pages
+together and reports its own availability separately from thread lookup waits.
+Each dated page retains its exact window and cursor, including empty-page
+confirmation. A new day starts with a fresh cursor. Credits and result counts
+update when a page arrives. The processing window and settled date move only
+after earlier items finish. The ladder shows **During live intake** on overlapping work
 and **Page buffered** when a page is checkpointed. Archive saves and classification
 wait for the live batch to finish. Lookahead stops when buffered data reaches
 8 MiB or the connector byte budget, whichever is smaller. Fetching ahead spends
@@ -311,7 +316,7 @@ page is processed only after the current page settles. Live polls and date
 recovery do not fetch ahead. Saving connector settings does not require a
 restart.
 
-Cancel discards the archive queue. The archive advances through the pages in order,
+Cancelling a restorable X archive retains the queue. The archive advances through the pages in order,
 and the card shows the buffered page count and paid lookup retries.
 
 Each accepted page and its outgoing cursor commit together before another page

@@ -846,7 +846,8 @@ class Scheduler:
                     "discovery":state.get("discovery",{}),
                     "coverage_lag_seconds":_coverage_lag(state["last_completed_end"],now),
                     "progress":author_progress,
-                    **({"archive":self.archives.view(row["id"],key,source_archive_wait),"historical_saved":historical_saved}
+                    **({"archive":self.archives.view(row["id"],key,source_archive_wait,
+                        config=config,account=account,budget=model.budget.bytes),"historical_saved":historical_saved}
                        if definition["kind"] in archive.PROVIDERS else {}),
                     "pending_batch":key in pages,"batch_digest":digests.get(key),
                     **({"backfill_range":state["backfill_range"]} if "backfill_range" in state else {}),
