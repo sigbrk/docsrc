@@ -1353,6 +1353,79 @@ time:is([data-relative="compact"],[data-relative="slot"]){white-space:nowrap;fon
 #dashboard .monitor-table .desk-grid td button{text-align:left}
 #dashboard .monitor-table .desk-grid th button{overflow-wrap:normal}
 #dashboard .source-inspector{scrollbar-gutter:stable;overflow-anchor:none}
+#dashboard .source-inspector.inspection-sheet{padding:0;width:min(1100px,calc(100% - 16px));container:inspection / inline-size}
+#dashboard .inspection-sheet>.desk-label,.inspection-sheet .sheet-menu>summary:after{display:none}
+#dashboard .inspection-sheet>.dialog-close{float:none;margin:0 12px calc(-1 * var(--dialog-close-size)) auto}
+#dashboard .inspection-sheet>.inspector-error{top:68px;z-index:3;padding:8px var(--inset)}
+.inspection-sheet>.watched-author{display:flow-root}
+#connector-list .inspection-sheet .sheet-head>.panel-actions{flex:0 1 auto;gap:6px}
+#connector-list .inspection-sheet .sheet-head .status-title{flex:1;min-width:min(14rem,100%)}
+.inspection-sheet .sheet-head h3 a{color:inherit;text-decoration:none}
+.inspection-sheet :is(.sheet-value,.sheet-rows,.sheet-split,.sheet-title h4,.sheet-head h3,.sheet-note,.author-log h5,.author-log summary>span:last-child,.xt-flow li>div:nth-child(3)){font-family:var(--desk-prose)}
+.inspection-sheet .sheet-value{min-height:1.2em}
+.inspection-sheet .sheet-rows dd,.inspection-sheet .sheet-value time{font-variant-numeric:tabular-nums}
+.inspection-sheet .sheet-head h3 a:hover{text-decoration:underline}
+.sheet-head .status-title>svg{color:var(--accent)}
+.inspection-sheet .author-alerts:not(:empty),.inspection-sheet .connector-inline-editor:not(:empty){margin:12px var(--inset)}
+.inspection-sheet .author-alerts p{margin:4px 0}
+.inspection-sheet .sheet-block>.sheet-controls{margin-block:auto 0}
+.inspection-sheet .sheet-controls select{width:auto;max-width:100%}
+.inspection-sheet .archive-receipt{margin:0;font:13px/1.45 var(--desk-prose)}
+.inspection-sheet .archive-receipt strong{color:var(--muted);font-weight:500}
+.inspection-sheet .author-command,.inspection-sheet .archive-receipt span{font-size:12px;line-height:1.45}
+.inspection-sheet .sheet-rows time{white-space:normal}
+.buffer-slots{display:inline-flex;gap:3px;vertical-align:middle;margin-left:7px}
+.buffer-slots i{width:14px;height:7px;border-radius:2px;background:var(--border)}
+.buffer-slots i.filled{background:var(--accent)}
+#dashboard .author-log{margin:0}
+#dashboard .author-log>h5{height:auto;min-height:36px;flex-wrap:wrap;margin:0 0 12px}
+.author-log>h5 strong{font-size:16px}
+#dashboard .author-log>h5 .sheet-tabs{margin-inline-start:auto}
+#dashboard .author-log>h5 .sheet-tabs button{margin:0}
+#dashboard .author-log>div{height:clamp(15rem,29dvh,23rem);margin-top:10px}
+#dashboard .author-log details{padding:0;border:0}
+#dashboard .author-log summary{grid-template-columns:7.2em 6em minmax(0,1fr) 1em;font-size:13px;line-height:1.5;min-height:36px;background:transparent;align-items:center}
+#dashboard .author-log summary:hover,#dashboard .author-log details[open] summary{background:var(--surface-3)}
+.author-log summary time,.author-log summary>span:last-child{font-weight:400}
+.author-log summary:not([data-tone=danger],[data-tone=warn])>span:last-child,.author-log summary time{color:var(--muted)}
+.author-log summary[data-tone=warn]>span:last-child{color:var(--warn)}
+.author-log .activity-lane{color:var(--accent)}
+.author-log .progress-ladder{margin:8px}
+.author-log .sheet-split{min-height:6.25em}
+.author-coverage .sheet-title{display:flex;margin:0;align-items:center}
+.author-total{margin-left:auto}
+.inspection-sheet .x-timeline{margin:10px 0 0;padding:0;border:0}
+.inspection-sheet .x-timeline:not(.show-cursors) .xt-cursor{display:none}
+.inspection-sheet .x-timeline-body>.xt-cursor{display:block;color:var(--accent)}
+.inspection-sheet .x-timeline .xt-flow li>div:first-child small{font-size:11px}
+.inspection-sheet .sheet-fold{margin:0;padding-inline:0}
+.inspection-sheet .sheet-fold>summary{background:transparent;min-height:48px;padding-inline:0}
+.inspection-sheet .sheet-fold>summary:hover{color:var(--accent)}
+.inspection-sheet .sheet-fold>summary small{text-align:end;font-weight:400}
+.inspection-sheet .watched-author>.sheet-fold{padding-inline:var(--inset)}
+.inspection-sheet .sheet-fold>.panel-stat-section,.inspection-sheet .sheet-fold>.connector-window-summary{border:0;padding-top:0;margin-top:4px}
+.inspection-sheet .sheet-fold>.archive-estimate{margin:0;border:0}
+.author-positions .xt-lanes{margin-top:12px}
+.author-positions small{display:block;color:var(--muted);font-size:12px}
+@container inspection (max-width:650px){
+  #dashboard .author-log>h5 .sheet-tabs{margin:0;flex-basis:100%;justify-content:space-between}
+  .author-log .sheet-split>div{min-height:4em}
+  #dashboard .author-log summary{grid-template-columns:7.2em minmax(0,1fr) 1em}
+  #dashboard .author-log summary>span:last-child{grid-column:1/3}
+  #dashboard .author-log summary::after{grid-column:3;grid-row:1}
+  #connector-list .inspection-sheet .sheet-head .status-title{flex-basis:100%;min-width:0}
+  .inspection-sheet .sheet-head{gap:8px;padding:10px var(--inset)}
+  .inspection-sheet .sheet-head>.status-title{padding-inline-end:36px}
+  .inspection-sheet .sheet-head .panel-actions{margin:0}
+  .inspection-sheet .sheet-head button{padding-inline:7px;font-size:12px}
+  .inspection-sheet .author-total{margin-inline-start:0}
+  .inspection-sheet .author-log .poll-steps>li{grid-template-columns:16px 7em minmax(0,1fr)}
+  .inspection-sheet .author-log .poll-steps>li>div{grid-column:2/-1}
+  .inspection-sheet .sheet-menu>div{inset-inline-end:0}
+  .inspection-sheet .sheet-fold>summary{gap:5px}
+  .author-coverage .sheet-title h4{flex-basis:100%}
+  .inspection-sheet .sheet-rows>div{grid-template-columns:minmax(0,9fr) minmax(0,11fr)}
+}
 .archive-receipt{display:flex;align-items:baseline;justify-content:space-between;flex-wrap:wrap;gap:4px 14px;margin:8px 0;line-height:1.5}
 .archive-receipt span,.notice-time{font-size:12px;color:var(--muted);font-variant-numeric:tabular-nums}
 .notice-time{display:block;margin-top:4px}

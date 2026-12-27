@@ -227,6 +227,12 @@ API word counts are only corroborating evidence. Until a live paid session is te
 
 ## Twitter author connector
 
+Open an author from **Sources** in the X connector or follow a source link in **Telemetry**. The author card separates **Live monitoring** from **Historical archive**. Each shows its own actions, current state and latest receipt. The **•••** menu holds additional actions, including removal, cancellation during an archive and date recovery when available. For an idle source, choose **Archive options** to start a new job.
+
+**Activity** combines recent and running polls, archives and recoveries. Expand a run for request and processing details. Scrolling down holds the list in place until you return to the top or select the new runs button. The two status lines above the list continue updating. During buffered search they show TwexAPI pagination and thread lookups separately. The buffer count includes the page being processed.
+
+**Timeline coverage** shows dates and local post counts. Choose **Show cursors** to locate saved positions. Expand the sections below the timeline for live window details, archive checkpoints and recovery history. **Collection outcomes** includes intake and classification counts. **Usage and estimates** shows the existing sample and cost estimates. Use **Source and scheduling** to change the polling tier and **Routing and diagnostics** for provider and cursor details.
+
 ### X backend and TwexAPI credits
 
 Under **Connectors → X / Twitter → Connector settings**, choose **Timeline backend**.
@@ -300,7 +306,7 @@ During timeline or dated search archival, Docsrc can use spare TwexAPI slots to
 buffer two more pages behind the active page. Each page respects the connector byte
 budget. **Hybrid page buffer** (`archive_buffer_pages`) sets the total
 from 1 to 3 pages, including the active page. Choose 1 to disable lookahead
-while keeping free lookups. In **Historical archival**, **Pages buffered** counts
+while keeping free lookups. In **Archive checkpoints**, **Pages buffered** counts
 extra timeline pages. **TwexAPI search** counts the active and buffered pages
 together and reports its own availability separately from thread lookup waits.
 Each dated page retains its exact window and cursor, including empty-page
@@ -336,7 +342,7 @@ definition. The installation shares one balance across collections.
 TwexAPI reads use Bearer authentication over HTTPS. Timeline pages include up to
 20 posts and replies. Reply discovery settings still filter live intake. Thread
 and status lookups use the thread and batch lookup endpoints. Article bodies
-still require FxTwitter. **Historical archival → Last request** shows the backend
+still require FxTwitter. **Archive checkpoints → Last request** shows the backend
 used for the most recent archive request. A waiting step names the backend for
 the **next** request and shows why it is delayed. These can differ when a
 TwexAPI error triggers an FxTwitter retry. A single source can encounter spacing
@@ -462,7 +468,7 @@ uses the entire balance independently. Billing assumptions are 5 credits per
 timeline result, 5 per thread or status lookup and 15 per dated search result,
 with a minimum of one result for successful empty pages.
 
-**TwexAPI · full history estimate** appears under **Historical archival** on
+**TwexAPI · full history estimate** appears under **Usage and estimates** on
 each X author card, even before starting a job. It uses the cached profile total
 and up to 64 distinct nonempty timeline pages from that author's live polls
 and archives on either backend. It makes no sampling requests. Docsrc reuses
@@ -500,8 +506,9 @@ posts on later pages, so this is best effort. An empty result with a new
 continuation gets one paced retry at the original position. A second empty
 result ends the window. Filtered reposts still count as returned posts.
 
-**Timeline** on the X author card shows live and archive activity together,
-with separate cursor IDs and wait states. A cursor is opaque. A date near it
+**Timeline coverage** on the X author card shows the live and archive ranges.
+**Show cursors** reveals their IDs. **Routing and diagnostics** shows the wait states.
+A cursor is opaque. A date near it
 comes from a page or checkpoint and does not predict the next post. Intervals
 run from the displayed start up to, but excluding, the next boundary. Counts
 use distinct local status IDs with publication dates or timestamps inferred
@@ -534,7 +541,7 @@ Each request still appears in telemetry, including estimated charges.
 A normal empty end of a timeline uses the existing confirmation check.
 
 The provider may already have charged for the repeated page. Under
-**Historical archival**, use **Retry timeline** on a stalled X archive or
+**Historical archive**, use **Retry timeline** on a stalled X archive or
 **Resume recovery** for a paused date range. Retrying can cost credits.
 Previously buffered work stays queued. On older archives that advanced
 through empty pages without processing anything, **Retry timeline** can
@@ -583,13 +590,11 @@ that date. **Retry timeline** returns to the original timeline position and can
 overlap the searched dates. Cancelling the search retains saved posts and
 restores the previous archive position.
 
-The source card measures backward progress by date. When the cached
-FxTwitter profile provides a join date, the bar spans account creation to
-today. Light shading marks the requested window, solid color shows the
-span reached and stripes mark unverified dates. Without a join date the
-bar uses the requested dates when available. A bar needs a known progress
-date and both endpoints. It can stay still on repost-only pages and cannot
-certify that every post was saved.
+The X author card measures backward progress by date. For full history,
+the timeline starts at account creation when known, marks estimates and
+explicitly labels an unknown start. The original backfill start can still
+appear as a separate boundary. The oldest processed date can stay still on
+repost-only pages. Reaching a date does not certify that every post was saved.
 
 Days left use hourly totals for the past seven days, with at least one day
 of exposure for new installations. **Current live polling** includes Adaptive.

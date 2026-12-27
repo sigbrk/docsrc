@@ -1836,7 +1836,22 @@ async function assertArchiveHttpInspector(page,publication){
       await requestLink.click({timeout:4000});
       const sourceDialog=card.locator("dialog.source-inspector[open]");
       await sourceDialog.waitFor({timeout:4000});
+      assert.ok(await sourceDialog.getByRole("heading",{name:"Live monitoring"}).isVisible());
+      assert.ok(await sourceDialog.getByRole("heading",{name:"Historical archive",exact:true}).isVisible());
+      const originalViewport=page.viewportSize();
+      for(const width of [1240,390]){
+        await page.setViewportSize({width,height:860});
+        const [left,right]=await sourceDialog.locator(".sheet-pair>section").evaluateAll(nodes=>nodes.map(n=>n.offsetTop));
+        assert.equal(left===right,width===1240);
+        assert.ok(await sourceDialog.evaluate(el=>el.scrollWidth<=el.clientWidth+1),"Author sheet overflow at "+width);
+      }
+      await page.setViewportSize(originalViewport);
       await sourceDialog.locator(".xt-flow").getByText(/2020/).first().waitFor({timeout:4000});
+      await sourceDialog.getByLabel("More author actions").click();
+      await sourceDialog.getByRole("button",{name:"Remove author",exact:true}).waitFor({timeout:2000});
+      await page.keyboard.press("Escape");
+      assert.ok(await sourceDialog.isVisible());
+      assert.equal(await sourceDialog.locator(".sheet-menu").evaluate(menu=>menu.open),false);
       await page.context().grantPermissions(["clipboard-read","clipboard-write"],{origin:new URL(page.url()).origin});
       const copied=page.waitForResponse(r=>r.url().includes("/connectors/twitter/debug?"),{timeout:5000});
       await sourceDialog.getByRole("button",{name:"Copy debug info",exact:true}).click({timeout:4000});
@@ -1847,6 +1862,7 @@ async function assertArchiveHttpInspector(page,publication){
       assert.ok(debugSnapshot.time_zone&&debugSnapshot.cached_profile.joined_at);
       assert.ok(debugSnapshot.live&&debugSnapshot.history&&debugSnapshot.receipts&&debugSnapshot.backends.twexapi);
       assert.doesNotMatch(JSON.stringify(debugSnapshot),/x\.com\/other/i);
+      await sourceDialog.locator("summary").filter({hasText:"Usage and estimates"}).click();
       const estimateBox=sourceDialog.getByRole("region",{name:"TwexAPI · full history estimate"});
       const estimateText=await estimateBox.innerText();
       assert.match(estimateText,/25 posts · 1 page/);
@@ -1866,6 +1882,7 @@ async function assertArchiveHttpInspector(page,publication){
         }
         box.style.width="";
       });
+      await sourceDialog.locator(".x-timeline summary").click();
       await sourceDialog.locator(".window-progress").getByText("50%",{exact:true}).waitFor({timeout:4000});
       await sourceDialog.locator(".xt-flow").getByText(/Account created/).first().waitFor({timeout:4000});
       const chart=sourceDialog.locator(".xt-heading").last();
@@ -1876,6 +1893,7 @@ async function assertArchiveHttpInspector(page,publication){
       assert.ok(await page.locator("#operation-notices .operation-notice:not([hidden]) time[datetime]").count());
       await sourceDialog.getByRole("button",{name:"Resume backfill"}).waitFor({timeout:4000});
       await sourceDialog.getByText(/Repeated page #0123456789ab/).waitFor({timeout:4000});
+      await sourceDialog.locator("summary").filter({hasText:"Routing and diagnostics"}).click();
       assert.ok(await sourceDialog.locator(".xt-lanes").isVisible());
       const checkRecoveryRefresh=async parent=>{
         const summary=parent.locator("summary").filter({hasText:"Recovery history"});
@@ -1910,6 +1928,8 @@ async function assertArchiveHttpInspector(page,publication){
           const panel=document.querySelector(selector);
           const list=panel.lastElementChild;
           list.children[3].open=true;
+          const focus=list.children[3].firstElementChild;
+          focus.focus({preventScroll:true});
           list.scrollTop=list.scrollHeight;
           const top=list.scrollTop;
           if(!top)throw Error("Missing scrollable history in "+selector);
@@ -1921,6 +1941,7 @@ async function assertArchiveHttpInspector(page,publication){
           if(!list.isConnected||list.scrollTop!==top||!list.children[3].open||
              position!==inspector?.scrollTop||list.firstChild.dataset.run!=="scroll-10")
             throw Error("Lost history at bottom of "+selector);
+          if(inspector&&document.activeElement!==focus)throw Error("Lost focused run during refresh");
           const jump=panel.querySelector("h5 button");
           if(jump.disabled||jump.hidden)throw Error("Cannot jump to newest poll in "+selector);
           jump.click();
@@ -1928,6 +1949,81 @@ async function assertArchiveHttpInspector(page,publication){
         }finally{renderConnectors(previous,true);}
       },selector);
       await checkHistoryRefresh("dialog.source-inspector[open] .source-history");
+      await sourceDialog.evaluate(async panel=>{
+        const original=connectorItems,previousCall=call,previousRefresh=refreshConnectors;
+        const item=structuredClone(original[0]),source=item.authors[0];
+        const get=selector=>panel.querySelector(selector);
+        const redraw=()=>renderConnectors([item],true);
+        // Hold the real button handlers between dispatch and receipt, including
+        // a status redraw while the server hasn't committed the command yet.
+        let reply;
+        try{
+          item.enabled=true;
+          source.archive.search_buffer={used:2,limit:3,state:"ready"};
+          source.archive.options={hybrid_threads:true};
+          source.archive.wait={reason:"live_slots_reserved",backend:"twitter",endpoint:"lookup"};
+          redraw();
+          get(".sheet-tabs button:nth-child(3)").click();
+          get(".author-coverage button").click();
+          const headline=".author-coverage .sheet-title";
+          get(headline).scrollIntoView({block:"start"});
+          const y=get(headline).getBoundingClientRect().top;
+          source.history_retry=null;
+          redraw();
+          if(Math.abs(get(headline).getBoundingClientRect().top-y)>1||
+              !get(".x-timeline.show-cursors")||get(".sheet-tabs [aria-pressed=true]").innerText!=="Archive")
+            throw Error("Lost reading position, cursor toggle or filter during a height change");
+          if(!get(".activity-listing").textContent.includes("2/3 pages buffered")||
+              !get(".activity-lookup").textContent.includes("FxTwitter"))throw Error("Missing search or lookup status");
+          refreshConnectors=async()=>{};
+          call=(path,body)=>path.endsWith("/actions")||path.endsWith("/connectors/configure")?
+            new Promise(resolve=>{reply=resolve;}):previousCall(path,body);
+          const click=selector=>get(selector).onclick({currentTarget:get(selector),target:get(selector),preventDefault(){}});
+          const pausing=click("[data-archive-primary]");
+          redraw();
+          if(!get("[data-archive-primary]").disabled||!get(".archive-receipt").textContent.includes("Pausing"))
+            throw Error("Archive pause missing pending state");
+          const updated=structuredClone(item);
+          Object.assign(updated.authors[0].archive,{status:"paused",last_control:{action:"archive_pause",at:new Date().toISOString()}});
+          reply(updated);
+          await pausing;
+          if(get("[data-archive-primary]").textContent!=="Resume archive"||
+              !get(".archive-receipt").textContent.includes("Paused manually"))throw Error("Archive receipt delayed");
+          const poll=click("[data-author-command=poll]");
+          renderConnectors(connectorItems,true);
+          if(!get("[data-author-command=poll]").disabled||!get(".author-command").textContent.includes("Poll requested"))
+            throw Error("Lost pending live poll");
+          reply(updated);
+          await poll;
+          if(get("[data-author-command=poll]").disabled||!get(".author-command").textContent.includes("completed"))
+            throw Error("Live poll receipt delayed: "+get(".author-command").textContent);
+          const pauseAuthor=click("[data-author-command=pause]");
+          if(!get(".author-command").textContent.includes("Pausing monitoring"))throw Error("Missing author pause request");
+          const paused=structuredClone(updated);
+          paused.authors[0].enabled=false;
+          paused.definition.settings.accounts[0].enabled=false;
+          reply(paused);
+          await pauseAuthor;
+          if(!get("[data-author-command=resume]")||!get(".author-command").textContent.includes("Monitoring paused"))
+            throw Error("Author controls did not update from the response");
+          get(".sheet-tabs button").click();
+          source.archive=null;
+          redraw();
+          if(!get("select[aria-label='Archive options']")||!get(".source-results")||!get(".connector-poll-tier")||
+              get(".sheet-pair").innerText.includes("NaN"))throw Error("Missing controls or stats before first archive");
+          panel.scrollTop=panel.scrollHeight;
+          get(".author-edit-trigger").click();
+          const form=get(".connector-inline-editor form");
+          if(!form||panel.scrollTop>1)throw Error("Editor opened outside the visible area");
+          redraw();
+          if(!form.isConnected)throw Error("Lost editor during refresh");
+          get(".author-edit-trigger").click();
+        }finally{
+          call=previousCall;refreshConnectors=previousRefresh;
+          syncConnectorProgressNotices(original);
+          renderConnectors(original,true);
+        }
+      });
       await page.evaluate(()=>{
         const parent=document.body.appendChild(document.createElement("section"));
         parent.className="x-timeline";

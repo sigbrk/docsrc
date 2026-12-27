@@ -1161,16 +1161,19 @@ const desk=(()=>{
     const slot=document.createElement("div");
     slot.style.height=card.offsetHeight+"px";
     card.before(slot);panel.slotMarker=slot;
+    panel.classList.toggle("inspection-sheet",!!card.inspectAuthor);
+    card.inspectAuthor?.(panel);
     if(previous){
-      // Keep the full-height chart in the inspector during status refreshes.
-      const timeline=previous.querySelector(".x-timeline");
-      if(timeline)card.querySelector(".x-timeline")?.replaceWith(timeline);
+      // Restore before measuring. The chart is filled from the dialog's
+      // cached trace against the new window, never a previous window's DOM.
+      const open=new Set([...previous.querySelectorAll("details[open][data-scroll-key]")].map(d=>d.dataset.scrollKey));
+      for(const d of card.querySelectorAll("details[data-scroll-key]"))d.open=open.has(d.dataset.scrollKey);
       previous.replaceWith(card);
     }else panel.append(card);
     if(focus){
       const key=viewportKey(focus);
-      const controls=[...card.querySelectorAll("button,select,input")];
-      const next=key?card.querySelector(key):controls.find(c=>c.localName===focus.localName&&c.textContent===focus.textContent);
+      const controls=[...card.querySelectorAll("button,select,input,summary")];
+      const next=card.contains(focus)?focus:key?card.querySelector(key):controls.find(c=>c.localName===focus.localName&&c.textContent===focus.textContent);
       (next||panel.querySelector(".dialog-close")).focus({preventScroll:true});
     }
     panel.scrollTop=scroll;
@@ -1190,12 +1193,13 @@ const desk=(()=>{
       if(content&&panel.slotMarker.isConnected)panel.slotMarker.replaceWith(content);
       panel.remove();
       if(!row.isConnected||row.hidden||activePage!=="connectors-page")return;
+      if(content?.inspectAuthor)renderConnectors(connectorItems,true);
       sourceDrafts(row);
       const trigger=opener.isConnected?opener:[...row.querySelectorAll(".source-open")].find(b=>b.title===locator);
       (trigger||row.querySelector('[data-provider-view][aria-pressed=true]'))?.focus({preventScroll:true});
     };
     DardaUI.openDialog(panel);
-    syncAuthorTimeline(connectorItems);
+    syncLivePolls(connectorItems);
     panel.querySelector(".author-edit-trigger")?.focus({preventScroll:true});
     return panel;
   }
