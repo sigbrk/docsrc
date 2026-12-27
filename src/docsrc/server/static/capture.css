@@ -679,6 +679,8 @@ button.connector-error-control[data-tone=neutral]{--danger:var(--muted);--danger
 label.classifier-check{display:flex;flex-direction:row;align-items:center;justify-content:flex-start;gap:7px;margin:0}
 .classifier-policy-editor{grid-column:1/-1;min-width:0;width:100%;display:grid;gap:10px;border-top:1px solid var(--border);padding-top:12px}
 .classifier-policy-editor>p{margin:0}
+.priority-archive-rules{min-width:0}
+.priority-archive-rules .classifier-policy-fields{gap:10px}
 .classifier-policy-editor textarea{width:100%;box-sizing:border-box;resize:vertical}
 .classifier-rubric-field,.classifier-example-group{min-width:0;display:grid;gap:6px}
 .classifier-policy-editor .row-heading{align-items:center;gap:6px}

@@ -44,6 +44,8 @@ def validate(definition: ScheduleDefinition,
     adapter = registry.get(definition.kind)
     if adapter is None or definition.initial_mode not in adapter.start_modes:
         raise ValueError("unsupported connector or initial window")
+    if definition.archive_by_priority and definition.kind not in WATCH_KINDS:
+        raise ValueError("Archive rules by research priority require a connector with a watch list.")
     config = adapter.config_model.model_validate(definition.settings)
     normalized = definition.model_copy(update={"settings": config.model_dump(mode="json")})
     return normalized, adapter, config

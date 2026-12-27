@@ -13,11 +13,11 @@ from .twitter import TwitterAccount, TwitterSettings
 
 
 class TwitterAuthorMonitoring:
-    def inspect(self, definition, handle, defaults):
+    def inspect(self, definition, handle, defaults, priority=None):
         url="https://x.com/"+handle
         key=canonical_author(url)
         config=TwitterSettings.model_validate(definition.settings) if definition else None
-        parent=definition.resolve_policy(defaults) if definition else defaults
+        parent=definition.resolve_policy(defaults,priority) if definition else defaults
         account=next((a for a in config.accounts if canonical_author(a.author_url)==key),None) if config else None
         if account is None:
             account=TwitterAccount(author_url=url,initial_mode="from_now")

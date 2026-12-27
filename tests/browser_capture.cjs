@@ -1431,6 +1431,15 @@ async function assertArchiveHttpInspector(page,publication){
       const backend=card.locator(".x-defaults").getByLabel("Timeline backend",{exact:true});
       const defaults=card.locator(".x-defaults:visible");
       await defaults.waitFor({timeout:4000});
+      const archiveRules=card.locator(".priority-archive-rules");
+      await archiveRules.locator("summary").click();
+      const rules={high:"all_relevant",standard:"relevant_and_durable",experimental:"none"};
+      for(const [priority,mode] of Object.entries(rules)){
+        const field=archiveRules.getByLabel(new RegExp(priority+" priority archive policy","i"));
+        assert.equal(await field.inputValue(),"");
+        await field.selectOption(mode);
+      }
+      await archiveRules.locator("summary").click();
       await defaults.evaluate(root=>{
         for(const width of [796,520,340]){
           root.style.flex="0 0 "+width+"px";
@@ -1527,6 +1536,7 @@ async function assertArchiveHttpInspector(page,publication){
       await card.getByRole("region",{name:"Adaptive polling · cumulative estimates"}).waitFor();
       assert.equal(await page.evaluate(()=>connectorItems.find(c=>c.definition.kind==="twitter").definition.settings.hybrid_threads),true);
       assert.equal(await page.evaluate(()=>connectorItems.find(c=>c.definition.kind==="twitter").definition.settings.archive_buffer_pages),2);
+      assert.deepEqual(await page.evaluate(()=>connectorItems.find(c=>c.definition.kind==="twitter").definition.archive_by_priority),rules);
       assert.equal(await page.evaluate(()=>connectorItems.find(c=>c.definition.kind==="twitter").definition.settings.verification_scope),"all");
       assert.equal(await page.evaluate(()=>connectorItems.find(c=>c.definition.kind==="twitter").definition.settings.verification_hours),48);
       await providerView(card,"details");
@@ -1765,7 +1775,7 @@ async function assertArchiveHttpInspector(page,publication){
       assert.ok(ladder.some(r=>r.detail.startsWith("FxTwitter · GET api.fxtwitter.com")));
       assert.ok(ladder.some(r=>r.label==="HTTP 200"));
       assert.equal(new Set(ladder.map(r=>r.key)).size,ladder.length);
-      let balance=0,showFallback=true,throttled=false,stagingFull=false,emptyPause=false;
+      let balance=0,showFallback=true,throttled=false,stagingFull=false,emptyPause=false,searchReplay=false;
       const failure={at:new Date().toISOString(),response_id:"a".repeat(32)};
       const throttle={...failure,response_id:"b".repeat(32),phase:"request",code:"rate_limited"};
       const recoveries=[{begin:"2026-01-01T00:00:00Z",end:"2026-01-02T00:00:00Z",finished_at:failure.at,
@@ -1810,6 +1820,14 @@ async function assertArchiveHttpInspector(page,publication){
                 capacity:{items:50,max_items:50,inbox_items:12,set_aside_items:38,capacity_reasons:["items"]}}};
             item.live_polls=[{...item.live_polls[0],id:"test-capacity",buffered:false,outcome:"deferred",due_at,
               wait_reason:"staging_capacity",steps:[item.live_polls[0].steps[0]]}];
+          }else if(searchReplay){
+            item.enabled=true;
+            source.archive={...source.archive,status:"paused",fallback_reason:null,pages:149,pending:17,
+              options:{method:"search"},search:{begin:timeline.oldest,end:failure.at,window_begin:timeline.oldest,
+                window_end:timeline.newest,estimated_credits:255,scanned:17},replay_pause:timeline.signature,
+              replay_page:{number:150,lookahead:true,matches_previous:true,request_cursor_id:"ab123",
+                window_begin:timeline.oldest,window_end:timeline.newest}};
+            item.live_polls=[];
           }else if(emptyPause){
             item.enabled=true;
             source.archive={...source.archive,fallback_reason:null,status:"paused",replay_pause:"empty_pages",
@@ -2331,6 +2349,10 @@ async function assertArchiveHttpInspector(page,publication){
       await waitingAuthor.getByText(/50 \/ 50 retained items.*12 Inbox.*38 set aside.*30 seconds/).waitFor({timeout:4000});
       await waitingAuthor.getByText(/Page 149.*24 RTs filtered.*1 outside the archive dates.*0 selected/).waitFor({timeout:4000});
       stagingFull=false;
+      searchReplay=true;
+      await page.evaluate(()=>refreshConnectors());
+      await waitingAuthor.getByText(/Dated search lookahead.*page 150.*continuation.*previous page.*17 pending items retained/).waitFor({timeout:4000});
+      searchReplay=false;
       emptyPause=true;
       await page.evaluate(()=>refreshConnectors());
       await waitingAuthor.getByText(/TwexAPI returned no posts.*saved cursor was kept/).waitFor({timeout:4000});
@@ -2402,6 +2424,13 @@ async function assertArchiveHttpInspector(page,publication){
       assert.equal(await reposts.isChecked(),false);
       await reposts.check();
       const authorFields=card.locator(".focused-author-fields");
+      const research=authorFields.getByLabel("Research priority",{exact:true});
+      const authorArchive=authorFields.getByLabel("Archive policy",{exact:true});
+      await research.selectOption("high");
+      assert.match(await authorArchive.locator("option").first().textContent(),/Archive all relevant documents.*High research priority/);
+      await research.selectOption("experimental");
+      assert.match(await authorArchive.locator("option").first().textContent(),/Never archive automatically.*Experimental research priority/);
+      await authorArchive.selectOption("all_relevant");
       const authorBackend=authorFields.getByLabel("Timeline backend",{exact:true});
       const inherited=authorFields.getByLabel("Post/thread lookup backend").locator("option:checked");
       assert.equal(await inherited.textContent(),"Inherit · TwexAPI first (follow timeline)");
@@ -2417,6 +2446,9 @@ async function assertArchiveHttpInspector(page,publication){
       await card.getByRole("button",{name:"Save changes",exact:true}).click();
       await authorBackend.waitFor({state:"detached"});
       const saved=cli("connectors","list").items[0].definition.settings;
+      assert.equal(saved.accounts[0].policy.archive,"all_relevant");
+      assert.equal(saved.accounts[0].research_priority,"experimental");
+      assert.deepEqual(cli("connectors","list").items[0].definition.archive_by_priority,rules);
       assert.equal(saved.backend,"twexapi");
       assert.equal(saved.accounts[0].backend,"fxtwitter");
       assert.equal(saved.accounts[0].verification_hours,24);

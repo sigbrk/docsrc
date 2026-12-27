@@ -174,7 +174,7 @@ def author_debug(scheduler,actor,collection,*,generation,source_ref,started_at):
     if archive:
         archive=_pick(archive,"""job_id revision status due_at last_backend fallback_reason started_at oldest_at
             last_control last_step_at paused_at can_restore has_cursor checkpoint_retained
-            last_page resumed_from searched_to restored_backfill replay_pause options target_reached dated
+            last_page resumed_from searched_to restored_backfill replay_pause replay_page options target_reached dated
             shared_backfill search search_buffer account_joined join_estimated recovery has_paused_archive recovery_history verification_pending cursor_restarted
             counts pending queued_pages paid_retries waiting_for_quota pages focal_only skipped_failed wait
             can_skip search_before""")
@@ -200,7 +200,7 @@ def author_debug(scheduler,actor,collection,*,generation,source_ref,started_at):
             initial_mode backfill_days poll_tier reply_mode backend_override configured_backend effective_backend
             thread_policy last_backend backend_active"""),
         "settings":{k:v for k,v in settings.items() if k!="accounts" and isinstance(v,(int,bool,str))},
-        "overrides":_pick(account,"""backend hybrid_threads verification_hours media image_max_bytes video_max_bytes include_thread
+        "overrides":_pick(account,"""research_priority backend hybrid_threads verification_hours media image_max_bytes video_max_bytes include_thread
             include_replies include_reposts reply_criteria poll_interval_seconds"""),
         "policy":_pick(source["effective_policy"],"admission archive delivery_enabled"),
         "live":{**_pick(source,"""live_checked_at live_due_at live_status coverage_target_seconds coverage_anchor

@@ -15,6 +15,7 @@ from uuid import uuid4
 
 from docsrc.core.commands import Actor, Conflict
 from docsrc.core import admission_classifier as classifier
+from docsrc.core.source_directory import endpoint_source
 from docsrc.core.admission_policy import disposition, uncertain
 from docsrc.core.io_steps import IO
 from docsrc.core.retention import identity_digest
@@ -108,7 +109,8 @@ def listing_needs_staging(db,row,state,definition,publication):
     if definition.kind=="substack" and (publication.author_overrides or publication.author_policies):
         return True
     _,config=classifier.settings(db,row["collection"])
-    policy=publication.resolve_policy(definition.resolve_policy(config.defaults))
+    profile=endpoint_source(db,definition.collection,definition.kind,ws.member_key(publication)) if definition.archive_by_priority else None
+    policy=publication.resolve_policy(definition.resolve_policy(config.defaults,profile["research_priority"] if profile else None))
     return disposition(policy,uncertain())!="archive"
 
 
@@ -684,6 +686,7 @@ class ArchiveManager:
             json_extract(state,'$.searched_to') AS searched_to,
             json_extract(state,'$.restored_backfill') AS restored_backfill,
             json_extract(state,'$.replay_pause') AS replay_pause,
+            json_extract(state,'$.replay_page') AS replay_page,
             json_extract(state,'$.options') AS options,
             json_extract(state,'$.target_reached') AS target_reached,
             json_extract(state,'$.search_until') IS NOT NULL AS dated,
@@ -730,6 +733,7 @@ class ArchiveManager:
             fields["paused_at"]=fields["last_step_at"] if row["replay_pause"] or row["last_error"] else None
         fields["options"]=json.loads(fields["options"] or "{}")
         fields["last_page"]=json.loads(fields["last_page"]) if fields["last_page"] else None
+        fields["replay_page"]=json.loads(fields["replay_page"]) if fields["replay_page"] else None
         if fields["target_reached"]:
             fields["pending"]=0
         fields["shared_backfill"]=json.loads(fields["shared_backfill"]) if fields["shared_backfill"] else None
@@ -837,7 +841,7 @@ class ArchiveManager:
             if not twex.configured(self.library.installation.state):
                 raise Conflict("Add a TwexAPI key in Settings → Credentials before switching to search.")
             state["quota_provider"]="twexapi"
-            for key in ("replay_pause","waiting_for_quota","quota_route","quota_endpoint","empty_probe",
+            for key in ("replay_pause","replay_page","waiting_for_quota","quota_route","quota_endpoint","empty_probe",
                         "confirm_empty","retry_fx","fallback_scan","fallback_reason","fallback_error","check_profile",
                         "retry_page","balance_checked","cursor_restarted","verification_retry","prefetch_failed"):
                 state.pop(key,None)
@@ -1053,6 +1057,7 @@ class ArchiveManager:
                     if state.get("last_error"):
                         state.pop("empty_probe",None)
                     signature=state.pop("replay_pause",None)
+                    state.pop("replay_page",None)
                     if signature and signature not in ("empty_pages","cursor_rejected"):
                         state["recent_pages"]=[s for s in state.get("recent_pages",[]) if not s.endswith(":"+signature)]
                     for field in ("balance_checked","retry_fx","fallback_scan","cursor_restarted"):

@@ -1366,7 +1366,7 @@ def _staged_policy(db,collection: str,candidate: str,config: ClassifierSettings)
     from docsrc.connectors.youtube import YouTubeSettings
     from docsrc.acquisition.tweet_timeline import canonical_author
     from .admission_policy import legacy_override
-    from .source_directory import reason_for_definition
+    from .source_directory import profile_for_definition
     source=db.execute("""SELECT r.actor,d.author_key,i.definition,ci.source_key FROM stage_requests r
         LEFT JOIN admission_decisions d ON (d.collection,d.actor,d.request_id)=(r.collection,r.actor,r.id)
         LEFT JOIN connector_instances i ON i.collection=r.collection AND r.actor='connector-'||i.generation
@@ -1384,35 +1384,32 @@ def _staged_policy(db,collection: str,candidate: str,config: ClassifierSettings)
         if not source["definition"]:
             return None
         definition=ScheduleDefinition.model_validate_json(source["definition"])
-        policy=definition.resolve_policy(config.defaults)
+        locator=source["source_key"] if definition.kind in {"rss","substack"} else author
+        reason,priority=profile_for_definition(db,definition.model_dump(mode="json"),locator)
+        reason=reason or ""
+        policy=definition.resolve_policy(config.defaults,priority)
         if definition.kind=="twitter":
             account=next((a for a in TwitterSettings.model_validate(definition.settings).accounts
                 if canonical_author(a.author_url)==author),None)
             if account is None:return None
             policy=account.resolve_policy(policy)
-            reason=reason_for_definition(db,definition.model_dump(mode="json"),author) or ""
             discovery_context=account.discovery_context.classifier_context() if account.discovery_context else None
             reply_criteria=account.reply_criteria
         elif definition.kind=="youtube":
             channel=next((a for a in YouTubeSettings.model_validate(definition.settings).channels if a.author_url==author),None)
             if channel is None:return None
             policy=channel.resolve_policy(policy)
-            reason=reason_for_definition(db,definition.model_dump(mode="json"),author) or ""
         elif definition.kind=="reddit":
             account=next((a for a in RedditSettings.model_validate(definition.settings).accounts if a.author_url==author),None)
             if account is None:return None
             policy=account.resolve_policy(policy)
-            reason=reason_for_definition(db,definition.model_dump(mode="json"),author) or ""
         elif definition.kind in {"rss", "substack"}:
             feed=next((f for f in (SubstackSettings if definition.kind=="substack" else RSSSettings).model_validate(definition.settings).feeds
                        if f.endpoint==source["source_key"]),None)
             if feed is None:return None
-            reason=reason_for_definition(db,definition.model_dump(mode="json"),feed.endpoint) or ""
             policy=feed.resolve_policy(policy)
             if author:
                 policy=policy.resolve(feed.author_overrides.get(author) or legacy_override(feed.author_policies.get(author)))
-        elif definition.kind=="pubmed":
-            reason=reason_for_definition(db,definition.model_dump(mode="json")) or ""
     # Never turn an explicitly submitted or already owner-reviewed item into
     # an automatic intake. A connector backlog uses its actual current rules.
     protected=db.execute("""SELECT 1 FROM stage_requests WHERE collection=? AND candidate_id=?

@@ -41,7 +41,7 @@ from docsrc.core.admission_policy import ClassifierSettings,legacy_override
 from docsrc.core.staging import Staging, EVICTION_ACTOR, StagingCapacityExceeded
 from docsrc.core.io_steps import IO, run_inline
 from docsrc.core.library import Library, packet_fingerprint
-from docsrc.core.models import AcquisitionRequest, AdmissionPolicy, DocumentPacket, DocumentIdentity, fingerprint
+from docsrc.core.models import AcquisitionRequest, AdmissionPolicy, DocumentPacket, DocumentIdentity, ResearchPriority, fingerprint
 from docsrc.core.prepared import encode_packets, encode_request, decode_packet, decode_request
 from docsrc.core.retention import identity_digest, request_revoked, require_no_deletion, suppressed
 from docsrc.acquisition import pacing, twex
@@ -592,6 +592,7 @@ class Lease:
     spot_check: bool = False
     usage_lane: str = "live"
     live: LivePoll | None = None
+    research_priority: ResearchPriority | None = None
 
 
 def suppressed_entry(entry: dict) -> dict:
@@ -787,6 +788,7 @@ class Scheduler:
                 removed.subtract(counts)
             for index,account in enumerate(config.accounts):
                 key=ws.member_key(account)
+                parent=model.policy_for_priority(connector_policy,extra["research_priorities"].get(key))
                 state=schedules[key]
                 cursor=(json.loads(state["cursor"]) or {}) if state["cursor"] else {}
                 if focus==key and (state["window_begin"] or active or key in pages):
@@ -826,7 +828,7 @@ class Scheduler:
                 if row["enabled"] and (busy or key in pages):
                     source_archive_wait={"reason":"live_poll_active" if busy else "live_batch","until":None}
                 authors.append({"author_url":account.author_url,"enabled":account.enabled,"source_ref":fingerprint(key),
-                    "effective_policy":account.resolve_policy(connector_policy).model_dump(exclude={"classifier"}),
+                    "effective_policy":account.resolve_policy(parent).model_dump(exclude={"classifier"}),
                     "priority":account.priority,"monitoring_reason":reasons[key],"initial_mode":mode,"backfill_days":days,
                     "monitoring_started_at":state["created_at"],
                     **({"reply_mode":account.reply_mode,"poll_tier":account.tier,
@@ -1197,8 +1199,8 @@ class Scheduler:
         self._monitoring_author_access(actor,collection)
         adapter,row,definition,rev,queued=self._author_definition(collection,kind)
         _,settings=classifier.settings(self.db,collection)
-        view=adapter.inspect(definition,handle,settings.defaults)
         row_source=directory.endpoint_source(self.db,collection,kind,canonical_author("https://x.com/"+handle))
+        view=adapter.inspect(definition,handle,settings.defaults,row_source["research_priority"] if row_source else "standard")
         if row_source:
             view["account"].update(monitoring_reason=row_source["monitoring_reason"],
                 research_priority=row_source["research_priority"],
@@ -1746,7 +1748,7 @@ class Scheduler:
         if watch:
             accounts[author_key].update(window_begin=_stamp(begin),window_end=_stamp(end),last_attempt=_stamp(now),
                 counts={"page":accounting["page"],"window":accounting["window"]})
-        reason=directory.reason_for_definition(self.db,definition.model_dump(mode="json"),author_key)
+        reason,priority=directory.profile_for_definition(self.db,definition.model_dump(mode="json"),author_key)
         with self.db:
             changed=self.db.execute("""UPDATE connector_runtime SET lease_epoch=?,lease_until=?,last_attempt=?,
                 window_begin=?,window_end=?,counts=?,cursor=?,last_completed_end=?,last_success=?,failure_count=?,coverage=?,error_code=?
@@ -1760,7 +1762,7 @@ class Scheduler:
                 raise LeaseLost("connector lease changed")
         return Lease(instance_id,row["generation"],row["config_revision"],epoch,deadline,begin,end,
                      json.loads(row["cursor"]) if row["cursor"] is not None else None,definition,author_key,reason,
-                     page=accounting["window"]["pages"]+1,reconcile=accounting["window"].get("reconcile",False),
+                     research_priority=priority,page=accounting["window"]["pages"]+1,reconcile=accounting["window"].get("reconcile",False),
                      history_retry=accounting["window"].get("history_retry",False),
                      spot_check=bool(accounting["window"].get("head_sample")),
                      usage_lane=("history" if accounting["window"].get("initial_backfill") or accounting["window"].get("reconcile")
@@ -1914,9 +1916,9 @@ class Scheduler:
         revision,config=classifier.settings(self.db,definition.collection)
         plan=state["admission_plan"]={"policies":{},"replayed":0,
             "classifier":{"revision":revision,"config":config.model_dump(mode="json")}}
-        reason=directory.reason_for_definition(self.db,definition.model_dump(mode="json"),key)
+        reason,priority=directory.profile_for_definition(self.db,definition.model_dump(mode="json"),key)
         context=RecoveryAdmission(definition.id,row["generation"],definition,key,reason)
-        policy=account.resolve_policy(definition.resolve_policy(config.defaults))
+        policy=account.resolve_policy(definition.resolve_policy(config.defaults,priority))
         for item,pending in items:
             discovery=Discovery(item.identity.external_id,item.revision,self.clock(),item.identity,item.metadata,
                 account.admission or definition.admission_default or AdmissionPolicy.STAGE,item.request,
@@ -1936,14 +1938,14 @@ class Scheduler:
         pending=state["pending"][0]
         definition=adapter.definition
         revision,config=classifier.settings(self.db,definition.collection)
-        policy=account.resolve_policy(definition.resolve_policy(config.defaults))
+        reason,priority=directory.profile_for_definition(self.db,definition.model_dump(mode="json"),row["source_key"])
+        policy=account.resolve_policy(definition.resolve_policy(config.defaults,priority))
         admission=account.admission or definition.admission_default or AdmissionPolicy.STAGE
         if len(packet.metadata.authors)==1:
             name=packet.metadata.authors[0].strip().casefold()
             legacy=account.author_policies.get(name)
             admission=legacy or admission
             policy=policy.resolve(account.author_overrides.get(name) or legacy_override(legacy))
-        reason=directory.reason_for_definition(self.db,definition.model_dump(mode="json"),row["source_key"])
         context=RecoveryAdmission(row["instance_id"],row["generation"],definition,row["source_key"],reason)
         revision_key=packet_fingerprint(packet)
         item=Discovery(str(pending["id"]),revision_key,self.clock(),packet.identity,packet.metadata,
@@ -2494,7 +2496,7 @@ class Scheduler:
                 classification=classifier.settings(self.db,lease.definition.collection)
                 context=PollContext(lease.instance_id,ahead.cursor,now,lease.deadline,lease.begin,lease.end,
                     lease.definition.initial_mode,lease.definition.admission_default or AdmissionPolicy.STAGE,
-                    limits,get,lease.definition.resolve_policy(classification[1].defaults),previous_pages=tuple(previous))
+                    limits,get,lease.definition.resolve_policy(classification[1].defaults,lease.research_priority),previous_pages=tuple(previous))
                 result=yield self._backfill_io(ahead,adapter,config,context,mutate)
                 self._record_timeline_outcome(ahead,success=True)
                 self._freeze(ahead,result,classification=classification,after=tail,queued=queued)
@@ -3247,7 +3249,7 @@ class Scheduler:
                 else:
                     live.step("discovery")
                 classification=classifier.settings(self.db,lease.definition.collection)
-                policy=lease.definition.resolve_policy(classification[1].defaults)
+                policy=lease.definition.resolve_policy(classification[1].defaults,lease.research_priority)
                 context=PollContext(instance_id,lease.cursor,self.clock(),lease.deadline,lease.begin,lease.end,
                                     lease.definition.initial_mode,lease.definition.admission_default or AdmissionPolicy.STAGE,
                                     limits,get,policy,live_window=lease.usage_lane!="history",head_sample=lease.spot_check,

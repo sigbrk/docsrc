@@ -11,7 +11,7 @@ from urllib.parse import urlsplit
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, model_validator
 
 from docsrc.acquisition.network import clean_url, MAX_EXACT_JSON_INTEGER
-from docsrc.core.admission_policy import PolicyOverride,SourcePolicy,legacy_override
+from docsrc.core.admission_policy import Archive,PolicyOverride,SourcePolicy,legacy_override
 from docsrc.core.models import (
     AcquisitionRequest, AdmissionPolicy, DocumentMetadata, DocumentPacket, DocumentIdentity, ResearchPriority, fingerprint,
 )
@@ -95,6 +95,7 @@ class ScheduleDefinition(Config):
     # an unspecified connector field inherits collection defaults.
     admission_default: AdmissionPolicy | None = None
     policy: PolicyOverride | None = None
+    archive_by_priority: dict[ResearchPriority, Archive] = Field(default_factory=dict, exclude_if=lambda rules: not rules)
     interval_seconds: int = Field(default=3600, ge=300, le=604800)
     initial_mode: Literal["available", "from_now", "backfill"] = "from_now"
     backfill_days: int | None = Field(default=None, ge=1)
@@ -108,8 +109,15 @@ class ScheduleDefinition(Config):
             raise ValueError("Backfill is limited to 90 days for this connector.")
         return self
 
-    def resolve_policy(self,defaults: SourcePolicy) -> SourcePolicy:
-        return defaults.resolve(self.policy if self.policy is not None else legacy_override(self.admission_default))
+    def resolve_policy(self,defaults: SourcePolicy, priority: ResearchPriority | None = None) -> SourcePolicy:
+        parent = defaults.resolve(self.policy if self.policy is not None else legacy_override(self.admission_default))
+        return self.policy_for_priority(parent, priority)
+
+    def policy_for_priority(self, parent: SourcePolicy, priority: ResearchPriority | None) -> SourcePolicy:
+        """Apply priority before the source and any byline overrides."""
+        if priority is not None and priority in self.archive_by_priority:
+            return parent.model_copy(update={"archive": self.archive_by_priority[priority]})
+        return parent
 
     @property
     def id(self) -> str:

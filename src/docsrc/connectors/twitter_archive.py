@@ -299,6 +299,25 @@ class TwitterHistory:
             return "Continuation rejected. Replaying from the original history boundary."
         return None
 
+    @staticmethod
+    def _pause_replay(state,metrics,*,lookahead=False):
+        state["replay_pause"]=metrics["signature"]
+        run=state.get("search") or state.get("recovery")
+        if not run:
+            return
+        run["estimated_credits"]+=metrics["estimated_credits"]
+        # The rejected page never enters the queue. Its date range and cursor
+        # can differ from the active page. Retain only safe request evidence.
+        tail=state["prefetched"][-1] if lookahead and state.get("prefetched") else state
+        previous=tail.get("last_page") or {}
+        replay={key:metrics[key] for key in ("window_begin","window_end","request_cursor_id",
+            "next_cursor_id","returned","oldest","newest","estimated_credits") if key in metrics}
+        replay.update(number=tail["pages"]+1,lookahead=lookahead)
+        if previous.get("signature")==metrics["signature"]:
+            replay["matches_previous"]=True
+            replay["previous_window_begin"]=previous.get("window_begin")
+        state["replay_page"]=replay
+
     def prefetch(self,state):
         """Use the tail's exact continuation, independently of head intake."""
         queue=state.get("prefetched",[])
@@ -729,9 +748,7 @@ class TwitterHistory:
                 state["profile_protected"]=True
             return
         if phase=="replay":
-            state["replay_pause"]=value["signature"]
-            if run:=state.get("search") or state.get("recovery"):
-                run["estimated_credits"]+=value["estimated_credits"]
+            self._pause_replay(state,value)
             return
         if phase=="prefetch_failed":
             state["prefetch_failed"]=value
@@ -739,9 +756,7 @@ class TwitterHistory:
         if phase=="prefetch":
             checkpoint,page=value
             if page[0]=="replay":
-                if checkpoint.get("search"):
-                    state["search"]["estimated_credits"]+=page[1]["estimated_credits"]
-                state["replay_pause"]=page[1]["signature"]
+                self._pause_replay(state,page[1],lookahead=True)
                 return
             if page[0]!="page":
                 state["prefetch_failed"]=page[1] or "page unavailable"

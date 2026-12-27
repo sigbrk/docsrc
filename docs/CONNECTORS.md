@@ -111,6 +111,27 @@ SQLite is the sole runtime configuration authority; the CLI and dashboard invoke
 
 Collection ownership is immutable for an existing connector instance/generation. The scheduler serves all explicitly enabled collections through the same runner, enforcing collection fences and authorization. A portable collection transfer preserves connector IDs/generations, exact pending batch inputs, item dispositions, cutoff/windows and cursors (or refuses unresolved work); never reset them silently. The initial offline transfer implementation refuses any pending batch or live lease: explicitly pause and settle or discard the batch before planning a transfer. It retains the settled item/cursor/window/generation state; the imported collection remains fenced and connectors paused until source retirement and target activation. Reprovision referenced secrets at the destination; no automatic polling until the source authority is fenced and the destination is explicitly resumed. No duplicate active connector generations on both hosts.
 
+### Archive by research priority
+
+In **Connector settings → Archive by research priority**, choose an archive
+policy for High, Standard and Experimental sources. Each starts on **Inherit**.
+Research priority is shared by linked source profiles. Each connector defines
+its own archive rules, independently of the polling tier.
+
+For example, keep **Never archive automatically** as the connector default,
+set High to **Archive all relevant documents**, set Standard to **Archive
+relevant material worth keeping long-term**, and leave Experimental on
+**Inherit**. An explicit source or feed-author archive setting takes precedence.
+The equivalent top-level setting in a watch-list connector definition is
+`archive_by_priority = { high = "all_relevant", standard = "relevant_and_durable" }`.
+Omit a priority to inherit, or use `"none"` to explicitly disable automatic
+archival for it.
+
+These rules apply to new decisions during live intake and historical runs
+using normal processing. Manual approval, delivery permissions, archive-only
+jobs and decisions already frozen for pending items keep their existing behavior.
+With automatic processing, uncertain relevance goes to review.
+
 ## 3. Polling, identity and retry
 
 - The one scheduler leases due work atomically in the shared SQLite registry, with epoch and config revision, bounded deadlines and retry. Perform network reads outside write transactions. Revalidate lease/revision before persisting anything. On a laptop without the server, no recurring poll occurs; run-once uses the same lease and result handling.
@@ -313,6 +334,10 @@ Newer eligible posts reset the sequence. Checks run on eligible live polls.
 Use **Verify freshness** on an author to explicitly check one TwexAPI page
 even with FxTwitter-only monitoring. New posts go through normal processing.
 If late posts indicate more work, catch-up uses the configured live backend.
+It starts at the head and deduplicates discoveries from the sample. If FxTwitter
+is the only live provider and keeps failing, catch-up remains open and blocks
+further spot checks. Switching that source to a TwexAPI timeline allows paid
+pagination. The archive method has no effect on live catch-up.
 Normal lookups and catch-up may incur their own charges. A single page cannot
 establish complete coverage. Automatic checks do not start dated searches.
 Previously recorded gaps keep their recovery path. **Telemetry → Overview**
@@ -418,6 +443,13 @@ alone. A failed search retains the gap. Throttling retries the same page.
 Other discovery failures allow live polling to run before retrying. Rejected
 continuations and scan limits split the search into shorter periods. Neither
 provider guarantees a complete account history.
+
+If a dated search repeats the same set of post IDs and advertises another page,
+the archive pauses before accepting that page. The active window can be
+different from the failed lookahead window. The warning identifies the rejected
+page and dates when available. Pending items stay queued. **Resume archive**
+allows a retry, which may cost credits. A repeated page alone does not prove
+the cursor is corrupt.
 
 **Archive recovery.** FxTwitter fallback preserves the last TwexAPI history
 cursor. After pending items settle, Docsrc can recheck fallback pages when

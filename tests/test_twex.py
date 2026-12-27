@@ -1028,6 +1028,44 @@ class TwexTest(unittest.TestCase):
         self.archive_slice("twexapi")  # establish the exact first window
         self.archive_slice("twexapi")  # balance
 
+    def test_dated_buffer_replay_pauses_with_pending_intake_and_retries_same_cursor(self):
+        self.start_buffered_search()
+        requests=[]
+        def read(url,*args,**kw):
+            if url!=twex.SEARCH:
+                return self.read(url,*args,**kw)
+            requests.append(kw["json_body"])
+            posts=[dict(tweet(str(100+i)),created_at=(NOW-timedelta(hours=1,minutes=i)).isoformat()) for i in range(17)]
+            if len(requests)==3:
+                return json.dumps({"data":[dict(tweet("120"),created_at=(NOW-timedelta(hours=2)).isoformat())],
+                                   "has_next_page":False}).encode()
+            return json.dumps({"data":posts,"has_next_page":True,"next_cursor":"private-continuation"}).encode()
+        with patch.object(twex.network,"fetch",read):
+            self.archive_slice("twexapi")
+            paused=self.archive_slice("twexapi")
+            self.assertEqual(paused["status"],"paused",paused)
+            self.assertEqual(paused["pending"],17)
+            self.assertEqual(paused["pages"],1)
+            self.assertEqual(paused["queued_pages"],0)
+            self.assertEqual(paused["replay_pause"],paused["last_page"]["signature"])
+            replay=paused["replay_page"]
+            self.assertTrue(replay["matches_previous"] and replay["lookahead"])
+            self.assertEqual(replay["request_cursor_id"],paused["last_page"]["next_cursor_id"])
+            self.assertEqual(replay["number"],2)
+            self.assertNotIn("private-continuation",json.dumps(paused))
+            self.assertEqual(paused["search"]["estimated_credits"],510)
+            self.archive_slice("twexapi")
+            self.assertEqual(len(requests),2)
+            self.stalled_control(paused,"archive_resume")
+            for _ in range(3):
+                job=self.archive_slice("twexapi")
+                if len(requests)==3:break
+            self.assertEqual(len(requests),3)
+            self.assertEqual(requests[1],requests[2])
+            self.assertEqual(job["pending"],17)
+            self.assertEqual(job["queued_pages"],1)
+            self.assertIsNone(job["replay_page"])
+
     def test_dated_buffer_advances_cursor_and_window_during_lookup_then_restarts(self):
         self.start_buffered_search(normal=True)
         requests,lookups=[],[]
@@ -1856,8 +1894,9 @@ class TwexTest(unittest.TestCase):
         self.s.control(LOCAL_OWNER,item["id"],item["revision"],enabled=True)
         self.assertIsNone(archive.quota_view(self.db,"twitter",self.now)["wait_reason"])
 
-    def start_range(self,normal=False,admission="stage"):
+    def start_range(self,normal=False,admission="stage",rules=None):
         item=self.s.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",admission_default=admission,
+            archive_by_priority=rules or {},
             settings={"backend":"fxtwitter","accounts":[{"author_url":"https://x.com/Fixture",
             "enabled":False,"media":"none","include_thread":False}]}))
         item=self.s.control(LOCAL_OWNER,item["id"],item["revision"],enabled=True)
@@ -2129,6 +2168,20 @@ class TwexTest(unittest.TestCase):
         self.assertIsNone(source["last_completed_end"])
         self.assertEqual(source["freshness"]["samples"],1)
         self.assertIsNone(source["freshness"]["latest_at"])
+
+    def test_manual_range_normal_priority_overrides_connector_default(self):
+        self.start_range(normal=True,admission="auto_save",rules={"standard":"none"})
+        job=self.complete_range()
+        self.assertEqual(job["counts"]["staged"],1)
+
+    def test_live_priority_archive_uses_directory_not_polling_tier(self):
+        self.s.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",
+            policy={"admission":"automatic","archive":"none"},archive_by_priority={"high":"all"},
+            settings={"accounts":[{"author_url":"https://x.com/Fixture","research_priority":"high",
+                "media":"none","include_thread":False}]}))
+        self.s.get=lambda *_:page(node(81,date=NOW+timedelta(minutes=2)))
+        self.poll()
+        self.assertEqual(self.db.execute("SELECT disposition FROM connector_items").fetchone()[0],"saved")
 
     def test_manual_range_normal_auto_save(self):
         self.start_range(normal=True,admission="auto_save")

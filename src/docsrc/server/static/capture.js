@@ -3990,7 +3990,18 @@ function archiveStatus(parent,item,source,desired){
     "Restore checkpoint keeps this job paused and makes no provider requests."
   ].join(" "));
   if(item.definition.kind==="twitter")archiveEstimatePanel(section,item,source,desired);
-  if(job?.status==="paused"&&job.replay_pause)
+  if(job?.status==="paused"&&job.replay_pause&&(job.search||job.recovery)&&/^[a-f0-9]{12}$/.test(job.replay_pause)){
+    const page=job.replay_page;
+    const lookahead=page?.lookahead??(job.pending>0&&!!job.search);
+    const previous=page?.matches_previous||(page==null&&!job.queued_pages&&job.last_page?.signature===job.replay_pause);
+    const context=[lookahead?"Dated search lookahead":"Dated search",page&&"page "+page.number,
+      page?.window_begin&&connectorDateRange(page.window_begin,page.window_end),
+      page&&(page.request_cursor_id?"continuation":"first page")].filter(Boolean).join(" · ");
+    const warning=quietText(section,context+". TwexAPI returned the same post IDs as "+(previous?"the previous":"an earlier")+
+      " page (#"+job.replay_pause+") and advertised another page. The duplicate was rejected. "+
+      (job.pending?plural(job.pending,"pending item")+" retained. ":"")+"Resume retries the search and may cost credits.");
+    warning.classList.add("warning-text");
+  }else if(job?.status==="paused"&&job.replay_pause)
     quietText(section,job.search_before&&job.searched_to?"Search reached "+absoluteDate(job.searched_to)+". Retrying the original timeline may overlap these dates.":
       replayWarning(job.replay_pause,"archive")+(job.search_before?" To switch the remaining archive, choose Edit archive → Archive method → Dated search.":"")).classList.add("warning-text");
   if(!job)return;
@@ -4533,8 +4544,13 @@ function hasConnectorOverrides(policy){
     Object.values(policy.classifier||{}).some(value=>Array.isArray(value)?value.length>0:!!value?.trim());
 }
 function connectorOverrides(definition){return definition.policy??legacySourcePolicy(definition.admission_default);}
-function connectorPolicy(definition,parent=collectionPolicy()){
-  return resolveSourcePolicy(parent,connectorOverrides(definition));
+function priorityPolicy(parent,rules,priority){
+  const archive=rules?.[priority];
+  return archive?{...parent,archive}:parent;
+}
+function connectorPolicy(definition,parent=collectionPolicy(),source=null){
+  const policy=resolveSourcePolicy(parent,connectorOverrides(definition));
+  return source?priorityPolicy(policy,definition.archive_by_priority,source.research_priority||"standard"):policy;
 }
 function collectionInheritance(key){
   return collectionPolicyForEditor()[key]!==collectionPolicy()[key]?"unsaved collection default":"collection default";
@@ -7383,7 +7399,7 @@ function effectiveWatchPolicy(author,item){
   if(!author.queued_addition&&item.classifier_revision===connectorClassifier?.revision&&author.effective_policy)
     return author.effective_policy;
   const source=watchPolicySource(author,item);
-  return source?resolveSourcePolicy(connectorPolicy(definition),source.policy??legacySourcePolicy(source.admission)):null;
+  return source?resolveSourcePolicy(connectorPolicy(definition,collectionPolicy(),source),source.policy??legacySourcePolicy(source.admission)):null;
 }
 function sourceRouting(author,item){
   const policy=item.definition.kind==="pubmed"?connectorPolicy(item.definition):effectiveWatchPolicy(author,item);
@@ -7954,7 +7970,10 @@ function renderConnectorsContent(items,force=false){
     const controls=panelActions(header);controls.classList.add("connector-controls");
     edit.dataset.scrollKey="connector-settings:"+item.generation;
     panelToggleState(edit,false,watchList?"Connector settings":"Edit","Close settings");
-    const policyText=quietText(header,policyLine(connectorPolicy(definition),{routing:watchList}));policyText.classList.add("connector-author-policy");
+    const defaults=policyLine(connectorPolicy(definition),{routing:watchList});
+    const policyText=quietText(header,Object.keys(definition.archive_by_priority||{}).length?
+      "Default · "+defaults+" · Archive overrides by research priority":defaults);
+    policyText.classList.add("connector-author-policy");
     header.insertBefore(policyText,controls);
     const changeAuthor=async(author,changes=null)=>{
       if(connectorEditPanel||authorSaveBusy)throw Error("Finish saving the current edit first.");
@@ -8294,6 +8313,27 @@ function connectorEditor(item,host=null,before=null) {
   });
   help(customize,"Optional. By default, authors use the collection policy. Customize only if this connector needs different defaults.");
   const readPolicy=classifierPolicyEditor(form,overrides,collectionPolicyForEditor,{prefix:"Default"});
+  const archiveRules=append(form,"details","");archiveRules.className="classifier-wide priority-archive-rules";
+  const rulesSummary=append(archiveRules,"summary","");
+  quietText(archiveRules,"For automatic processing, choose what to save for each research priority. Individual source policies take precedence. Polling tiers and delivery stay unchanged.");
+  const rulesFields=append(archiveRules,"div","");rulesFields.className="classifier-policy-fields";
+  const priorityFields=Object.entries(sourcePriorities).map(([priority,label])=>{
+    const select=classifierControl(rulesFields,label+" priority archive policy",definition.archive_by_priority?.[priority]||"",
+      {choices:[["","Inherit"],...archiveChoices]});
+    select.parentElement.classList.add("classifier-wide");
+    return [priority,select];
+  });
+  const readRules=()=>Object.fromEntries(priorityFields.filter(([,input])=>input.value).map(([key,input])=>[key,input.value]));
+  function refreshRules(){
+    const inherited=readPolicy.operational().archive||collectionPolicyForEditor().archive;
+    const label=archiveChoices.find(([key])=>key===inherited)[1];
+    for(const [,select] of priorityFields)select.options[0].textContent="Inherit · "+label;
+    const count=Object.keys(readRules()).length;
+    rulesSummary.textContent="Archive by research priority · "+(count?count+" custom "+(count===1?"rule":"rules"):"Use connector default");
+  }
+  form.addEventListener("change",refreshRules);
+  form.querySelector(".classifier-policy-editor").addEventListener("policyrefresh",refreshRules);
+  refreshRules();
   const policyPanel=form.querySelector(".classifier-policy-editor");
   policyPanel.hidden=!hasConnectorOverrides(overrides);
   panelToggleState(customize,!policyPanel.hidden,"Customize connector policy","Hide connector policy");
@@ -8317,6 +8357,7 @@ function connectorEditor(item,host=null,before=null) {
     mode.value=definition.initial_mode||"from_now";mode.disabled=!!item;
     updateMode();
     const rss=isFeedKind(kind.value),watchList=isWatchKind(kind.value);
+    archiveRules.hidden=!watchList;
     for(const slider of [redditInterval,redditItems,redditRequests]){
       slider.input.parentElement.hidden=kind.value!=="reddit";slider.input.disabled=kind.value!=="reddit";
     }
@@ -8328,7 +8369,7 @@ function connectorEditor(item,host=null,before=null) {
     if(!watchList)updateMode();
     readSettings=providerSettings(settings,kind.value,item?definition.settings:{},
       {editing:!!item,definition,authorStates:item?.authors||[],effectivePacing:item?.provider_schedule,
-       policyParent:()=>resolveSourcePolicy(collectionPolicyForEditor(),readPolicy()),
+       policyParent:()=>resolveSourcePolicy(collectionPolicyForEditor(),readPolicy()),priorityRules:readRules,
        inheritanceScope:key=>authorInheritance(readPolicy.operational(),key),sharedOnly:!!item&&watchList});
   }
   kind.onchange=updateKind;mode.onchange=updateMode;updateKind();
@@ -8350,6 +8391,8 @@ function connectorEditor(item,host=null,before=null) {
       backfill_days:watchList?(definition.backfill_days??null):mode.value==="backfill"?Number(days.value):null,
       admission_default:null,policy:readPolicy(),budget:{...definition.budget,bytes:pollBytes.read(),
         ...(reddit?{items:redditItems.read(),requests:redditRequests.read()}:{})},settings:readSettings()};
+    if(watchList&&Object.keys(readRules()).length)updated.archive_by_priority=readRules();
+    else delete updated.archive_by_priority;
     // Cancelling unsaved edits must never submit the form. Once a save
     // has begun, neither button may initiate a competing action.
     save.disabled=cancel.disabled=launch.disabled=true;form.setAttribute("aria-busy","true");
@@ -8406,6 +8449,7 @@ function authorEditor(item,author,host,before=null,position="top"){
   const currentDefinition=()=>{const current=connectorItems.find(x=>x.generation===item.generation);return current?editableConnectorDefinition(current):definition;};
   const read=providerSettings(settings,kind,definition.settings,{editing:true,definition,authorStates:item.authors,
     policyParent:()=>connectorPolicy(currentDefinition(),collectionPolicyForEditor()),
+    priorityRules:()=>currentDefinition().archive_by_priority,
     inheritanceScope:key=>authorInheritance(connectorOverrides(currentDefinition()),key),settingsParent:()=>currentDefinition().settings,
     authorMode:author?(kind==="youtube"?member?.channel_id:isFeedKind(kind)?member?.endpoint:member?.author_url):null});
   const actions=append(form,"div","");actions.className="toolbar";
@@ -8628,8 +8672,14 @@ function pollDuration(seconds){
   return seconds+" s";
 }
 function providerSettings(panel,kind,values,{editing=false,definition={},authorStates=[],authorMode=undefined,sharedOnly=false,effectivePacing=null,
-  policyParent=()=>connectorPolicy(definition,collectionPolicyForEditor()),
-  inheritanceScope=key=>authorInheritance(connectorOverrides(definition),key),settingsParent=()=>values}={}) {
+  policyParent:defaultParent=()=>connectorPolicy(definition,collectionPolicyForEditor()),
+  priorityRules=()=>definition.archive_by_priority,
+  inheritanceScope:defaultScope=key=>authorInheritance(connectorOverrides(definition),key),settingsParent=()=>values}={}) {
+  function sourceDefaults(source){
+    const priority=()=>source().research_priority;
+    return {policyParent:()=>priorityPolicy(defaultParent(),priorityRules(),priority()),
+      inheritanceScope:key=>key==="archive"&&priorityRules()?.[priority()]?sourcePriorities[priority()]+" research priority":defaultScope(key)};
+  }
   panel.replaceChildren();
   if(authorMode===undefined)append(panel,"legend","Provider settings");
   const control=connectorControl;
@@ -8658,6 +8708,7 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
         {type:"number",min:5,max:10080});interval.step="any";interval.placeholder="Inherit default";
       const reason=control(row,"Monitoring reason",value.monitoring_reason??"",{area:true,maxLength:2048});
       const source=connectorSourceControl(row,value,reason,existing,endpoint,kind,control);
+      const {policyParent,inheritanceScope}=sourceDefaults(source);
       const policy=classifierPolicyEditor(row,value.policy??legacySourcePolicy(value.admission),policyParent,{prefix:"Feed",inheritanceScope});
       const acquisition=control(row,"Acquisition",value.acquisition||"provider_record",{choices:[
         ["provider_record","Keep feed record"],["fetch_link","Retrieve linked source"],["bookmark_link","Save link only"],
@@ -8764,6 +8815,7 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
       const reason=control(row,"Monitoring reason",value.monitoring_reason??"",{area:true,maxLength:2048});
       reason.parentElement.classList.add("monitoring-reason-field");
       const source=connectorSourceControl(row,value,reason,existing,url,"reddit",control);
+      const {policyParent,inheritanceScope}=sourceDefaults(source);
       const policy=classifierPolicyEditor(row,value.policy??legacySourcePolicy(value.admission),policyParent,{prefix:"Account",inheritanceScope});
       entries.push({row,address:url,read:()=>({...value,author_url:url.value,content:content.value,
         initial_mode:existing?(value.initial_mode??null):initial.value,
@@ -8834,6 +8886,7 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
       const reason=control(row,"Monitoring reason",value.monitoring_reason??"",{area:true,maxLength:2048});
       reason.parentElement.classList.add("monitoring-reason-field");
       const source=connectorSourceControl(row,value,reason,existing,id,"youtube",control);
+      const {policyParent,inheritanceScope}=sourceDefaults(source);
       const policy=classifierPolicyEditor(row,value.policy??legacySourcePolicy(value.admission),policyParent,{prefix:"Channel",inheritanceScope});
       const entry={row,address:id,initial,uploads,interval,lang,existing,value,priority,source,policy};entries.push(entry);
     }
@@ -8995,6 +9048,7 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
         "Shorten the monitoring reason to 2,048 characters before saving.":"");}
       reason.addEventListener("input",validateReason);validateReason();
       const source=connectorSourceControl(row,value,reason,existing,url,"twitter",control);
+      const {policyParent,inheritanceScope}=sourceDefaults(source);
       const readOrigin=originEditor(row,value.discovery_context,control);
       const interval=control(row,"Author poll override (minutes)",value.poll_interval_seconds==null?"":value.poll_interval_seconds/60,
         {type:"number",min:5,max:10080});interval.step="any";interval.placeholder="Automatic";
@@ -9800,12 +9854,14 @@ function sourcePreferenceState(status,target){
     source=settings.accounts.find(a=>a.author_url.toLowerCase()===target.author_key?.toLowerCase());
     if(!source)return null;
     stats=item.authors?.find(a=>a.author_url.toLowerCase()===source.author_url.toLowerCase());
+    parent=connectorPolicy(definition,defaults,source);
     override=source.policy??legacySourcePolicy(source.admission);
     label=connectorHandle(source);scope=target.kind==="reddit"?"Reddit account":"X author";
   }else if(isFeedKind(target.kind)){
     source=settings.feeds.find(f=>f.endpoint===target.source_key);
     if(!source)return null;
     stats=item.authors?.find(f=>f.endpoint===source.endpoint);
+    parent=connectorPolicy(definition,defaults,source);
     const feedOverride=source.policy??legacySourcePolicy(source.admission);
     if(target.author_key){
       if(new TextEncoder().encode(target.author_key).length>256||/[\x00-\x1f]/.test(target.author_key))return null;

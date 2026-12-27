@@ -217,18 +217,22 @@ def delivery_source_profile(db: sqlite3.Connection, collection: str, actor: str 
     return {"monitored_source_id":ident,"research_priority":priority}
 
 
-def reason_for_definition(db: sqlite3.Connection, definition: dict, locator: str | None = None) -> str | None:
-    """Take the reason from the canonical identity for a prospective poll."""
+def profile_for_definition(db: sqlite3.Connection, definition: dict, locator: str | None = None) -> tuple[str | None, ResearchPriority | None]:
+    """Read reason and research priority together from the bound identity."""
     eps = endpoints(definition)
     if locator is not None and definition["kind"] in {"twitter", "youtube", "rss", "substack", "reddit"}:
         eps = tuple(ep for ep in eps if ep.locator == locator)
     if len(eps) != 1:
-        return None
+        return None, None
     ep = eps[0]
     row = endpoint_source(db, definition["collection"], ep.platform, ep.locator)
     if row is None:
         raise IntegrityError("configured source is missing from the directory")
-    return row["monitoring_reason"]
+    return row["monitoring_reason"], row["research_priority"]
+
+
+def reason_for_definition(db: sqlite3.Connection, definition: dict, locator: str | None = None) -> str | None:
+    return profile_for_definition(db, definition, locator)[0]
 
 
 def project_definition(db: sqlite3.Connection, definition: dict) -> dict:
@@ -338,7 +342,7 @@ def _entry(db: sqlite3.Connection, collection: str, ident: str, revision: int):
     return row
 
 
-def _endpoint_policies(definition: dict, defaults):
+def _endpoint_policies(db, definition: dict, defaults):
     """Project only routing/admission fields, using the scheduler's inheritance."""
     from docsrc.connectors.base import ScheduleDefinition
     from docsrc.connectors import watch_schedule
@@ -349,10 +353,12 @@ def _endpoint_policies(definition: dict, defaults):
     if not records:
         return
     model = ScheduleDefinition.model_validate(definition)
-    parent = model.resolve_policy(defaults)
+    connector_policy = model.resolve_policy(defaults)
+    priorities = endpoint_priorities(db, model.collection, model.kind) if model.archive_by_priority else {}
     members = ({watch_schedule.member_key(member): member for member in watch_schedule.settings(model).accounts}
                if model.kind in watch_schedule.WATCH_KINDS else None)
     for ep in records:
+        parent = model.policy_for_priority(connector_policy, priorities.get(ep.locator))
         member = members[ep.locator] if members is not None else None
         policy = member.resolve_policy(parent) if member is not None else parent
         mixed = False
@@ -379,7 +385,7 @@ def list_sources(db: sqlite3.Connection, actor: Actor, collection: str) -> dict:
     for row in db.execute("""SELECT i.definition,i.enabled,i.id,i.generation,r.counts
         FROM connector_instances i JOIN connector_runtime r ON r.instance_id=i.id WHERE i.collection=?""", (collection,)):
         counts=json.loads(row["counts"])
-        for ep, policy in _endpoint_policies(json.loads(row["definition"]), config.defaults):
+        for ep, policy in _endpoint_policies(db, json.loads(row["definition"]), config.defaults):
             protected=ep.platform=="twitter" and counts.get("author_schedule",{}).get(ep.locator,{}).get("protected")
             current[ep.platform, ep.locator] = {
                 "label": ep.label, "status": "monitoring" if row["enabled"] and ep.enabled and not protected else "paused",
@@ -388,7 +394,7 @@ def list_sources(db: sqlite3.Connection, actor: Actor, collection: str) -> dict:
             }
         queued = counts.get("pending_configuration")
         if queued:
-            for ep, policy in _endpoint_policies(queued["definition"], config.defaults):
+            for ep, policy in _endpoint_policies(db, queued["definition"], config.defaults):
                 pending[ep.platform,ep.locator] = {"label":ep.label,"status":"pending",
                     "connector_id":row["id"],"generation":row["generation"],**policy}
     items = {}

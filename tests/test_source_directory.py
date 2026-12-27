@@ -460,6 +460,30 @@ class SourceDirectoryTest(unittest.TestCase):
         self.assertEqual(registry_migration.migrate(state)["status"], "up_to_date")
 
 
+    def test_priority_archive_defaults_use_shared_identity_and_yield_to_source_policy(self):
+        with open_installation(self.state) as (i, db):
+            scheduler = Scheduler(Library(i, db))
+            rules = {"high":"all_relevant","standard":"relevant_and_durable","experimental":"none"}
+            definition = X.model_copy(deep=True, update={"archive_by_priority":rules})
+            high, standard = definition.settings["accounts"]
+            high["research_priority"] = "high"
+            standard["policy"] = {"archive":"all"}
+            item = scheduler.configure(LOCAL_OWNER, definition)
+            self.assertEqual([a["effective_policy"]["archive"] for a in item["authors"]], ["all_relevant","all"])
+            parent = scheduler.monitoring_author(LOCAL_OWNER,"reference","twitter","Other")["parent_policy"]
+            self.assertEqual(parent["archive"], "relevant_and_durable")
+            sources = directory.list_sources(db, LOCAL_OWNER, "reference")["items"]
+            self.assertEqual({s["endpoints"][0]["effective_policy"]["archive"] for s in sources}, {"all_relevant","all"})
+            edited = item["definition"]
+            edited["settings"]["accounts"][0]["research_priority"] = "experimental"
+            updated = scheduler.configure(LOCAL_OWNER, ScheduleDefinition.model_validate(edited),expected_revision=item["revision"])
+            self.assertEqual(updated["authors"][0]["effective_policy"]["archive"], "none")
+            edited["archive_by_priority"] = {}
+            edited["settings"] = updated["definition"]["settings"]
+            reset = scheduler.configure(LOCAL_OWNER, ScheduleDefinition.model_validate(edited),expected_revision=updated["revision"])
+            self.assertNotIn("archive_by_priority",reset["definition"])
+            self.assertEqual(reset["authors"][0]["effective_policy"]["archive"],"all")
+
     def test_connector_research_priority_updates_shared_source_without_rescheduling(self):
         with open_installation(self.state) as (i, db):
             scheduler = Scheduler(Library(i, db))
