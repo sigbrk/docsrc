@@ -219,7 +219,7 @@ def author_debug(scheduler,actor,collection,*,generation,source_ref,started_at):
             "batches":_batches(scheduler.db,row["id"],key)},
         "history":{**_pick(source,"""backfill_range verify_since verify_until verify_remaining
             history_shortfall archive_resume_at archive_search_before archive_exhausted historical_saved"""),
-            **_pick(state,"verify_due verify_open verify_split recent_pages shared_range"),
+            **_pick(state,"verify_due verify_open verify_split recent_pages shared_range coverage_intervals"),
             **{k:_position(state[k]) for k in ("history_boundary","history_retry","twex_resume") if k in state},
             "backfill_positions":{k:_position(v) for k,v in state.get("backfill_positions",{}).items()}},
         "archive":archive,

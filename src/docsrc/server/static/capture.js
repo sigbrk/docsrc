@@ -3639,7 +3639,7 @@ async function archiveAction(item,source,action,range=null,options=null){
     throw error;
   }finally{archiveControlsBusy.delete(key);if(scope===undoScope())renderConnectors(connectorItems);}
 }
-function archiveRangeFields(dialog,source,desired,start){
+function archiveRangeFields(dialog,source,desired,start,selection=null){
   const box=append(dialog,"div","");box.className="form-grid";
   const now=new Date();
   const isoDay=d=>new Date(d.getTime()-d.getTimezoneOffset()*60000).toISOString().slice(0,10);
@@ -3652,20 +3652,25 @@ function archiveRangeFields(dialog,source,desired,start){
     presets.unshift(...Array.from(gaps,([id,[begin,end]])=>[id,"Unverified interval"+
       (gaps.size>1?" · "+connectorDateRange(begin,end):"")]));
   }
+  if(selection){
+    gaps.set("selected",[selection.begin,selection.end]);
+    presets.unshift(["selected",selection.label]);
+  }
   presets.push(["custom","Custom dates"]);
-  const preset=connectorControl(box,"Period",source.verify_since?"gap":"7",{choices:presets});
+  const preset=connectorControl(box,"Period",selection?"selected":source.verify_since?"gap":"7",{choices:presets});
   const dates=append(box,"div","");dates.className="toolbar";
-  const from=connectorControl(dates,"From",isoDay(new Date(now-7*86400000)),{type:"date",min:"2006-01-01",max:isoDay(now)});
-  const to=connectorControl(dates,"Through",isoDay(now),{type:"date",min:"2006-01-01",max:isoDay(now)});
+  const from=connectorControl(dates,"From",isoDay(new Date(selection?.begin??now-7*86400000)),{type:"date",min:"2006-01-01",max:isoDay(now)});
+  const to=connectorControl(dates,"Through",isoDay(selection?new Date(Date.parse(selection.end)-1):now),{type:"date",min:"2006-01-01",max:isoDay(now)});
   const range=append(box,"p","");
   const options=append(box,"div","");options.className="toolbar";
   const replies=connectorControl(options,"Include replies",desired?.include_replies!==false,{type:"checkbox"});
   const reposts=connectorControl(options,"Include reposts",!!desired?.include_reposts,{type:"checkbox"});
-  const normal=connectorControl(box,"Apply normal source processing",false,{type:"checkbox"});
+  const normal=connectorControl(box,"Apply normal source processing",!!(selection&&source.archive?.options?.normal_processing),{type:"checkbox"});
   const processing=append(box,"p","");
   const estimate=append(box,"p","");estimate.className="muted";
   const warning=append(box,"p","");warning.setAttribute("role","status");
   const confirm=connectorControl(box,"Recheck overlapping dates",false,{type:"checkbox"});
+  if(selection?.blocked)quietText(box,selection.blocked).classList.add("warning-text");
   let params;
   function update(event){
     start.disabled=false;params=null;
@@ -3679,7 +3684,7 @@ function archiveRangeFields(dialog,source,desired,start){
       begin=new Date(gap[0]);end=new Date(gap[1]);
     }else if(preset.value==="twex")begin=new Date(source.timeline_checked.twexapi);
     else begin=new Date(now-Number(preset.value)*86400000);
-    if(end>now)end=now;
+    if(end>now&&!gap)end=now;
     processing.textContent=normal.checked?
       "Uses the source’s admission rules. This can run classification, add to Staging and forward recovered posts.":
       "Archive only. Save missing posts locally without classification or delivery.";
@@ -3688,22 +3693,26 @@ function archiveRangeFields(dialog,source,desired,start){
     if(!(begin<end)||from.validity.badInput||to.validity.badInput){
       range.textContent="Choose a valid date range ending today or earlier.";start.disabled=true;return;
     }
-    range.textContent=connectorDateRange(begin,end)+" · Local time";
+    range.textContent=gap?exactDateFormat.format(begin)+" – "+exactDateFormat.format(end)+" · "+
+      exactDateFormat.resolvedOptions().timeZone+" · End exclusive":connectorDateRange(begin,end)+" · Local time";
+    range.title=gap?gap.join(" – "):"";
     const n=source.rate_per_day>0?Math.ceil(source.rate_per_day*(end-begin)/86400000):null;
     estimate.textContent=(n?"About "+formatNumber(n*15)+" search credits at the observed posting rate. ":"")+
       "TwexAPI charges 15 credits per search result, including known posts. Threads and lookups cost extra.";
     const overlap=source.archive?.recovery_history?.find(h=>h.status==="completed"&&Date.parse(h.begin)<end&&Date.parse(h.end)>begin);
-    if(overlap){
-      warning.textContent="Overlaps a completed recovery · "+connectorDateRange(overlap.begin,overlap.end)+". Searching again costs credits.";
+    if(overlap||preset.value==="selected"&&selection.recheck){
+      warning.textContent=(overlap?"Overlaps a completed recovery · "+connectorDateRange(overlap.begin,overlap.end):"This interval has prior coverage")+
+        ". Searching again costs credits.";
       confirm.parentElement.hidden=false;start.disabled=!confirm.checked;
     }
+    if(selection?.blocked)start.disabled=true;
     // Keep the scheduler's microsecond boundaries for an exact gap repair.
     params={begin:gap?.[0]??begin.toISOString(),
       end:gap?.[1]??end.toISOString(),include_replies:replies.checked,
       include_reposts:reposts.checked,normal_processing:normal.checked};
   }
   box.onchange=update;update();
-  return ()=>params;
+  return ()=>start.disabled?null:params;
 }
 const timelineChoices=[["fxtwitter","FxTwitter"],["adaptive","FxTwitter live · TwexAPI fallback & history"],["twexapi","TwexAPI with FxTwitter fallback"]];
 const lookupChoices=[["false","Follow timeline backend"],["true","FxTwitter first"]];
@@ -3819,11 +3828,11 @@ function continueSearchFields(dialog,source,desired,start){
   date.oninput=read;read();
   return read;
 }
-function confirmArchive(item,source,desired,dated=false,edit=false){
+function confirmArchive(item,source,desired,dated=false,edit=false,selection=null){
   const dialog=append(document.body,"dialog","");dialog.className="dashboard-dialog-wide";
   dialog.setAttribute("aria-label","Archive history");
   const continuing=dated==="continue";
-  append(dialog,"h3",continuing?"Continue with TwexAPI search":edit?"Edit historical archival":"Archive history");
+  append(dialog,"h3",selection?"Review dated search":continuing?"Continue with TwexAPI search":edit?"Edit historical archival":"Archive history");
   const twitter=item.definition.kind==="twitter",defaults=item.definition.settings||{};
   let action=edit?"archive_update":"archive_start",fields;
   if(!edit&&!dated&&source.archive?.can_restore)
@@ -3831,7 +3840,8 @@ function confirmArchive(item,source,desired,dated=false,edit=false){
   if(dated){
     if(!continuing){
       append(dialog,"p","Recover date range · TwexAPI");
-      if(source.archive?.status==="paused")quietText(dialog,"Full history will stay paused at its saved position.");
+      if(selection)quietText(dialog,"No credits are spent until you start the search. Live monitoring keeps its own cursor.");
+      if(source.archive?.status==="paused"&&!source.archive.recovery)quietText(dialog,"Full history will stay paused at its saved position.");
     }
   }else{
     const full=append(dialog,"div","");
@@ -3861,13 +3871,13 @@ function confirmArchive(item,source,desired,dated=false,edit=false){
   if(edit&&source.archive.status!=="running")quietText(dialog,"Saving keeps this archive paused. Choose Resume archive to continue.");
   if(!item.enabled)quietText(dialog,"The job will wait until the connector is resumed.");
   const footer=panelActions(dialog);
-  const start=button(footer,continuing?"Start paid search":edit?"Save archive changes":"Start archive",async()=>{
+  const start=button(footer,continuing||selection?"Start paid search":edit?"Save archive changes":"Start archive",async()=>{
     const range=readRange?.();
     if(dated&&!range)return;
     const options=fields?.read();
     dialog.close();await archiveAction(item,source,range?"archive_start_range":action,range,options);
   },"primary");
-  const readRange=continuing?continueSearchFields(dialog,source,desired,start):dated?archiveRangeFields(dialog,source,desired,start):null;
+  const readRange=continuing?continueSearchFields(dialog,source,desired,start):dated?archiveRangeFields(dialog,source,desired,start,selection):null;
   dialog.append(footer);
   button(footer,"Cancel",()=>dialog.close());
   dialog.addEventListener("close",()=>dialog.remove(),{once:true});showDashboardDialog(dialog);
@@ -4322,8 +4332,12 @@ function ensureConnectorProfiles(){
   }
   void refresh();
 }
+let explicitConnectorRefresh=null;
 async function refreshConnectors({background=false}={}){
+  // A timer tick must not invalidate an explicit refresh of a just-finished recovery.
+  if(background&&explicitConnectorRefresh!==null)return;
   const scope=undoScope(),generation=connectorLoad,request=++connectorStatusLoad;
+  if(!background)explicitConnectorRefresh=request;
   const current=()=>scope===undoScope()&&!sessionSuspended&&generation===connectorLoad&&request===connectorStatusLoad;
   try{
     const data=await call("/api/v2/connectors/status");
@@ -4356,7 +4370,7 @@ async function refreshConnectors({background=false}={}){
     if(activePage==="connectors-page"&&current()&&
        !(background&&connectorViewportMoving()))renderConnectorScheduler(null,true);
     throw error;
-  }
+  }finally{if(explicitConnectorRefresh===request)explicitConnectorRefresh=null;}
 }
 function showConnectorRemoval(generation,scope){
   if(scope!==undoScope()||sessionSuspended)return;
@@ -5281,7 +5295,7 @@ function syncAuthorTimeline(items){
   const key=JSON.stringify([source.last_success,source.window_begin,source.live_checked_at,source.window_summary?.pages,
     source.verify_since,source.freshness?.catchup?.gap_end,source.freshness?.catchup?.pages,
     source.history_retry?.reached_at,job?.revision,job?.status,job?.job_id,
-    job?.pages,job?.queued_pages,job?.oldest_at,job?.searched_to,source.acceptance?.saved_only,
+    job?.pages,job?.queued_pages,job?.oldest_at,job?.searched_to,job?.recovery_history?.[0]?.finished_at,source.acceptance?.saved_only,
     source.acceptance?.saved_and_forwarded,source.intake_totals?.saved]);
   renderAuthorTimeline(host,item,source,cache.data,cache.error);
   if(cache.loading||Date.now()<cache.after||cache.key===key&&Date.now()<cache.expires)return;
@@ -5363,6 +5377,17 @@ function timelineActivity(parent,item,source,data){
         data.empty_retry?"Newest page retry pending":"No saved cursor · starts at newest"].filter(Boolean).join(" · "));
   }
 }
+function reviewTimelineRange(item,source,segment,label,recheck){
+  const desired=editableConnectorDefinition(item).settings?.accounts?.find(a=>sameWatchMember("twitter",a,source));
+  const job=source.archive;
+  const blocked=source.protected?"This account is protected.":
+    !desired?"This author is no longer configured.":
+    !twexReady?"Add a TwexAPI key in Settings → Credentials to start a search.":
+    archiveControlsBusy.has(item.generation+":"+source.author_url)?"An archive change is pending. Reopen after it completes.":
+    job?.recovery&&["paused","running"].includes(job.status)?"Finish or cancel the existing date recovery first.":
+    job?.status==="running"?"Pause the archive and reopen this interval to start a separate search.":"";
+  confirmArchive(item,source,desired,true,false,{begin:segment.begin,end:segment.end,label,recheck,blocked});
+}
 function renderAuthorTimeline(host,item,source,data,error=false){
   const content=document.createDocumentFragment();
   const sheet=host.closest(".inspection-sheet");
@@ -5388,7 +5413,7 @@ function renderAuthorTimeline(host,item,source,data,error=false){
     const joined=estimated?job.account_joined:confirmed;
     const full=job&&!job.options?.begin&&(!job.dated||job.search)&&!job.recovery||data.full_history;
     const labels={earlier:full?"Start of full archive":"Before monitoring",unexplored:"Unexplored",gap:"Unconfirmed gap",recovered:"Manual recovery",
-      catchup:"Open gap · TwexAPI catch-up",verified:"Checked by TwexAPI",
+      catchup:"Open gap · TwexAPI catch-up",verified:"Checked by TwexAPI",inferred:"Live monitoring · inferred",
       backfill:"Backfill",archive:"Archive",unverified:"Unverified interval",live:"Live monitoring",checking:"Open live window",pending:"Since last check"};
     const day=new Intl.DateTimeFormat(undefined,{dateStyle:"medium"});
     const clock=new Intl.DateTimeFormat(undefined,{timeStyle:"medium"});
@@ -5422,17 +5447,32 @@ function renderAuthorTimeline(host,item,source,data,error=false){
       const method=({search:"Dated search",pagination:"Timeline pagination"})[segment.method];
       const note=!begin&&full?(first?(estimated?"Estimated from account ID":"Account created")+" · Full history":"Full history · Account creation date unavailable"):
         kind==="pending"?(source.live_checked_at?"Since last check":"Awaiting first check"):method||labels[kind];
-      append(detail,"strong",kind==="catchup"?note:marker||note);
-      append(line,"span",plural(posts,"post"));
+      const missing=["gap","unverified"].includes(kind);
+      const showReason=missing||kind==="catchup";
+      append(detail,"strong",showReason?note:marker||note);
+      const count=append(line,"span",plural(posts,"post"));
+      if(begin&&end&&(missing||["unexplored","inferred","live","verified","recovered","archive"].includes(kind))){
+        const recheck=!missing&&kind!=="unexplored";
+        const action=recheck?"Recheck…":missing?"Recover gap…":"Search dates…";
+        const open=button(count,action,()=>reviewTimelineRange(item,source,segment,note,recheck),"xt-recover");
+        open.title="Review TwexAPI search · "+connectorDateRange(begin,end);
+        open.setAttribute("aria-label",action+" "+exactDateFormat.format(new Date(begin))+" – "+exactDateFormat.format(new Date(end)));
+        if(missing){
+          line.classList.add("xt-gap");
+          line.onclick=event=>{
+            if(!event.target.closest("button")&&window.getSelection().isCollapsed)open.click();
+          };
+        }
+      }
       const recovery=kind==="recovered"&&job?.recovery_history?.find(r=>r.status==="completed"&&
         Date.parse(r.begin)<=Date.parse(begin)&&Date.parse(r.end)>=Date.parse(end));
       const minutes=Math.floor((Date.parse(end)-Date.parse(begin))/60000);
       const duration=minutes>=1440?Math.floor(minutes/1440)+" d "+Math.floor(minutes/60%24)+" h":
         Math.floor(minutes/60)+" h "+minutes%60+" min";
       const gap=kind==="catchup"&&source.freshness?.catchup;
-      append(detail,"small",[marker&&marker!==note?(kind==="catchup"?marker:note):"",segment.handoff?"Switched to dated search here":"",
+      append(detail,"small",[marker&&marker!==note?(showReason?marker:note):"",segment.handoff?"Switched to dated search here":"",
         end?"Until "+exactDateFormat.format(new Date(end)):"To now",
-        ["gap","unverified","catchup"].includes(kind)?duration:"",
+        showReason?duration:"",segment.reason,
         gap&&freshnessInfo(source).label,gap&&"Cursor saved",
         gap?.next_at&&Date.parse(gap.next_at)>Date.now()?"Next eligible "+absoluteDate(gap.next_at):"",
         recovery?"Run "+absoluteDate(recovery.finished_at)+" · "+formatNumber(recovery.estimated_credits)+" est. credits":"",
@@ -5451,7 +5491,7 @@ function renderAuthorTimeline(host,item,source,data,error=false){
       }
       if(!data.cursors.length)append(content,"small","No saved cursors.").className="xt-cursor";
     }
-    quietText(content,"Counts use distinct dated posts in this source’s intake records. Gaps may contain saved posts."+
+    quietText(content,"Coverage shows completed scans. Counts use distinct dated posts in this source’s intake records. Gaps may contain saved posts."+
       (data.undated_receipts?" "+plural(data.undated_receipts,"undated receipt")+" excluded.":""));
     if(job?.status==="paused"&&job.replay_pause==="empty_pages")
       quietText(content,"An empty page stopped the archive. The cursor was kept, but that page had no posts to date.").classList.add("warning-text");

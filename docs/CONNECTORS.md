@@ -612,6 +612,26 @@ The live window plot compares the target with up to six recent page spans.
 The page credit estimate excludes separate lookups. The timeline reads local
 state while the card is open and requires no provider calls.
 
+In **Connectors → X / Twitter → Sources → author → Timeline coverage**,
+choose an amber **Unconfirmed gap** or **Unverified interval** to review a
+TwexAPI search. The dialog preserves the precise boundaries, including the
+exclusive end. Check the filters, processing mode and credit estimate.
+Only **Start paid search** submits the job. Pause a running archive before
+starting a separate recovery. **Recheck…** on a previously scanned interval
+requires an additional confirmation. Recent **Open gap · TwexAPI catch-up**
+rows use the live verification cursor and have their own **Continue catch-up**
+action under **Live monitoring**.
+
+Completed intervals stay with the author after older recovery reports expire.
+A compatible search covering part of a gap leaves the remaining dates open.
+On upgrade Docsrc reconstructs coverage from retained live windows, archive
+checkpoints, verification positions and completed recoveries. **Live monitoring
+· inferred** marks older dates supported only by a rolling checkpoint.
+An unconfirmed gap can contain saved posts. A quiet period alone does not
+establish a gap, and a completed scan cannot guarantee the provider returned
+every post. **Copy debug info** includes the intervals under
+`history.coverage_intervals`.
+
 On an X author card, use **Copy debug info** next to **Edit** to inspect the
 current live and historical positions without contacting a provider. Match
 cursor IDs across requests and queued pages. The report includes recent runs,
@@ -644,8 +664,7 @@ restore the original TwexAPI backfill cursor once if the saved dates match.
 A rejected deep cursor pauses the job to avoid a paid restart at page one.
 
 The creation date of the X account marks **Archive target start** for a full
-archive. **Original backfill start** marks the separate source processing
-boundary. Docsrc keeps the account date from matching timeline authors and
+archive. Docsrc keeps the account date from matching timeline authors and
 remembers profile dates in this browser. **Last live window** summarizes the
 poll range, outcomes and estimated credits. Open **Page breakdown and timing**
 to compare returned posts with the requested interval and inspect scan times.

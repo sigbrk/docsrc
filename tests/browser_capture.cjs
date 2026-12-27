@@ -2129,6 +2129,41 @@ async function assertArchiveHttpInspector(page,publication){
           renderAuthorTimeline(parent,item,source,data);
           for(const label of ["Paused · stalled on empty pages","#0123456789abcdef","Unconfirmed gap","12 local posts","14 outside polling window","Stopped at window start"])
             if(!parent.textContent.includes(label))throw Error("Missing timeline detail "+label);
+          const originalAction=archiveAction,ready=twexReady;
+          const starts=[];
+          try{
+            twexReady=true;
+            archiveAction=(...args)=>starts.push(args);
+            item.definition.settings={accounts:[{author_url:source.author_url,include_replies:false,include_reposts:true}]};
+            const dialog=()=>document.querySelector('dialog[open][aria-label="Archive history"]');
+            const exact={...data.segments[0],begin:begin.replace("00Z","00.000123Z"),end:middle.replace("00Z","00.456789Z")};
+            const redraw=()=>renderAuthorTimeline(parent,item,source,{...data,segments:[exact,data.segments[1]]});
+            redraw();
+            parent.querySelector(".xt-gap strong").click();
+            const preview=dialog();
+            redraw();
+            if(starts.length||!preview||preview!==dialog()||preview.querySelector("select").value!=="selected"||
+                !preview.textContent.includes("End exclusive")||!preview.textContent.includes("15 credits")||
+                preview.querySelector('[aria-label="Include replies"]').checked||!preview.querySelector('[aria-label="Include reposts"]').checked)
+              throw Error("Gap preview lost its dates or filters");
+            [...preview.querySelectorAll("button")].find(b=>b.textContent==="Cancel").click();
+            parent.querySelector('[data-kind="live"] .xt-recover').click();
+            if(!dialog().querySelector(".primary").disabled)throw Error("Recheck must require confirmation");
+            dialog().close();
+            source.archive.status="running";
+            redraw();
+            parent.querySelector(".xt-gap button").click();
+            if(!dialog().querySelector(".primary").disabled||!dialog().textContent.includes("Pause the archive")||starts.length)
+              throw Error("Range preview should never replace running work");
+            dialog().close();
+            source.archive.status="paused";
+            redraw();
+            parent.querySelector(".xt-gap button").click();
+            dialog().querySelector(".primary").click();
+            const request=starts[0]?.[3];
+            if(starts.length!==1||starts[0][2]!=="archive_start_range"||request.begin!==exact.begin||request.end!==exact.end||
+                request.include_replies||!request.include_reposts)throw Error("Paid recovery changed interval or filters");
+          }finally{archiveAction=originalAction;twexReady=ready;}
           source.archive={status:"running",pages:27};
           renderAuthorTimeline(parent,item,source,{head:end,target:begin,cursors:[],segments:[
             {begin,end:middle,kind:"archive",method:"search",posts:7},

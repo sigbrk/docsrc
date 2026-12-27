@@ -8,7 +8,7 @@ from unittest.mock import patch
 from urllib.error import HTTPError
 
 from docsrc.acquisition import twex, pacing
-from docsrc.connectors import archive, rate_limits, twitter_freshness, twitter_schedule
+from docsrc.connectors import archive, rate_limits, twitter_coverage, twitter_freshness, twitter_schedule
 from docsrc.connectors.base import ScheduleDefinition
 from docsrc.connectors.scheduler import Scheduler, recover_interrupted_polls
 from docsrc.connectors.twitter_debug import author_debug
@@ -914,6 +914,69 @@ class TwexTest(unittest.TestCase):
         self.assertEqual(datetime.fromisoformat(ladder["latest_saved_published_at"]),NOW-timedelta(hours=1))
         self.assertEqual(sum(row["posts"] for row in ladder["segments"]),1)
 
+    def test_coverage_disjoint_scans_and_partial_repair(self):
+        def t(hour):
+            return (NOW+timedelta(hours=hour)).isoformat()
+        state=dict(created_at=t(0),counts={"window":None},coverage_intervals={})
+        for a,b in [(0,1),(1,3),(6,8),(7,9)]:
+            twitter_coverage.settle_window(state,dict(begin=t(a),end=t(b)))
+        twitter_coverage.settle_window(state,dict(begin=t(3),end=t(6),sample_limited=True))
+        self.assertEqual(len(state["coverage_intervals"]["live"]),2)
+        def gaps():
+            return [(s["begin"],s["end"]) for s in _segments(state,{},{})[1] if s["kind"]=="gap"]
+        self.assertEqual(gaps(),[(t(3),t(6))])
+        twitter_coverage.record(state,"recovered",t(4),t(5))
+        self.assertEqual(gaps(),[(t(3),t(4)),(t(5),t(6))])
+        twitter_coverage.record(state,"recovered",t(3),t(6))
+        self.assertEqual(gaps(),[])
+        self.assertEqual(len(state["coverage_intervals"]["recovered"]),1)
+
+    def test_coverage_uses_only_settled_windows_and_matching_recoveries(self):
+        def t(n):
+            return (NOW-timedelta(days=n)).isoformat()
+        state=dict(created_at=t(0),counts={"window":None},history_shortfall={"begin":t(6),"end":t(2)})
+        run=dict(begin=t(5),end=t(4),status="completed",include_replies=True)
+        job=dict(anchor=t(0),recovery_history=[run,dict(run,begin=t(6),skipped_failed=1),
+            dict(run,end=t(2),include_replies=False),dict(run,end=t(2),status="cancelled")],
+            search={"end":t(0)},oldest_at=t(3),searched_to=t(2),pending=4)
+        twitter_coverage.reconstruct(state,job)
+        rows=_segments(state,job,{})[1]
+        self.assertEqual([(r.get("method",r["kind"]),r["begin"],r["end"]) for r in rows[1:-1]],[
+            ("unverified",t(6),t(5)),("recovered",t(5),t(4)),("unverified",t(4),t(2)),("search",t(2),t(0))])
+        self.assertFalse(twitter_coverage.settle_archive(state,dict(anchor=t(0),pending=1,oldest_at=t(7))))
+
+    def test_coverage_import_and_retention_across_restart(self):
+        item=self.start_range()
+        self.complete_range()
+        def recovered():
+            return [r for r in self.timeline(item)["segments"] if r["kind"]=="recovered"]
+        self.assertEqual(recovered(),[dict(begin=self.params["begin"],end=self.params["end"],posts=1,kind="recovered")])
+        key='$.author_schedule."https://x.com/fixture".coverage_intervals'
+        before=list(self.calls)
+        with self.db:
+            self.db.execute("UPDATE connector_runtime SET counts=json_remove(counts,?)",(key,))
+        recover_interrupted_polls(self.db)
+        imported=recovered()
+        self.assertEqual(imported[0]["posts"],1)
+        with self.db:
+            self.db.execute("UPDATE connector_archives SET state=json_remove(state,'$.recovery_history')")
+        recover_interrupted_polls(self.db)
+        self.assertEqual(recovered(),imported)
+        self.assertEqual(self.calls,before)
+
+    def test_coverage_import_parked_handoff_and_live_exceptions(self):
+        def t(day):
+            return (NOW+timedelta(days=day)).isoformat()
+        state=dict(created_at=t(0),counts={"window":None},last_completed_end=t(5),
+                   verify_since=t(1),verify_until=t(2),verify_remaining=[[t(3),t(4)]])
+        job=dict(recovery={"begin":t(-20),"end":t(-10)},status="running")
+        parked=dict(anchor=t(0),searched_to=t(-9),search={"end":t(-3)},has_profile_cursor=True)
+        twitter_coverage.reconstruct(state,job,parked)
+        rows=_segments(state,{},{})[1]
+        self.assertEqual([r.get("method",r["kind"]) for r in rows],[
+            "earlier","search","pagination","inferred","unverified","inferred","unverified","inferred","pending"])
+        self.assertEqual([r["begin"] for r in rows if r.get("handoff")],[t(-3)])
+
     def test_archive_ladder_uses_method_cutoff_and_preserves_recovery(self):
         head=NOW.isoformat()
         checkpoint=(NOW-timedelta(days=6)).isoformat()
@@ -1503,7 +1566,7 @@ class TwexTest(unittest.TestCase):
             self.assertEqual(read.call_args.kwargs["json_body"]["next_cursor"],"original")
 
     def test_empty_dated_search_continuation_never_confirms_coverage(self):
-        self.start_range()
+        item=self.start_range()
         self.step(0)
         with patch.object(twex.network,"fetch",side_effect=[
                 b'{"data":[],"has_next_page":true,"next_cursor":"probe"}',
@@ -1514,6 +1577,9 @@ class TwexTest(unittest.TestCase):
             self.assertEqual(job["recovery"]["estimated_credits"],30)
             self.assertEqual(job["recovery_history"],[])
             self.assertEqual(fetch.call_count,2)
+            rows=self.timeline(item)["segments"]
+            self.assertTrue(any(r.get("reason")=="Date recovery paused" for r in rows))
+            self.assertFalse(any(r["kind"]=="recovered" for r in rows))
 
     def test_isolated_empty_page_retries_the_same_request(self):
         self.start_history()

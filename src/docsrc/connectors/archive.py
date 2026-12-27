@@ -20,7 +20,7 @@ from docsrc.core.admission_policy import disposition, uncertain
 from docsrc.core.io_steps import IO
 from docsrc.core.retention import identity_digest
 from docsrc.core.staging import Staging, StagingCapacityExceeded
-from . import watch_schedule as ws, twitter_schedule as ts, twitter_freshness
+from . import watch_schedule as ws, twitter_schedule as ts, twitter_freshness, twitter_coverage
 from .base import ArchiveOptions, PollBudgetExceeded, ScheduleDefinition, history_request_id
 from .http_diagnostics import current_http_reference, http_failure
 from .substack_archive import SubstackHistory, entry_identities
@@ -1109,14 +1109,24 @@ class ArchiveManager:
                     active["updated_options"]=settings
         return self.scheduler._view(self.scheduler._row(instance_id))
 
+    def _record_history(self,row,state):
+        root=json.loads(self.scheduler._row(row["instance_id"])["counts"])
+        member=root["author_schedule"][row["source_key"]]
+        if twitter_coverage.settle_archive(member,state):
+            self.db.execute("UPDATE connector_runtime SET counts=? WHERE instance_id=?",(encoded(root),row["instance_id"]))
+
     def _apply_coverage(self,row,state,config):
         run=state["recovery"]
         account=next(a for a in config.accounts if ws.member_key(a)==row["source_key"])
-        if (run.get("continue_history") or state.get("skipped_failed") or (account.include_replies and not run["include_replies"])
+        if (state.get("skipped_failed") or (account.include_replies and not run["include_replies"])
                 or (account.include_reposts and not run["include_reposts"])):
             return
         root=json.loads(self.scheduler._row(row["instance_id"])["counts"])
         member=root["author_schedule"][row["source_key"]]
+        twitter_coverage.record(member,"recovered",run["begin"],run["end"])
+        if run.get("continue_history"):
+            self.db.execute("UPDATE connector_runtime SET counts=? WHERE instance_id=?",(encoded(root),row["instance_id"]))
+            return
         ts.repair_backfill(member,config.recovery_history_limit)
         shortfall=member.get("history_shortfall")
         if shortfall and run["begin"]<=shortfall["begin"] and run["end"]>=shortfall["end"]:
@@ -1286,11 +1296,14 @@ class ArchiveManager:
                 if not active:
                     state.update(finished=True,target_reached=True)
                     with self.db:
+                        if definition.kind=="twitter":
+                            self._record_history(row,state)
                         self.db.execute("""UPDATE connector_archives SET status='completed',state=?
                             WHERE job_id=? AND revision=?""",(encoded(state),row["job_id"],row["revision"]))
                     return self.scheduler._view(self.scheduler._row(row["instance_id"]))
                 continue
             recovery=state.get("recovery")
+            previous_search=state.get("searched_to")
             paid_run=recovery or state.get("search")
             prior_credits=paid_run["estimated_credits"] if paid_run else 0
             parallel=hasattr(HISTORY_ADAPTERS[definition.kind],"prepare_lookup")
@@ -1589,6 +1602,9 @@ class ArchiveManager:
                             self.scheduler.record_protection(row["instance_id"],row["source_key"],True)
                         if status=="completed" and recovery:
                             self._apply_coverage(row,state,config)
+                        elif (definition.kind=="twitter" and not failure and not recovery
+                              and (not state["pending"] or previous_search!=state.get("searched_to"))):
+                            self._record_history(row,state)
                         if failure:
                             self.scheduler.record_archive_failure(row["instance_id"],row["source_key"],row["job_id"],failure,response,instant)
                         if status == "completed" and "paused_archive" in state:

@@ -1,13 +1,13 @@
 """X publication history for the author inspector and posting cadence."""
 from bisect import bisect_right
-from datetime import datetime, timedelta
+from datetime import datetime
 import json
 import sqlite3
 
 from docsrc.acquisition.tweet_identity import live_status_id
 from docsrc.core.staging import _status_date
 from .scheduler import _routed_intake
-from . import twitter_freshness, watch_schedule
+from . import twitter_coverage, twitter_freshness, watch_schedule
 from .twitter_debug import _POST_FIELDS, author_state, _token
 
 
@@ -15,7 +15,8 @@ def _segments(state, job, parked):
     # Work in publication time. Recovery execution dates and cursor issue
     # times are not evidence of coverage. All boundaries are half-open.
     stamps=set()
-    spans=[]
+    starts={}
+    ends={}
     def instant(value):
         return datetime.fromisoformat(value) if isinstance(value,str) else value
     def point(value):
@@ -28,7 +29,8 @@ def _segments(state, job, parked):
             left,right=instant(start),instant(end)
             if right>left:
                 stamps.update((left,right))
-                spans.append((left,right,label))
+                starts.setdefault(left,[]).append(label)
+                ends.setdefault(right,[]).append(label)
 
     twitter_freshness.upgrade_tail(state)
     window=state["counts"]["window"] or {}
@@ -36,50 +38,20 @@ def _segments(state, job, parked):
     if window.get("initial_backfill") and state.get("window_begin"):
         backfill=window
     base=state.get("shared_range") or backfill
-    # A legacy processing window isn't a coverage boundary. Keep the actual
-    # pages it contributed, even when the archive has since been extended.
-    cover(backfill.get("reached_at"),backfill.get("end"),"pagination")
-    head=state.get("shared_head") or state.get("backfill_end") or state["created_at"]
-    point(head)
-    # The head check is fresh as soon as discovery succeeds. Only settlement
-    # closes a window, so keep an in-flight catch-up visibly separate.
-    checked=state.get("last_completed_end")
+    head=point(twitter_coverage.head(state))
     target=parked or ({} if job.get("recovery") else job)
     floor=point((target.get("options") or {}).get("begin"))
-    reached=instant(target.get("searched_to") or target.get("oldest_at") or target.get("resumed_from"))
-    anchor=target.get("started_at")
-    if reached and anchor:
-        # An archive started after monitoring may overlap the live interval.
-        # Keep the split at the monitoring watermark.
-        left=reached
-        right=min(datetime.fromisoformat(anchor),datetime.fromisoformat(head))
-        search_end=(target.get("search") or {}).get("end")
-        if search_end:
-            # This fixed bound survives page advances and window changes.
-            # search_boundary includes the last processed second. Attribute
-            # that overlap to the known timeline checkpoint just once.
-            cut=datetime.fromisoformat(search_end)
-            if cut<right:
-                for value in (target.get("resumed_from"),backfill.get("reached_at"),target.get("oldest_at")):
-                    if value and cut-timedelta(seconds=1)<=datetime.fromisoformat(value)<cut:
-                        cut=datetime.fromisoformat(value)
-                        break
-            cover(left,min(right,cut),"search")
-            cover(max(left,cut),right,"pagination")
-        elif target.get("dated") and target.get("resumed_from"):
-            # Older continuations predate the multi-window search object.
-            cut=datetime.fromisoformat(target["resumed_from"])
-            cover(left,min(right,cut),"search")
-            cover(max(left,cut),right,"pagination")
-        else:
-            cover(left,right,"pagination")
-    if checked and datetime.fromisoformat(checked)>datetime.fromisoformat(head):
-        cover(head,checked,"live")
-    if state.get("window_begin") and not (window.get("initial_backfill") or window.get("reconcile")):
-        cover(max(head,checked or head,state["window_begin"],key=datetime.fromisoformat),state.get("window_end"),"checking")
-    for recovery in job.get("recovery_history",[]):
-        if recovery.get("status")=="completed":
-            cover(recovery["begin"],recovery["end"],"recovered")
+    if "coverage_intervals" not in state:
+        state=state.copy()
+        twitter_coverage.reconstruct(state,job,parked)
+    intervals=state["coverage_intervals"]
+    def saved(method):
+        for left,right in intervals.get(method,[]):
+            cover(left,right,method)
+    for method in ("inferred","pagination","search","live","verified","recovered"):
+        saved(method)
+    # Exception ranges override a rolling live watermark. Only the part
+    # actually repaired by a compatible search can supersede a shortfall.
     for left,right in [(state.get("verify_since"),state.get("verify_until")),*state.get("verify_remaining",[])]:
         cover(left,right,"unverified")
     shortfall=state.get("history_shortfall") or {}
@@ -88,34 +60,57 @@ def _segments(state, job, parked):
         frontier=twitter_freshness.gap_end(tail)
         cover(frontier,tail["end"],"verified")
         cover(tail["gap_begin"],frontier,"catchup")
+    checked=instant(state.get("last_completed_end"))
+    if state.get("window_begin") and not any(window.get(k) for k in
+            ("initial_backfill","reconcile","spot_check")):
+        cover(max(head,checked or head,instant(state["window_begin"])),state.get("window_end"),"checking")
+    # An unfinished manual run is evidence of intent only. Its dates still
+    # identify a retryable interval when a job is paused or cancelled.
+    recovery=job.get("recovery") if job.get("status") in ("paused","cancelled","running") else None
+    if recovery:
+        repair_begin=point(recovery["begin"])
+        repair_end=point(recovery["end"])
     boundaries=sorted(stamps)
     edges=[]
     rows=[]
+    priority=("inferred","pagination","live","verified","unverified","search","recovered","catchup","checking")
+    active=[]
+    previous=False
     for start,end in zip([None,*boundaries],[*boundaries,None]):
-        labels=[label for a,b,label in spans if start and end and a<=start and end<=b]
-        if labels:
-            status=labels[-1]
+        for label in ends.get(start,()):
+            active.remove(label)
+            previous=True
+        active.extend(starts.get(start,()))
+        if active:
+            status=max(active,key=priority.index)
         elif not end:
             status="pending"
         elif not start:
             status="earlier"
         else:
-            status="gap" if any(b<=start for _,b,_ in spans) else "unexplored"
+            status="gap" if previous or start>=head else "unexplored"
         row=dict(begin=start.isoformat() if start else None,end=end.isoformat() if end else None,
                  kind=status,posts=0)
+        if status=="gap":
+            row["reason"]="No completed scan recorded"
+        elif status=="unverified":
+            row["reason"]="History ended early" if shortfall.get("begin") and instant(shortfall["begin"])<=start<instant(shortfall["end"]) else "Awaiting verification"
+        elif status=="inferred":
+            row["reason"]="Estimated from the last completed live check"
+        if status in ("gap","unexplored","unverified") and recovery and repair_begin<=start and end<=repair_end:
+            row.update(kind="gap",reason="Date recovery "+job["status"])
+        if (rows and start not in (floor,head) and rows[-1].get("method",rows[-1]["kind"])==row["kind"]
+                and rows[-1].get("reason")==row.get("reason")):
+            rows[-1]["end"]=row["end"]
+            continue
         if status in ("pagination","search"):
             row.update(kind="archive",method=status)
-            # Overlapping older checkpoints must not fragment one continuous
-            # method. Coalesce before counting so each status still lands once.
-            if rows and rows[-1].get("method")==status and start not in (floor,reached):
-                rows[-1]["end"]=row["end"]
-                continue
             if status=="pagination" and rows and rows[-1].get("method")=="search":
                 row["handoff"]=True
         if start:
             edges.append(start)
         rows.append(row)
-    return edges,rows,head,base.get("begin")
+    return edges,rows,twitter_coverage.head(state),base.get("begin")
 
 
 def _records(db,row,root,members):
@@ -166,6 +161,28 @@ def _upgrade_limits(definition):
     return changed
 
 
+def _archived_dates(db,instance,key):
+    # Project dates and summaries only. An archive can contain several pages
+    # of private, buffered media, including another parked checkpoint.
+    fields=("anchor","oldest_at","resumed_from","searched_to","search","search_until",
+            "options","target_reached","skipped_failed","recovery","recovery_history")
+    paths=[prefix+"."+k for prefix in ("$","$.paused_archive.state") for k in fields]
+    row=db.execute("""SELECT json_extract(state,"""+",".join("?" for _ in paths)+"""),
+        json_array_length(state,'$.pending'),json_array_length(state,'$.paused_archive.state.pending'),
+        json_type(state,'$.verify_cursor'),json_type(state,'$.paused_archive.state.verify_cursor'),
+        json_type(state,'$.profile_cursors.twexapi')='text' OR json_type(state,'$.profile_cursors.twitter')='text',
+        json_type(state,'$.paused_archive.state.profile_cursors.twexapi')='text'
+            OR json_type(state,'$.paused_archive.state.profile_cursors.twitter')='text',status
+        FROM connector_archives WHERE instance_id=? AND source_key=?""",(*paths,instance,key)).fetchone()
+    if not row:
+        return {},{}
+    values=json.loads(row[0])
+    job,parked=(dict(zip(fields,values[i:i+len(fields)])) for i in (0,len(fields)))
+    job.update(pending=row[1],verification_pending=row[3]=="text",has_profile_cursor=row[5],status=row[7])
+    parked.update(pending=row[2],verification_pending=row[4]=="text",has_profile_cursor=row[6])
+    return job,parked if parked["anchor"] else {}
+
+
 def seed_freshness(db: sqlite3.Connection) -> None:
     """Upgrade paid positions and reuse dated receipts once per membership."""
     for row in db.execute("""SELECT i.*,r.counts FROM connector_instances i
@@ -181,15 +198,20 @@ def seed_freshness(db: sqlite3.Connection) -> None:
         changed=False
         if pending:=root.get("pending_configuration"):
             changed=_upgrade_limits(pending["definition"])
-        for state in states.values():
+        accounts=definition["settings"]["accounts"]
+        by_key={watch_schedule.watch_key(a["author_url"],"twitter"):a for a in accounts}
+        for key,state in states.items():
             if twitter_freshness.upgrade_tail(state):
+                changed=True
+            if "coverage_intervals" not in state:
+                job,parked=_archived_dates(db,row["id"],key)
+                twitter_coverage.reconstruct(state,job,parked,by_key.get(key))
                 changed=True
         seed_totals={key for key,s in states.items() if "live_totals" not in s}
         members={key:s["created_at"] for key,s in states.items()
                  if key in seed_totals or not s.get("freshness",{}).get("history_seeded")}
         if not members and not changed:
             continue
-        accounts=definition["settings"]["accounts"]
         skip_replies={watch_schedule.watch_key(a["author_url"],"twitter") for a in accounts
                       if a.get("include_replies") is False}
         batches={key:set() for key in members}

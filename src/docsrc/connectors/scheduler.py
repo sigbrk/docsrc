@@ -53,7 +53,7 @@ from . import backend_metrics
 from .registry import CONNECTORS, backends, backend_lanes, discovery_scope, validate
 from .live import LivePoll, LivePolls, MAX_INSTANCES
 from . import twitter_schedule as ts
-from . import twitter_activity, twitter_freshness, twitter_health, twitter_samples
+from . import twitter_activity, twitter_coverage, twitter_freshness, twitter_health, twitter_samples
 from . import watch_schedule as ws
 from .youtube import caption_queue
 from .rss import receipt_key as rss_receipt_key, publication_date as rss_publication_date
@@ -2649,6 +2649,7 @@ class Scheduler:
                     state.pop("freshness_catchup",None)
                 if window.get("initial_backfill"):
                     remember_page(state,plan.get("page_signature"))
+                    twitter_coverage.settle_window(state,window)
                 provider=state.get("last_timeline_backend")
                 if page:=plan.get("live_page"):
                     trace=state.get("live_trace",{})
@@ -2741,6 +2742,8 @@ class Scheduler:
                 limited=lease.spot_check and bool(window.get("sample_limited") or state.get("verification_tail"))
                 if not lease.history_retry and not lease.spot_check:
                     ts.complete_scan(state,window)
+                if not window.get("initial_backfill"):
+                    twitter_coverage.settle_window(state,window)
 
                 if not lease.reconcile and not lease.history_retry:
                     if not limited and not lease.catchup:
