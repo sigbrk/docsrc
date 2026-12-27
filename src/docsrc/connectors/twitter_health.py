@@ -65,6 +65,8 @@ def coverage(authors: list[dict], now: datetime, *, enabled: bool, scheduler_err
     else:
         state="healthy"
     return {"state":state,"blocked_by":blocked,"on_schedule":len(live)-late,
+            **{key:sum(a.get("freshness",{}).get("status")==key for a in live)
+               for key in ("suspected","behind","recovered")},
             "initial_backfills":len(active)-len(live),"live_checked_at":checked,
             "active":len(active),"persistent_overdue":persistent,"retrying":retrying,
             "last_success":latest}

@@ -260,9 +260,9 @@ If access is still protected or unclear, the recheck uses no TwexAPI credits.
 Manually paused jobs stay paused.
 
 **FxTwitter live · TwexAPI fallback & history** is the adaptive timeline
-option. Live polls try
-FxTwitter first. A provider error or an empty first page for a previously
-active author schedules a TwexAPI retry when credits are available. After
+option. Live polls try FxTwitter first. A provider error schedules a TwexAPI
+retry when credits are available. A successful empty page is monitored for
+signs of a persistent gap before spending credits on verification. After
 successive failures the author uses TwexAPI for 15 minutes, 1 hour, 6 hours,
 then 24 hours before trying FxTwitter again on a due poll. A successful free
 poll resets the delay. Initial backfills and full archives prefer TwexAPI.
@@ -279,15 +279,24 @@ limit**, setting **Hourly request limit** to **Auto** restores the 7,200/hour
 local budget without changing the profile page gap. Save to apply across
 collections. Requests already made this hour still count.
 
-**Adaptive paid verification** defaults to daily for every author. Change it
-in Connector settings or set `verification_hours` in `[settings]` (1–168 hours,
-default 24). **Off** (`0`) disables scheduled checks while keeping failure
-fallback, backfills and recovery available. A successful paid live poll resets
-the timer. Checks use the next eligible poll. When a free retry and a paid
-check are due together, FxTwitter goes first. A check samples recent profile
-posts, aiming for about one page of overlap on active accounts. An outstanding
-live window may require additional pages. Ordinary successful FxTwitter polls
-do not create paid search jobs. Posts can still be missed.
+**Post freshness** compares the time since the latest eligible post with
+the gaps between up to 256 recent publication times from live pages. The
+sample includes posts sent to review or filtered by classification. At least
+21 timestamps spanning a day are needed to learn the usual gaps. Repeated
+empty pages or a rising cached profile count can also indicate a problem.
+A profile count includes reposts. No additional profile request is made for this signal.
+
+**Adaptive paid verification** waits for a possible gap to persist for 24
+hours by default. Lengthen this in Connector settings or set `verification_hours`
+in `[settings]` (24–168 hours, older positive values below 24 use 24).
+**Off** (`0`) disables automated verification. Failure fallback and archival
+can still use credits. When a free retry is due it goes first. A successful
+sample suppresses repeat checks until a newer eligible post appears.
+Use **Verify freshness** on an author to explicitly check one TwexAPI page
+even with FxTwitter-only monitoring. New posts go through normal processing.
+If late posts indicate more work, catch-up uses the configured live backend.
+Normal lookups and catch-up may incur their own charges. A single page cannot
+establish complete coverage. Ordinary Adaptive checks do not start dated searches.
 Previously recorded gaps keep their recovery path. **Telemetry → Overview**
 shows per-author routes, free pages, fallbacks, checks and late discoveries.
 Estimated savings use 5 credits per free result before extra checks and retries.
@@ -692,7 +701,7 @@ The source table, source card, telemetry and Overview use the same live check fo
 
 - **Last live check** shows the cutoff of the most recent validated live scan, including an empty result. A newest-first timeline can establish this on its first live page. Other adapters must reach the end of the live window. A retained intake retry cannot advance the cutoff.
 - **Next live poll** shows when the scheduler expects to check for new posts. An active window may still have pages or intake work to finish. Its retry time appears in the window details.
-- **Latest post** uses the newest publication timestamp observed during discovery. A quiet account can have an old post and a fresh live check.
+- **Latest post** uses the newest publication timestamp observed during discovery. A quiet account can have an old post and a fresh live check. In the X author card, **Latest** shows when the newest successfully saved library post was published. Hover for the exact time. **Post freshness** shows whether recent posting activity looks unusual, independently of review and save decisions.
 - **Historical coverage** shows backfill or archive progress and unverified dates. New sources monitor from now, even when an archive is requested at creation. Archive lookups and dated gap searches leave the live clock alone.
 
 The live deadline uses the source override, priority interval, tier maximum or connector interval. Until the first check it runs from the start of monitoring. Older installations use the last completed polling window as the initial checkpoint. Hover over relative times for the exact date and time.

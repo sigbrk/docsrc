@@ -203,6 +203,14 @@ class SourceProfileCache:
             entry.ready_at = now + (SUCCESS_TTL if result else FAILURE_TTL)
             entry.pending = None
 
+    def twitter_counts(self, collection: str) -> dict[str, int]:
+        """Read cached public counts only. Never enqueue a profile request here."""
+        with self._lock:
+            self._settle(time.monotonic())
+            return {locator.lower():entry.value["statuses_count"]
+                    for (scope,platform,locator),entry in self._entries.items()
+                    if scope==collection and platform=="twitter" and "statuses_count" in entry.value}
+
     def author_names(self, collection: str) -> dict[str, str]:
         """Alias suggestions only consume profiles the presentation cache already has."""
         with self._lock:

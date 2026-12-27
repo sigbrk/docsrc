@@ -221,6 +221,7 @@ def update_configuration(old_definition: ScheduleDefinition,old_config: WatchSet
         if isinstance(config,TwitterSettings):
             if previous.include_replies!=account.include_replies or previous.include_reposts!=account.include_reposts:
                 state.pop("posting",None)
+                state.pop("freshness",None)
                 state["rate_per_day"]=None
                 state.pop("page_capacity",None)
             if min(old_config.page_size,old_definition.budget.items)!=min(config.page_size,definition.budget.items):

@@ -39,6 +39,7 @@ class TwitterPage(PollResult):
     signature: str | None = None
     filtered_page: bool = False
     live_page: dict | None = None
+    eligible_times: tuple[int,...] = ()
 
 
 class TwitterAccount(SourceMetadata):
@@ -220,7 +221,7 @@ class TwitterConnector:
             image_max_bytes=account.image_max_bytes,video_max_bytes=account.video_max_bytes,caption_language=account.caption_language,
             get=context.fetch,max_page_bytes=min(MAX_PAGE_BYTES,context.limits.bytes),
             max_results=min(100,context.limits.items),
-            retry_not_found=context.previous_error!="http_404" and context.limits.requests>1,
+            retry_not_found=not context.head_sample and context.previous_error!="http_404" and context.limits.requests>1,
             retry_deadline=time.monotonic()+context.limits.seconds)
         policy=account.resolve_policy(context.policy) if context.policy else None
         discoveries=tuple(Discovery(
@@ -263,5 +264,11 @@ class TwitterConnector:
                 summary["decision"]="crossed_window"
             else:
                 summary["decision"]="continue" if more else "end"
+            if context.head_sample and (more or not page.eligible_times):
+                # Return to the configured provider at its previous live
+                # watermark. An empty sample cannot establish coverage.
+                more=False
+                summary.update(sample_limited=True,decision="sample_limit")
         return TwitterPage(discoveries,next_cursor if more else reset,"continuation" if more else "provider_window",
-                           page.usable,sample,page.has_older,page.scanned,page.signature,page.filtered_page,summary)
+                           page.usable,sample,page.has_older,page.scanned,page.signature,page.filtered_page,summary,
+                           page.eligible_times)

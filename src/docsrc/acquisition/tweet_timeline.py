@@ -393,6 +393,7 @@ class TimelinePage:
     signature: str | None = None
     newest: str | None = None
     metrics: dict | None = None
+    eligible_times: tuple[int,...] = ()
     # Provider order is not guaranteed (e.g. pinned posts), so do not claim
     # complete history or stop solely because an old date appeared.
 
@@ -542,6 +543,7 @@ def _decode_page(raw: bytes, response: dict, metrics: dict, *, handle: str, begi
     entry_nodes=[]
     other=outside=duplicates=before=0
     oldest_eligible=None
+    eligible_times=set()
     # TwexAPI normalization already removed disabled reposts and null rows.
     # FxTwitter rows pass through these filters in the loop below.
     filtered=metrics["filtered_reposts"] if isinstance(raw,TweetResponse) else 0
@@ -599,6 +601,8 @@ def _decode_page(raw: bytes, response: dict, metrics: dict, *, handle: str, begi
             metrics["account_joined"]=joined
         if include_replies or not any(LiveTweetFetcher.parent(node)):
             usable.add(sid)
+            if published<end:
+                eligible_times.add(int(published.timestamp()))
             if published<end and (oldest_eligible is None or published<oldest_eligible):
                 oldest_eligible=published
         if published<begin:
@@ -656,6 +660,7 @@ def _decode_page(raw: bytes, response: dict, metrics: dict, *, handle: str, begi
     page=TimelinePage(tuple(entries),bottom,len(results),other,outside,page_digest,
                       all_before,len(usable),has_older,
                       signature=signature, newest=metrics.get("newest"), metrics=metrics,
+                      eligible_times=tuple(sorted(eligible_times)),
                       filtered_page=provider=="twexapi" and response.get("filtered_page") is True,
                       billable_rows=response.get("billable_rows",0) if provider=="twexapi" else 0)
     if bottom is not None and bottom==cursor:

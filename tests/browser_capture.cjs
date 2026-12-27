@@ -1777,6 +1777,7 @@ async function assertArchiveHttpInspector(page,publication){
             lookups:2000,search_results:666,daily:{combined:500},days:{combined:20}}};
         if(showFallback){
           const item=data.items[0],source=item.authors[0],reason="TwexAPI HTTP 401";
+          source.freshness={status:"suspected",reason:"empty",can_verify:!!balance,samples:32};
           const timeline={number:149,returned:25,filtered_reposts:24,signature:"0123456789ab",estimated_credits:125,
             oldest:"2026-01-02T12:00:00Z",newest:"2026-01-03T12:00:00Z"};
           source.timeline_sample={pages:1,returned:timeline.returned,reposts:timeline.filtered_reposts};
@@ -1837,6 +1838,22 @@ async function assertArchiveHttpInspector(page,publication){
       const sourceDialog=card.locator("dialog.source-inspector[open]");
       await sourceDialog.waitFor({timeout:4000});
       assert.ok(await sourceDialog.getByRole("heading",{name:"Live monitoring"}).isVisible());
+      await sourceDialog.locator(".sheet-rows").getByText("Possible gap",{exact:true}).waitFor({timeout:2000});
+      await sourceDialog.getByRole("button",{name:"Verify freshness",exact:true}).click({timeout:2000});
+      const verifyDialog=page.getByRole("dialog",{name:/Verify freshness for/});
+      assert.ok(await verifyDialog.getByText(/5 credits per returned post/).isVisible());
+      const sampleResult=await sourceDialog.evaluate(panel=>panel.timeline.item);
+      sampleResult.authors[0].freshness={status:"recovered",missed:2,verified_at:new Date().toISOString()};
+      const samplePath="**/connectors/"+sampleResult.id+"/actions";
+      let verificationRequest;
+      await page.route(samplePath,async route=>{
+        verificationRequest=route.request().postDataJSON();
+        await route.fulfill({json:sampleResult});
+      },{times:1});
+      await verifyDialog.getByRole("button",{name:"Check one paid page"}).click();
+      await sourceDialog.locator(".author-command").filter({hasText:/TwexAPI checked one page · 2 late posts/}).waitFor({timeout:3000});
+      assert.equal(verificationRequest.verify_freshness,true);
+      assert.equal(verificationRequest.author_url,sampleResult.authors[0].author_url);
       assert.ok(await sourceDialog.getByRole("heading",{name:"Historical archive",exact:true}).isVisible());
       assert.ok(await sourceDialog.locator(".sheet-head").getByText("Accepted / discovered",{exact:true}).isVisible());
       const originalViewport=page.viewportSize();
@@ -1845,6 +1862,14 @@ async function assertArchiveHttpInspector(page,publication){
         const [left,right]=await sourceDialog.locator(".sheet-pair>section").evaluateAll(nodes=>nodes.map(n=>n.offsetTop));
         assert.equal(left===right,width===1240);
         assert.ok(await sourceDialog.evaluate(el=>el.scrollWidth<=el.clientWidth+1),"Author sheet overflow at "+width);
+        await sourceDialog.evaluate(panel=>{
+          const {host,item,source,data}=panel.timeline;
+          renderAuthorTimeline(host,item,source,{...data,latest_saved_published_at:"2025-12-25T11:58:00Z"});
+          const saved=panel.querySelector(".author-latest-saved");
+          if(saved.scrollWidth>saved.clientWidth+1||saved.offsetHeight>parseFloat(getComputedStyle(saved).lineHeight)+1)
+            throw Error("Saved post date exceeded one line");
+          renderAuthorTimeline(host,item,source,data);
+        });
       }
       await page.setViewportSize(originalViewport);
       await sourceDialog.locator(".xt-flow").getByText(/2020/).first().waitFor({timeout:4000});
@@ -1853,7 +1878,13 @@ async function assertArchiveHttpInspector(page,publication){
         const date="2026-01-02T10:30:00Z";
         renderAuthorTimeline(host,item,source,{...data,latest_saved_published_at:date});
         const latest=panel.querySelector(".sheet-pair .author-latest-saved");
-        if(latest.innerText!==absoluteDate(date)||!latest.offsetHeight)throw Error("Missing saved post publication time");
+        if(latest.innerText!=="Latest "+shortDate(date)||!latest.offsetHeight)throw Error("Missing saved post publication time");
+        const recent=new Date(Date.now()-330*60000).toISOString();
+        renderAuthorTimeline(host,item,source,{...data,latest_saved_published_at:recent});
+        if(latest.innerText!=="Latest 5 h 30 min ago"||!latest.querySelector("time")?.title||
+           latest.offsetHeight>parseFloat(getComputedStyle(latest).lineHeight)+1)throw Error("Missing inline relative saved time");
+        if(!panel.querySelector('[data-author-command="verify"]')||!panel.innerText.includes("Post freshness"))
+          throw Error("Missing post freshness controls");
         renderAuthorTimeline(host,item,source,data);
       });
       await sourceDialog.getByLabel("More author actions").click();

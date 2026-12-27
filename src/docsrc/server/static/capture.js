@@ -1313,6 +1313,8 @@ function overviewIssues(data,now){
     if(!item.enabled)continue;
     if(item.poll_health){
       const health=item.poll_health,[state,tone]=xHealthBadge(health);
+      if(health.behind||health.suspected)
+        add("X / Twitter · Post freshness",freshnessSummary(health),null,overviewConnectorAction(item.kind),"warn",item.kind);
       if(tone==="danger"||tone==="warn")
         add("X / Twitter · "+state,xHealthDetail(health),null,overviewConnectorAction(item.kind),tone,item.kind);
       else if(Date.parse(item.provider_pause_until)>now)
@@ -1558,6 +1560,7 @@ function renderConnectorHealthTable(panel,pulse,now,openProvider){
     if(state!=="Polling"&&["discovering","admitting"].includes(item.phase))badge(title,"Polling","info");
     const parts=[`${item.active} / ${item.monitored} active`];
     if(item.poll_health?.retrying)parts.push(item.poll_health.retrying+" retrying");
+    if(item.poll_health?.behind||item.poll_health?.suspected)parts.push(freshnessSummary(item.poll_health));
     if(item.initial_backfills)parts.push(plural(item.initial_backfills,"initial backfill"));
     if(item.overdue_sources)parts.push(item.overdue_sources+" overdue");
     if(item.awaiting_intake)parts.push(item.awaiting_intake+" awaiting intake");
@@ -5349,8 +5352,9 @@ function renderAuthorTimeline(host,item,source,data,error=false){
   if(sheet){
     const latest=sheet.querySelector(".author-latest-saved");
     const published=data?.latest_saved_published_at;
-    pollText(latest,published?absoluteDate(published):error?"Unavailable":data?"No dated saves":"Loading…");
-    latest.title=published?exactDateFormat.format(new Date(published)):"";
+    latest.replaceChildren(published?dateStamp(published,"Latest "):error?"Latest unavailable":data?"No dated saves":"Latest …");
+    latest.title="Newest saved post by publication date"+(published?" · "+exactDateFormat.format(new Date(published)):"");
+    latest.setAttribute("aria-label",latest.title);
     const diagnostics=sheet.querySelector(".author-positions");
     diagnostics.replaceChildren();
     timelineActivity(diagnostics,item,source,data);
@@ -5494,7 +5498,7 @@ function timelineWindow(parent,item,source,trace,cost=null){
     append(range,"small",[start&&finish?connectorDateRange(start,finish):"",description].filter(Boolean).join(" · "));
   }
   band("Target",begin,end,"");
-  const reasons={continue:"Continued",crossed_window:"Stopped at window start",end:"End of results",
+  const reasons={continue:"Continued",crossed_window:"Stopped at window start",end:"End of results",sample_limit:"One-page verification limit",
     retry_empty:"Empty page · retry same cursor once",empty_end:"Empty page · stopped"};
   for(const page of pages){
     band("Page "+page.number,page.oldest,page.newest,[timelineProvider(page.backend),plural(page.returned,"post"),
@@ -5902,13 +5906,38 @@ function connectorMemberFailure(parent,item,source){
 function threadPreference(policy){
   return ({off:"Off",free:"FxTwitter",free_first:"FxTwitter first",paid_first:"TwexAPI first"})[policy];
 }
+function freshnessSummary(health){
+  return (health.suspected||0)+" suspected gaps · "+(health.behind||0)+" catching up · "+(health.recovered||0)+" with late posts";
+}
+function freshnessInfo(source){
+  const f=source.freshness||{};
+  const [label,tone,reason]=({
+    learning:["Learning","neutral","Waiting for 21 distinct publication times spanning at least a day."],
+    normal:["Typical","good","The gap since the latest eligible post fits this author's recent posting pattern."],
+    quiet:["Unusually quiet","neutral","This gap exceeds 95% of recent posting intervals."],
+    suspected:["Possible gap","warn",({empty:"Repeated empty timeline responses.",silence:"Longer silence than 99% of recent posting intervals.",
+      profile:"The cached post count rose while the eligible timeline stood still. Reposts can also raise this count."})[f.reason]],
+    verified:["Checked","good","The TwexAPI sample found no late posts. A single page cannot prove complete coverage."],
+    inconclusive:["Inconclusive","warn","TwexAPI returned no eligible posts. The previous live checkpoint was kept."],
+    behind:["Catching up","warn","TwexAPI found late posts. An earlier part of the window still needs checking."],
+    recovered:["Late posts","warn","TwexAPI found previously unseen posts in a completed window. Check intake outcomes below."],
+    protected:["Protected","neutral","Monitoring is on hold."]
+  })[f.status]||["—","neutral","No activity sample yet."];
+  return {label,tone,reason};
+}
+function verificationDue(item,source){
+  const at=source.routing?.check_at;
+  if(source.protected)return "On hold";
+  if(!source.routing||item.definition.settings.verification_hours===0)return "Paid verification off";
+  if(item.twexapi?.exhausted||!twexReady)return "Unavailable";
+  return !at?"No check scheduled":at>item.status_at?slotStamp(at):"Next eligible poll";
+}
 function connectorMemberDetails(parent,item,source,progress,inProgress,pending,desired){
   connectorMemberFailure(parent,item,source);
   connectorCollectionMetrics(parent,source);
   if(source.routing){
     const r=source.routing;
-    const check=source.protected?"On hold":!r.check_at?"Paid verification off":item.twexapi?.exhausted?"Suspended":
-      r.check_at>item.status_at?slotStamp(r.check_at):"Due";
+    const check=verificationDue(item,source);
     const retry=source.protected?"":r.until>item.status_at?slotStamp(r.until,"Retry FxTwitter "):
       r.until&&source.effective_backend==="twitter"?"FxTwitter retry first":"";
     connectorFacts(parent,[["Adaptive · next page",source.protected?"On hold":source.effective_backend==="twexapi"?"TwexAPI":"FxTwitter"],
@@ -6029,7 +6058,7 @@ function livePollView(item,run,history=false){
     pollDelay(Math.max(0,now-Date.parse(run.started_at)))+" elapsed";
   const route=find(archive?"archive_prepare":"discovery");
   const task=route?.lookahead?(archive?"Archive lookahead":"Backfill lookahead"):({backfill:"Backfill",live:"Live poll",gap:"Gap check",
-    recovery:"Date recovery",archive:"Archive step"})[route?.workload];
+    verification:"Freshness check",recovery:"Date recovery",archive:"Archive step"})[route?.workload];
   const preference=threadPreference(route?.thread_policy);
   const buffer=!run.outcome&&route?.workload==="backfill"&&watched?.backfill_queued_pages!=null&&
     route.thread_policy==="free_first"&&item.definition.settings?.archive_buffer_pages;
@@ -6616,6 +6645,7 @@ function connectorPollStatus(parent,item,running,focusedStamp=null,before=null){
     ["Last successful page",success?compactStamp(success):"Never"],
     ["Last attempt",attempt?compactStamp(attempt):"Never"]];
   if(health)facts.push(["Retrying",plural(health.retrying,"author")]);
+  if(health)facts.push(["Post freshness",freshnessSummary(health),health.suspected||health.behind?"warn":"neutral"]);
   facts.push(["Live poll overdue",monitored?overdue.length+" of "+plural(monitored,noun)+
     (worstOverdue?" · worst "+connectorMinutes(Math.ceil(worstOverdue/60)):""):initial.length?"Initial backfill":"No active sources",
     worstOverdue?"warn":null]);
@@ -6962,7 +6992,7 @@ async function authorCommand(card,action,send){
   if(!panel)return send();
   if(panel.command?.pending)return;
   const command=panel.command={action,pending:true,at:new Date().toISOString(),
-    message:({pause:"Pausing monitoring…",resume:"Resuming monitoring…",poll:"Poll requested…"})[action]};
+    message:({pause:"Pausing monitoring…",resume:"Resuming monitoring…",poll:"Poll requested…",verify:"Checking one TwexAPI page…"})[action]};
   preserveViewport(()=>showAuthorCommand(panel));
   try{
     command.message=await send()||"Request finished";
@@ -7095,7 +7125,7 @@ function authorSnapshot(parent,title,status,tone,value,note,metrics){
 }
 // Compose the open X inspector from the real controls and complete sections of
 // the watch list. The inline list stays compact and makes no timeline queries.
-function inspectXAuthor(panel,card,item,source,{poll,pause,remove,tier,status,inProgress}){
+function inspectXAuthor(panel,card,item,source,{poll,pause,remove,tier,status,inProgress,verify}){
   const job=source.archive,run=job?.search||job?.recovery,b=job?.search_buffer;
   const key="inspector:"+item.generation+":"+source.author_url+":";
   const header=card.querySelector(":scope > .panel-heading"),identity=header.firstElementChild;
@@ -7150,22 +7180,33 @@ function inspectXAuthor(panel,card,item,source,{poll,pause,remove,tier,status,in
   const next=document.createDocumentFragment();
   next.append(!item.enabled?"Connector paused":!source.enabled?"Monitoring paused":"Next poll ",
     item.enabled&&source.enabled?nextLivePoll(item,source,inProgress):""," · ",source.discovery?.latest_published_at?"Latest discovered ":"",latestPostValue(source));
-  const live=authorSnapshot(pair,"Live monitoring",status==="Monitoring"&&source.live_checked_at?"Up to date":status,
+  const info=freshnessInfo(source),f=source.freshness||{};
+  const live=authorSnapshot(pair,"Live monitoring",status==="Monitoring"&&source.live_checked_at?"On schedule":status,
     identity.querySelector(".state-pill")?.dataset.tone,inProgress?"Checking timeline…":checked,next,[
+      ["Post freshness",info.label+(f.missed&&["behind","recovered"].includes(f.status)?" · "+plural(f.missed,"late post"):""),info.tone],
       [source.window_begin?"Current live window":"Last live window",summary&&!summary.initial_backfill&&!summary.reconcile?
         [plural(summary.pages,"page"),formatNumber(summary.counts?.saved||0)+" saved",
           summary.counts?.replayed&&formatNumber(summary.counts.replayed)+" already known"].filter(Boolean).join(" · "):"—"],
       ["Recent activity",source.rate_per_day==null?"—":formatNumber(Math.round(source.rate_per_day*10)/10)+" posts / day"],
       ["Timeline / threads",[timelineProvider(source.effective_backend)||"—",threadPreference(source.thread_policy)].filter(Boolean).join(" / ")]]);
   live.querySelector(".sheet-value").title=liveCheckHelp(source);
-  const saved=append(live,"div","");
-  saved.title="Newest publication time among posts saved to the library by this source, including historical archives.";
-  append(saved,"div","Latest saved post").className="sheet-note";
-  append(saved,"div","Loading…").className="author-latest-saved sheet-value";
-  live.querySelector(".sheet-rows").before(saved);
+  live.querySelector(".sheet-rows dd").title=info.reason;
+  const saved=append(live,"div","Latest …");
+  saved.className="author-latest-saved sheet-value";
+  live.querySelector(".sheet-value").after(saved);
   const controls=panelActions(live);controls.classList.add("sheet-controls");
   poll.classList.add("primary");poll.dataset.authorCommand="poll";pause.dataset.authorCommand=pause.textContent.startsWith("Pause")?"pause":"resume";
   controls.append(poll,pause);
+  const check=button(controls,"Verify freshness",async()=>{
+    if(!await confirmDashboardAction("Verify freshness for "+connectorHandle(source)+"?",
+      "Check one recent TwexAPI timeline page now. This costs about "+(item.twex_result_costs?.page??5)+" credits per returned post, including reposts. New posts go through normal processing. Lookups and any subsequent catch-up polls may cost extra.",
+      "Check one paid page"))return;
+    if(panel.open)await authorCommand(panel.querySelector(".watched-author")||card,"verify",verify);
+  },"quiet");
+  check.dataset.authorCommand="verify";
+  check.disabled=!f.can_verify||inProgress||poll.disabled;
+  check.title=!twexReady?"Add a TwexAPI key to verify freshness.":item.twexapi?.exhausted?"TwexAPI credits exhausted.":
+    source.protected?"Account protected.":check.disabled?"Available after the live window finishes.":"Check one TwexAPI page using credits.";
   const feedback=append(live,"small",source.last_attempt?pollTime(source.last_attempt)+" · Last attempt":"Awaiting first attempt");
   feedback.className="author-command sheet-note";feedback.setAttribute("role","status");
   const held=source.protected||!item.enabled;
@@ -7248,6 +7289,17 @@ function inspectXAuthor(panel,card,item,source,{poll,pause,remove,tier,status,in
       cov.append(history);
     }
   }
+  const freshness=authorFold(content,key+"freshness","Post freshness",info.label);
+  quietText(freshness,info.reason);
+  const gap=value=>value==null?"—":connectorMinutes(Math.round(value/60));
+  connectorFacts(freshness,[
+    ["Newest eligible post",f.latest_at?dateStamp(f.latest_at):"—"],
+    ["Typical gap",gap(f.p50_seconds)],["95% of gaps within",gap(f.p95_seconds)],["99% of gaps within",gap(f.p99_seconds)],
+    ["Sample",plural(f.samples||0,"post")],["Profile count change",f.profile_delta==null?"—":"+"+formatNumber(f.profile_delta)],
+    ["Suspected since",f.status==="suspected"?dateStamp(f.suspect_since):"—"],
+    ["Last TwexAPI check",f.verified_at?dateStamp(f.verified_at):"—"],
+    ["Late posts found",f.missed==null?"—":formatNumber(f.missed)],["Automatic paid check",verificationDue(item,source)]]);
+  quietText(freshness,"Based on eligible posts seen during live polling, including staged and filtered items. Profile totals include reposts. A quiet period alone cannot prove a gap.");
   const results=authorFold(content,key+"outcomes","Collection outcomes",accepted?[ratio+" accepted",percent].filter(Boolean).join(" · "):"");
   results.append(metrics);
   // A live batch can also contain counts and pending-item links that aren't ladder steps.
@@ -7332,6 +7384,9 @@ function filterConnectorSources(panel,item,sources,noun){
   const filters=[["all","All "+plural,"Show all monitored "+plural,()=>true]];
   if(kind==="twitter"){
     if(sources.some(a=>a.protected))filters.push(["protected","Protected","Polling and archival on hold",a=>a.protected]);
+    filters.push(["suspected","Possible gap","Unusual silence, repeated empty pages or a changing profile count",a=>a.freshness?.status==="suspected","warn"],
+      ["late-posts","Late posts","A verification found previously unseen posts in the past day or catch-up is pending",
+        a=>["behind","recovered"].includes(a.freshness?.status),"warn"]);
     for(const [tier,label] of xPollTiers)
       filters.push(["tier-"+tier,label+" tier","Polling tier for this author",a=>xPollTier(a)===tier,"neutral"]);
   }else if(kind==="youtube")
@@ -7714,7 +7769,7 @@ function renderConnectorsContent(items,force=false){
     if(item.pending_configuration)quietText(header,"Configuration queued · "+(item.pending_batch?
       "Waiting for retained items to settle.":running?
       "Waiting for the current poll"+blockingAuthor+" to finish.":"Waiting for the scheduler to apply changes.")).classList.add("queued-change");
-    const act=async(action,digest=null,authorUrl=null)=>{
+    const act=async(action,digest=null,authorUrl=null,verify=false)=>{
       const busy=action==="poll"?connectorBusy:connectorControlsBusy;
       if(busy.has(item.generation)||action==="poll"&&connectorControlsBusy.has(item.generation))return;
       const sweep=action==="poll"&&watchList&&!authorUrl;
@@ -7728,7 +7783,7 @@ function renderConnectorsContent(items,force=false){
       if(!targets.length)return;
       const queues=new Map(),outcomes=new Map();
       for(const target of targets){
-        const service=target.effective_backend||(item.backend_telemetry?.length===1?item.backend_telemetry[0].id:"default");
+        const service=verify?"twexapi":target.effective_backend||(item.backend_telemetry?.length===1?item.backend_telemetry[0].id:"default");
         if(!queues.has(service))queues.set(service,[]);
         queues.get(service).push(target);
       }
@@ -7767,7 +7822,7 @@ function renderConnectorsContent(items,force=false){
           let pacingRetries=0;
           while(sameWorkspace()){
             result=await call("/api/v2/connectors/"+item.id+"/actions",
-              {revision,action,generation:item.generation,...(digest?{digest}:{}),...(url?{author_url:url}:{})});
+              {revision,action,generation:item.generation,...(verify?{verify_freshness:true}:{}),...(digest?{digest}:{}),...(url?{author_url:url}:{})});
             if(!sameWorkspace())return;
             if(action==="poll"&&!result.deferred_reason){
               if(sweep){
@@ -7842,7 +7897,9 @@ function renderConnectorsContent(items,force=false){
         const captionUploads=action==="poll"&&result?.definition?.kind==="youtube"?
           (sweep?result.authors:result.authors.filter(a=>a.author_url===authorUrl)).flatMap(a=>a.caption_queue||[]):[];
         const captionStatus=captionUploads.length?captionQueueSummary(captionUploads,result.definition.settings.caption_delay_seconds,connectorNow(result)):"";
-        const pollStatus=action==="poll"&&(result?.coverage==="continuation"?
+        const verified=verify&&result?.authors?.find(a=>a.author_url===authorUrl)?.freshness;
+        const pollStatus=verified?(verified.inconclusive?"TwexAPI returned no eligible posts. Freshness remains uncertain.":
+          "TwexAPI checked one page · "+plural(verified.missed||0,"late post")+(verified.status==="behind"?" · Catch-up due":"")):action==="poll"&&(result?.coverage==="continuation"?
           "Page processed. More pages remain in this window.":result?.last_completed_end?
           "Polling window finished through "+shortDate(result.last_completed_end)+".":"Collection page completed.");
         const message=sweep?summary()+(stop?" · "+stop:"")+(captionStatus?" · "+captionStatus:""):
@@ -8032,7 +8089,8 @@ function renderConnectorsContent(items,force=false){
         if(poll.disabled)poll.title="A poll or connector action is already in progress.";
         remove.disabled=!desiredAuthor;
         reattachWatchEditor(item,author,a,authorHeader);
-        a.inspectAuthor=panel=>inspectXAuthor(panel,a,item,author,{pause,poll,remove,tier,status,inProgress});
+        a.inspectAuthor=panel=>inspectXAuthor(panel,a,item,author,{pause,poll,remove,tier,status,inProgress,
+          verify:()=>act("poll",null,author.author_url,true)});
       }
       pausedTitle.textContent="Paused authors ("+pausedGroup.children.length+")";
       pausedSection.hidden=!pausedGroup.children.length;
@@ -8802,14 +8860,15 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
     const route=fields(routing);
     const mediaOptions=[["none","None"],["images","Images"],["videos","Videos"],["all","All"]];
     const backends=timelineChoices;
-    const backendHelp="FxTwitter live uses TwexAPI for fallback, periodic checks and archival. To enable TwexAPI, add a key in Settings → Credentials → API keys. Each backend has its own quota in Scheduler. A fresh poll checks credits when the request budget permits.";
+    const backendHelp="FxTwitter live uses TwexAPI for fallback, suspected gaps and archival. To enable TwexAPI, add a key in Settings → Credentials → API keys. Each backend has its own quota in Scheduler.";
     const backend=control(route,"Timeline backend",values.backend||"fxtwitter",{choices:backends});
     for(const option of backend.querySelectorAll("option[value=twexapi],option[value=adaptive]"))option.disabled=!twexReady;
     const hybrid=control(route,"Post/thread lookup backend",String(values.hybrid_threads??false),{choices:lookupChoices});
-    const verification=choiceSlider(fields(routing,1),"Adaptive paid verification",[0,1,3,6,12,24,48,72,168],
-      twitterSetting(values,"verification_hours"),v=>!v?"Off":v===24?"Daily":v===168?"Weekly":"Every "+v+" h");
+    const wait=twitterSetting(values,"verification_hours");
+    const verification=choiceSlider(fields(routing,1),"Adaptive paid verification",[0,24,48,72,168],
+      wait?Math.max(24,wait):0,v=>!v?"Off":"After "+v+" h");
     numericFields.push({key:"verification_hours",...verification});
-    help(verification.input,"Sample recent posts on the next due poll. Off disables periodic checks. Failure fallback and historical requests can still use credits.");
+    help(verification.input,"Check one TwexAPI page only after a possible gap persists this long. Off disables automatic checks. Failure fallback and historical requests can still use credits.");
     help(backend,backendHelp);
     const toggles=fields(routing,1);toggles.classList.add("x-toggles");
     const adaptive=control(toggles,"Adaptive polling",values.adaptive_polling??true,{type:"checkbox"});

@@ -315,6 +315,7 @@ class ArchiveRangeInput(Strict):
 
 
 class ConnectorControlInput(Strict):
+    verify_freshness: bool=Field(default=False,strict=True)
     archive_options: ArchiveOptions | None=None
     archive_range: ArchiveRangeInput | None=None
     revision: int=Field(ge=1)
@@ -1377,6 +1378,8 @@ class Handler(BaseHTTPRequestHandler):
         match=re.fullmatch(r"/api/v2/connectors/([A-Za-z0-9_-][A-Za-z0-9_.:-]{0,127})/actions",path)
         if match and post:
             m=self._model(ConnectorControlInput)
+            if m.verify_freshness and (m.action!="poll" or not m.author_url or not m.generation):
+                raise ValueError("Select an X author and generation to verify freshness.")
             if m.archive_options is not None and m.action not in ("archive_start","archive_start_full","archive_update","archive_resume"):
                 raise ValueError("Archive settings require a regular archive.")
             if (m.archive_range is not None)!=(m.action=="archive_start_range"):
@@ -1400,7 +1403,7 @@ class Handler(BaseHTTPRequestHandler):
                 # Manual and automatic backfill share the writer's lookahead registrations.
                 scheduler=getattr(app,"connector_scheduler",None) or scheduler
                 result=yield from scheduler.poll_steps(actor,match[1],expected_revision=m.revision,expected_generation=m.generation,
-                                      author_url=m.author_url,mutate=mutate)
+                                      author_url=m.author_url,mutate=mutate,verify=m.verify_freshness)
             elif m.action=="discard_pending":
                 if m.digest is None:
                     raise ValueError("batch confirmation digest required")

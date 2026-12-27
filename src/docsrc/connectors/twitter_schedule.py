@@ -15,7 +15,7 @@ from math import ceil
 from docsrc.acquisition.tweet_timeline import canonical_author
 from docsrc.acquisition.twex import PREFIX as TWEX_PREFIX
 from docsrc.core.models import fingerprint
-from . import rate_limits
+from . import rate_limits, twitter_freshness
 from .base import ScheduleDefinition
 from .twitter import (TwitterAccount,TwitterSettings,DEFAULT_PAGE_GAP_SECONDS,
                       DEFAULT_BACKOFF_INITIAL_SECONDS,DEFAULT_BACKOFF_MAX_SECONDS,POLL_TIERS,PollTier)
@@ -241,13 +241,20 @@ def project_route(definition,config,account,state,now):
     initial=not state.get("last_completed_end") and not state.get("shared_head") and effective_initial(definition,account)[0]=="backfill"
     if state.get("window_begin"):
         initial=window.get("initial_backfill") or window.get("reconcile")
-    # Replace any old activity-based deadline. Recompute on configuration edits.
-    schedule_check(routing,config,now)
-    retry_free=routing.get("until","~")<=stamp(now)
+    # Retire the old unconditional daily timer, including persisted deadlines.
+    routing.pop("check_at",None)
+    if (due:=twitter_freshness.check_at(state,config)) and twitter_freshness.available(state,False):
+        routing["check_at"]=due
     state["adaptive_paid"]=bool(initial or routing.get("until","")>stamp(now)
-        or (not retry_free and routing.get("check_at","~")<=stamp(now))
+        or verification_due(state,now)
         or (state.get("history_retry") and not state["history_retry"].get("blocked"))
         or state.get("verify_due"))
+
+
+def verification_due(state,now):
+    # The first poll after an author cooldown always probes FxTwitter.
+    route=state.get("routing",{})
+    return not route.get("until") and route.get("check_at","~")<=stamp(now)
 
 
 def adaptive_failure(state,now):
@@ -258,34 +265,16 @@ def adaptive_failure(state,now):
     route["fallbacks"]=route.get("fallbacks",0)+1
 
 
-def schedule_check(route,config,now):
-    if not config.verification_hours:
-        route.pop("check_at",None)
-        route.pop("check_start",None)
-        return
-    start=route.setdefault("check_start",stamp(now))
-    route["check_at"]=stamp(datetime.fromisoformat(start)+timedelta(hours=config.verification_hours))
-
-
-def check_lookback(state,config):
-    # Sample about one recent page. A daily check must not buy a prolific
-    # author's entire day. The ordinary live window still takes precedence.
-    hours=max(1,360/max(1,state.get("rate_per_day") or 1))
-    return timedelta(hours=min(config.verification_hours,24,hours))
-
-
-def adaptive_success(state,window,now,config):
+def adaptive_success(state,window,now):
     route=state.setdefault("routing",{})
     if window.get("backend")=="twexapi":
         route["check_start"]=stamp(now)
-        schedule_check(route,config,now)
         if window.get("spot_check"):
             route["checks"]=route.get("checks",0)+1
             route["missed"]=route.get("missed",0)+window.get("late_discoveries",0)
     elif window.get("backend")=="twitter" and not window.get("initial_backfill") and not state.get("adaptive_paid"):
         route.pop("until",None)
         route["failures"]=0
-        schedule_check(route,config,now)
 
 
 def resume_paid_backfill(state):

@@ -1241,7 +1241,7 @@ const desk=(()=>{
       ["Failures",s=>s.failure_count],
       ["Routing",s=>humanLabel(sourceRouting(s,item).mode||"")],
     ];
-    if(kind==="twitter")columns.splice(2,0,["Tier",s=>xPollTier(s)]);
+    if(kind==="twitter")columns.splice(2,0,["Freshness",s=>freshnessInfo(s).label],["Tier",s=>xPollTier(s)]);
     if(item.backend_telemetry?.length>1){
       const label=id=>id==="adaptive"?"Adaptive":item.backend_telemetry.find(b=>b.id===id)?.label||"—";
       columns.splice(2,0,["Backend",s=>label(s.configured_backend)+(s.backend_override?" · override":" · default")],
@@ -1276,7 +1276,7 @@ const desk=(()=>{
     const all=append(append(head,"th",""),"input","");all.type="checkbox";all.setAttribute("aria-label","Select visible sources");
     const visible=columns.filter(([name])=>!state.hide.includes(name));
     // Derive widths from the column definition, never the current values.
-    const widths={"Source":185,"Status":125,"Backend":145,"Last used":145,"Tier":105,
+    const widths={"Source":185,"Status":125,"Freshness":166,"Backend":145,"Last used":145,"Tier":105,
       "Last live check":150,"Next live poll":165,"Latest post":150,"Historical coverage":190,"Added":150,"Routing":150};
     const cols=document.createElement("colgroup");
     table.prepend(cols);
@@ -1328,6 +1328,9 @@ const desk=(()=>{
           tr.statusLabel=label;
           const pill=badge(cell,label,label==="Failed"?"danger":label==="Enabled"?"good":["Live poll overdue","Protected"].includes(label)?"warn":"neutral");
           if(source.error_code)pill.title=connectorDiagnostic(source.error_code,source.last_poll_error?.detail);
+        }else if(name==="Freshness"){
+          const {tone,reason}=freshnessInfo(source);
+          badge(cell,value,tone).title=reason;
         }else if(name==="Next live poll"){
           cell.append(nextLivePoll(item,source,source.backend_active||item.progress?.account===source.author_url&&["discovering","admitting"].includes(item.progress.phase)));
         }else if(name==="Last live check"){

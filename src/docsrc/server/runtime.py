@@ -383,6 +383,7 @@ def serve(state: Path,port: int=8765, *, lan: str | None=None, authentication: s
         app=Application(lib,credentials,Sessions(credentials,trusted=authentication=="trusted"),
                         uuid4().hex,secrets.token_urlsafe(32),authentication,semantic_scheduler,
                         live_polls=scheduler.live_polls,inbox_classifications=inbox_classifications,connector_scheduler=scheduler)
+        scheduler.twitter_counts=app.source_profiles.twitter_counts
         descriptor=installation.state/DESCRIPTOR
         socket_path=installation.state/SOCKET
         for path,is_socket in ((descriptor,False),(socket_path,True)):
