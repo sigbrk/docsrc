@@ -204,6 +204,8 @@ def _publish_copy(library,actor,collection,copy: _TransientCopy,*,candidate_id,r
     profile=delivery_source_profile(db,collection,actor.id,request_id,candidate_id=candidate_id)
     if profile:
         assessment["extensions"]={**assessment.get("extensions",{}),"source_profile/v1":profile}
+    if thread := delivery.tweet_thread(packet):
+        assessment["extensions"] = {**assessment.get("extensions", {}), "tweet_thread/v1": thread}
     delivery.store_assessment(db,collection,event["id"],assessment,manifest=entries,variant="transient")
     db.execute("UPDATE delivery_ext_transients SET state='owned',event_id=? WHERE version_id=?",(event["id"],copy.version_id))
     delivery.offer_matching(db,collection,event["id"],stamp,archived=False,wait=True)

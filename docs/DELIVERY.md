@@ -204,6 +204,14 @@ is the actual predecessor version ID or null, preserved even when current-only
 backfill skips historical versions. Consumers must not invent missing predecessors
 or silently assert complete research lineage.
 
+Native X thread deliveries may include `event.assessment.extensions["tweet_thread/v1"]`.
+The verified `focal_id` selects one post in `posts` even when later posts by the same
+author follow it. Each entry has a status `id`, `author` handle, inclusive one-based
+`line` and `end_line` in the Markdown body (excluding the managed header and its
+separator), and nullable `published_at`, `reply_to` and embedded `quote_id`. These
+describe available posts only. Earlier deliveries retain their original digests.
+Consumers must check boundaries against the delivered text before using them.
+
 New accepted events with a verified monitored-source binding may include this
 optional entry under `event.assessment.extensions`.
 

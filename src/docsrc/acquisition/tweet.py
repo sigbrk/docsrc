@@ -19,7 +19,7 @@ from .progress import report
 from .render import markdown_text
 from .tweet_fetch import (LIVE_TWEET_SETTINGS, LiveTweetFetcher, image_request_url,
                           live_check_http_url, live_http, live_media_extension)
-from .tweet_identity import live_status_id, normalize_twitter_author_key, canonical_tweet_identity, live_match_evidence
+from .tweet_identity import live_status_id, live_node_id, live_date_fields, normalize_twitter_author_key, canonical_tweet_identity, live_match_evidence
 
 MAX_REQUESTS = 48
 MEDIA_TYPES = {
@@ -278,6 +278,22 @@ def tweet(locator: str, *, record: Artifact | None = None, include_thread: bool 
         record["reply_thread_attempted"] = True
     if len(data["thread_texts"]) > 1:
         record["thread_rendering"] = "author-aware-v1"
+        # Keep post boundaries stable when logical media links become file paths.
+        posts = []
+        line = 1
+        for node, text in zip(fetcher.thread_nodes_rendered, data["thread_texts"], strict=True):
+            parent, _ = fetcher.parent(node)
+            _, timestamp = live_date_fields(node.get("created_at"), True)
+            posts.append({
+                "id": live_node_id(node), "line": line, "end_line": line + text.count("\n"),
+                "author": normalize_twitter_author_key((node.get("author") or {}).get("screen_name")),
+                "reply_to": parent if re.fullmatch(r"[0-9]{1,25}", parent) else None,
+                "quote_id": live_node_id(node.get("quote")) or None,
+                "published_at": timestamp,
+            })
+            line = posts[-1]["end_line"] + 2
+        if all(p["id"] for p in posts) and len({p["id"] for p in posts}) == len(posts):
+            record["thread"] = {"focal_id": status_id, "posts": posts}
     assets.append(Artifact("provenance", "observation.json", "application/json",
                            json.dumps(record, ensure_ascii=False, sort_keys=True,
                                       separators=(",", ":")).encode()))

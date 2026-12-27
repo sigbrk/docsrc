@@ -19,7 +19,7 @@ from uuid import uuid4
 from .collections import require_collection_writable
 from .commands import Actor, Conflict, CoreError, IntegrityError, IntakeBlocked
 from .filesystem import forward_video_limit
-from .models import fingerprint
+from .models import DocumentPacket, fingerprint
 
 if TYPE_CHECKING:
     from .library import Library
@@ -143,6 +143,20 @@ def normalize_context(value):
 
 def context_bytes(text):
     return ("# User context\n\n"+text+"\n").encode("utf-8")
+
+
+def tweet_thread(packet: DocumentPacket) -> dict | None:
+    """Project only the native renderer's public post map, never raw observation data."""
+    if packet.identity.namespace != "tweet_status" or packet.provenance.producer != "native-tweet-fetch":
+        return None
+    for asset in packet.assets:
+        if (asset.role, asset.name) == ("provenance", "observation.json"):
+            thread = json.loads(asset.data).get("thread")
+            if thread and thread["focal_id"] == packet.identity.external_id:
+                keys = ("id", "author", "line", "end_line", "reply_to", "quote_id", "published_at")
+                return {"focal_id": thread["focal_id"],
+                        "posts": [{k: post[k] for k in keys} for post in thread["posts"]]}
+    return None
 
 
 def _assessment_record(db,collection,event):

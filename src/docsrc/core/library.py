@@ -616,7 +616,9 @@ class Library:
                 verify(target,entry["sha256"],entry["size"])
             if content is not None:
                 write_new(work / str(index), content)
+        from .delivery import tweet_thread
         plan = {
+            "tweet_thread": tweet_thread(packet),
             "actor": actor.id, "collection": request.collection, "request_id": request.request_id,
             "document_id": document_id, "version_id": version_id, "identity": asdict(canonical),
             "observed_identity": observed_identity, "previous": previous,
@@ -785,6 +787,8 @@ class Library:
                 assessment=accepted_assessment(self.db,plan["collection"],plan["actor"],plan["request_id"],
                                                plan["metadata"],plan["provenance"]["observed_at"])
                 profile=delivery_source_profile(self.db,plan["collection"],plan["actor"],plan["request_id"])
+                if plan.get("tweet_thread"):
+                    assessment.setdefault("extensions", {})["tweet_thread/v1"] = plan["tweet_thread"]
                 if profile:
                     assessment.setdefault("extensions",{})["source_profile/v1"]=profile
                 if archive_forward:

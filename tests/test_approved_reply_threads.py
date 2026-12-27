@@ -63,6 +63,17 @@ class ApprovedReplyThreadTest(unittest.TestCase):
         self.assertNotIn(b"A later edit",body)
         self.assertIn(b"Partial conversation capture",body)
 
+    def assert_delivery_thread(self, lib):
+        assessment, = lib.db.execute("SELECT assessment FROM delivery_ext_assessments").fetchone()
+        thread = json.loads(assessment)["extensions"]["tweet_thread/v1"]
+        self.assertEqual(thread["focal_id"], "42")
+        posts = thread["posts"]
+        self.assertEqual([p["id"] for p in posts], ["40", "41", "42", "43"])
+        self.assertEqual(posts[2]["reply_to"], "41")
+        self.assertEqual(posts[3]["author"], "fixture")
+        self.assertGreater(posts[3]["line"], posts[2]["line"])
+        self.assertNotIn("argument", str(thread))
+
     def assert_forwarded(self, lib, *, partial=False):
         row, = lib.db.execute("SELECT * FROM delivery_ext_transients")
         body = transient.read(lib,row,next(a for a in transient.manifest(row) if a["role"]=="markdown"))
@@ -72,6 +83,7 @@ class ApprovedReplyThreadTest(unittest.TestCase):
             self.assertIn(b"Partial conversation capture",body)
         else:
             self.assert_conversation(body)
+            self.assert_delivery_thread(lib)
 
     def test_generic_preview_then_promote_reads_thread_once(self):
         with open_installation(self.state) as (installation,db):
@@ -91,6 +103,7 @@ class ApprovedReplyThreadTest(unittest.TestCase):
             self.assertEqual(calls.count("/2/thread/42"),1)
             document,=lib.list(LOCAL_OWNER)
             self.assertEqual(document["external_id"],"42")
+            self.assert_delivery_thread(lib)
             self.assert_conversation(lib.read_markdown(LOCAL_OWNER,document["document_id"]))
 
     def test_forward_unprepared_reply_saves_conversation_without_archiving(self):

@@ -456,6 +456,7 @@ class LiveTweetFetcher:
         if not normalize_twitter_author_key(handle):
             handle = twitter_key_from_url(canonical_url)
         self.focal = focal
+        self.thread_nodes_rendered = thread
         date, iso = live_date_fields(focal.get('created_at'), self.settings['includeTweetDate'])
         return dict(url=canonical_url, author_name=author.get('name') or handle or 'Unknown',
                     author_screen_name=handle, author_url='https://x.com/'+handle if handle else '',
