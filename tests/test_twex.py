@@ -241,9 +241,59 @@ class TwexTest(unittest.TestCase):
         self.assertEqual(metrics["oldest"],"2026-01-02T00:00:00+00:00")
         self.assertEqual(metrics["newest"],"2026-01-03T00:00:00+00:00")
         self.assertNotIn("private-token",str(service))
+        self.assertEqual(item["authors"][0]["timeline_sample"],dict(pages=1,returned=2,reposts=2))
+        self.assertEqual(item["twex_result_costs"],{"page":5,"search":15})
         search=twex.normalize(twex.SEARCH,{"data":rows[::-1],"has_next_page":False},{},include_reposts=True)["page_metrics"]
         self.assertEqual(search["signature"],metrics["signature"])
         self.assertEqual((search["filtered_reposts"],search["estimated_credits"]),(0,30))
+        self.assertEqual(search["reposts"],2)
+        self.assertTrue(search["dated_search"])
+
+    def test_live_sample_counts_included_reposts_once_across_restarts(self):
+        self.s.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",settings={"accounts":[
+            {"author_url":"https://x.com/Fixture","media":"none","include_reposts":True,
+             "include_thread":False},{"author_url":"https://x.com/Other","enabled":False}]}))
+        self.s.get=lambda *_:page(dict(node(40),text="RT @other: forwarded"),node(41))
+        for _ in range(2):
+            view=self.poll()
+            self.assertEqual(view["authors"][0]["timeline_sample"],dict(pages=1,returned=2,reposts=1))
+            self.assertEqual(view["authors"][1]["timeline_sample"],dict(pages=0,returned=0,reposts=0))
+            # After the short request history rolls off, the sample is still available.
+            with self.db:
+                self.db.execute("UPDATE connector_runtime SET counts=json_remove(counts,'$.backend_metrics','$.live_polls')")
+            self.s=Scheduler(self.s.library,get=self.s.get,clock=lambda:self.now)
+            self.assertEqual(self.s.list(LOCAL_OWNER)[0]["authors"][0]["timeline_sample"],view["authors"][0]["timeline_sample"])
+        self.assertEqual(self.calls,[])
+
+    def test_existing_timeline_samples_and_bounded_history(self):
+        from docsrc.connectors import twitter_samples
+        key="https://x.com/fixture"
+        at=NOW.isoformat()
+        def metrics(signature,n,filtered,cost):
+            return dict(signature=signature,returned=n,filtered_reposts=filtered,estimated_credits=cost)
+        live=metrics("poll",5,0,0)
+        archived=metrics("archive",10,8,50)
+        root={"author_schedule":{key:{"created_at":at}},
+              "backend_metrics":{"twexapi":{"recent":[
+                  dict(at=at,source=key,timeline=archived),
+                  dict(at=at,source=key,timeline=metrics("search",10,0,150)),
+                  dict(at=at,source="https://x.com/other",timeline=metrics("other",5,0,25)),
+                  dict(at=(NOW-timedelta(days=1)).isoformat(),source=key,timeline=metrics("prior",1,1,5))]}},
+              "live_polls":[dict(started_at=at,source=key,steps=[dict(timeline=live)])]}
+        def sample(include=False):
+            return twitter_samples.summary(root,key,{"last_page":archived},include)
+        self.assertEqual(sample(),dict(pages=2,returned=15,reposts=8))
+        self.assertEqual(sample(True),dict(pages=1,returned=10,reposts=8))
+        twitter_samples.record(root,key,dict(live,reposts=2))
+        twitter_samples.record(root,key,dict(archived,reposts=8))
+        twitter_samples.record(root,key,dict(returned=0,estimated_credits=5))
+        twitter_samples.record(root,key,dict(archived,signature="search",dated_search=True,reposts=8))
+        root.pop("backend_metrics")
+        root.pop("live_polls")
+        self.assertEqual(sample(True),dict(pages=2,returned=15,reposts=10))
+        for i in range(twitter_samples.MAX_PAGES+1):
+            twitter_samples.record(root,key,dict(live,signature=str(i),reposts=0))
+        self.assertEqual(sample(),dict(pages=twitter_samples.MAX_PAGES,returned=5*twitter_samples.MAX_PAGES,reposts=0))
 
     def test_staged_save_uses_selected_author(self):
         from docsrc.core.commands import ReviewCommand
@@ -1482,6 +1532,7 @@ class TwexTest(unittest.TestCase):
         job=self.complete_range()
         self.assertEqual(job["counts"]["saved"],1)
         self.assertEqual(job["recovery_history"][0]["status"],"completed")
+        self.assertEqual(self.s.list(LOCAL_OWNER)[0]["authors"][0]["timeline_sample"],dict(pages=0,returned=0,reposts=0))
         self.assertFalse(self.db.execute("SELECT 1 FROM admission_decisions").fetchone())
         self.s=Scheduler(self.s.library,get=self.fx,clock=lambda:self.now)
         resumed=self.s.archives.control(LOCAL_OWNER,item["id"],"https://x.com/Fixture","archive_start",
@@ -2379,7 +2430,9 @@ class TwexTest(unittest.TestCase):
             self.assertEqual(next_job["pending"],1)
             self.assertEqual(next_job["last_page"]["selected"],1)
             self.assertNotEqual(metrics["signature"],next_job["last_page"]["signature"])
-            services=self.s.list(LOCAL_OWNER)[0]["backend_telemetry"]
+            view=self.s.list(LOCAL_OWNER)[0]
+            self.assertEqual(view["authors"][0]["timeline_sample"],dict(pages=2,returned=3,reposts=2))
+            services=view["backend_telemetry"]
             recent=next(b["recent"] for b in services if b["id"]=="twexapi")
             self.assertEqual([r["timeline"]["number"] for r in recent if r["phase"]=="timeline"],[2,1])
         self.assertEqual(self.calls,[twex.BALANCE])

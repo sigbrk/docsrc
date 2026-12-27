@@ -457,6 +457,24 @@ uses the entire balance independently. Billing assumptions are 5 credits per
 timeline result, 5 per thread or status lookup and 15 per dated search result,
 with a minimum of one result for successful empty pages.
 
+**TwexAPI · full history estimate** appears under **Historical archival** on
+each X author card, even before starting a job. It uses the cached profile total
+and up to 64 distinct nonempty timeline pages from that author's live polls
+and archives on either backend. It makes no sampling requests. Docsrc reuses
+available page summaries from earlier versions and retains new page counts
+and fingerprints across restarts. Dated searches are excluded because X can
+filter reposts before returning the results. Matching page fingerprints count
+once. Different pages can overlap, so the sample size counts returned rows.
+
+The card applies the observed repost share to the full profile total. Timeline
+crawling costs 5 credits per post including reposts. Dated search costs 15 per
+result and can exclude reposts, making it cheaper when more than two thirds of
+posts are reposts. With **Include reposts** enabled, both estimates use the
+entire post count. Unknown estimates appear as a dash. The comparison covers
+listing an account from scratch and excludes lookups, retries and empty pages.
+Posting habits and provider coverage can vary over time. The estimate never
+changes the selected method or starts a job.
+
 **Timeline page** in the progress ladder and the backend request log shows the
 pagination step, the number of rows returned before filtering, RTs excluded
 locally, the date range of available post timestamps and the estimated charge

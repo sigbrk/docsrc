@@ -3764,11 +3764,60 @@ function recoverySummary(counts){
     ["transient","forwarded"],["skipped","skipped"]].filter(([k])=>k==="saved"||counts[k])
     .map(([k,label])=>formatNumber(counts[k])+" "+label).join(" · ");
 }
+function archiveEstimate(total,sample,includeReposts,costs){
+  const known=Number.isSafeInteger(total)&&total>=0;
+  const share=sample.returned?sample.reposts/sample.returned:null;
+  const originals=!known?null:total===0?0:share==null?null:
+    Math.round(total*(sample.returned-sample.reposts)/sample.returned);
+  const searchRows=includeReposts&&known?total:originals;
+  const timeline=known?total*costs.page:null;
+  const search=searchRows==null?null:searchRows*costs.search;
+  return {share,originals,reposts:originals==null?null:total-originals,timeline,search};
+}
+function archiveEstimatePanel(parent,item,source,desired){
+  const sample=source.timeline_sample,costs=item.twex_result_costs;
+  if(!sample||!costs)return;
+  const total=sourceProfile(twitterEndpoint(source)).statuses_count;
+  const include=!!desired?.include_reposts;
+  const {share,originals,reposts,timeline,search}=archiveEstimate(total,sample,include,costs);
+  const box=append(parent,"section","");
+  box.className="archive-estimate";
+  const title="TwexAPI · full history estimate";
+  box.setAttribute("aria-label",title);
+  const heading=append(box,"h5",title);
+  if(timeline&&search){
+    const diff=Math.abs(timeline-search);
+    const comparison=diff?(search<timeline?"Dated search":"Timeline crawl")+" saves about "+formatNumber(diff)+" credits":
+      "Same estimated cost";
+    append(heading,"span",comparison);
+  }
+  const detail=(value,note)=>{
+    const pair=document.createDocumentFragment();
+    pair.append(value);
+    append(pair,"small",note);
+    return pair;
+  };
+  const count=(n,unit)=>formatNumber(n)+" "+unit+(n===1?"":"s");
+  const charge=n=>n==null?"—":formatNumber(n)+" credits";
+  const onlyReposts=total>0&&search===0;
+  connectorFacts(box,[
+    ["Timeline sample",detail(count(sample.returned,"post")+" · "+count(sample.pages,"page"),
+      share==null?"Awaiting timeline data":count(sample.reposts,"repost")+" ("+formatNumber(Math.round(share*1000)/10)+"%)")],
+    ["Estimated breakdown",detail(reposts==null?"—":count(reposts,"repost"),
+      timeline==null?"Profile total unavailable":originals==null?"Needs a repost sample":formatNumber(originals)+" originals + replies")],
+    ["Timeline crawl",detail(charge(timeline),costs.page+" per post incl. reposts"),timeline!=null&&timeline<search?"good":null],
+    ["Dated search",detail(onlyReposts?"≥"+charge(costs.search):charge(search),
+      onlyReposts?"Only reposts sampled":costs.search+" per result "+(include?"incl. reposts":"excl. reposts")),
+      search&&search<timeline?"good":null]
+  ]);
+  quietText(box,"Listing only. Excludes lookups, retries and empty pages. The sample may differ from the full history.");
+}
 function archiveStatus(parent,item,source,desired){
   if(!Object.prototype.hasOwnProperty.call(source,"archive"))return;
   const job=source.archive;
   const section=statSection(parent,"Historical archival");
   archiveControls(panelActions(section),item,source,desired);
+  if(item.definition.kind==="twitter")archiveEstimatePanel(section,item,source,desired);
   if(job?.status==="paused"&&job.replay_pause)
     quietText(section,job.searched_to?"Search reached "+absoluteDate(job.searched_to)+". Continue with search for older dates. Retrying the original timeline may overlap these dates.":
       replayWarning(job.replay_pause,"archive")+(job.search_before?" Continue with search to go further back.":"")).classList.add("warning-text");

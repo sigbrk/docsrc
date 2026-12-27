@@ -53,7 +53,7 @@ from . import backend_metrics
 from .registry import CONNECTORS, backends, backend_lanes, discovery_scope, validate
 from .live import LivePoll, LivePolls, MAX_INSTANCES
 from . import twitter_schedule as ts
-from . import twitter_activity, twitter_health
+from . import twitter_activity, twitter_health, twitter_samples
 from . import watch_schedule as ws
 from .youtube import caption_queue
 from .rss import receipt_key as rss_receipt_key, publication_date as rss_publication_date
@@ -856,6 +856,7 @@ class Scheduler:
             extra.update(authors=authors,classifier_revision=policy_revision,
                          removed_author_intake={k:v for k,v in removed.items() if v>0})
             if definition["kind"]=="twitter":
+                extra["twex_result_costs"]={k:twex.usage.estimate(k,1) for k in ("page","search")}
                 providers=set()
                 timings={}
                 legacy=None
@@ -865,6 +866,8 @@ class Scheduler:
                     AND json_extract(plan,'$.buffered_for') IS NOT NULL GROUP BY 1""",(row["id"],)))
                 for source,account in zip(authors,config.accounts):
                     member=schedules[ws.member_key(account)]
+                    source["timeline_sample"]=twitter_samples.summary(
+                        accounting,ws.member_key(account),source.get("archive"),account.include_reposts)
                     source["backfill_queued_pages"]=buffered.get(ws.member_key(account),0)
                     source["timeline_checked"]=member.get("timeline_checked",{})
                     source["protected"]=member.get("protected",False)

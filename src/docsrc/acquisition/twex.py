@@ -309,6 +309,8 @@ def normalize(url: str, obj: dict, payload: dict | list, *, include_reposts=Fals
             raise ValueError
         cost = usage.estimate("page" if url == PAGE else "search", len(rows))
         metrics=page_metrics(rows,include_reposts,credits=cost)
+        if url == SEARCH:
+            metrics["dated_search"] = True
         if not rows:
             metrics["has_more"]=more
         return {"code": 200, "results": nodes, "page_metrics": metrics,

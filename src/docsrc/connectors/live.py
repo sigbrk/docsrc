@@ -17,7 +17,7 @@ from uuid import uuid4
 from docsrc.acquisition.network import Redirect, failure_detail
 from docsrc.acquisition.provider_read import request_observer
 from docsrc.core.models import fingerprint
-from . import backend_metrics
+from . import backend_metrics, twitter_samples
 from .http_diagnostics import http_failure, http_failure_cutoff, record_http_failure
 
 MAX_INSTANCES = 100
@@ -122,7 +122,7 @@ class LivePolls:
                 self.history[key] = deque((run for run in runs if run["finished_at"] > cutoff), maxlen=self.limit)
             self.persist(key)
 
-    def persist(self, key, response=None, attempt=None):
+    def persist(self, key, response=None, attempt=None, timeline=None):
         # Only the writer touches SQLite. Never wait for it holding the reader
         # lock, or commit unrelated work if a caller already has a transaction.
         if self.db is None or self.db.in_transaction:
@@ -131,7 +131,7 @@ class LivePolls:
         where = " WHERE instance_id=(SELECT id FROM connector_instances WHERE collection=? AND generation=?)"
         try:
             with self.db:
-                if response or attempt:
+                if response or attempt or timeline:
                     # Include failed lookups that the adapter handled internally
                     # (e.g. a recovered thread request or archive fallback).
                     row = self.db.execute("SELECT counts FROM connector_runtime" + where, key).fetchone()
@@ -139,6 +139,8 @@ class LivePolls:
                         accounting = json.loads(row[0])
                         if response:
                             record_http_failure(accounting, response, self.clock())
+                        if timeline:
+                            twitter_samples.record(accounting, *timeline)
                         if attempt:
                             backend_metrics.record(accounting, *attempt)
                         accounting["live_polls"] = runs
@@ -354,12 +356,17 @@ class LivePoll:
         with self.owner.lock:
             slot = ("timeline", self.services.get(host))
             entry = self.steps.get(slot)
-            if (self.id not in self.owner.active or not entry or entry["host"] != host
-                    or entry.get("status") != 200 or entry.get("api_status")):
+            if self.id not in self.owner.active or self.kind != "twitter":
                 return
-            self.steps[slot] = dict(entry, timeline=dict(metrics, number=number))
-            attempt = self._attempt(self.steps[slot], True)
-        self.mutate(lambda: self.owner.persist(self.key, attempt=attempt))
+            # A custom transport can provide decoded pages without HTTP diagnostics.
+            attempt = None
+            if entry:
+                if entry["host"] != host or entry.get("status") != 200 or entry.get("api_status"):
+                    return
+                self.steps[slot] = dict(entry, timeline=dict(metrics, number=number))
+                attempt = self._attempt(self.steps[slot], True)
+            timeline = (self.info["source"], metrics)
+        self.mutate(lambda: self.owner.persist(self.key, attempt=attempt, timeline=timeline))
 
     def _attempt(self, entry, correction=False):
         service = self.services.get(entry["host"], self.kind if not self.services else None)

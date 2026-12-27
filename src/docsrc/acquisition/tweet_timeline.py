@@ -386,20 +386,21 @@ class TimelinePage:
 def page_metrics(rows, include_reposts, *, credits=0):
     """Describe the raw page before author, window and duplicate filters."""
     ids, dates = [], []
-    filtered = 0
+    reposts = 0
     for row in rows:
         if not isinstance(row, dict):
             continue
         sid = row.get("tweet_id") or row.get("id")
         if isinstance(sid, (str, int)) and str(sid).isdigit():
             ids.append(str(sid))
-        if not include_reposts and (row.get("retweeted_tweet") or repost_text(row.get("full_text") or row.get("text"))):
-            filtered += 1
+        if row.get("retweeted_tweet") or repost_text(row.get("full_text") or row.get("text")):
+            reposts += 1
         try:
             dates.append(status_time({"created_at": row.get("created_at") or row.get("created_at_datetime")}))
         except (ValueError, OverflowError):
             continue
-    metrics = dict(returned=len(rows), filtered_reposts=filtered, estimated_credits=credits)
+    metrics = dict(returned=len(rows), reposts=reposts,
+                   filtered_reposts=0 if include_reposts else reposts, estimated_credits=credits)
     if ids:
         metrics["signature"] = fingerprint(sorted(ids))[:12]
     if dates:

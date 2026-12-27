@@ -1526,6 +1526,22 @@ async function assertArchiveHttpInspector(page,publication){
       await providerView(card,"details");
       await card.locator(".watched-author").filter({hasText:"@Fixture"}).getByText(/123.456 total posts/).waitFor();
       await card.locator(".watched-author").filter({hasText:"@Other"}).getByText(/0 total posts/).waitFor();
+      const emptyEstimate=card.locator(".watched-author").filter({hasText:"@Fixture"}).locator(".archive-estimate");
+      assert.match(await emptyEstimate.innerText(),/0 posts · 0 pages/);
+      assert.match(await emptyEstimate.innerText(),/617.280 credits/);
+      assert.match(await emptyEstimate.locator("dd").last().innerText(),/^—/);
+      const estimates=await page.evaluate(()=>{
+        const costs=connectorItems.find(i=>i.definition.kind==="twitter").twex_result_costs;
+        const estimate=(total,reposts,include=false)=>archiveEstimate(total,{returned:30,reposts},include,costs);
+        return [estimate(1200,24),estimate(1200,24,true),estimate(1200,20),estimate(undefined,24),
+          estimate(0,0),archiveEstimate(1200,{returned:0,reposts:0},true,costs)];
+      });
+      assert.deepEqual(estimates[0],{share:0.8,originals:240,reposts:960,timeline:6000,search:3600});
+      assert.deepEqual(estimates[1],{...estimates[0],search:18000});
+      assert.equal(estimates[2].timeline,estimates[2].search);
+      assert.deepEqual(estimates[3],{share:0.8,originals:null,reposts:null,timeline:null,search:null});
+      assert.equal(estimates[4].search,0);
+      assert.equal(estimates[5].search,18000);
       await card.getByText(/Paid verification off/).waitFor();
       await card.getByRole("button",{name:"Connector settings",exact:true}).click();
       await backend.selectOption("twexapi");
@@ -1735,6 +1751,7 @@ async function assertArchiveHttpInspector(page,publication){
           const item=data.items[0],source=item.authors[0],reason="TwexAPI HTTP 401";
           const timeline={number:149,returned:25,filtered_reposts:24,signature:"0123456789ab",estimated_credits:125,
             oldest:"2026-01-02T12:00:00Z",newest:"2026-01-03T12:00:00Z"};
+          source.timeline_sample={pages:1,returned:timeline.returned,reposts:timeline.filtered_reposts};
           source.window_summary={initial_backfill:true,begin:"2026-01-01T12:00:00Z",end:"2026-01-05T12:00:00Z",
             reached_at:timeline.newest,pages:149,counts:{saved:1}};
           source.history_retry={...source.window_summary,blocked:true,replay_pause:timeline.signature};
@@ -1792,6 +1809,25 @@ async function assertArchiveHttpInspector(page,publication){
       const sourceDialog=card.locator("dialog.source-inspector[open]");
       await sourceDialog.waitFor({timeout:4000});
       await sourceDialog.getByText(/Joined .*2020/).waitFor({timeout:4000});
+      const estimateBox=sourceDialog.getByRole("region",{name:"TwexAPI · full history estimate"});
+      const estimateText=await estimateBox.innerText();
+      assert.match(estimateText,/25 posts · 1 page/);
+      assert.match(estimateText,/24 reposts \(96%\)/);
+      assert.match(estimateText,/118.518 reposts/);
+      assert.match(estimateText,/4.938 originals \+ replies/);
+      assert.match(estimateText,/617.280 credits/);
+      assert.match(estimateText,/74.070 credits/);
+      assert.match(estimateText,/Dated search saves about 543.210 credits/);
+      await estimateBox.evaluate(box=>{
+        for(const width of [300,520,880]){
+          box.style.width=width+"px";
+          const cells=[...box.querySelectorAll("dd")];
+          if(box.scrollWidth>box.clientWidth+1)throw Error("Estimate overflow at "+width);
+          if(new Set(cells.map(cell=>cell.offsetTop)).size!== (width===880?1:width===520?2:4))
+            throw Error("Misaligned archive estimates at "+width);
+        }
+        box.style.width="";
+      });
       await sourceDialog.locator(".window-progress").getByText("50%",{exact:true}).waitFor({timeout:4000});
       await sourceDialog.getByText(/<1% of account lifespan/).waitFor({timeout:4000});
       await sourceDialog.getByRole("button",{name:"Resume backfill"}).waitFor({timeout:4000});
