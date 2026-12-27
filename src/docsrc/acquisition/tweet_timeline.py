@@ -516,6 +516,7 @@ def _decode_page(raw: bytes, response: dict, metrics: dict, *, handle: str, begi
     entries=[]
     entry_nodes=[]
     other=outside=duplicates=before=0
+    oldest_eligible=None
     # TwexAPI normalization already removed disabled reposts and null rows.
     # FxTwitter rows pass through these filters in the loop below.
     filtered=metrics["filtered_reposts"] if isinstance(raw,TweetResponse) else 0
@@ -571,6 +572,8 @@ def _decode_page(raw: bytes, response: dict, metrics: dict, *, handle: str, begi
             continue
         if include_replies or not any(LiveTweetFetcher.parent(node)):
             usable.add(sid)
+            if published<end and (oldest_eligible is None or published<oldest_eligible):
+                oldest_eligible=published
         if published<begin:
             before+=1
             has_older=True
@@ -619,6 +622,8 @@ def _decode_page(raw: bytes, response: dict, metrics: dict, *, handle: str, begi
                    page_duplicates=duplicates, unavailable=unavailable)
     if not include_replies:
         metrics["filtered_replies"]=sum(item.is_reply for item in entries)
+    if oldest_eligible is not None:
+        metrics["oldest_eligible"]=oldest_eligible.isoformat()
     all_before=bool(dates) and all(date<begin for date in dates)
     metrics.update(before_window=before,at_or_after_end=outside-before,all_before_window=all_before)
     page=TimelinePage(tuple(entries),bottom,len(results),other,outside,page_digest,

@@ -138,6 +138,8 @@ class PollContext:
     policy: SourcePolicy | None = None
     previous_error: str | None = None
     previous_pages: tuple[str, ...] = ()
+    # The initial mode can remain "backfill" long after live monitoring starts.
+    live_window: bool = False
 
 
 @dataclass(frozen=True)

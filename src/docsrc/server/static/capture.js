@@ -85,7 +85,7 @@ function requireReconnect(message,reload=false) {
 }
 async function request(path,body,authorization) {
   const headers={"Content-Type":"application/json"};
-  if(path==="/api/v2/connectors/status"){
+  if(path.endsWith("/connectors/status")){
     const focus=desk.inspectedSource();
     const member=focus&&connectorItems.find(i=>i.generation===focus.generation)?.authors?.find(a=>a.author_url===focus.locator);
     if(member?.source_ref)headers["X-Docsrc-Source"]=member.source_ref;
@@ -3877,9 +3877,6 @@ function archiveStatus(parent,item,source,desired){
     const page=job.last_page;
     if(page)quietText(section,[timelineDetails(page,true),
       formatNumber(page.selected)+" selected for processing"].filter(Boolean).join(" · "));
-    const begin=run?.begin||job.options?.begin||sourceProfile(twitterEndpoint(source)).joined_at;
-    timelineCoverage(section,source,begin,run?.end||job.started_at,job.searched_to||job.oldest_at||job.resumed_from,
-      run?"Recovery":job.options?.begin?"Archive":"Since account creation");
   }
   if(job.recovery_history?.length){
     const history=collapsible(section,"Recovery history · "+job.recovery_history.length);
@@ -5012,49 +5009,214 @@ function connectorCaptionQueue(parent,source,item){
 }
 // A date frontier measures how far pagination has reached. Sparse days,
 // filtered posts and gaps make a post-completeness percentage unknowable.
-function timelineCoverage(parent,source,begin,end,reached,label){
-  const target=Date.parse(begin),through=Date.parse(end),frontier=Date.parse(reached);
-  const joined=source.author_url?Date.parse(sourceProfile(twitterEndpoint(source)).joined_at):NaN;
-  const account=joined<through&&joined<=frontier;
-  const start=account?joined:target,stop=account?Math.max(Date.now(),through):through;
-  if(!(through>start)||!Number.isFinite(frontier)||frontier>through)return;
-  const position=time=>Math.max(0,Math.min(100,100*(time-start)/(stop-start)));
-  const left=position(frontier),right=position(through);
-  const group=append(parent,"div","");group.className="timeline-coverage";
-  const marker=append(group,"div","");marker.className="coverage-marker";
-  marker.style.setProperty("--reached",left+"%");
-  marker.setAttribute("aria-hidden","true"); // The track describes the same boundary with its time.
-  const stamp=append(marker,"time","Reached "+absoluteDate(reached));
-  stamp.dateTime=new Date(frontier).toISOString();
-  stamp.title=exactDateFormat.format(frontier);
-  const bar=append(group,"div","");bar.className="coverage-track";
-  if(account&&target>start){
-    const window=append(bar,"span","");window.className="coverage-target";
-    window.style.left=position(target)+"%";window.style.right=(100-right)+"%";
-    window.title=label+" target · "+connectorDateRange(begin,end);
+// Only query the open inspector. Its dialog survives card refreshes, including
+// refreshes where an open editor temporarily holds the rest of the card still.
+function syncAuthorTimeline(items){
+  const host=field("connector-list").querySelector("dialog.source-inspector[open] .x-timeline");
+  if(!host)return;
+  const panel=host.closest("dialog");
+  const item=items.find(i=>i.generation===panel.parentElement.dataset.generation);
+  const source=item?.authors?.find(a=>a.author_url===panel.locator);
+  if(!source)return;
+  const scope=undoScope();
+  const query=new URLSearchParams({generation:item.generation,source_ref:source.source_ref,
+    started_at:source.monitoring_started_at}).toString();
+  if(panel.timeline?.query!==query||panel.timeline.scope!==scope)panel.timeline={query,scope};
+  const cache=panel.timeline;
+  Object.assign(cache,{host,item,source});
+  const job=source.archive;
+  const key=JSON.stringify([source.last_success,source.window_begin,source.live_checked_at,source.window_summary?.pages,
+    source.verify_since,source.history_retry?.reached_at,job?.revision,job?.status,job?.job_id]);
+  renderAuthorTimeline(host,item,source,cache.data,cache.error);
+  if(cache.loading||Date.now()<cache.after||cache.key===key&&Date.now()<cache.expires)return;
+  cache.loading=true;
+  cache.after=Date.now()+1500;
+  call("/api/v2/connectors/twitter/timeline?"+query).then(data=>{
+    cache.data=data;
+    cache.error=false;
+    cache.key=key;
+    cache.expires=Date.now()+30000;
+  }).catch(()=>{
+    cache.error=true;
+    cache.after=Date.now()+12000;
+  }).finally(()=>{
+    cache.loading=false;
+    if(!panel.open||!cache.host.isConnected||panel.timeline!==cache||scope!==undoScope()||sessionSuspended)return;
+    preserveViewport(()=>renderAuthorTimeline(cache.host,cache.item,cache.source,cache.data,cache.error));
+  });
+}
+function timelineProvider(id){
+  return id==="twexapi"?"TwexAPI":id==="twitter"||id==="fxtwitter"?"FxTwitter":"";
+}
+function timelineActivity(parent,item,source,data){
+  const job=source.archive;
+  const active=(item.live_polls||[]).filter(run=>!run.outcome&&requestMember(item,run)===source);
+  const lanes=append(parent,"div","");
+  lanes.className="xt-lanes";
+  for(const archive of [false,true]){
+    const lane=append(lanes,"div","");
+    const runs=active.filter(run=>(run.origin==="archive")===archive);
+    const blocked=archive?job?.replay_pause||source.history_retry?.replay_pause:source.protected||source.error_code;
+    const paused=!item.enabled||(!archive&&!source.enabled);
+    let status;
+    if(runs.length)status="Working";
+    else if(archive&&source.protected&&job?.status==="running")status="On hold · protected";
+    else if(archive)status=blocked?"Stalled · "+(blocked==="empty_pages"?"empty pages":
+      blocked==="cursor_rejected"?"cursor rejected":"repeated page"):job?archiveProgressStatus(item,job):
+      source.history_retry?"Backfill pending":"Not started";
+    else status=source.protected?"Protected":paused?"Paused":data?.empty_retry?"Empty page · retry pending":
+      source.error_code?"Waiting to retry":source.window_begin?"Window in progress":"Idle";
+    const title=append(lane,"strong",(archive?job?.recovery?"Date recovery":"Archive ↑":"Live ↓")+" · "+status);
+    if(blocked&&!runs.length)title.className="warning-text";
+    for(const run of runs){
+      const step=livePollView(item,run).rows.at(-1);
+      append(lane,"small",[run.page?"Page "+run.page:"",step?.label,typeof step?.detail==="string"&&step.detail].filter(Boolean).join(" · "));
+    }
+    if(archive&&job){
+      const frontier=job.searched_to||job.oldest_at||job.resumed_from;
+      append(lane,"small",[frontier?"Reached "+absoluteDate(frontier):"No processing date yet",plural(job.pages,"page"),
+        job.queued_pages?job.queued_pages+" buffered":"",job.pending?job.pending+" pending":""].filter(Boolean).join(" · "));
+      if(data?.last_step)append(lane,"small","Last step "+absoluteDate(data.last_step));
+    }else if(!archive){
+      if(source.window_begin&&source.window_end)
+        append(lane,"small","Open window · "+connectorDateRange(source.window_begin,source.window_end));
+      append(lane,"small",source.live_checked_at?"Last head check "+absoluteDate(source.live_checked_at):"No completed live check");
+      if(!runs.length&&!paused&&!source.protected&&source.live_due_at)
+        append(lane,"small","Next poll "+absoluteDate(source.live_due_at));
+    }
+    if(!data)continue;
+    const positions=data.cursors.filter(c=>archive!==["Live","Gap check"].includes(c.role));
+    for(const c of positions){
+      const state=c.role==="Paused archive"||c.role==="Parked"||c.role==="Backfill"&&job?"parked":
+        c.role==="Buffer tail"?"buffered":blocked?"on hold":runs.length?"in use":"saved";
+      const line=append(lane,"small",[c.role+" cursor",timelineProvider(c.backend),"#"+c.id,state,
+        c.at?"near "+absoluteDate(c.at):"date unknown"].join(" · "));
+      line.className="xt-cursor";
+    }
+    if(!positions.length&&(!archive||job))
+      append(lane,"small",archive?"No saved continuation":[timelineProvider(source.effective_backend),
+        data.empty_retry?"Newest page retry pending":"No saved cursor · starts at newest"].filter(Boolean).join(" · "));
   }
-  const span=append(bar,"span","");span.className="coverage-filled";
-  span.style.left=left+"%";span.style.right=(100-right)+"%";
-  span.title=label+" · "+connectorDateRange(reached,end);
-  const gaps=[[source.verify_since,source.verify_until],...(source.verify_remaining||[])];
-  let uncertain=false;
-  for(const [from,to] of gaps){
-    const a=position(Date.parse(from)),b=position(Date.parse(to));
-    if(!(b>a))continue;
-    const gap=append(bar,"span","");gap.className="coverage-gap";
-    gap.style.left=a+"%";gap.style.right=(100-b)+"%";
-    gap.title="Unverified · "+connectorDateRange(from,to);uncertain=true;
+}
+function renderAuthorTimeline(host,item,source,data,error=false){
+  const content=document.createDocumentFragment();
+  append(content,"h4","Timeline");
+  timelineActivity(content,item,source,data);
+  if(error||!data)quietText(content,error?"Timeline details unavailable. Retrying…":"Loading coverage and cursors…");
+  if(data){
+    const job=source.archive;
+    const joined=sourceProfile(twitterEndpoint(source)).joined_at;
+    const labels={earlier:"Earlier history",unexplored:"Unexplored",gap:"Unconfirmed gap",recovered:"Manual recovery",
+      backfill:"Backfill",archive:"Archive",unverified:"Unverified interval",live:"Live monitoring",checking:"Open live window",pending:"Since last check"};
+    const day=new Intl.DateTimeFormat(undefined,{dateStyle:"medium"});
+    const clock=new Intl.DateTimeFormat(undefined,{timeStyle:"medium"});
+    const total=data.segments.reduce((sum,s)=>sum+s.posts,0);
+    const meta=append(content,"div","");
+    meta.className="xt-heading";
+    append(meta,"strong","Post dates · oldest to newest");
+    append(meta,"span",plural(total,"local post")+" · "+day.resolvedOptions().timeZone);
+    const flow=append(content,"ol","");
+    flow.className="xt-flow";
+    for(const segment of data.segments){
+      const {begin,end,kind,posts}=segment;
+      const first=!begin&&joined&&Date.parse(joined)<Date.parse(end);
+      const from=first?joined:begin;
+      const line=append(flow,"li","");
+      line.dataset.kind=kind;
+      const stamp=append(line,"div",from?day.format(new Date(from)):"Earlier");
+      if(begin)append(stamp,"small",clock.format(new Date(from)));
+      append(line,"i","").setAttribute("aria-hidden","true");
+      const detail=append(line,"div","");
+      const at=value=>!!begin&&Date.parse(begin)===Date.parse(value);
+      const frontier=data.archive_reached||job?.searched_to||job?.oldest_at||job?.resumed_from;
+      const marker=first?"Account created":at(data.head)?"Live monitoring started":at(frontier)?
+        (data.archive_reached||job?.status==="paused"?"Archive paused here":"Archive reached here"):at(data.target)?"Backfill target":
+        at(job?.options?.begin)?"Archive target":null;
+      const note=kind==="pending"?(source.live_checked_at?"Since last check":"Awaiting first check"):labels[kind];
+      append(detail,"strong",marker||note);
+      append(line,"span",plural(posts,"post"));
+      const recovery=kind==="recovered"&&job?.recovery_history?.find(r=>r.status==="completed"&&
+        Date.parse(r.begin)<=Date.parse(begin)&&Date.parse(r.end)>=Date.parse(end));
+      const minutes=Math.floor((Date.parse(end)-Date.parse(begin))/60000);
+      const duration=minutes>=1440?Math.floor(minutes/1440)+" d "+Math.floor(minutes/60%24)+" h":
+        Math.floor(minutes/60)+" h "+minutes%60+" min";
+      append(detail,"small",[marker&&marker!==note?note:"",end?"Until "+exactDateFormat.format(new Date(end)):"To now",
+        kind==="gap"||kind==="unverified"?duration:"",
+        recovery?"Run "+absoluteDate(recovery.finished_at)+" · "+formatNumber(recovery.estimated_credits)+" est. credits":"",
+        at(data.head)&&source.monitoring_started_at&&!at(source.monitoring_started_at)?"Added "+exactDateFormat.format(new Date(source.monitoring_started_at)):""].filter(Boolean).join(" · "));
+      for(const cursor of data.cursors){
+        if(!cursor.at||begin&&Date.parse(cursor.at)<Date.parse(begin)||end&&Date.parse(cursor.at)>=Date.parse(end))continue;
+        append(detail,"small","↳ "+cursor.role+" cursor · #"+cursor.id+" · near "+absoluteDate(cursor.at)).className="xt-cursor";
+      }
+    }
+    quietText(content,"Counts use distinct dated posts in this source’s intake records. Gaps may contain saved posts."+
+      (data.undated_receipts?" "+plural(data.undated_receipts,"undated receipt")+" excluded.":""));
+    if(job?.replay_pause==="empty_pages")
+      quietText(content,"The archive stopped on an empty page. The last processed date may differ from the cursor position.").classList.add("warning-text");
+    timelineWindow(content,item,source,data.trace);
   }
-  const day=value=>new Date(value).toLocaleDateString(undefined,{year:"numeric",month:"short",day:"numeric"});
-  const dates=append(group,"div","");dates.className="coverage-dates";
-  append(dates,"span",(account?"Joined ":"")+day(start));
-  const width=right-left,percent=width>0&&width<1?"<1":Math.floor(width);
-  append(dates,"span",label+" · "+percent+(account?"% of account lifespan":"% of time span reached")+
-    (uncertain?" · Stripes show unverified dates":""));
-  append(dates,"span",account?"Today":day(stop));
-  bar.setAttribute("role","img");
-  bar.setAttribute("aria-label",label+" reached "+absoluteDate(reached)+" going back from "+absoluteDate(end)+
-    (uncertain?" with unverified dates":""));
+  host.replaceChildren(content);
+}
+function timelineWindow(parent,item,source,trace){
+  const summary=source.window_summary;
+  if(summary?.end&&!summary.initial_backfill&&!summary.reconcile&&(!trace||Date.parse(summary.end)>Date.parse(trace.end))){
+    // A legacy poll can lack request window bounds. Only use an unambiguous
+    // sequence from this author after the window was frozen.
+    const records=(item.backend_telemetry||[]).flatMap(b=>(b.recent||[]).filter(r=>r.lane==="live"&&
+      r.source_ref===source.source_ref&&r.timeline&&Date.parse(r.at)>=Date.parse(summary.end))
+      .map(r=>({...r.timeline,backend:b.id,at:r.at}))).sort((a,b)=>Date.parse(a.at)-Date.parse(b.at));
+    const exact=records.filter(p=>Date.parse(p.window_begin)===Date.parse(summary.begin)&&Date.parse(p.window_end)===Date.parse(summary.end));
+    const legacy=records.length===summary.pages&&records.every((p,i)=>!p.window_begin&&p.number===i+1);
+    const pages=legacy?records:exact;
+    trace={begin:summary.begin,end:summary.end,pages:pages.slice(-6),total:summary.pages,
+      credits:pages.length===summary.pages?pages.reduce((sum,p)=>sum+p.estimated_credits,0):null};
+  }
+  if(!trace)return;
+  const {begin,end,pages}=trace;
+  const heading=append(parent,"div","");
+  heading.className="xt-heading";
+  append(heading,"strong",source.window_end===end?"Current live window":"Last live window");
+  append(heading,"span",[trace.total>pages.length?"Showing last "+pages.length+" of "+trace.total+" pages":"",
+    trace.credits!=null?formatNumber(trace.credits)+" est. credits":""].filter(Boolean).join(" · "));
+  const times=[begin,end,...pages.flatMap(p=>[p.oldest,p.newest])].map(Date.parse).filter(Number.isFinite);
+  const low=Math.min(...times),span=Math.max(1,Math.max(...times)-low);
+  const pos=t=>100*(Date.parse(t)-low)/span;
+  const axis=append(parent,"div","");
+  axis.className="xt-axis";
+  for(const fraction of [0,.5,1]){
+    const time=new Date(low+span*fraction);
+    append(axis,"span",span<3600000?time.toLocaleTimeString():absoluteDate(time));
+  }
+  function band(label,start,finish,description){
+    const row=append(parent,"div","");
+    row.className="xt-band";
+    append(row,"strong",label);
+    const range=append(row,"div","");
+    const track=append(range,"div","");
+    track.className="xt-track";
+    if(start&&finish&&label!=="Target"){
+      const bar=append(track,"span","");
+      bar.style.left=pos(start)+"%";
+      bar.style.width=(pos(finish)-pos(start))+"%";
+    }
+    const target=append(track,"i","");
+    target.style.left="clamp(2px, "+pos(begin)+"%, calc(100% - 2px))";
+    target.style.width=(pos(end)-pos(begin))+"%";
+    append(range,"small",[start&&finish?connectorDateRange(start,finish):"",description].filter(Boolean).join(" · "));
+  }
+  band("Target",begin,end,"");
+  const reasons={continue:"Continued",crossed_window:"Stopped at window start",end:"End of results",
+    retry_empty:"Empty page · retry same cursor once",empty_end:"Empty page · stopped"};
+  for(const page of pages){
+    band("Page "+page.number,page.oldest,page.newest,[timelineProvider(page.backend),plural(page.returned,"post"),
+      page.filtered_reposts+" RTs filtered",page.outside_window?formatNumber(page.outside_window)+" outside polling window":
+        Date.parse(page.newest)<Date.parse(begin)?"Entire page before window":"",
+      page.admitted!=null?plural(page.admitted,"intake item"):"",
+      page.estimated_credits!=null?formatNumber(page.estimated_credits)+" est. credits":"",
+      reasons[page.decision]].filter(Boolean).join(" · "));
+  }
+  quietText(parent,pages.length?"Stripes mark the requested window. Page spans include posts filtered before intake.":
+    "Page dates unavailable for this window.");
 }
 function connectorWindowStats(parent,source,key,item){
   const summary=source.window_summary;
@@ -5109,10 +5271,7 @@ function connectorWindowStats(parent,source,key,item){
     }
   }
   const retry=source.history_retry;
-  const range=retry||(summary?.initial_backfill||summary?.reconcile?summary:source.backfill_range);
-  if(source.timeline_checked&&range)
-    timelineCoverage(content,source,range.begin,range.end,range.reached_at,range.reconcile?"Gap check":
-      range===source.backfill_range?"Earlier backfill":"Backfill");
+
   if(retry?.replay_pause){
     quietText(content,"Backfill paused · "+replayWarning(retry.replay_pause,"backfill")).classList.add("warning-text");
   }else if(retry){
@@ -5457,6 +5616,7 @@ function connectorMemberDetails(parent,item,source,progress,inProgress,pending,d
     connectorFacts(parent,[["Timeline","TwexAPI"],["Threads on paid pages",threadPreference(source.thread_policy)]]).classList.add("source-routing");
   }
   if(item.definition.kind==="youtube")connectorCaptionQueue(parent,source,item);
+  if(item.definition.kind==="twitter")append(parent,"section","").className="x-timeline";
   connectorWindowStats(parent,source,item.generation+":"+source.author_url,item);
   archiveStatus(parent,item,source,desired);
   const polling=append(parent,"section","");
@@ -5568,7 +5728,7 @@ function livePollView(item,run,history=false){
   const occupancy=buffer>1?watched.backfill_queued_pages+" of "+(buffer-1)+" pages buffered ahead":"";
   row("start",run.started_at,task||(archive?"Archive step":checking?"Scheduler check":run.outcome==="deferred"?"Poll requested":"Poll started"),
       [history?context:"",route?.during_live_intake?"During live intake":"",occupancy,page?.resumed?"Resuming a retained batch":"",
-        route?.boundary_check?"Checking for out-of-order posts after an older page":"",
+        route?.empty_retry?"Retrying empty page at the same cursor":route?.boundary_check?"Checking for out-of-order posts after an older page":"",
         preference?"Threads · "+preference:"",duration].filter(Boolean).join(" · "));
   for(const step of steps){
     if(step.host){
@@ -5942,6 +6102,7 @@ function syncRunHistory(recent,item,history){
   for(const record of previous.values())record.remove();
 }
 function syncLivePolls(items){
+  syncAuthorTimeline(items);
   const byGeneration=new Map(items.map(item=>[item.generation,item]));
   // Live changes bypass the main card render, including while an editor is open.
   const active=new Map(),bySource=new Map();

@@ -2105,6 +2105,8 @@ class Scheduler:
         if isinstance(result,TwitterPage):
             if lease.definition.initial_mode=="backfill":
                 plan["backfill_page"]={"has_older":result.has_older,"oldest":plan["backfill_reached"]}
+            if result.live_page:
+                plan["live_page"]=result.live_page
             plan["scanned"]=result.scanned
             plan["page_signature"]=result.signature
             plan["late"]=late
@@ -2535,6 +2537,14 @@ class Scheduler:
                 if window.get("initial_backfill"):
                     remember_page(state,plan.get("page_signature"))
                 provider=state.get("last_timeline_backend")
+                if page:=plan.get("live_page"):
+                    trace=state.get("live_trace",{})
+                    if trace.get("end")!=window["end"] or trace.get("begin")!=window["begin"]:
+                        trace=state["live_trace"]={"begin":window["begin"],"end":window["end"],"pages":[],"credits":0}
+                    trace["pages"]=[*trace["pages"][-5:],dict(page,backend=provider,at=_stamp(now),
+                        admitted=len(plan["items"]),replayed=plan["replayed"])]
+                    trace["credits"]+=page.get("estimated_credits",0)
+                    trace["total"]=window["pages"]
                 selected=ws.settings(lease.definition)
                 if selected.adaptive(selected.accounts[0]):
                     if window.get("spot_check"):
@@ -2967,7 +2977,7 @@ class Scheduler:
                     # same prefix when a cursor stalls or the scan cap is hit.
                     member["verify_split"]=_stamp(lease.begin+(lease.end-lease.begin)/2)
                 self.db.execute("""UPDATE connector_runtime SET window_begin=NULL,window_end=NULL,cursor=?
-                    WHERE instance_id=?""",(_json({**lease.cursor,"pages":0,"cursor":None,"seen":[],"older_pages":0}),
+                    WHERE instance_id=?""",(_json(ts.reset_cursor(lease.cursor)),
                                             lease.instance_id))
                 detail=((detail or "")[:420]+" TwexAPI gap check failed. Live polling will retry first.").strip()
                 accounting["last_poll_error"]["detail"]=detail
@@ -2982,7 +2992,7 @@ class Scheduler:
                         "reached_at":accounting["window"].get("reached_at")})
                 # Preserve the original initial cutoff (including an
                 # established from-now floor) and accumulated window counts.
-                reset={**lease.cursor,"pages":0,"cursor":None,"seen":[],"older_pages":0}
+                reset=ts.reset_cursor(lease.cursor)
                 self.db.execute("UPDATE connector_runtime SET cursor=? WHERE instance_id=?",
                                 (_json(reset),lease.instance_id))
                 detail=(detail or "Provider page unavailable.")[:440]+" Pagination restarted; incomplete window retained."
@@ -3113,7 +3123,8 @@ class Scheduler:
                 if lease.definition.kind=="twitter":
                     workload="gap" if lease.reconcile else "backfill" if lease.usage_lane=="history" else "live"
                     live.step("discovery",workload=workload,
-                              boundary_check=bool((lease.cursor or {}).get("older_pages")),
+                              boundary_check=workload!="live" and bool((lease.cursor or {}).get("older_pages")),
+                              empty_retry=bool((lease.cursor or {}).get("empty_retry")),
                               thread_policy=config.lookup_policy(config.accounts[0],free_timeline=lease.free_timeline))
                     account=config.accounts[0]
                     ready=config.uses_twex(account) and twex.configured(self.library.installation.state)
@@ -3142,7 +3153,8 @@ class Scheduler:
                 policy=lease.definition.resolve_policy(classification[1].defaults)
                 context=PollContext(instance_id,lease.cursor,self.clock(),lease.deadline,lease.begin,lease.end,
                                     lease.definition.initial_mode,lease.definition.admission_default or AdmissionPolicy.STAGE,
-                                    limits,get,policy,previous_error=accounts[author_key]["error_code"]
+                                    limits,get,policy,live_window=lease.usage_lane!="history",
+                                    previous_error=accounts[author_key]["error_code"]
                                     if lease.definition.kind=="twitter" else None,
                                     previous_pages=tuple(accounts[author_key].get("recent_pages",()))
                                     if lease.definition.kind=="twitter" and lease.usage_lane=="history" and not lease.reconcile else ())

@@ -128,6 +128,8 @@ def split_legacy_history(state,limit,*,pending=False):
 
 
 def reset_cursor(cursor):
+    cursor=cursor.copy()
+    cursor.pop("empty_retry",None)
     return {**cursor,"pages":0,"cursor":None,"seen":[],"older_pages":0}
 
 

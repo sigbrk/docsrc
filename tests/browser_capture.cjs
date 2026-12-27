@@ -1820,7 +1820,7 @@ async function assertArchiveHttpInspector(page,publication){
       await requestLink.click({timeout:4000});
       const sourceDialog=card.locator("dialog.source-inspector[open]");
       await sourceDialog.waitFor({timeout:4000});
-      await sourceDialog.getByText(/Joined .*2020/).waitFor({timeout:4000});
+      await sourceDialog.locator(".xt-flow").getByText(/2020/).first().waitFor({timeout:4000});
       await page.context().grantPermissions(["clipboard-read","clipboard-write"],{origin:new URL(page.url()).origin});
       const copied=page.waitForResponse(r=>r.url().includes("/connectors/twitter/debug?"),{timeout:5000});
       await sourceDialog.getByRole("button",{name:"Copy debug info",exact:true}).click({timeout:4000});
@@ -1851,11 +1851,10 @@ async function assertArchiveHttpInspector(page,publication){
         box.style.width="";
       });
       await sourceDialog.locator(".window-progress").getByText("50%",{exact:true}).waitFor({timeout:4000});
-      await sourceDialog.getByText(/<1% of account lifespan/).waitFor({timeout:4000});
+      await sourceDialog.locator(".xt-flow").getByText("Account created").waitFor({timeout:4000});
       await sourceDialog.getByRole("button",{name:"Resume backfill"}).waitFor({timeout:4000});
       await sourceDialog.getByText(/Repeated page #0123456789ab/).waitFor({timeout:4000});
-      assert.ok(await sourceDialog.locator(".coverage-gap").evaluate(el=>parseFloat(el.style.left)>50));
-      assert.ok(await sourceDialog.locator(".coverage-target").isVisible());
+      assert.ok(await sourceDialog.locator(".xt-lanes").isVisible());
       const checkRecoveryRefresh=async parent=>{
         const summary=parent.locator("summary").filter({hasText:"Recovery history"});
         const history=parent.getByRole("region",{name:"Recovery history"});
@@ -1908,31 +1907,34 @@ async function assertArchiveHttpInspector(page,publication){
       },selector);
       await checkHistoryRefresh("dialog.source-inspector[open] .source-history");
       await page.evaluate(()=>{
-        const parent=document.body.appendChild(document.createElement("div"));
+        const parent=document.body.appendChild(document.createElement("section"));
+        parent.className="x-timeline";
+        const begin="2026-12-25T01:00:00Z",middle="2026-12-25T13:00:00Z",end="2026-12-26T01:00:00Z";
+        const source={source_ref:"demo",author_url:"https://x.com/fixture",enabled:true,window_begin:begin,window_end:end,
+          archive:{status:"paused",pages:27,replay_pause:"empty_pages",resumed_from:middle}};
+        const item={definition:{kind:"twitter"},enabled:true,status_at:end,authors:[source]};
+        const data={head:middle,segments:[{begin,end:middle,kind:"gap",posts:0},{begin:middle,end,kind:"live",posts:12}],
+          cursors:[{role:"Archive",id:"0123456789abcdef",backend:"twexapi",at:middle}],
+          trace:{begin:middle,end,total:1,credits:130,pages:[{number:1,backend:"twexapi",oldest:begin,newest:middle,
+            decision:"crossed_window",returned:26,filtered_reposts:12,outside_window:14,estimated_credits:130}]}};
         try{
-          for(const width of [300,900])for(const fraction of [0,0.01,0.82,0.99,1]){
-            parent.replaceChildren();parent.style.width=width+"px";
-            const begin=Date.parse("2026-01-01"),end=Date.parse("2026-01-05");
-            const reached=new Date(begin+(end-begin)*fraction).toISOString();
-            timelineCoverage(parent,{},new Date(begin).toISOString(),new Date(end).toISOString(),reached,"Backfill");
-            const marker=parent.querySelector(".coverage-marker"),time=marker.querySelector("time");
-            const bounds=marker.getBoundingClientRect(),label=time.getBoundingClientRect();
-            const start=parent.querySelector(".coverage-filled").getBoundingClientRect().left;
-            const tick=bounds.left+parseFloat(getComputedStyle(marker,"::after").left);
-            if(time.dateTime!==reached||!time.textContent.startsWith("Reached ")||Math.abs(tick-start)>1||
-                label.left<bounds.left-1||label.right>bounds.right+1||time.scrollWidth>time.clientWidth+1)
-              throw Error("Coverage marker clipped or misaligned at "+fraction+" in "+width);
+          renderAuthorTimeline(parent,item,source,data);
+          for(const label of ["Stalled · empty pages","#0123456789abcdef","Unconfirmed gap","12 local posts","14 outside polling window","Stopped at window start"])
+            if(!parent.textContent.includes(label))throw Error("Missing timeline detail "+label);
+          source.archive={status:"running",pages:27};
+          item.live_polls=["archive","scheduled"].map((origin,i)=>({origin,source_ref:"demo",started_at:end,
+            steps:[{phase:i?"thread":"timeline",host:i?"api.fxtwitter.com":"api.twexapi.io",seconds:40,at:end}]}));
+          renderAuthorTimeline(parent,item,source,data);
+          for(const label of ["Live ↓ · Working","Archive ↑ · Working","Thread request","Timeline request"])
+            if(!parent.textContent.includes(label))throw Error("Missing timeline activity "+label);
+          if(parent.textContent.includes("Stalled"))throw Error("Stale stall marker");
+          for(const width of [300,900]){
+            parent.style.width=width+"px";
+            if(parent.scrollWidth>parent.clientWidth+1)throw Error("Timeline overflow at "+width);
           }
         }finally{parent.remove();}
       });
       assert.ok(await page.locator("#operation-notices").getByText(/backfill paused/i).count());
-      assert.deepEqual(await page.evaluate(()=>{
-        const parent=document.createElement("div");
-        timelineCoverage(parent,{author_url:"https://x.com/other",verify_since:"2026-01-03",verify_until:"2026-01-04"},
-          "2026-01-01","2026-01-05","2026-01-03","Backfill");
-        const gap=parent.querySelector(".coverage-gap");
-        return [gap.style.left,gap.style.right];
-      }),["50%","25%"]);
       await page.keyboard.press("Escape");
       await sourceDialog.waitFor({state:"hidden",timeout:4000});
       await page.evaluate(()=>refreshConnectors());

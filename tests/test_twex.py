@@ -305,19 +305,15 @@ class TwexTest(unittest.TestCase):
             self.assertNotIn("private-next",str(item))
             debug=self.debug(item)
             self.assertNotIn("private-next",json.dumps(debug))
-            self.assertEqual(debug["live"]["position"]["cursor"]["id"],info["next_cursor_id"])
-            self.assertEqual(debug["live"]["position"]["older_pages"],1)
+            self.assertIsNone(debug["live"]["position"]["cursor"])
+            self.assertEqual(debug["live"]["position"]["older_pages"],0)
             self.assertEqual(debug["backends"]["twexapi"]["requests"][0]["timeline"],info)
             run=self.s.live_polls.view("reference",item["generation"])[0]
             self.assertEqual(next(s["timeline"] for s in run["steps"] if "timeline" in s),info)
             self.assertEqual(next(s["total"] for s in run["steps"] if s["phase"]=="page"),0)
-            second=self.poll()
-            run=self.s.live_polls.view("reference",item["generation"])[0]
-            self.assertTrue(next(s["boundary_check"] for s in run["steps"] if s["phase"]=="discovery"))
-            last=next(s["timeline"] for s in run["steps"] if "timeline" in s)
-            self.assertEqual(last["request_cursor_id"],info["next_cursor_id"])
-            self.assertEqual(last["window_end"],info["window_end"])
-            self.assertEqual(second["authors"][0]["coverage"],"provider_window")
+            self.assertEqual(debug["live"]["trace"]["pages"][0]["decision"],"crossed_window")
+            self.assertEqual(debug["live"]["trace"]["credits"],130)
+            self.assertEqual(item["authors"][0]["coverage"],"provider_window")
 
     def test_live_sample_counts_included_reposts_once_across_restarts(self):
         self.s.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",settings={"accounts":[

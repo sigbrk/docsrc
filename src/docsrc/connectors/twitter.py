@@ -38,6 +38,7 @@ class TwitterPage(PollResult):
     scanned: int = 0
     signature: str | None = None
     filtered_page: bool = False
+    live_page: dict | None = None
 
 
 class TwitterAccount(SourceMetadata):
@@ -188,7 +189,8 @@ class TwitterConnector:
         state=context.cursor
         if state is None:
             state={"floor":context.begin.isoformat(),"pages":0,"cursor":None,"seen":[],"older_pages":0}
-        if not isinstance(state,dict) or set(state)!={"floor","pages","cursor","seen","older_pages"}:
+        if (not isinstance(state,dict) or set(state)-{"empty_retry"}!={"floor","pages","cursor","seen","older_pages"}
+                or type(state.get("empty_retry",False)) is not bool):
             raise ValueError("invalid author timeline checkpoint")
         older=state["older_pages"]
         floor=datetime.fromisoformat(state["floor"])
@@ -236,15 +238,30 @@ class TwitterConnector:
         history=[*seen,current_digest]
         if page.next_cursor is not None and fingerprint(page.next_cursor) in history:
             page=page.finish_at_repeated_cursor()
-        # Provider order is imperfect (pinned posts and conversation context).
-        # One old post/page is not a boundary. Two consecutive wholly older
-        # pages provide a conservative stopping heuristic, not completeness.
+        # Historical scans keep the two-page guard for pins and context.
+        # In live windows finish intake of the whole crossing page first.
         older=older+1 if page.all_before_window else 0
         # Sparse terminal pages and older continuation pages are not evidence
         # of a smaller first page. FxTwitter may also exceed the count hint.
         sample=page.usable if current is None and page.usable and (
             page.next_cursor is not None or page.scanned>=requested) else None
-        if page.next_cursor is not None and older<OLDER_PAGE_BOUNDARY:
-            next_cursor={**state,"pages":pages,"cursor":page.next_cursor,"seen":history,"older_pages":older}
-            return TwitterPage(discoveries,next_cursor,"continuation",page.usable,sample,page.has_older,page.scanned,page.signature,page.filtered_page)
-        return TwitterPage(discoveries,reset,"provider_window",page.usable,sample,page.has_older,page.scanned,page.signature,page.filtered_page)
+        summary=None
+        more=page.next_cursor is not None and older<OLDER_PAGE_BOUNDARY
+        next_cursor={**reset,"pages":pages,"cursor":page.next_cursor,"seen":history,"older_pages":older}
+        if context.live_window:
+            summary=dict(page.metrics or {},number=pages)
+            oldest=summary.get("oldest_eligible")
+            if summary.get("returned")==0:
+                # Ignore any advertised successor. One paced retry of this
+                # exact position survives a shutdown or intervening throttle.
+                more=page.next_cursor is not None and not state.get("empty_retry")
+                if more:
+                    next_cursor={**state,"empty_retry":True}
+                summary["decision"]="retry_empty" if more else "empty_end"
+            elif page.all_before_window or (oldest and datetime.fromisoformat(oldest)<begin):
+                more=False
+                summary["decision"]="crossed_window"
+            else:
+                summary["decision"]="continue" if more else "end"
+        return TwitterPage(discoveries,next_cursor if more else reset,"continuation" if more else "provider_window",
+                           page.usable,sample,page.has_older,page.scanned,page.signature,page.filtered_page,summary)

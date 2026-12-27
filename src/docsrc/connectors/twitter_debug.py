@@ -29,7 +29,7 @@ def _position(state):
     """Match the request/next IDs in timeline telemetry, including parked positions."""
     if not state:
         return None
-    position=_pick(state,"""floor pages older_pages backend oldest closed exhausted include_reposts
+    position=_pick(state,"""floor pages older_pages empty_retry backend oldest closed exhausted include_reposts
                             begin end reached_at blocked replay_pause recent_pages live_due counts""")
     cursor=state.get("cursor")
     position["cursor"]=_position(cursor) if isinstance(cursor,dict) else _token(cursor)
@@ -141,7 +141,7 @@ def _runs(polls,collection,generation,ref,since):
     return sorted(recent.values(),key=lambda r:r["started_at"],reverse=True)
 
 
-def author_debug(scheduler,actor,collection,*,generation,source_ref,started_at):
+def author_state(scheduler,actor,collection,*,generation,source_ref,started_at):
     """Read one membership in the caller's collection at the metadata snapshot."""
     scheduler._owner(actor,collection)
     row=scheduler._row(f"{collection}-twitter")
@@ -150,7 +150,11 @@ def author_debug(scheduler,actor,collection,*,generation,source_ref,started_at):
               if fingerprint(k)==source_ref and v["created_at"]==started_at),None)
     if row["collection"]!=collection or row["generation"]!=generation or key is None:
         raise ValueError("This author or connector changed. Refresh and reopen the author card.")
-    state=root["author_schedule"][key]
+    return row,root,key,root["author_schedule"][key]
+
+
+def author_debug(scheduler,actor,collection,*,generation,source_ref,started_at):
+    row,root,key,state=author_state(scheduler,actor,collection,generation=generation,source_ref=source_ref,started_at=started_at)
     view=scheduler._view(row)
     source=next(s for s in view["authors"] if s["source_ref"]==source_ref)
     settings=view["definition"]["settings"]
@@ -197,7 +201,8 @@ def author_debug(scheduler,actor,collection,*,generation,source_ref,started_at):
             **_pick(state,"""last_timeline_backend adaptive_paid fallback_pending routing posting
                 page_capacity poll_cost shared_head backfill_end"""),
             "last_error":_failure(source.get("last_poll_error")),
-            "older_page_limit":OLDER_PAGE_BOUNDARY,
+            "older_page_limit":1,"historical_older_page_limit":OLDER_PAGE_BOUNDARY,
+            "trace":state.get("live_trace"),
             "position":_position(json.loads(state["cursor"])) if state.get("cursor") else None,
             "batches":_batches(scheduler.db,row["id"],key)},
         "history":{**_pick(source,"""backfill_range verify_since verify_until verify_remaining

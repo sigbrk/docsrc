@@ -1190,6 +1190,7 @@ const desk=(()=>{
       (trigger||row.querySelector('[data-provider-view][aria-pressed=true]'))?.focus({preventScroll:true});
     };
     DardaUI.openDialog(panel);
+    syncAuthorTimeline(connectorItems);
     panel.querySelector(".author-edit-trigger")?.focus({preventScroll:true});
     return panel;
   }
