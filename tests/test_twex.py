@@ -11,7 +11,8 @@ from docsrc.acquisition import twex, pacing
 from docsrc.connectors import archive, rate_limits, twitter_schedule
 from docsrc.connectors.base import ScheduleDefinition
 from docsrc.connectors.scheduler import Scheduler
-from docsrc.core.commands import LOCAL_OWNER
+from docsrc.connectors.twitter_debug import author_debug
+from docsrc.core.commands import Actor, CoreError, LOCAL_OWNER
 from docsrc.core.installation import initialize, open_installation
 from docsrc.core.library import Library
 from test_twitter_timeline import NOW, node, page
@@ -248,6 +249,75 @@ class TwexTest(unittest.TestCase):
         self.assertEqual((search["filtered_reposts"],search["estimated_credits"]),(0,30))
         self.assertEqual(search["reposts"],2)
         self.assertTrue(search["dated_search"])
+
+    def debug(self,item,actor=LOCAL_OWNER,**override):
+        source=item["authors"][0]
+        query=dict(generation=item["generation"],source_ref=source["source_ref"],started_at=source["monitoring_started_at"])
+        return author_debug(self.s,actor,"reference",**{**query,**override})
+
+    def test_author_debug_is_read_only_owner_scoped_and_excludes_private_payloads(self):
+        self.s.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="backfill",backfill_days=1,
+            settings={"accounts":[{"author_url":"https://x.com/Fixture","media":"none","include_thread":False,
+                                   "monitoring_reason":"confidential local note"},
+                                  {"author_url":"https://x.com/Other","enabled":False}]}))
+        self.s.get=lambda *_:page(dict(node(42),text="private post content"))
+        item=self.poll()
+        with self.assertRaises(CoreError):
+            self.debug(item,actor=Actor("capture",frozenset({"reference"}),can_save=True,can_review=True))
+        with self.assertRaises(CoreError):
+            self.debug(item,actor=Actor("owner",frozenset({"different"}),can_save=True,can_review=True,can_manage_identity=True))
+        for key in ("generation","source_ref","started_at"):
+            with self.assertRaises(ValueError):
+                self.debug(item,**{key:"stale"})
+        calls=self.calls.copy()
+        changes=self.db.total_changes
+        snapshot=self.debug(item)
+        self.assertEqual(self.db.total_changes,changes)
+        self.assertEqual(self.calls,calls)
+        self.assertEqual(snapshot["receipts"]["posts"][0]["id"],"42")
+        self.assertEqual(snapshot["receipts"]["posts"][0]["staging"],"inbox")
+        self.assertEqual(snapshot["live"]["window_summary"]["counts"]["staged"],1)
+        for text in ("x.com/other","private post content","confidential local note","synthetic","observation_assets"):
+            self.assertNotIn(text,json.dumps(snapshot).lower())
+
+    def test_poll_reports_raw_pages_and_exclusions_before_deduplication(self):
+        self.s.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",settings={"backend":"twexapi",
+            "accounts":[{"author_url":"https://x.com/Fixture","media":"none","include_thread":False}]}))
+        older=[dict(tweet(str(i)),full_text="RT @other: post" if i<112 else "old post") for i in range(100,126)]
+        def read(url,*args,**kw):
+            if url!=twex.PAGE:
+                return self.read(url,*args,**kw)
+            cursor=kw["json_body"].get("next_cursor")
+            posts=older if not cursor else [tweet("33")]
+            return json.dumps({"data":posts,"has_next_page":True,
+                               "next_cursor":"private-next" if not cursor else "private-last"}).encode()
+        with patch.object(twex.network,"fetch",read):
+            item=self.poll()
+            recent=next(b["recent"] for b in item["backend_telemetry"] if b["id"]=="twexapi")
+            info=recent[0]["timeline"]
+            self.assertEqual((info["returned"],info["filtered_reposts"],info["outside_window"],info["estimated_credits"]),
+                             (26,12,14,130))
+            self.assertTrue(info["all_before_window"])
+            self.assertEqual((info["before_window"],info["at_or_after_end"]),(14,0))
+            self.assertEqual(info["window_begin"],NOW.isoformat())
+            self.assertEqual(info["window_end"],self.now.isoformat())
+            self.assertIsNone(info["request_cursor_id"])
+            self.assertNotIn("private-next",str(item))
+            debug=self.debug(item)
+            self.assertNotIn("private-next",json.dumps(debug))
+            self.assertEqual(debug["live"]["position"]["cursor"]["id"],info["next_cursor_id"])
+            self.assertEqual(debug["live"]["position"]["older_pages"],1)
+            self.assertEqual(debug["backends"]["twexapi"]["requests"][0]["timeline"],info)
+            run=self.s.live_polls.view("reference",item["generation"])[0]
+            self.assertEqual(next(s["timeline"] for s in run["steps"] if "timeline" in s),info)
+            self.assertEqual(next(s["total"] for s in run["steps"] if s["phase"]=="page"),0)
+            second=self.poll()
+            run=self.s.live_polls.view("reference",item["generation"])[0]
+            self.assertTrue(next(s["boundary_check"] for s in run["steps"] if s["phase"]=="discovery"))
+            last=next(s["timeline"] for s in run["steps"] if "timeline" in s)
+            self.assertEqual(last["request_cursor_id"],info["next_cursor_id"])
+            self.assertEqual(last["window_end"],info["window_end"])
+            self.assertEqual(second["authors"][0]["coverage"],"provider_window")
 
     def test_live_sample_counts_included_reposts_once_across_restarts(self):
         self.s.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",settings={"accounts":[
@@ -2254,6 +2324,13 @@ class TwexTest(unittest.TestCase):
             self.assertEqual(cursors,[None,"next1","next2"])
             self.assertEqual(job["queued_pages"],2,job)
             self.assertNotIn("next2",str(job))
+            snapshot=self.debug(item)
+            checkpoint=snapshot["archive"]["checkpoint"]
+            self.assertEqual(checkpoint["cursor"],checkpoint["profile_cursors"]["twexapi"])
+            self.assertEqual(checkpoint["cursor"]["id"],checkpoint["last_page"]["next_cursor_id"])
+            self.assertEqual([p["pending"][0]["id"] for p in checkpoint["prefetched"]],["82","83"])
+            for text in ("next1","next2","next3","blobs","observation_assets","synthetic"):
+                self.assertNotIn(text,json.dumps(snapshot))
             state=json.loads(self.db.execute("SELECT state FROM connector_archives").fetchone()[0])
             victim=state["prefetched"][1]["pending"][0]["identity_digest"]
             self.assertEqual(archive.prune_checkpoint(state,"twitter","https://x.com/fixture",{victim}),(True,False))
@@ -2289,6 +2366,9 @@ class TwexTest(unittest.TestCase):
 
         self.assertEqual(job["last_backend"],"twexapi")
         self.assertEqual(archive.quota(self.db,"twexapi",self.now)["archive_attempts"],3)
+        post=self.debug(item)["receipts"]["posts"][0]
+        self.assertEqual((post["id"],post["archive_only"],post["outcome"]),("42",1,"saved_only"))
+        self.assertIsNotNone(post["published_at"])
 
     def test_archive_reuses_first_uncovered_page(self):
         item=self.configure(enabled=False)

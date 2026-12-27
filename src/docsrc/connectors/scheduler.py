@@ -3113,6 +3113,7 @@ class Scheduler:
                 if lease.definition.kind=="twitter":
                     workload="gap" if lease.reconcile else "backfill" if lease.usage_lane=="history" else "live"
                     live.step("discovery",workload=workload,
+                              boundary_check=bool((lease.cursor or {}).get("older_pages")),
                               thread_policy=config.lookup_policy(config.accounts[0],free_timeline=lease.free_timeline))
                     account=config.accounts[0]
                     ready=config.uses_twex(account) and twex.configured(self.library.installation.state)

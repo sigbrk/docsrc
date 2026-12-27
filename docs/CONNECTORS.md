@@ -484,6 +484,21 @@ on successive pages indicate the same IDs came back even if the order changed.
 This can be expected when checking the latest page of a quiet account. Empty
 pages have no fingerprint. Older request records lack these details.
 
+**Returned dates** describe the raw response. A live poll requests profile pages
+by cursor and applies **Poll window** locally. The count outside the window,
+other authors, duplicates, unavailable posts and disabled replies explain
+exclusions before the intake ledger checks for already processed posts.
+Docsrc can check a second older page because a pinned post or conversation
+can put older dates ahead of newer posts. The second page also costs credits
+on TwexAPI. **Reached** marks the date at the start of the filled coverage bar.
+
+On an X author card, use **Copy debug info** next to **Edit** to inspect the
+current live and historical positions without contacting a provider. Match
+cursor IDs across requests and queued pages. The report includes recent runs,
+quota information and the newest 100 and earliest 25 intake receipts by intake
+time. It omits raw cursor values, credentials and post bodies. Review author
+and post IDs before sharing.
+
 During X backfill, full archival and manual date recovery, Docsrc remembers
 up to 1,024 recent page fingerprints per traversal across restarts. If the
 same backend returns a matching page with a continuation, Docsrc pauses

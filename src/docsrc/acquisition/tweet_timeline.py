@@ -475,8 +475,23 @@ def fetch_page(author_url: str, *, begin: datetime, end: datetime,
         raise ProviderResponseError("timeline results are not an array")
     metrics = response.get("page_metrics") if isinstance(raw, TweetResponse) else None
     metrics = metrics or page_metrics(results, include_reposts)
-    if observe := getattr(request_observer.get(), "timeline_page", None):
-        observe(raw.origin if isinstance(raw, TweetResponse) else endpoint, page_number, metrics)
+    try:
+        return _decode_page(raw, response, metrics, handle=handle, begin=begin, end=end,
+            cursor=cursor, previous_pages=previous_pages, max_results=max_results,
+            include_replies=include_replies, include_reposts=include_reposts,
+            tweet_options=dict(tweet_thread=include_thread, tweet_media=media, tweet_image_max_bytes=image_max_bytes,
+                               tweet_video_max_bytes=video_max_bytes, tweet_caption_language=caption_language))
+    finally:
+        # Record the raw charge even on replay or validation failure. Successful
+        # pages include the local exclusions in that same request observation.
+        if observe := getattr(request_observer.get(), "timeline_page", None):
+            observe(raw.origin if isinstance(raw, TweetResponse) else endpoint, page_number, metrics)
+
+
+def _decode_page(raw: bytes, response: dict, metrics: dict, *, handle: str, begin: datetime, end: datetime,
+                 cursor: str | None, previous_pages, max_results: int, include_replies: bool,
+                 include_reposts: bool, tweet_options: dict) -> TimelinePage:
+    results=response["results"]
     if len(results)>max_results:
         raise ProviderResponseError(f"timeline returned {len(results)} results; exceeds the {max_results}-result safety budget")
     pagination=response.get("cursor")
@@ -484,15 +499,27 @@ def fetch_page(author_url: str, *, begin: datetime, end: datetime,
         raise ProviderResponseError("invalid timeline pagination")
     bottom=cursor_value((pagination or {}).get("bottom"))
     provider="twexapi" if isinstance(raw,TweetResponse) else "fxtwitter"
+    # A TwexAPI continuation falls back to the FxTwitter head. Never label
+    # that fresh request with the parked paid cursor.
+    from .twex import PREFIX
+    actual=None if cursor and cursor.startswith(PREFIX) and provider=="fxtwitter" else cursor
+    metrics.update(window_begin=begin.isoformat(), window_end=end.isoformat(),
+                   request_cursor_id=fingerprint(actual)[:16] if actual else None,
+                   next_cursor_id=fingerprint(bottom)[:16] if bottom else None)
     # A failover may legitimately cover the same IDs at the other service.
     # Allow FxTwitter's deliberate free head retry after a rejected cursor.
     signature=provider+":"+metrics["signature"] if metrics.get("signature") else None
     if bottom and signature and signature in previous_pages and (cursor or provider=="twexapi"):
+        metrics["replayed_page"]=True
         raise TimelineReplay(metrics)
     page_digest=sha256(raw)
     entries=[]
     entry_nodes=[]
-    other=outside=0
+    other=outside=duplicates=before=0
+    # TwexAPI normalization already removed disabled reposts and null rows.
+    # FxTwitter rows pass through these filters in the loop below.
+    filtered=metrics["filtered_reposts"] if isinstance(raw,TweetResponse) else 0
+    unavailable=metrics["returned"]-filtered-len(results)
     has_older=False
     dates=[]
     page_nodes={}
@@ -503,10 +530,12 @@ def fetch_page(author_url: str, *, begin: datetime, end: datetime,
             raise ProviderResponseError("invalid timeline result")
         repost=bool(raw_node.get("retweeted_tweet")) or repost_text(raw_node.get("text"))
         if repost and not include_reposts:
+            filtered+=1
             continue
         if raw_node.get("type")=="tombstone":
             # Unavailable/deleted posts are not new content. A missing status
             # is never a deletion command.
+            unavailable+=1
             continue
         try:
             node=validate_status(raw_node)
@@ -532,6 +561,7 @@ def fetch_page(author_url: str, *, begin: datetime, end: datetime,
                 raise ProviderResponseError("duplicate status ID has conflicting native identity")
         revisions=page_revisions.setdefault(sid,set())
         if revision in revisions:
+            duplicates+=1
             continue
         revisions.add(revision)
         prior.append(node)
@@ -542,6 +572,7 @@ def fetch_page(author_url: str, *, begin: datetime, end: datetime,
         if include_replies or not any(LiveTweetFetcher.parent(node)):
             usable.add(sid)
         if published<begin:
+            before+=1
             has_older=True
         if not begin<=published<end:
             outside+=1
@@ -556,9 +587,7 @@ def fetch_page(author_url: str, *, begin: datetime, end: datetime,
         url=f"https://x.com/{handle}/status/{sid}"
         # Stable semantic revision ignores engagement counters, policy choices
         # and page digest. Full parsed provider object remains private evidence.
-        request=AcquisitionRequest(url,"tweet",evidence=(record,),observation_assets=observations,
-            tweet_thread=include_thread,tweet_media=media,tweet_image_max_bytes=image_max_bytes,tweet_video_max_bytes=video_max_bytes,
-            tweet_caption_language=caption_language)
+        request=AcquisitionRequest(url,"tweet",evidence=(record,),observation_assets=observations,**tweet_options)
         metadata=DocumentMetadata("Tweet by @"+handle,source_url=url,authors=("@"+handle,),
                                   published_at=published.isoformat())
         entries.append(TimelineItem(DocumentIdentity("tweet_status",sid),metadata,request,record.digest,published,any(LiveTweetFetcher.parent(node)),repost))
@@ -586,8 +615,14 @@ def fetch_page(author_url: str, *, begin: datetime, end: datetime,
             continue
         request=replace(item.request,observation_assets=(*item.request.observation_assets,asset))
         entries[index]=replace(item,request=request)
+    metrics.update(filtered_reposts=filtered, other_authors=other, outside_window=outside,
+                   page_duplicates=duplicates, unavailable=unavailable)
+    if not include_replies:
+        metrics["filtered_replies"]=sum(item.is_reply for item in entries)
+    all_before=bool(dates) and all(date<begin for date in dates)
+    metrics.update(before_window=before,at_or_after_end=outside-before,all_before_window=all_before)
     page=TimelinePage(tuple(entries),bottom,len(results),other,outside,page_digest,
-                      bool(dates) and all(date<begin for date in dates),len(usable),has_older,
+                      all_before,len(usable),has_older,
                       signature=signature, newest=metrics.get("newest"), metrics=metrics,
                       filtered_page=provider=="twexapi" and response.get("filtered_page") is True,
                       billable_rows=response.get("billable_rows",0) if provider=="twexapi" else 0)

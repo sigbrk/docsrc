@@ -1192,6 +1192,9 @@ time:is([data-relative="compact"],[data-relative="slot"]){white-space:nowrap;fon
 #connector-list .connector-backends .backend-requests th:nth-child(2){width:18%}
 #connector-list .connector-backends .backend-requests th:last-child{width:31%}
 .timeline-coverage{margin-block:12px;font-size:12px}
+.coverage-marker{position:relative;margin-inline:1px;padding-bottom:7px;color:var(--accent);overflow:clip}
+.coverage-marker time{display:block;width:fit-content;max-width:100%;position:relative;left:var(--reached);transform:translateX(calc(0% - var(--reached)));font-weight:600;font-variant-numeric:tabular-nums}
+.coverage-marker::after{content:"";position:absolute;bottom:0;left:var(--reached);transform:translateX(-50%);height:6px;width:2px;background:currentColor}
 .coverage-track{height:10px;background:var(--surface-2);border:1px solid var(--border);border-radius:4px;overflow:hidden;position:relative}
 .coverage-track>span{position:absolute;inset:0;background:var(--accent)}
 .coverage-track>.coverage-target{opacity:.32;border-left:2px solid var(--text)}

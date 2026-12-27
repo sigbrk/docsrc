@@ -583,6 +583,21 @@ function withoutDocumentImages(markdown){
     return !removedReferences.has(label)||remainingReferences.has(label);
   }).join("\n");
 }
+async function copyPlainText(content){
+  if(navigator.clipboard?.write&&typeof ClipboardItem==="function"){
+    const data=content.then(value=>new Blob([value],{type:"text/plain"}));
+    await Promise.all([data,navigator.clipboard.write([new ClipboardItem({"text/plain":data})])]);
+  }else{
+    const value=await content;
+    if(navigator.clipboard?.writeText)await navigator.clipboard.writeText(value);
+    else{
+      const input=append([...document.querySelectorAll("dialog[open]")].at(-1)||document.body,"textarea","");input.value=value;input.readOnly=true;
+      input.className="clipboard-copy-buffer";
+      try{input.select();if(!document.execCommand("copy"))throw Error("Clipboard access is unavailable.");}
+      finally{input.remove();}
+    }
+  }
+}
 function documentCopyControl(parent,title,read){
   const control=button(parent,"",async()=>{
     const scope=undoScope();
@@ -594,19 +609,7 @@ function documentCopyControl(parent,title,read){
     });
     control.disabled=true;
     try{
-      if(navigator.clipboard?.write&&typeof ClipboardItem==="function"){
-        const data=content.then(value=>new Blob([value],{type:"text/plain"}));
-        await Promise.all([data,navigator.clipboard.write([new ClipboardItem({"text/plain":data})])]);
-      }else{
-        const value=await content;
-        if(navigator.clipboard?.writeText)await navigator.clipboard.writeText(value);
-        else{
-          const input=append(document.body,"textarea","");input.value=value;input.readOnly=true;
-          input.className="clipboard-copy-buffer";
-          try{input.select();if(!document.execCommand("copy"))throw Error("Clipboard access is unavailable.");}
-          finally{input.remove();}
-        }
-      }
+      await copyPlainText(content);
       announce("Text copied.");
       control.dataset.copied="true";
       clearTimeout(control.copyTimer);
@@ -3872,8 +3875,7 @@ function archiveStatus(parent,item,source,desired){
   }
   if(item.definition.kind==="twitter"){
     const page=job.last_page;
-    if(page)quietText(section,[timelineDetails(page),page.other_authors?formatNumber(page.other_authors)+" from other authors":"",
-      page.outside_window?formatNumber(page.outside_window)+" outside the archive dates":"",
+    if(page)quietText(section,[timelineDetails(page,true),
       formatNumber(page.selected)+" selected for processing"].filter(Boolean).join(" · "));
     const begin=run?.begin||job.options?.begin||sourceProfile(twitterEndpoint(source)).joined_at;
     timelineCoverage(section,source,begin,run?.end||job.started_at,job.searched_to||job.oldest_at||job.resumed_from,
@@ -5019,13 +5021,20 @@ function timelineCoverage(parent,source,begin,end,reached,label){
   const position=time=>Math.max(0,Math.min(100,100*(time-start)/(stop-start)));
   const left=position(frontier),right=position(through);
   const group=append(parent,"div","");group.className="timeline-coverage";
+  const marker=append(group,"div","");marker.className="coverage-marker";
+  marker.style.setProperty("--reached",left+"%");
+  marker.setAttribute("aria-hidden","true"); // The track describes the same boundary with its time.
+  const stamp=append(marker,"time","Reached "+absoluteDate(reached));
+  stamp.dateTime=new Date(frontier).toISOString();
+  stamp.title=exactDateFormat.format(frontier);
   const bar=append(group,"div","");bar.className="coverage-track";
   if(account&&target>start){
     const window=append(bar,"span","");window.className="coverage-target";
     window.style.left=position(target)+"%";window.style.right=(100-right)+"%";
     window.title=label+" target · "+connectorDateRange(begin,end);
   }
-  const span=append(bar,"span","");span.style.left=left+"%";span.style.right=(100-right)+"%";
+  const span=append(bar,"span","");span.className="coverage-filled";
+  span.style.left=left+"%";span.style.right=(100-right)+"%";
   span.title=label+" · "+connectorDateRange(reached,end);
   const gaps=[[source.verify_since,source.verify_until],...(source.verify_remaining||[])];
   let uncertain=false;
@@ -5063,6 +5072,7 @@ function connectorWindowStats(parent,source,key,item){
   const group=append(parent,"section","");group.className="connector-window-summary";group.dataset.scrollKey="connector-window:"+key;
   const heading=append(group,"h5","");
   const label=source.history_retry?.replay_pause&&summary?.initial_backfill?"Paused backfill":summary?.history_retry&&source.history_retry?"Resuming backfill":summary?.reconcile?(source.window_begin?"Checking gap with TwexAPI":"Last gap check"):summary?(summary.initial_backfill?(source.window_begin?"Backfill window":"Last backfill"):
+    source.timeline_checked?(source.window_begin?"Current live window":"Last live window"):
     source.window_begin?"Current window":"Last window"):"Polling details";
   const queued=source.backfill_queued_pages;
   append(heading,"span",label+(queued?" · "+plural(queued,"page")+" buffered ahead":"")).className="window-title";
@@ -5101,7 +5111,8 @@ function connectorWindowStats(parent,source,key,item){
   const retry=source.history_retry;
   const range=retry||(summary?.initial_backfill||summary?.reconcile?summary:source.backfill_range);
   if(source.timeline_checked&&range)
-    timelineCoverage(content,source,range.begin,range.end,range.reached_at,range.reconcile?"Gap check":"Backfill");
+    timelineCoverage(content,source,range.begin,range.end,range.reached_at,range.reconcile?"Gap check":
+      range===source.backfill_range?"Earlier backfill":"Backfill");
   if(retry?.replay_pause){
     quietText(content,"Backfill paused · "+replayWarning(retry.replay_pause,"backfill")).classList.add("warning-text");
   }else if(retry){
@@ -5486,13 +5497,21 @@ function pollCounts(counts){
   return Object.entries(counts||{}).filter(([key,n])=>key!=="replayed"&&n)
     .map(([key,n])=>formatNumber(n)+" "+(names[key]||key)).join(" · ");
 }
-function timelineDetails(page){
+function timelineDetails(page,archive=false){
   const range=page.oldest&&page.newest?(page.oldest===page.newest?absoluteDate(page.oldest):
     connectorDateRange(page.oldest,page.newest)):"";
   return ["Page "+page.number+(page.signature?" · #"+page.signature:""),
     plural(page.returned,"post")+" returned",page.filtered_reposts+" RTs filtered",
+    page.other_authors?formatNumber(page.other_authors)+" from other authors":"",
+    page.outside_window?formatNumber(page.outside_window)+(archive?" outside the archive dates":" outside polling window"):"",
+    page.filtered_replies?formatNumber(page.filtered_replies)+(page.filtered_replies===1?" reply filtered":" replies filtered"):"",
+    page.page_duplicates?plural(page.page_duplicates,"duplicate")+" on this page":"",
+    page.unavailable?formatNumber(page.unavailable)+" unavailable":"",
     page.has_more===true?"More pages advertised":page.has_more===false?"No next page":"",
-    range,formatNumber(page.estimated_credits)+" est. credits"].filter(Boolean).join(" · ");
+    range?"Returned dates "+range:"",
+    !archive&&page.outside_window&&page.window_begin&&page.window_end?
+      "Poll window "+connectorDateRange(page.window_begin,page.window_end):"",
+    formatNumber(page.estimated_credits)+" est. credits"].filter(Boolean).join(" · ");
 }
 function requestMember(item,run){
   const kind=item.definition.kind;
@@ -5549,6 +5568,7 @@ function livePollView(item,run,history=false){
   const occupancy=buffer>1?watched.backfill_queued_pages+" of "+(buffer-1)+" pages buffered ahead":"";
   row("start",run.started_at,task||(archive?"Archive step":checking?"Scheduler check":run.outcome==="deferred"?"Poll requested":"Poll started"),
       [history?context:"",route?.during_live_intake?"During live intake":"",occupancy,page?.resumed?"Resuming a retained batch":"",
+        route?.boundary_check?"Checking for out-of-order posts after an older page":"",
         preference?"Threads · "+preference:"",duration].filter(Boolean).join(" · "));
   for(const step of steps){
     if(step.host){
@@ -5590,7 +5610,7 @@ function livePollView(item,run,history=false){
             (failed?reason+" · ":"")+livePollDuration(step.duration_ms),failed?quiet?"neutral":soft?"warn":"danger":"good",null,
             failed?{step:operation+" request",detail:reason,response_id:step.response_id,warning:!!soft,routine:quiet,
               ...(same?{retry_at:retryAt,code:run.code,phase:run.phase}:{})}:null);
-        if(step.timeline)row(slot+"-page",step.ended_at,"Timeline page",timelineDetails(step.timeline));
+        if(step.timeline)row(slot+"-page",step.ended_at,"Timeline page",timelineDetails(step.timeline,archive));
         if(!page&&!archive)state="Reading response";
       }
     }else if(step.phase==="profile_check"){
@@ -6054,7 +6074,7 @@ function backendTelemetry(row,item,before){
     const requests=tableRows(body,"Recent backend requests",["When","Source","Lane","Operation","Result","Duration","Timeline page"],
       b.recent.map(r=>[dateStamp(r.at),r.source,humanLabel(r.lane)+(r.fallback?" · fallback":""),humanLabel(r.phase),
         r.error?connectorFailureLine(document.createDocumentFragment(),r.error,{...r,detail:r.error,scope:r.lane}):"OK",
-        livePollDuration(r.duration_ms),r.timeline?timelineDetails(r.timeline):"—"]),(tr,index)=>{
+        livePollDuration(r.duration_ms),r.timeline?timelineDetails(r.timeline,r.lane==="archive"):"—"]),(tr,index)=>{
           const request=b.recent[index];
           if(request.source)syncPollSource(tr.cells[1],item,{source:request.source,watched:requestMember(item,request)},!item.authors);
         });
@@ -6416,6 +6436,41 @@ function watchSiteUrl(kind,member){
   const url=new URL(site);
   if(!["http:","https:"].includes(url.protocol)||url.username||url.password)return null;
   return url.href;
+}
+function authorDebugControl(tools,item,author){
+  const control=button(tools,"Copy debug info",async()=>{
+    const scope=undoScope();
+    const query=new URLSearchParams({generation:item.generation,source_ref:author.source_ref,
+      started_at:author.monitoring_started_at});
+    const content=call("/api/v2/connectors/twitter/debug?"+query).then(snapshot=>{
+      if(sessionSuspended||scope!==undoScope())throw Error("Collection changed. Reopen the author card.");
+      const profile=sourceProfile(twitterEndpoint(author));
+      return JSON.stringify({...snapshot,time_zone:Intl.DateTimeFormat().resolvedOptions().timeZone,
+        cached_profile:{statuses_count:profile.statuses_count??null,joined_at:profile.joined_at??null}},null,2);
+    });
+    control.disabled=true;
+    try{
+      await copyPlainText(content);
+      announce("Author debug info copied.");
+      control.textContent="Debug info copied";
+      clearTimeout(control.copyTimer);
+      control.copyTimer=setTimeout(()=>{control.textContent="Copy debug info";},2000);
+    }catch(error){
+      // A denied clipboard permission should still allow a manual copy.
+      const text=await content;
+      if(sessionSuspended||scope!==undoScope())return;
+      const dialog=append(document.body,"dialog","");
+      dialog.setAttribute("aria-label","Author debug info");
+      append(dialog,"h3","Author debug info");
+      append(dialog,"p","Your browser blocked clipboard access. Copy the selected text with Ctrl+C or ⌘C.");
+      const input=append(dialog,"textarea","");
+      input.value=text;input.readOnly=true;input.rows=12;input.setAttribute("aria-label","Author debug info");
+      button(panelActions(dialog),"Close",()=>dialog.close());
+      dialog.addEventListener("close",()=>dialog.remove(),{once:true});
+      showDashboardDialog(dialog);input.focus();input.select();
+    }finally{control.disabled=false;}
+  },"quiet");
+  control.title="Copy local diagnostics including post IDs, dates, outcomes and cursor fingerprints. No API keys, cookies or post text. Review before sharing.";
 }
 function watchEditControl(item,member,card,header,available=true){
   const site=watchSiteUrl(item.definition.kind,member);
@@ -7132,6 +7187,7 @@ function renderConnectorsContent(items,force=false){
         const desiredAuthor=desired.settings.accounts.find(x=>x.author_url.toLowerCase()===author.author_url.toLowerCase());
         connectorMemberDetails(a,item,author,authorProgress,inProgress,pending,desiredAuthor);
         const tools=authorEdit.parentElement;
+        authorDebugControl(tools,item,author);
         const tier=append(tools,"select","");
         tier.className="connector-poll-tier";
         tier.dataset.author=author.author_url.toLowerCase();

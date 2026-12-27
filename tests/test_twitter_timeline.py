@@ -286,6 +286,16 @@ class TimelineTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 fetch_page("https://x.com/fixture",begin=BEGIN,end=NOW,cursor="same",get=lambda *_:payload)
 
+    def test_filter_counts_are_disjoint_on_mixed_fx_page(self):
+        rows=[node(1,text="RT @other: post"),node(2,author="other"),node(3,date=NOW),
+              node(4,replying_to="other",replying_to_status="9"),node(5),node(5),{"type":"tombstone"}]
+        result=fetch_page("https://x.com/fixture",begin=BEGIN,end=NOW,
+                          include_replies=False,get=lambda *_:page(*rows))
+        self.assertEqual(result.metrics["returned"],7)
+        for key in ("filtered_reposts","other_authors","outside_window","filtered_replies","page_duplicates","unavailable"):
+            self.assertEqual(result.metrics[key],1,key)
+        self.assertEqual([item.identity.external_id for item in result.items if not item.is_reply],["5"])
+
     def test_duplicate_timeline_statuses_only_coalesce_identical_stable_content(self):
         first=node(42,likes=1)
         duplicate=node(42,likes=100)

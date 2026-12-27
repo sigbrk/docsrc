@@ -372,7 +372,7 @@ class BookmarkInput(Strict):
 # (including downloads and destructive-operation planning) are not included.
 _METADATA_GET={"/api/v2/saved-searches","/api/v2/capture-tags","/api/v2/access","/api/v2/session","/api/v2/capabilities",
                "/api/v2/collections","/api/v2/name","/api/v2/overview","/api/v2/tool-health","/api/v2/navigation-counts","/api/v2/operations","/api/v2/models/codex",
-               "/api/v2/settings","/api/v2/settings/videos","/api/v2/settings/credentials","/api/v2/settings/server-transfers","/api/v2/sources","/api/v2/sources/profiles","/api/v2/sources/library-authors","/api/v2/connectors","/api/v2/connectors/status","/api/v2/connectors/activity","/api/v2/connectors/classifier","/api/v2/consumers",
+               "/api/v2/settings","/api/v2/settings/videos","/api/v2/settings/credentials","/api/v2/settings/server-transfers","/api/v2/sources","/api/v2/sources/profiles","/api/v2/sources/library-authors","/api/v2/connectors","/api/v2/connectors/status","/api/v2/connectors/twitter/debug","/api/v2/connectors/activity","/api/v2/connectors/classifier","/api/v2/consumers",
                "/api/v2/connectors/substack/session-check","/api/v2/consumers/audit","/api/v2/consumers/waiting","/api/v2/library","/api/v2/library/tags","/api/v2/library/suggestions","/api/v2/library/withdrawn","/api/v2/staging","/api/v2/staging/suggestions","/api/v2/staging/examples","/api/v2/staging/classifier-audit",
                "/api/v2/index/status","/api/v2/index/activity","/api/v2/index/topics","/api/v2/index/authors","/api/v2/index/author-review",
                "/api/v2/index/proposals","/api/v2/index/dossiers","/api/v2/index/reviews"}
@@ -1333,6 +1333,15 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 pulse=connector_activity(lib,actor,collection,days=value if value=="lifetime" else int(value))
             self._json(200,pulse)
+            return
+        if path=="/api/v2/connectors/twitter/debug" and not post:
+            from docsrc.connectors.twitter_debug import author_debug
+            q=parse_qs(parsed.query,keep_blank_values=True,max_num_fields=3)
+            if set(q)!={"generation","source_ref","started_at"} or any(len(v)!=1 or not v[0] for v in q.values()):
+                raise ValueError("invalid author debug scope")
+            snapshot=author_debug(scheduler,actor,collection,**{k:v[0] for k,v in q.items()})
+            snapshot["scheduler"]=connector_heartbeat()
+            self._json(200,snapshot)
             return
         if path=="/api/v2/connectors/status" and not post:
             from docsrc.core.source_directory import source_choices

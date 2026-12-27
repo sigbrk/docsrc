@@ -1718,6 +1718,18 @@ async function assertArchiveHttpInspector(page,publication){
           await card.getByText("Effective rate",{exact:true}).waitFor();
         }else await card.getByText("Configured / effective per hour",{exact:true}).waitFor();
       }
+      const exclusions=await page.evaluate(()=>{
+        const at="2026-12-27T03:37:00Z";
+        const timeline={number:3,returned:26,filtered_reposts:12,outside_window:14,
+          oldest:"2026-09-19T02:00:00Z",newest:"2026-12-25T05:03:00Z",
+          window_begin:"2026-12-26T23:27:00Z",window_end:at,estimated_credits:130};
+        return livePollView({definition:{kind:"twitter"},status_at:at,enabled:true},
+          {started_at:at,finished_at:at,origin:"scheduled",outcome:"complete",steps:[
+            {phase:"discovery",workload:"live",boundary_check:true,at},
+            {phase:"timeline",host:"api.twexapi.io",at,ended_at:at,duration_ms:10,status:200,timeline},
+            {phase:"page",at,total:0,replayed:0}]}).rows.map(r=>r.detail).join(" ");
+      });
+      assert.match(exclusions,/Checking for out-of-order posts.*26 posts returned · 12 RTs filtered · 14 outside polling window.*Returned dates .*Poll window .*130 est. credits/);
       const ladder=await page.evaluate(()=>{
         const at=new Date().toISOString(),shared={phase:"timeline",at,ended_at:at,duration_ms:10,status:200};
         return livePollView({definition:{kind:"twitter"},status_at:at,enabled:true},
@@ -1809,6 +1821,16 @@ async function assertArchiveHttpInspector(page,publication){
       const sourceDialog=card.locator("dialog.source-inspector[open]");
       await sourceDialog.waitFor({timeout:4000});
       await sourceDialog.getByText(/Joined .*2020/).waitFor({timeout:4000});
+      await page.context().grantPermissions(["clipboard-read","clipboard-write"],{origin:new URL(page.url()).origin});
+      const copied=page.waitForResponse(r=>r.url().includes("/connectors/twitter/debug?"),{timeout:5000});
+      await sourceDialog.getByRole("button",{name:"Copy debug info",exact:true}).click({timeout:4000});
+      assert.equal((await copied).status(),200);
+      await page.waitForFunction(async()=> (await navigator.clipboard.readText()).includes("docsrc-x-author-debug-v1"),null,{timeout:4000});
+      const debugSnapshot=JSON.parse(await page.evaluate(()=>navigator.clipboard.readText()));
+      assert.equal(debugSnapshot.author.author_url.toLowerCase(),"https://x.com/fixture");
+      assert.ok(debugSnapshot.time_zone&&debugSnapshot.cached_profile.joined_at);
+      assert.ok(debugSnapshot.live&&debugSnapshot.history&&debugSnapshot.receipts&&debugSnapshot.backends.twexapi);
+      assert.doesNotMatch(JSON.stringify(debugSnapshot),/x\.com\/other/i);
       const estimateBox=sourceDialog.getByRole("region",{name:"TwexAPI · full history estimate"});
       const estimateText=await estimateBox.innerText();
       assert.match(estimateText,/25 posts · 1 page/);
@@ -1885,6 +1907,24 @@ async function assertArchiveHttpInspector(page,publication){
         }finally{renderConnectors(previous,true);}
       },selector);
       await checkHistoryRefresh("dialog.source-inspector[open] .source-history");
+      await page.evaluate(()=>{
+        const parent=document.body.appendChild(document.createElement("div"));
+        try{
+          for(const width of [300,900])for(const fraction of [0,0.01,0.82,0.99,1]){
+            parent.replaceChildren();parent.style.width=width+"px";
+            const begin=Date.parse("2026-01-01"),end=Date.parse("2026-01-05");
+            const reached=new Date(begin+(end-begin)*fraction).toISOString();
+            timelineCoverage(parent,{},new Date(begin).toISOString(),new Date(end).toISOString(),reached,"Backfill");
+            const marker=parent.querySelector(".coverage-marker"),time=marker.querySelector("time");
+            const bounds=marker.getBoundingClientRect(),label=time.getBoundingClientRect();
+            const start=parent.querySelector(".coverage-filled").getBoundingClientRect().left;
+            const tick=bounds.left+parseFloat(getComputedStyle(marker,"::after").left);
+            if(time.dateTime!==reached||!time.textContent.startsWith("Reached ")||Math.abs(tick-start)>1||
+                label.left<bounds.left-1||label.right>bounds.right+1||time.scrollWidth>time.clientWidth+1)
+              throw Error("Coverage marker clipped or misaligned at "+fraction+" in "+width);
+          }
+        }finally{parent.remove();}
+      });
       assert.ok(await page.locator("#operation-notices").getByText(/backfill paused/i).count());
       assert.deepEqual(await page.evaluate(()=>{
         const parent=document.createElement("div");
