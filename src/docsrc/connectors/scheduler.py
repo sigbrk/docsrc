@@ -878,7 +878,7 @@ class Scheduler:
                     source["verify_until"]=member.get("verify_until")
                     source["verify_remaining"]=member.get("verify_remaining",[])
                     if retry:=member.get("history_retry"):
-                        source["history_retry"]={k:retry.get(k) for k in ("begin","end","pages","reached_at","blocked","replay_pause")}
+                        source["history_retry"]={k:retry.get(k) for k in ("begin","end","pages","reached_at","blocked","replay_pause","paused_at")}
                     if member.get("history_shortfall"):
                         source["history_shortfall"]=member["history_shortfall"]
                     resume=archive.history_resume(config,account,member)
@@ -2804,10 +2804,9 @@ class Scheduler:
             record()
             return result
 
-    @staticmethod
-    def _park_backfill(state,window,cursor,signature):
+    def _park_backfill(self,state,window,cursor,signature):
         state["history_retry"]={k:window.get(k) for k in ("begin","end","pages","counts","reached_at")}
-        state["history_retry"].update(cursor=cursor,blocked=True,replay_pause=signature,
+        state["history_retry"].update(cursor=cursor,blocked=True,replay_pause=signature,paused_at=_stamp(self.clock()),
             free_resume=bool(cursor and cursor.get("cursor") and not cursor["cursor"].startswith(twex.PREFIX)))
         if not state["last_completed_end"]:
             state.update(shared_head=window["end"],backfill_end=window["end"])

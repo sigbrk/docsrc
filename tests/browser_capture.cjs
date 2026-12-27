@@ -1851,7 +1851,13 @@ async function assertArchiveHttpInspector(page,publication){
         box.style.width="";
       });
       await sourceDialog.locator(".window-progress").getByText("50%",{exact:true}).waitFor({timeout:4000});
-      await sourceDialog.locator(".xt-flow").getByText("Account created").waitFor({timeout:4000});
+      await sourceDialog.locator(".xt-flow").getByText(/Account created/).first().waitFor({timeout:4000});
+      const chart=sourceDialog.locator(".xt-heading").last();
+      await chart.evaluate(el=>el.scrollIntoView({block:"start"}));
+      const topBefore=(await chart.boundingBox()).y;
+      await page.evaluate(()=>{for(let i=0;i<3;i++)renderConnectors(connectorItems,true);});
+      assert.ok(Math.abs((await chart.boundingBox()).y-topBefore)<2,"Source card jumped during refresh");
+      assert.ok(await page.locator("#operation-notices .operation-notice:not([hidden]) time[datetime]").count());
       await sourceDialog.getByRole("button",{name:"Resume backfill"}).waitFor({timeout:4000});
       await sourceDialog.getByText(/Repeated page #0123456789ab/).waitFor({timeout:4000});
       assert.ok(await sourceDialog.locator(".xt-lanes").isVisible());
@@ -1919,7 +1925,7 @@ async function assertArchiveHttpInspector(page,publication){
             decision:"crossed_window",returned:26,filtered_reposts:12,outside_window:14,estimated_credits:130}]}};
         try{
           renderAuthorTimeline(parent,item,source,data);
-          for(const label of ["Stalled · empty pages","#0123456789abcdef","Unconfirmed gap","12 local posts","14 outside polling window","Stopped at window start"])
+          for(const label of ["Paused · stalled on empty pages","#0123456789abcdef","Unconfirmed gap","12 local posts","14 outside polling window","Stopped at window start"])
             if(!parent.textContent.includes(label))throw Error("Missing timeline detail "+label);
           source.archive={status:"running",pages:27};
           item.live_polls=["archive","scheduled"].map((origin,i)=>({origin,source_ref:"demo",started_at:end,
@@ -1927,7 +1933,7 @@ async function assertArchiveHttpInspector(page,publication){
           renderAuthorTimeline(parent,item,source,data);
           for(const label of ["Live ↓ · Working","Archive ↑ · Working","Thread request","Timeline request"])
             if(!parent.textContent.includes(label))throw Error("Missing timeline activity "+label);
-          if(parent.textContent.includes("Stalled"))throw Error("Stale stall marker");
+          if(parent.textContent.includes("stalled on empty pages"))throw Error("Stale stall marker");
           for(const width of [300,900]){
             parent.style.width=width+"px";
             if(parent.scrollWidth>parent.clientWidth+1)throw Error("Timeline overflow at "+width);
@@ -3510,10 +3516,21 @@ async function assertArchiveHttpInspector(page,publication){
     await priorityCard.getByRole("heading",{name:"Historical archival",exact:true}).waitFor();
     const authorActions=priorityCard.locator(".panel-stat-section").filter({hasText:"Historical archival"});
     await authorActions.getByRole("button",{name:"Pause archive",exact:true}).click();
+    await authorActions.getByRole("button",{name:"Resume archive",exact:true}).waitFor();
+    assert.equal(await authorActions.getByRole("button",{name:"Cancel archive",exact:true}).count(),0);
     await authorActions.getByRole("button",{name:"Resume archive",exact:true}).click();
     await authorActions.getByRole("button",{name:"Cancel archive",exact:true}).click();
     await authorActions.locator("option[value=full]").waitFor({state:"attached"});
-    assert.equal(cli("connectors","list").items.find(x=>x.definition.kind==="twitter").authors[0].archive.status,"cancelled");
+    const latestArchive=()=>cli("connectors","list").items.find(x=>x.definition.kind==="twitter").authors[0].archive;
+    const cancelled=latestArchive();
+    assert.equal(cancelled.status,"cancelled");
+    await authorActions.getByRole("button",{name:"Restore checkpoint",exact:true}).click();
+    await authorActions.locator(".archive-receipt").filter({hasText:"Checkpoint restored"}).waitFor();
+    assert.equal(latestArchive().status,"paused");
+    assert.equal(latestArchive().job_id,cancelled.job_id);
+    await authorActions.getByRole("button",{name:"Resume archive",exact:true}).click();
+    await authorActions.getByRole("button",{name:"Cancel archive",exact:true}).click();
+    await authorActions.getByRole("button",{name:"Restore checkpoint",exact:true}).waitFor();
     const tier=priorityCard.getByRole("combobox",{name:"Polling tier",exact:true});
     await tier.selectOption("high");
     await priorityCard.locator(".state-pill").filter({hasText:/^High tier$/}).waitFor();

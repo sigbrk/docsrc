@@ -122,6 +122,7 @@ def author_timeline(scheduler,actor,collection,**scope):
         json_extract(state,'$.last_step_at') AS last_step,
         json_extract(state,'$.paused_archive.state.cursor') AS parked,
         json_extract(state,'$.paused_archive.state.anchor') AS anchor,
+        json_extract(state,'$.paused_archive.state.options.begin') AS parked_begin,
         json_extract(state,'$.paused_archive.state.oldest_at') AS oldest,
         json_extract(state,'$.paused_archive.state.resumed_from') AS resumed,
         json_extract(state,'$.paused_archive.state.searched_to') AS searched
@@ -135,7 +136,7 @@ def author_timeline(scheduler,actor,collection,**scope):
                 cursors.append(dict(role=role,at=at,**cursor))
     if record:
         if record["anchor"]:
-            parked=dict(started_at=record["anchor"],oldest_at=record["oldest"],
+            parked=dict(started_at=record["anchor"],options={"begin":record["parked_begin"]},oldest_at=record["oldest"],
                         resumed_from=record["resumed"],searched_to=record["searched"])
             mark("Paused archive",record["parked"],record["oldest"] or record["resumed"])
         last=job.get("last_page") or {}
@@ -165,6 +166,7 @@ def author_timeline(scheduler,actor,collection,**scope):
     edges,segments,head,target=_segments(state,job,parked)
     missing=_count_posts(scheduler.db,row,root,key,scope["started_at"],edges,segments)
     return dict(segments=segments,undated_receipts=missing,cursors=cursors,trace=state.get("live_trace"),
+                full_history=bool(parked and not parked["options"]["begin"]),
                 archive_reached=parked.get("searched_to") or parked.get("oldest_at") or parked.get("resumed_from"),
                 empty_retry=bool(position.get("empty_retry")),last_step=record["last_step"] if record else None,
                 head=head,target=target)

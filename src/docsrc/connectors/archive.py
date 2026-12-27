@@ -631,6 +631,11 @@ class ArchiveManager:
             json_extract(state,'$.quota_provider') AS quota_provider,
             json_extract(state,'$.quota_endpoint') AS quota_endpoint,
             json_extract(state,'$.anchor') AS started_at,
+            json_extract(state,'$.last_step_at') AS last_step_at,
+            json_extract(state,'$.last_control') AS last_control,
+            json_extract(state,'$.paused_at') AS paused_at,
+            json_type(state,'$.cursor')='text' AS has_cursor,
+            json_extract(state,'$.checkpoint_retained') AS checkpoint_retained,
             json_extract(state,'$.oldest_at') AS oldest_at,
             json_extract(state,'$.last_page') AS last_page,
             json_extract(state,'$.resumed_from') AS resumed_from,
@@ -665,6 +670,12 @@ class ArchiveManager:
         if row is None:
             return None
         fields=dict(row)
+        fields["last_control"]=json.loads(fields["last_control"] or "null")
+        fields["has_cursor"]=bool(fields["has_cursor"])
+        fields["can_restore"]=(row["status"]=="cancelled" and not row["recovery"] and
+                               instance_id.endswith("-twitter") and not row["dated"])
+        if row["status"]=="paused" and not fields["paused_at"]:
+            fields["paused_at"]=fields["last_step_at"] if row["replay_pause"] or row["last_error"] else None
         fields["options"]=json.loads(fields["options"] or "{}")
         fields["last_page"]=json.loads(fields["last_page"]) if fields["last_page"] else None
         if fields["target_reached"]:
@@ -755,6 +766,7 @@ class ArchiveManager:
             state.pop("finished",None)
             status="paused"
         state["options"]=settings
+        state["last_control"]={"action":"archive_update","at":now}
         # A routing change can release a quota wait. Editing a date must
         # not wake a running job early from an unrelated failure backoff.
         due=row["due_at"]
@@ -784,7 +796,7 @@ class ArchiveManager:
             raise Conflict("Archive changed; refresh before changing archival.")
         now = stamp(self.clock())
         if (definition.kind=="twitter" and members[source_key].get("protected")
-                and action not in ("archive_cancel","archive_pause")):
+                and action not in ("archive_cancel","archive_pause","archive_restore")):
             raise Conflict("Protected account. Use Poll now to check for public access first.")
         if (archive_range is not None)!=(action=="archive_start_range") or (archive_range and definition.kind!="twitter"):
             raise ValueError("Date ranges require a new X archive.")
@@ -805,13 +817,14 @@ class ArchiveManager:
                                 (encoded(root),now,instance_id))
             elif action == "archive_start" or (action in ("archive_start_full","archive_start_older","archive_start_range") and definition.kind=="twitter"):
                 previous = json.loads(row["state"]) if row else {}
-                suspend = (action == "archive_start_range" and row and (row["status"]=="paused" or
+                suspend = (action == "archive_start_range" and row and (row["status"] in {"paused","cancelled"} or
                            row["status"]=="completed" and previous.get("target_reached"))
                            and not previous.get("recovery") and "paused_archive" not in previous)
                 if row and row["status"] in {"running", "paused"} and not suspend:
                     raise Conflict("An archive already exists; resume or cancel it first.")
                 options=archive_settings(definition.kind,archive_options,now)
                 state=checkpoint(definition.kind,now,options)
+                state["last_control"]={"action":action,"at":now}
                 if definition.kind=="twitter":
                     state["explicit_processing"]=archive_options is not None
                     account=next(a for a in config.accounts if ws.member_key(a)==source_key)
@@ -876,12 +889,26 @@ class ArchiveManager:
             else:
                 transitions = {"archive_pause": ("running", "paused"),
                                "archive_resume": ("paused", "running"),
+                               "archive_restore": ("cancelled", "paused"),
                                "archive_skip": ("paused", "running"),
                                "archive_cancel": (("running", "paused"), "cancelled")}
                 before, after = transitions[action]
                 if row is None or row["status"] not in ((before,) if isinstance(before, str) else before):
                     raise Conflict("Archive is not in the required state; refresh.")
                 state = json.loads(row["state"])
+                # A regular X archive owns its cursor and already paid pages.
+                # Ending a date recovery instead returns to the parked archive.
+                timeline=definition.kind=="twitter" and not state.get("recovery") and "search_until" not in state
+                if action=="archive_restore" and not timeline:
+                    raise Conflict("Only a cancelled X timeline archive can restore its checkpoint.")
+                if timeline and action=="archive_cancel" and row["status"]!="running":
+                    raise Conflict("This archive has already paused. Its checkpoint is unchanged.")
+                state["last_control"]={"action":"archive_retry" if action=="archive_resume" and
+                                       state.get("replay_pause") else action,"at":now}
+                if action=="archive_pause":
+                    state["paused_at"]=now
+                if after=="running":
+                    state.pop("paused_at",None)
                 if action=="archive_resume" and definition.kind=="twitter":
                     account=next(a for a in config.accounts if ws.member_key(a)==source_key)
                     account=archive_account(account,state.get("options",{}))
@@ -913,10 +940,15 @@ class ArchiveManager:
                 if after == "cancelled":
                     if state.get("recovery"):
                         finish_recovery(state,after,now,config.recovery_history_limit)
-                    state["pending"] = []
-                    state.pop("buffered", None)
-                    state.pop("prefetched",None)
-                    state.pop("prefetch_failed",None)
+                    if timeline:
+                        # Revision fencing stops workers. Keep the bounded queue
+                        # with its cursor so restoring cannot skip paid items.
+                        state["checkpoint_retained"]=True
+                    else:
+                        state["pending"] = []
+                        state.pop("buffered", None)
+                        state.pop("prefetched",None)
+                        state.pop("prefetch_failed",None)
                 if after in {"running","cancelled"}:
                     state.pop("last_error", None)
                     state.pop("waiting_for_quota",None)
@@ -966,6 +998,8 @@ class ArchiveManager:
             pipeline.accept_lookup(adapter,latest,slot,result,live.last_failure)
         latest["last_step_at"]=stamp(self.clock())
         status="paused" if latest.get("replay_pause") else current["status"]
+        if status=="paused":
+            latest.setdefault("paused_at",latest["last_step_at"])
         with self.db:
             self.db.execute("""UPDATE connector_archives SET status=?,state=?
                 WHERE instance_id=? AND source_key=? AND job_id=? AND revision=?""",
@@ -1380,6 +1414,8 @@ class ArchiveManager:
                     if state.get("replay_pause"):
                         status="paused"
                     state["last_step_at"]=stamp(self.clock())
+                    if status=="paused":
+                        state.setdefault("paused_at",state["last_step_at"])
                     protected=definition.kind=="twitter" and state.pop("profile_protected",False)
                     with self.db:
                         if protected:

@@ -1352,7 +1352,10 @@ time:is([data-relative="compact"],[data-relative="slot"]){white-space:nowrap;fon
 #dashboard .monitor-table .desk-grid td{width:auto;vertical-align:top;height:calc(2lh + 12px)}
 #dashboard .monitor-table .desk-grid td button{text-align:left}
 #dashboard .monitor-table .desk-grid th button{overflow-wrap:normal}
-#dashboard .source-inspector{scrollbar-gutter:stable}
+#dashboard .source-inspector{scrollbar-gutter:stable;overflow-anchor:none}
+.archive-receipt{display:flex;align-items:baseline;justify-content:space-between;flex-wrap:wrap;gap:4px 14px;margin:8px 0;line-height:1.5}
+.archive-receipt span,.notice-time{font-size:12px;color:var(--muted);font-variant-numeric:tabular-nums}
+.notice-time{display:block;margin-top:4px}
 #connector-list .watched-author .table-scroll table{table-layout:fixed}
 #connector-list .watched-author .table-scroll :is(td,th){white-space:normal;overflow-wrap:anywhere}
 .watched-author .connector-facts:not(.window-progress,.window-outcomes),.connector-group .watched-author>.connector-facts{grid-template-columns:repeat(auto-fill,minmax(min(100%,145px),1fr))}

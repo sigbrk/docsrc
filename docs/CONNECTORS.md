@@ -536,6 +536,22 @@ through empty pages without processing anything, **Retry timeline** can
 restore the original TwexAPI backfill cursor once if the saved dates match.
 A rejected deep cursor pauses the job to avoid a paid restart at page one.
 
+The creation date of the X account marks **Archive target start** for a full
+archive. **Original backfill start** marks the separate source processing
+boundary. Docsrc remembers the last available creation date in this browser
+for the monitored account. An unavailable date leaves the target at full
+history. The source card timestamps control requests and subsequent pauses.
+Notifications with no recorded event time show when the dashboard displayed them.
+
+For an active X timeline job, **Cancel archive** stops processing and retains
+the cursor, buffered pages, pending items and counters. **Restore checkpoint**
+returns the same job to Paused without contacting a provider. Then choose
+**Resume archive**, **Retry timeline** or **Continue with search…** as available.
+Older cancellations cleared pending and buffered items. Restoring a legacy
+cursor cannot reconstruct those items. Use date recovery if needed. Starting
+a replacement timeline archive overwrites that checkpoint. Ending a date
+recovery returns to the suspended archive when one exists.
+
 **Continue with search…** lets you go further back when timeline pagination
 stalls. Choose **Search back to**, review the dates and processing rules, then
 choose **Start paid search**. Docsrc searches backwards from the last processed

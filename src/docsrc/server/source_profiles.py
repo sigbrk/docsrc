@@ -198,6 +198,8 @@ class SourceProfileCache:
             except Exception:
                 result = {}
             if result:
+                if entry.value.get("joined_at") and not result.get("joined_at"):
+                    result["joined_at"] = entry.value["joined_at"]
                 entry.value = result
             entry.ready_at = now + (SUCCESS_TTL if result else FAILURE_TTL)
             entry.pending = None

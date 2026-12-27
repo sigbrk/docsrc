@@ -813,10 +813,11 @@ const desk=(()=>{
     if(!pane.open||pane.dataset.kind!=="activity")return;
     const log=field("activity-log");if(!log)return;
     log.replaceChildren();
-    for(const {heading,message,row,state} of notices){
+    for(const {heading,message,row,state,time} of notices){
       const line=el(log,"div","activity-line");
       append(line,"strong",heading.textContent);
       quietText(line,[humanLabel(state),message.textContent].filter(Boolean).join(" · "));
+      line.append(time.cloneNode(true));
       const progress=row.querySelector("progress");
       if(progress&&!row.hidden)line.append(progress.cloneNode(true));
     }
@@ -1160,8 +1161,12 @@ const desk=(()=>{
     const slot=document.createElement("div");
     slot.style.height=card.offsetHeight+"px";
     card.before(slot);panel.slotMarker=slot;
-    if(previous)previous.replaceWith(card);
-    else panel.append(card);
+    if(previous){
+      // Keep the full-height chart in the inspector during status refreshes.
+      const timeline=previous.querySelector(".x-timeline");
+      if(timeline)card.querySelector(".x-timeline")?.replaceWith(timeline);
+      previous.replaceWith(card);
+    }else panel.append(card);
     if(focus){
       const key=viewportKey(focus);
       const controls=[...card.querySelectorAll("button,select,input")];

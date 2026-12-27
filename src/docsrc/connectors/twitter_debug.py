@@ -164,6 +164,7 @@ def author_debug(scheduler,actor,collection,*,generation,source_ref,started_at):
     archive=source.get("archive")
     if archive:
         archive=_pick(archive,"""job_id revision status due_at last_backend fallback_reason started_at oldest_at
+            last_control last_step_at paused_at can_restore has_cursor checkpoint_retained
             last_page resumed_from searched_to restored_backfill replay_pause options target_reached dated
             shared_backfill recovery has_paused_archive recovery_history verification_pending cursor_restarted
             counts pending queued_pages paid_retries waiting_for_quota pages focal_only skipped_failed wait
