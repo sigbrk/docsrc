@@ -229,7 +229,7 @@ API word counts are only corroborating evidence. Until a live paid session is te
 
 Open an author from **Sources** in the X connector or follow a source link in **Telemetry**. The author card separates **Live monitoring** from **Historical archive**. Each shows its own actions, current state and latest receipt. The **•••** menu holds additional actions, including removal, cancellation during an archive and date recovery when available. For an idle source, choose **Archive options** to start a new job.
 
-The header shows **Accepted / discovered** across live and historical intake. Accepted includes posts forwarded without saving. **Checked** gives the last successful live check. **Latest** gives the publication time of the newest discovered post, including posts awaiting review or filtered by classification. **Latest saved** shows the newest publication time among posts this source saved to the library. Archiving older posts leaves that date unchanged.
+The header shows **Accepted / discovered** across live and historical intake. Accepted includes posts forwarded without saving. **Checked** gives the cutoff of the last validated live check. **Latest** gives the publication time of the newest discovered post, including posts awaiting review or filtered by classification. Hover over **Latest** or **Latest post** in the table to see when and how Docsrc found it. Older records may lack that detail. **Latest saved** shows the newest publication time among posts this source saved to the library. Archiving older posts leaves that date unchanged.
 
 **Activity** combines recent and running polls, archives and recoveries. Expand a run for request and processing details. Scrolling down holds the list in place until you return to the top or select the new runs button. The two status lines above the list continue updating. During buffered search they show TwexAPI pagination and thread lookups separately. The buffer count includes the page being processed.
 
@@ -288,11 +288,23 @@ and a day of history, even if the newest 256 posts span less time. Repeated
 empty pages or a rising cached profile count can also indicate a problem.
 A profile count includes reposts. No additional profile request is made for this signal.
 
-**Adaptive paid verification** waits for a possible gap to persist for 24
-hours by default. Lengthen this in Connector settings or set `verification_hours`
-in `[settings]` (24–168 hours, older positive values below 24 use 24).
-**Off** (`0`) disables automated verification. Failure fallback and archival
-can still use credits. When a free retry is due it goes first. If a check
+**Automatic TwexAPI verification** checks one paid page after a possible gap persists.
+To keep routine polls and failure retries free, choose **Timeline backend → FxTwitter**.
+In **Connector settings → Backend and polling**, set **Automatic TwexAPI verification**
+to **FxTwitter and Adaptive** and **First check** to **After 24 h**. The default
+is **Adaptive only**, so existing FxTwitter monitors keep their previous billing behavior.
+In an author's **Edit** form, choose **Inherit**, **Off** or a delay to override
+the connector setting, including when the connector default is off. TwexAPI live
+timelines already check the paid provider and skip additional automatic checks.
+Historical archival and the Adaptive failure fallback have separate billing.
+
+In `[settings]`, set `verification_scope` to `"all"` or `"adaptive"` and
+`verification_hours` to 24–168 hours (0 disables, smaller positive values use 24).
+Set `verification_hours` on an individual `[[settings.accounts]]` to override,
+or omit it to inherit. On FxTwitter, repeated failures to load the first page
+after a completed live check can also indicate a gap. Verification waits for the
+same delay and never replaces a continuation or a retained intake batch.
+When an Adaptive free retry is due it goes first. If a check
 finds no new activity, the wait doubles up to a week. With the default,
 the next checks are eligible after 48 hours, then 4 days, then every 7 days.
 Previously suppressed quiet checks count as the first such check. An increase
@@ -302,7 +314,7 @@ Use **Verify freshness** on an author to explicitly check one TwexAPI page
 even with FxTwitter-only monitoring. New posts go through normal processing.
 If late posts indicate more work, catch-up uses the configured live backend.
 Normal lookups and catch-up may incur their own charges. A single page cannot
-establish complete coverage. Ordinary Adaptive checks do not start dated searches.
+establish complete coverage. Automatic checks do not start dated searches.
 Previously recorded gaps keep their recovery path. **Telemetry → Overview**
 shows per-author routes, free pages, fallbacks, checks and late discoveries.
 Estimated savings use 5 credits per free result before extra checks and retries.

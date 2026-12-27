@@ -46,6 +46,7 @@ class TwitterAccount(SourceMetadata):
     initial_archive: ArchiveOptions | None = Field(default=None, exclude_if=lambda value: value is None)
     backend: Backend | None = None
     hybrid_threads: bool | None = None
+    verification_hours: int | None = Field(default=None,ge=0,le=168,strict=True)
     author_url: str = Field(max_length=2048)
     media: Literal["none","images","videos","all"] | None = None
     image_max_bytes: int = Field(default=8*1024**2,ge=1,le=25*1024**2)
@@ -91,6 +92,9 @@ class TwitterSettings(Config):
     backend: Backend = "fxtwitter"
     hybrid_threads: bool = False
     verification_hours: int = Field(default=24,ge=0,le=168,strict=True)
+    # Preserve the billing policy of installations that already store a
+    # default verification delay, even when all live sources use FxTwitter.
+    verification_scope: Literal["adaptive","all"] = "adaptive"
     archive_buffer_pages: int = Field(default=3,ge=1,le=3,strict=True)
 
     accounts: list[TwitterAccount] = Field(min_length=1,max_length=100)
@@ -116,6 +120,16 @@ class TwitterSettings(Config):
 
     def adaptive(self,account: TwitterAccount) -> bool:
         return (account.backend or self.backend)=="adaptive"
+
+    def verification_delay(self,account: TwitterAccount) -> int:
+        if (account.backend or self.backend)=="twexapi":
+            return 0  # Already polling the paid timeline.
+        hours=account.verification_hours
+        if hours is None:
+            if self.verification_scope=="adaptive" and not self.adaptive(account):
+                return 0
+            hours=self.verification_hours
+        return max(24,hours) if hours else 0
 
     def lookup_policy(self,account: TwitterAccount,*,free_timeline=False) -> str:
         if not account.include_thread:
@@ -171,7 +185,7 @@ class TwitterConnector:
         from .twitter_schedule import live_provider
         from docsrc.acquisition import twex
         # Resolve credentials once per selection pass, even on large lists.
-        ready=(any(map(config.uses_twex,config.accounts)) and twex.configured(installation)
+        ready=(any(config.uses_twex(a) or config.verification_delay(a) for a in config.accounts) and twex.configured(installation)
                and not twex.status(installation).get("exhausted"))
         return lambda account,state: live_provider(config,account,state) if ready else "twitter"
 

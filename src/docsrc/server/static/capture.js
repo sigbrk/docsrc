@@ -5918,6 +5918,7 @@ function freshnessInfo(source){
     normal:["Typical","good","The gap since the latest eligible post fits this author's recent posting pattern."],
     quiet:["Unusually quiet","neutral","This gap exceeds 95% of recent posting intervals."],
     suspected:["Possible gap","warn",({empty:"Repeated empty timeline responses.",silence:"Longer silence than 99% of recent posting intervals.",
+      failed_head:"FxTwitter repeatedly failed to load the newest timeline page.",
       unchanged:"No new activity since the previous TwexAPI check.",
       profile:"The cached post count rose while the eligible timeline stood still. Reposts can also raise this count."})[f.reason]],
     verified:["Checked","good","The TwexAPI sample found no late posts. A single page cannot prove complete coverage."],
@@ -5929,11 +5930,13 @@ function freshnessInfo(source){
   return {label,tone,reason};
 }
 function verificationDue(item,source){
-  const at=source.routing?.check_at;
+  const at=source.freshness?.check_at;
   if(source.protected)return "On hold";
-  if(!source.routing||item.definition.settings.verification_hours===0)return "Paid verification off";
+  if(source.configured_backend==="twexapi")return "Already polling TwexAPI";
+  const hours=source.freshness?.verification_hours;
+  if(!hours)return "Off";
   if(item.twexapi?.exhausted||!twexReady)return "Unavailable";
-  return !at?"No check scheduled":at>item.status_at?slotStamp(at):"Next eligible poll";
+  return !at?"After "+hours+" h of suspected gaps":at>item.status_at?slotStamp(at):"Next eligible poll";
 }
 function connectorMemberDetails(parent,item,source,progress,inProgress,pending,desired){
   connectorMemberFailure(parent,item,source);
@@ -5948,6 +5951,8 @@ function connectorMemberDetails(parent,item,source,progress,inProgress,pending,d
       ["Paid verification",check],["Free retry",retry||"—"]]).classList.add("source-routing");
   }else if(source.configured_backend==="twexapi"&&source.thread_policy){
     connectorFacts(parent,[["Timeline","TwexAPI"],["Threads on paid pages",threadPreference(source.thread_policy)]]).classList.add("source-routing");
+  }else if(item.definition.kind==="twitter"){
+    connectorFacts(parent,[["Timeline","FxTwitter"],["Automatic paid check",verificationDue(item,source)]]).classList.add("source-routing");
   }
   if(item.definition.kind==="youtube")connectorCaptionQueue(parent,source,item);
   let windowParent=parent;
@@ -6714,7 +6719,8 @@ function liveCheckValue(source){
 function liveCheckHelp(source){
   if(source.live_status==="initial_backfill")return "Live monitoring starts after the initial backfill.";
   const target=source.coverage_target_seconds;
-  return "Last validated live window cutoff, including empty checks. Older pages and intake retries do not refresh it."+
+  return "Cutoff of the latest validated live check, including empty results. Historical pages and intake retries do not advance it."+
+    (source.window_begin?" A polling window is still open.":"")+
     (target?" Overdue after "+connectorMinutes(Math.ceil(target/60))+" without a live check while enabled.":"");
 }
 function nextLivePoll(item,source,running){
@@ -6734,6 +6740,14 @@ function nextLivePoll(item,source,running){
 function latestPostValue(source){
   const at=source.discovery?.latest_published_at;
   return at?compactStamp(at):source.intake_progress?.discovered?"Date unavailable":"No posts discovered";
+}
+function latestPostHelp(source){
+  const d=source.discovery||{};
+  const origin={live:"live polling",history:"historical pagination",gap:"gap recovery",verification:"TwexAPI verification"}[d.latest_origin];
+  const published=d.latest_published_at;
+  return (published?"Published "+exactDateFormat.format(new Date(published)):"Publication time of the newest discovered post")+
+    (origin&&d.latest_observed_at?" · Discovered "+exactDateFormat.format(new Date(d.latest_observed_at))+" during "+origin:
+      ". This is the publication time. The discovery time was not recorded.");
 }
 function hasHistoryGap(source){
   return !!(source.verify_since||source.history_shortfall||source.gap_detected);
@@ -7198,7 +7212,8 @@ function inspectXAuthor(panel,card,item,source,{poll,pause,remove,tier,status,in
   const discovered=source.discovery?.latest_published_at;
   const latest=append(live,"div",discovered?dateStamp(discovered,"Latest "):latestPostValue(source));
   latest.className="author-latest-discovered sheet-value";
-  latest.title="Newest discovered post by publication date"+(discovered?" · "+exactDateFormat.format(new Date(discovered)):"");
+  latest.title=discovered?latestPostHelp(source):latest.textContent;
+  if(discovered)latest.querySelector("time").title=latest.title;
   latest.setAttribute("aria-label",latest.title);
   live.querySelector(".sheet-value").after(latest);
   const controls=panelActions(live);controls.classList.add("sheet-controls");
@@ -8867,15 +8882,20 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
     const route=fields(routing);
     const mediaOptions=[["none","None"],["images","Images"],["videos","Videos"],["all","All"]];
     const backends=timelineChoices;
-    const backendHelp="FxTwitter live uses TwexAPI for fallback, suspected gaps and archival. To enable TwexAPI, add a key in Settings → Credentials → API keys. Each backend has its own quota in Scheduler.";
+    const backendHelp="FxTwitter retries failed live requests for free. Adaptive can switch to TwexAPI on failure. Automatic verification and historical archival are configured separately.";
     const backend=control(route,"Timeline backend",values.backend||"fxtwitter",{choices:backends});
     for(const option of backend.querySelectorAll("option[value=twexapi],option[value=adaptive]"))option.disabled=!twexReady;
     const hybrid=control(route,"Post/thread lookup backend",String(values.hybrid_threads??false),{choices:lookupChoices});
     const wait=twitterSetting(values,"verification_hours");
-    const verification=choiceSlider(fields(routing,1),"Adaptive paid verification",[0,24,48,72,168],
-      wait?Math.max(24,wait):0,v=>!v?"Off":"After "+v+" h");
-    numericFields.push({key:"verification_hours",...verification});
-    help(verification.input,"Check one TwexAPI page after a possible gap persists for at least a day. Quiet checks double the wait up to a week. Profile growth can shorten the wait. Off disables automatic checks. Failure fallback and historical requests can still use credits.");
+    const delays=hours=>[...new Set([24,48,72,168,Math.max(24,hours||0)])].sort((a,b)=>a-b).map(h=>[h,"After "+h+" h"]);
+    const paidChecks=fields(routing);
+    const scope=control(paidChecks,"Automatic TwexAPI verification",wait?values.verification_scope||"adaptive":"off",
+      {choices:[["off","Off"],["adaptive","Adaptive only"],["all","FxTwitter and Adaptive"]]});
+    const delay=control(paidChecks,"First check",Math.max(24,wait),{choices:delays(wait)});
+    delay.disabled=scope.value==="off";
+    const verificationHelp="One paid TwexAPI page per check. Quiet checks double the wait up to a week. A rising profile count can shorten it. Requires a TwexAPI key and credits.";
+    help(scope,verificationHelp);help(delay,verificationHelp);
+    quietText(routing,"Author overrides take precedence. FxTwitter only uses paid checks for persistent gaps. Adaptive can also pay on the first failure. TwexAPI timelines already use paid polling.");
     help(backend,backendHelp);
     const toggles=fields(routing,1);toggles.classList.add("x-toggles");
     const adaptive=control(toggles,"Adaptive polling",values.adaptive_polling??true,{type:"checkbox"});
@@ -8978,6 +8998,9 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
       const readOrigin=originEditor(row,value.discovery_context,control);
       const interval=control(row,"Author poll override (minutes)",value.poll_interval_seconds==null?"":value.poll_interval_seconds/60,
         {type:"number",min:5,max:10080});interval.step="any";interval.placeholder="Automatic";
+      const verify=control(row,"Automatic TwexAPI verification",value.verification_hours?Math.max(24,value.verification_hours):value.verification_hours??"",
+        {choices:[["","Inherit"],["0","Off"],...delays(value.verification_hours)]});
+      help(verify,verificationHelp+" This overrides the connector default for this author.");
       const authorBackend=control(row,"Timeline backend",value.backend??"",{choices:[["","Inherit default"],...backends]});
       for(const option of authorBackend.querySelectorAll("option[value=twexapi],option[value=adaptive]"))option.disabled=!twexReady;
       const threadRoute=control(row,"Post/thread lookup backend",value.hybrid_threads==null?"":String(value.hybrid_threads),
@@ -8996,6 +9019,13 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
         authorBackend.options[0].textContent="Inherit · "+backends.find(([key])=>key===parentBackend)[1];
         const inheritedHybrid=focused?settingsParent().hybrid_threads:hybrid.value==="true";
         const timeline=authorBackend.value||parentBackend;
+        const shared=focused?settingsParent():null;
+        const hours=shared?twitterSetting(shared,"verification_hours"):scope.value==="off"?0:Number(delay.value);
+        const all=shared?shared.verification_scope==="all":scope.value==="all";
+        const inherits=hours&&(all||timeline==="adaptive");
+        verify.options[0].textContent="Inherit · "+(inherits?"After "+Math.max(24,hours)+" h":"Off");
+        verify.disabled=timeline==="twexapi";
+        verify.parentElement.hidden=verify.disabled;
         const follows={fxtwitter:"FxTwitter",twexapi:"TwexAPI first",adaptive:"FxTwitter live, TwexAPI for history"};
         threadRoute.options[0].textContent="Inherit · "+(inheritedHybrid?"FxTwitter first":follows[timeline]+" (follow timeline)");
         const parentMedia=focused?(settingsParent().default_media||"images"):defaultMedia.value;
@@ -9032,7 +9062,7 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
       const archive=existing?null:historyFields(row,{optional:true,route:()=>({
         backend:authorBackend.value||(focused?settingsParent().backend:backend.value)||"fxtwitter",
         hybrid:threadRoute.value?threadRoute.value==="true":focused?settingsParent().hybrid_threads:hybrid.value==="true"})});
-      const entry={row,address:url,authorBackend,threadRoute,media,captionLanguage,image,video,thread,reposts,replies,readCriteria,policy,source,readOrigin,archive,interval,tier,updateMedia,existing,value};entries.push(entry);
+      const entry={row,address:url,authorBackend,threadRoute,verify,media,captionLanguage,image,video,thread,reposts,replies,readCriteria,policy,source,readOrigin,archive,interval,tier,updateMedia,existing,value};entries.push(entry);
       if(existing){
         // FxTwitter lookup can be case-sensitive. Permit spelling-case
         // corrections inline, without a separate unlock button or identity change.
@@ -9050,6 +9080,10 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
     }else if(values.accounts?.length)for(const account of values.accounts)addAccount(account,editing);
     else addAccount();
     hybrid.onchange=backend.onchange=defaultMedia.onchange=()=>entries.forEach(e=>{e.updateMedia();e.archive?.refresh();});
+    scope.onchange=delay.onchange=()=>{
+      delay.disabled=scope.value==="off";
+      entries.forEach(e=>e.updateMedia());
+    };
     panel.addEventListener("change",()=>entries.forEach(e=>e.archive?.refresh()));
     panel.addEventListener("policyrefresh",()=>entries.forEach(e=>e.updateMedia()));
     const readDrafts=focused||sharedOnly?()=>entries:addMemberDraftControls(panel,entries,"account",addAccount);
@@ -9066,6 +9100,7 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
         initial_mode:e.existing?(e.value.initial_mode??null):"from_now",
         backfill_days:e.existing?(e.value.backfill_days??null):null,...e.archive?.initial(),
         poll_interval_seconds:e.interval.value?Math.round(Number(e.interval.value)*60):null,
+        verification_hours:e.verify.value===""?null:Number(e.verify.value),
         backend:e.authorBackend.value||null,hybrid_threads:e.threadRoute.value===""?null:e.threadRoute.value==="true",media:e.media.value||null,caption_language:e.captionLanguage.value.trim()||null,image_max_bytes:e.image.read(),video_max_bytes:e.video.read(),
         include_thread:e.thread.checked,include_reposts:e.reposts.checked,include_replies:e.replies.checked,
         reply_criteria:e.readCriteria(),
@@ -9074,6 +9109,7 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
         values.accounts.map(a=>a.author_url===authorMode?accounts[0]:a)};
       if(accounts.filter(a=>xPollTier(a)==="high").length>readLimit())throw Error("Move authors out of the High tier before saving a lower limit.");
       return {adaptive_polling:adaptive.checked,...Object.fromEntries(numericFields.map(x=>[x.key,x.read()])),
+        verification_scope:scope.value==="all"?"all":"adaptive",verification_hours:scope.value==="off"?0:Number(delay.value),
         backend:backend.value,hybrid_threads:hybrid.value==="true",default_media:defaultMedia.value,accounts};
     };
   }

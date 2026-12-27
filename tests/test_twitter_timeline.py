@@ -1614,6 +1614,7 @@ class TimelineTest(unittest.TestCase):
             self.assertEqual(busy["live_status"],"initial_backfill")
             self.assertIsNone(busy["live_checked_at"])
             self.assertTrue(busy["discovery"]["latest_published_at"])
+            self.assertEqual(busy["discovery"]["latest_origin"],"history")
             self.assertEqual(busy["overdue_seconds"],0)
             self.assertEqual(snapshot["poll_health"]["initial_backfills"],1)
             self.assertIsNone(snapshot["poll_health"]["live_checked_at"])

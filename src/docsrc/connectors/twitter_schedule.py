@@ -233,28 +233,28 @@ def complete_scan(state,window):
 
 def project_route(definition,config,account,state,now):
     """Make scheduler selection and transport use the same per-author decision."""
-    if not config.adaptive(account):
+    adaptive=config.adaptive(account)
+    routing=state.setdefault("routing",{})
+    routing.pop("check_at",None)
+    state.pop("freshness_due",None)
+    delay=config.verification_delay(account)
+    if (due:=twitter_freshness.check_at(state,delay)) and twitter_freshness.available(state,False,retry_head=not adaptive):
+        routing["check_at"]=due
+        # A free retry after Adaptive's author cooldown goes first. A stale
+        # cooldown from a former route cannot suppress FxTwitter-only checks.
+        if due<=stamp(now) and not (adaptive and routing.get("until")):
+            state["freshness_due"]=True
+    if not adaptive:
         state.pop("adaptive_paid",None)
         return
-    routing=state.setdefault("routing",{})
     window=state["counts"]["window"] or {}
     initial=not state.get("last_completed_end") and not state.get("shared_head") and effective_initial(definition,account)[0]=="backfill"
     if state.get("window_begin"):
         initial=window.get("initial_backfill") or window.get("reconcile")
-    # Retire the old unconditional daily timer, including persisted deadlines.
-    routing.pop("check_at",None)
-    if (due:=twitter_freshness.check_at(state,config)) and twitter_freshness.available(state,False):
-        routing["check_at"]=due
     state["adaptive_paid"]=bool(initial or routing.get("until","")>stamp(now)
-        or verification_due(state,now)
+        or state.get("freshness_due")
         or (state.get("history_retry") and not state["history_retry"].get("blocked"))
         or state.get("verify_due"))
-
-
-def verification_due(state,now):
-    # The first poll after an author cooldown always probes FxTwitter.
-    route=state.get("routing",{})
-    return not route.get("until") and route.get("check_at","~")<=stamp(now)
 
 
 def adaptive_failure(state,now):
@@ -297,6 +297,8 @@ def live_provider(config,account,state):
     if state.get("fallback_pending"):
         return "twitter"
     cursor=(json.loads(state["cursor"]) or {}).get("cursor") if state.get("cursor") else None
+    if not cursor and state.get("freshness_due") and config.verification_delay(account):
+        return "twexapi"
     if config.uses_twex(account) and state.get("twex_resume") and state.get("window_begin"):
         return "twexapi"
     if config.adaptive(account) and not cursor and not state.get("adaptive_paid"):

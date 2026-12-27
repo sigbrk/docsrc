@@ -1487,8 +1487,13 @@ async function assertArchiveHttpInspector(page,publication){
       await page.waitForFunction(()=>document.querySelector('option[value="twexapi"]:enabled'));
       await backend.selectOption("adaptive");
       assert.equal(await backend.locator("option:checked").textContent(),"FxTwitter live · TwexAPI fallback & history");
-      const verification=card.getByRole("slider",{name:"Adaptive paid verification",exact:true});
-      await verification.press("Home");
+      const verification=defaults.getByLabel("Automatic TwexAPI verification",{exact:true});
+      assert.equal(await verification.inputValue(),"adaptive");
+      await verification.selectOption("off");
+      const checkDelay=defaults.getByLabel("First check",{exact:true});
+      assert.ok(await checkDelay.isDisabled());
+      await verification.selectOption("all");
+      await checkDelay.selectOption("48");
       await card.getByRole("slider",{name:/Hybrid page buffer/}).press("ArrowLeft");
       const queued=await page.evaluate(()=>{
         const at="2026-01-01T07:00:18Z";
@@ -1522,7 +1527,8 @@ async function assertArchiveHttpInspector(page,publication){
       await card.getByRole("region",{name:"Adaptive polling · cumulative estimates"}).waitFor();
       assert.equal(await page.evaluate(()=>connectorItems.find(c=>c.definition.kind==="twitter").definition.settings.hybrid_threads),true);
       assert.equal(await page.evaluate(()=>connectorItems.find(c=>c.definition.kind==="twitter").definition.settings.archive_buffer_pages),2);
-      assert.equal(await page.evaluate(()=>connectorItems.find(c=>c.definition.kind==="twitter").definition.settings.verification_hours),0);
+      assert.equal(await page.evaluate(()=>connectorItems.find(c=>c.definition.kind==="twitter").definition.settings.verification_scope),"all");
+      assert.equal(await page.evaluate(()=>connectorItems.find(c=>c.definition.kind==="twitter").definition.settings.verification_hours),48);
       await providerView(card,"details");
       await card.locator(".watched-author").filter({hasText:"@Fixture"}).getByText(/123.456 total posts/).waitFor();
       await card.locator(".watched-author").filter({hasText:"@Other"}).getByText(/0 total posts/).waitFor();
@@ -1542,7 +1548,7 @@ async function assertArchiveHttpInspector(page,publication){
       assert.deepEqual(estimates[3],{share:0.8,originals:null,reposts:null,timeline:null,search:null});
       assert.equal(estimates[4].search,0);
       assert.equal(estimates[5].search,18000);
-      await card.getByText(/Paid verification off/).waitFor();
+      await card.getByText("After 48 h of suspected gaps").first().waitFor({timeout:4000});
       await card.getByRole("button",{name:"Connector settings",exact:true}).click();
       await backend.selectOption("twexapi");
       await defaults.getByLabel("Post/thread lookup backend").selectOption("false");
@@ -1778,7 +1784,8 @@ async function assertArchiveHttpInspector(page,publication){
         if(showFallback){
           const item=data.items[0],source=item.authors[0],reason="TwexAPI HTTP 401";
           source.freshness={status:"suspected",reason:"empty",can_verify:!!balance,samples:32};
-          source.discovery={latest_published_at:new Date(Date.now()-330*60000).toISOString()};
+          source.discovery={latest_published_at:new Date(Date.now()-330*60000).toISOString(),
+            latest_observed_at:new Date().toISOString(),latest_origin:"verification"};
           const timeline={number:149,returned:25,filtered_reposts:24,signature:"0123456789ab",estimated_credits:125,
             oldest:"2026-01-02T12:00:00Z",newest:"2026-01-03T12:00:00Z"};
           source.timeline_sample={pages:1,returned:timeline.returned,reposts:timeline.filtered_reposts};
@@ -1867,6 +1874,8 @@ async function assertArchiveHttpInspector(page,publication){
           const {host,item,source,data}=panel.timeline;
           renderAuthorTimeline(host,item,source,{...data,latest_saved_published_at:"2025-12-25T11:58:00Z"});
           const latest=panel.querySelector(".author-latest-discovered");
+          if(!latest.querySelector("time")?.title.includes("during TwexAPI verification"))
+            throw Error("Missing discovery time and origin");
           if(latest.innerText!=="Latest 5 h 30 min ago"||latest.scrollWidth>latest.clientWidth+1||
              latest.offsetHeight>parseFloat(getComputedStyle(latest).lineHeight)+1)
             throw Error("Missing inline discovery time: "+latest.innerText);
@@ -2402,11 +2411,16 @@ async function assertArchiveHttpInspector(page,publication){
       assert.equal(await authorBackend.locator('option[value="twexapi"]').evaluate(el=>el.disabled),true);
       await authorBackend.selectOption("fxtwitter");
       assert.equal(await inherited.textContent(),"Inherit · FxTwitter (follow timeline)");
+      const authorVerification=authorFields.getByLabel("Automatic TwexAPI verification",{exact:true});
+      assert.equal(await authorVerification.locator("option:checked").textContent(),"Inherit · After 48 h");
+      await authorVerification.selectOption("24");
       await card.getByRole("button",{name:"Save changes",exact:true}).click();
       await authorBackend.waitFor({state:"detached"});
       const saved=cli("connectors","list").items[0].definition.settings;
       assert.equal(saved.backend,"twexapi");
       assert.equal(saved.accounts[0].backend,"fxtwitter");
+      assert.equal(saved.accounts[0].verification_hours,24);
+      assert.equal(saved.accounts[1].verification_hours,null);
       assert.equal(saved.accounts[0].include_reposts,true);
       assert.equal(saved.accounts[1].include_reposts,false);
       assert.ok(await page.evaluate(()=>{

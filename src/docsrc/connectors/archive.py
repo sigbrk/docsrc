@@ -237,7 +237,9 @@ def _next_live_poll(db, before, provider, *, current, parallel=False):
             WHERE i.enabled=1 AND r.due_at<? AND json_extract(i.definition,'$.kind')='twitter'
             AND NOT EXISTS (SELECT 1 FROM collection_transfers t WHERE t.collection=i.collection)""",(before,)):
         settings=json.loads(row["definition"])["settings"]
-        if not parallel and not any((a.get("backend") or settings.get("backend")) in ("twexapi","adaptive") for a in settings["accounts"]):
+        if not parallel and settings.get("verification_scope")!="all" and not any(
+                a.get("verification_hours") or (a.get("backend") or settings.get("backend")) in ("twexapi","adaptive")
+                for a in settings["accounts"]):
             due=row["due_at"] if provider=="twitter" else None
         else:
             root=json.loads(row["counts"])
@@ -255,8 +257,7 @@ def _next_live_poll(db, before, provider, *, current, parallel=False):
                 state=accounts[ws.member_key(account)]
                 if state.get("protected"):
                     continue
-                if config.adaptive(account):
-                    ts.project_route(definition,config,account,state,datetime.fromisoformat(state["due_at"]))
+                ts.project_route(definition,config,account,state,datetime.fromisoformat(max(current,state["due_at"])))
                 if ts.live_provider(config,account,state)!=provider:
                     continue
                 due=min(due or state["due_at"],state["due_at"])

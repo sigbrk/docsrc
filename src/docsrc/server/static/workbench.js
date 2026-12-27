@@ -1335,8 +1335,14 @@ const desk=(()=>{
           cell.append(nextLivePoll(item,source,source.backend_active||item.progress?.account===source.author_url&&["discovering","admitting"].includes(item.progress.phase)));
         }else if(name==="Last live check"){
           cell.append(liveCheckValue(source));cell.title=liveCheckHelp(source);
+          const time=cell.querySelector("time");
+          if(time)time.title+=" · "+cell.title;
           if(source.overdue_seconds>0)cell.classList.add("warning-text");
-        }else if(name==="Latest post")cell.append(latestPostValue(source));
+        }else if(name==="Latest post"){
+          cell.append(latestPostValue(source));
+          const time=cell.querySelector("time");
+          if(time)cell.title=time.title=latestPostHelp(source);
+        }
         else if(name==="Added")cell.append(value?compactStamp(value):"—");
         else if(name==="Accepted"&&value!=null)cell.textContent=Math.round(value*100)+"%";
         else cell.textContent=value??"—";

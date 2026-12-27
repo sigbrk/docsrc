@@ -878,6 +878,8 @@ class Scheduler:
                     source["backfill_queued_pages"]=buffered.get(ws.member_key(account),0)
                     source["timeline_checked"]=member.get("timeline_checked",{})
                     source["freshness"]=twitter_freshness.describe(member,now)
+                    source["freshness"].update(verification_hours=config.verification_delay(account),
+                                               check_at=member.get("routing",{}).get("check_at"))
                     source["freshness"]["can_verify"]=bool(paid_available and
                         twitter_freshness.available(member,source["pending_batch"]))
                     source["account_joined"]=member.get("account_joined")
@@ -944,8 +946,7 @@ class Scheduler:
         if definition["kind"]=="substack":
             SubstackCookieDiagnostics(self.library.installation.state).apply(view)
         if definition["kind"]=="twitter":
-            settings=definition["settings"]
-            if (any((a.get("backend") or settings.get("backend")) in ("twexapi","adaptive") for a in settings["accounts"])
+            if (any(config.uses_twex(a) or config.verification_delay(a) for a in config.accounts)
                     or any(a["archive"] and (a["archive"]["dated"] or config.uses_twex(
                         archive.archive_account(account,a["archive"]["options"]))) for a,account in zip(authors,config.accounts))):
                 view["twexapi"]=twex.usage.summary(self.library.installation.state)
@@ -1645,6 +1646,12 @@ class Scheduler:
             if definition.kind=="twitter":
                 ts.repair_backfill(state,config.recovery_history_limit)
                 retained=author_key in self._pending_sources(instance_id)
+                if is_twex and state.get("freshness_due") and state.get("window_begin") and not retained:
+                    # No page of the failed head was frozen. Start the sample
+                    # from the last completed watermark, never a continuation.
+                    if not twitter_freshness.available(state,False,retry_head=True):
+                        raise Conflict("Wait for the current live window before verifying freshness.")
+                    state.update(window_begin=None,window_end=None)
                 if state.get("window_begin") and not retained and (state["counts"]["window"] or {}).get("head_sample"):
                     # Interrupted before freezing a sample. Its attempt was
                     # already reserved; return to the original live watermark.
@@ -1684,8 +1691,7 @@ class Scheduler:
         if (not row["window_begin"] and not (definition.kind=="twitter" and initial_backfill)
                 and end-begin>timedelta(days=90)):
             end=begin+timedelta(days=90)
-        spot_check=verify or (definition.kind=="twitter" and is_twex and config.adaptive(account)
-                              and ts.verification_due(state,now))
+        spot_check=verify or (definition.kind=="twitter" and is_twex and state.get("freshness_due",False))
         if spot_check:
             # Include late arrivals from before the last completed check. The
             # page cap is enforced independently of the publication cutoff.
@@ -2198,8 +2204,12 @@ class Scheduler:
                                                  usable=result.usable)
             # Compare the live head against the prior discovery before advancing it.
             discovery=target.setdefault("discovery",{})
-            if latest:
-                discovery["latest_published_at"]=max(discovery.get("latest_published_at") or latest,latest)
+            if latest and latest>(discovery.get("latest_published_at") or ""):
+                discovery["latest_published_at"]=latest
+                if isinstance(result,TwitterPage):
+                    discovery.update(latest_observed_at=_stamp(self.clock()),
+                        latest_origin="verification" if lease.spot_check else "gap" if lease.reconcile
+                        else "history" if lease.usage_lane=="history" else "live")
             if entries:
                 discovery["last_new_at"]=_stamp(self.clock())
             self.db.execute("UPDATE connector_runtime SET counts=? WHERE instance_id=?",(_json(accounting),lease.instance_id))
@@ -2995,6 +3005,17 @@ class Scheduler:
                 if member.get("last_timeline_backend")=="twitter":
                     selected=ws.settings(lease.definition)
                     ts.note_fallback(member,accounting["window"],selected,failed=True)
+                    if (not selected.uses_twex(selected.accounts[0]) and lease.usage_lane=="live"
+                            and lease.page==1 and not (lease.cursor or {}).get("cursor")
+                            and (twitter_health.routine_error(code) or code=="credential_required")):
+                        # Only an unconsumed first page is replaceable. A
+                        # continuation or retained batch always owns its slot.
+                        window=accounting["window"]
+                        if window.get("failed_head") and member.get("last_completed_end"):
+                            model=member.setdefault("freshness",{})
+                            model.setdefault("suspect_since",window["failed_head"])
+                            model.setdefault("reason","failed_head")
+                        window.setdefault("failed_head",_stamp(now))
                     if (selected.adaptive(selected.accounts[0]) and not member.get("adaptive_paid")
                             and twex.configured(self.library.installation.state)
                             and not twex.status(self.library.installation.state).get("exhausted")

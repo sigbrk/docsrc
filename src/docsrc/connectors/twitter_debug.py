@@ -200,13 +200,13 @@ def author_debug(scheduler,actor,collection,*,generation,source_ref,started_at):
             initial_mode backfill_days poll_tier reply_mode backend_override configured_backend effective_backend
             thread_policy last_backend backend_active"""),
         "settings":{k:v for k,v in settings.items() if k!="accounts" and isinstance(v,(int,bool,str))},
-        "overrides":_pick(account,"""backend hybrid_threads media image_max_bytes video_max_bytes include_thread
+        "overrides":_pick(account,"""backend hybrid_threads verification_hours media image_max_bytes video_max_bytes include_thread
             include_replies include_reposts reply_criteria poll_interval_seconds"""),
         "policy":_pick(source["effective_policy"],"admission archive delivery_enabled"),
         "live":{**_pick(source,"""live_checked_at live_due_at live_status coverage_target_seconds coverage_anchor
             overdue_seconds coverage_lag_seconds coverage due_at provider_next_at provider_pause_until
             last_attempt last_success last_completed_end error_code failure_count window_begin window_end
-            window_summary counts page intake_failures timeline_checked timeline_success pending_batch
+            window_summary counts page intake_failures timeline_checked timeline_success discovery pending_batch
             batch_digest backfill_queued_pages batching rate_per_day interval_seconds freshness"""),
             **_pick(state,"""last_timeline_backend adaptive_paid fallback_pending routing posting
                 page_capacity poll_cost shared_head backfill_end freshness_catchup"""),

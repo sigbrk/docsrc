@@ -122,21 +122,23 @@ def observe(state, window, page, profile_count, now, *, late):
         model.pop("reason",None)
 
 
-def available(state, pending):
+def available(state, pending, *, retry_head=False):
+    window=state["counts"]["window"] or {}
+    retry=retry_head and window.get("failed_head") and not window["pages"] and state.get("error_code")
     return bool(state.get("last_completed_end") and not (pending or state.get("protected")
-        or state.get("window_begin") or state.get("verify_due") or state.get("history_retry")
+        or (state.get("window_begin") and not retry) or state.get("verify_due") or state.get("history_retry")
         or state.get("freshness_catchup") or state.get("fallback_pending")))
 
 
-def check_at(state, config):
+def check_at(state, delay: int):
     model=state.get("freshness",{})
     _upgrade(model)
     since=model.get("suspect_since")
-    if not since or not config.verification_hours:
+    if not since or not delay:
         return None
     # Profile growth is a hint, not permission to bypass the configured minimum.
     step=0 if model.get("profile_rise") else model.get("quiet_checks",0)
-    hours=min(168,max(24,config.verification_hours)*2**step)
+    hours=min(168,delay*2**step)
     start=max(since,model.get("attempted_at",""),model.get("verified_at",""),state.get("routing",{}).get("check_start",""))
     return stamp(datetime.fromisoformat(start)+timedelta(hours=hours))
 

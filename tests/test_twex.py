@@ -2249,6 +2249,102 @@ class TwexTest(unittest.TestCase):
         self.poll()
         self.assertEqual(self.calls.count(twex.PAGE),1)
 
+    def test_freshness_fx_global_and_per_author_billing_defaults(self):
+        from docsrc.connectors.twitter import TwitterSettings
+        accounts=[{"author_url":"https://x.com/"+name,**settings} for name,settings in (
+            ("Free",{}),("Adaptive",{"backend":"adaptive"}),("Paid",{"backend":"twexapi"}),
+            ("On",{"verification_hours":48}),("Off",{"backend":"adaptive","verification_hours":0}))]
+        def delays(**options):
+            settings=TwitterSettings(accounts=accounts,**options)
+            return [settings.verification_delay(a) for a in settings.accounts]
+        self.assertEqual(delays(verification_hours=24),[0,24,0,48,0])
+        self.assertEqual(delays(verification_scope="all"),[24,24,0,48,0])
+        self.assertEqual(delays(verification_scope="all",verification_hours=0),[0,0,0,48,0])
+
+    def test_freshness_fx_automatic_verification_survives_repeated_errors(self):
+        item=self.s.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="from_now",
+            settings={"backend":"fxtwitter","verification_scope":"all","accounts":[
+                {"author_url":"https://x.com/Fixture","media":"none","include_thread":False}]}))
+        self.s.control(LOCAL_OWNER,item["id"],item["revision"],enabled=True)
+        self.s.get=lambda *_:page(node(81,date=NOW+timedelta(minutes=2)))
+        first=self.poll()["authors"][0]
+        def errors(url,*_):
+            raise HTTPError(url,500,"unavailable",{},None)
+        self.s.get=errors
+        due=self.now+timedelta(hours=25)
+        for code in (500,404,503):
+            self.now+=timedelta(hours=1)
+            with patch.object(self.s,"get",side_effect=HTTPError(twex.FX,code,"unavailable",{},None)):
+                source=self.s.poll(LOCAL_OWNER,item["id"])["authors"][0]
+            self.assertEqual(source["error_code"],"http_"+str(code))
+            self.assertEqual(source["last_completed_end"],first["last_completed_end"])
+            self.assertEqual(source["effective_backend"],"twitter")
+        self.assertEqual(source["freshness"]["check_at"],archive.stamp(due))
+        self.assertFalse(self.calls)
+        self.now=due
+        self.assertEqual(self.s.due(backend="twitter"),[])
+        self.assertEqual(self.s.due(backend="twexapi"),[item["id"]])
+        checked=self.s.run_due(LOCAL_OWNER)[0]["authors"][0]
+        self.assertEqual(self.calls,[twex.BALANCE,twex.PAGE])
+        self.assertEqual(checked["effective_backend"],"twitter")
+        self.assertEqual(checked["freshness"]["check_at"],archive.stamp(due+timedelta(days=2)))
+        self.now+=timedelta(hours=1)
+        self.s.poll(LOCAL_OWNER,item["id"])
+        self.assertEqual(self.calls.count(twex.PAGE),1)
+
+    def test_freshness_fx_missing_key_and_opt_out_keep_due_checks_free(self):
+        item=self.s.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="from_now",
+            settings={"backend":"fxtwitter","verification_scope":"all","accounts":[
+                {"author_url":"https://x.com/Fixture","media":"none","include_thread":False}]}))
+        self.s.get=lambda *_:page(node(81,date=NOW+timedelta(minutes=2)))
+        self.poll()
+        self.s.get=lambda *_:page()
+        self.poll()
+        self.poll()
+        self.now+=timedelta(days=2)
+        with patch.object(twex,"configured",return_value=False):
+            source=self.poll()["authors"][0]
+            self.assertEqual(source["effective_backend"],"twitter")
+            self.assertTrue(source["freshness"]["check_at"])
+        definition=item["definition"]
+        definition["settings"]["accounts"][0]["verification_hours"]=0
+        self.s.configure(LOCAL_OWNER,ScheduleDefinition.model_validate(definition),expected_revision=item["revision"])
+        self.assertIsNone(self.poll()["authors"][0]["freshness"]["check_at"])
+        self.assertFalse(self.calls)
+
+    def test_freshness_fx_override_gets_one_page_then_returns_to_free_live_polling(self):
+        self.s.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="from_now",
+            settings={"verification_hours":0,"backend":"adaptive","accounts":[{"author_url":"https://x.com/Fixture",
+                "backend":"fxtwitter","verification_hours":48,"media":"none","include_thread":False}]}))
+        self.s.get=lambda *_:page(node(81,date=NOW+timedelta(minutes=2)))
+        self.poll()
+        self.s.get=lambda *_:page()
+        self.poll()
+        prior=self.poll()["authors"][0]
+        self.assertEqual(prior["freshness"]["check_at"],archive.stamp(self.now+timedelta(hours=48)))
+        self.now+=timedelta(hours=47)
+        last=self.poll()["authors"][0]
+        self.assertFalse(self.calls)
+        def sample(url,*args,**kw):
+            if url!=twex.PAGE:
+                return self.read(url,*args,**kw)
+            self.calls.append(url)
+            return json.dumps({"data":[dict(tweet("82"),created_at=(NOW+timedelta(hours=2)).isoformat())],
+                               "has_next_page":True,"next_cursor":"do-not-follow"}).encode()
+        with patch.object(twex.network,"fetch",side_effect=sample):
+            checked=self.poll()["authors"][0]
+        self.assertEqual(checked["last_completed_end"],last["last_completed_end"])
+        self.assertEqual(checked["effective_backend"],"twitter")
+        self.assertEqual(checked["freshness"]["status"],"behind")
+        self.assertEqual(checked["intake_progress"]["discovered"],2)
+        self.assertEqual(checked["discovery"]["latest_origin"],"verification")
+        self.assertEqual(checked["discovery"]["latest_observed_at"],archive.stamp(self.now))
+        self.s.get=lambda *_:page(node(82,date=NOW+timedelta(hours=2)))
+        resumed=self.poll()["authors"][0]
+        self.assertEqual(resumed["intake_progress"]["discovered"],2)
+        self.assertEqual(resumed["discovery"]["latest_observed_at"],checked["discovery"]["latest_observed_at"])
+        self.assertEqual(self.calls,[twex.BALANCE,twex.PAGE])
+
     def test_freshness_learns_live_page_times_and_cancels_check_when_activity_resumes(self):
         self.s.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="from_now",
             settings={"backend":"adaptive","verification_hours":1,"accounts":[
