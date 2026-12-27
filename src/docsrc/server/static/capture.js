@@ -3900,19 +3900,21 @@ function archiveEstimate(total,sample,includeReposts,costs){
 function archiveEstimatePanel(parent,item,source,desired){
   const sample=source.timeline_sample,costs=item.twex_result_costs;
   if(!sample||!costs)return;
-  const total=sourceProfile(twitterEndpoint(source)).statuses_count;
+  const profileTotal=sourceProfile(twitterEndpoint(source)).statuses_count??source.statuses_count;
+  const sampleOnly=profileTotal==null&&sample.returned>0;
+  const total=sampleOnly?sample.returned:profileTotal;
   const include=!!desired?.include_reposts;
   const {share,originals,reposts,timeline,search}=archiveEstimate(total,sample,include,costs);
   const box=append(parent,"section","");
   box.className="archive-estimate";
-  const title="TwexAPI · full history estimate";
+  const title=sampleOnly?"TwexAPI · sample cost comparison":"TwexAPI · full history estimate";
   box.setAttribute("aria-label",title);
   const heading=append(box,"h5",title);
   if(timeline&&search){
     const diff=Math.abs(timeline-search);
     const comparison=diff?(search<timeline?"Dated search":"Timeline crawl")+" saves about "+formatNumber(diff)+" credits":
       "Same estimated cost";
-    append(heading,"span",comparison);
+    append(heading,"span",comparison+(sampleOnly?" on this sample":""));
   }
   const detail=(value,note)=>{
     const pair=document.createDocumentFragment();
@@ -3926,14 +3928,16 @@ function archiveEstimatePanel(parent,item,source,desired){
   connectorFacts(box,[
     ["Timeline sample",detail(count(sample.returned,"post")+" · "+count(sample.pages,"page"),
       share==null?"Awaiting timeline data":count(sample.reposts,"repost")+" ("+formatNumber(Math.round(share*1000)/10)+"%)")],
-    ["Estimated breakdown",detail(reposts==null?"—":count(reposts,"repost"),
+    [sampleOnly?"Sample breakdown":"Estimated breakdown",detail(reposts==null?"—":count(reposts,"repost"),
       timeline==null?"Profile total unavailable":originals==null?"Needs a repost sample":formatNumber(originals)+" originals + replies")],
     ["Timeline crawl",detail(charge(timeline),costs.page+" per post incl. reposts"),timeline!=null&&timeline<search?"good":null],
     ["Dated search",detail(onlyReposts?"≥"+charge(costs.search):charge(search),
       onlyReposts?"Only reposts sampled":costs.search+" per result "+(include?"incl. reposts":"excl. reposts")),
       search&&search<timeline?"good":null]
   ]);
-  quietText(box,"Listing only. Excludes lookups, retries and empty pages. The sample may differ from the full history.");
+  const basis=sampleOnly?"Account total unavailable. Costs cover only the sampled timeline posts.":
+    profileTotal!=null?"Based on the last reported account total of "+count(profileTotal,"post")+".":"Awaiting an account total or timeline sample.";
+  quietText(box,basis+" Listing only. Excludes lookups, retries and empty pages. The sample may differ from the full history.");
 }
 function latestArchiveEvent(job){
   return [job.last_control?.at,job.last_step_at].filter(Boolean).sort().at(-1);
@@ -4338,8 +4342,8 @@ function sourceJoinedAt(item,source){
   }catch{/* Browser storage is optional. */}
   return joined;
 }
-function profilePostCount(endpoint){
-  const count=sourceProfile(endpoint).statuses_count;
+function profilePostCount(endpoint,retained){
+  const count=sourceProfile(endpoint).statuses_count??retained;
   return Number.isSafeInteger(count)&&count>=0?formatNumber(count)+(count===1?" total post":" total posts"):null;
 }
 function ensureConnectorProfiles(){
@@ -7487,10 +7491,10 @@ function inspectXAuthor(panel,card,item,source,{poll,pause,remove,tier,status,in
     const sample=source.timeline_sample;
     const proportion=sample.returned?Math.round(100*sample.reposts/sample.returned)+"% reposts in sample":"No sample yet";
     const cost=run?.estimated_credits;
-    authorFold(content,key+"usage","Usage and estimates",(cost!=null?formatNumber(cost)+" est. credits · ":"")+proportion).append(estimate);
+    authorFold(content,key+"usage","Usage and estimates",(cost!=null?formatNumber(cost)+" est. credits so far · ":"")+proportion).append(estimate);
   }
   const settings=authorFold(content,key+"settings","Source and scheduling",
-    [humanLabel(xPollTier(source))+" tier",profilePostCount(twitterEndpoint(source))].filter(Boolean).join(" · "));
+    [humanLabel(xPollTier(source))+" tier",profilePostCount(twitterEndpoint(source),source.statuses_count)].filter(Boolean).join(" · "));
   const line=append(settings,"div","");
   line.className="status-title";
   const note=tier.nextElementSibling,retry=note.nextElementSibling;
@@ -8220,7 +8224,7 @@ function renderConnectorsContent(items,force=false){
         if(author.monitoring_reason)append(a,"p",author.monitoring_reason).className="monitoring-reason";
         const context=[
           "Every "+Math.round(author.interval_seconds/60*10)/10+" min"];
-        const total=profilePostCount(twitterEndpoint(author));
+        const total=profilePostCount(twitterEndpoint(author),author.statuses_count);
         if(total)context.push(total);
         if(author.rate_per_day!=null)context.push(Math.round(author.rate_per_day*10)/10+" posts/day");
         if(author.batching){
@@ -14345,7 +14349,11 @@ function cacheSourceProfiles(cache,keys,data,now=Date.now()){
   let changed=false;
   for(const [key,profile] of received){
     const previous=cache.get(key);
-    if(profile.platform==="twitter"&&previous?.profile?.joined_at&&!profile.joined_at)profile.joined_at=previous.profile.joined_at;
+    if(profile.platform==="twitter"&&previous?.profile){
+      for(const field of ["joined_at","statuses_count"]){
+        if(profile[field]==null&&previous.profile[field]!=null)profile[field]=previous.profile[field];
+      }
+    }
     if(JSON.stringify(previous?.profile)!==JSON.stringify(profile))changed=true;
     cache.delete(key);cache.set(key,{profile,expiresAt:previous?.expiresAt||0});
   }

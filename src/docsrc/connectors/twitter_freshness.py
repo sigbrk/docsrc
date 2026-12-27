@@ -39,7 +39,7 @@ def _head(state):
     return max(dates[-1],known or 0) if dates else known
 
 
-def _profile_total(model):
+def profile_total(model):
     if "profile_count" in model:
         return model["profile_count"]+model.get("profile_delta",0)
     return None
@@ -52,7 +52,7 @@ def _upgrade(model):
         model["quiet_checks"]=1
         model["suspect_since"]=min(model.get("suspect_since",model["verified_at"]),model["verified_at"])
         model.setdefault("reason","unchanged")
-        model["verified_count"]=_profile_total(model)
+        model["verified_count"]=profile_total(model)
 
 
 def observe(state, window, page, profile_count, now, *, late):
@@ -97,7 +97,7 @@ def observe(state, window, page, profile_count, now, *, late):
                      inconclusive=not page.eligible_times)
         if model["quiet"] and model.get("suspect_since"):
             model["quiet_checks"]=min(3,model.get("quiet_checks",0)+1)
-            model["verified_count"]=_profile_total(model)
+            model["verified_count"]=profile_total(model)
             model.pop("profile_rise",None)
         return
     if advanced:

@@ -22,7 +22,7 @@ from docsrc.acquisition.author_urls import YOUTUBE_CHANNEL_ID, youtube_channel_l
 from docsrc.acquisition.media_native import youtube_channel_profile
 from docsrc.core.commands import CoreError
 from docsrc.acquisition.tweet_fetch import live_media_extension
-from docsrc.acquisition.tweet_timeline import HOST, account_created, author_handle, provider_author_url
+from docsrc.acquisition.tweet_timeline import HOST, account_created, account_statuses, author_handle, provider_author_url
 
 PROFILE_BYTES = 128 * 1024
 ICON_BYTES = 64 * 1024
@@ -57,8 +57,7 @@ def twitter_profile(url: str) -> dict:
     joined = account_created(user)
     if joined:
         profile["joined_at"] = joined
-    statuses = user.get("statuses")
-    if type(statuses) is int and 0 <= statuses <= 2**53 - 1:
+    if (statuses := account_statuses(user)) is not None:
         profile["statuses_count"] = statuses
     return profile
 
@@ -197,8 +196,9 @@ class SourceProfileCache:
             except Exception:
                 result = {}
             if result:
-                if entry.value.get("joined_at") and not result.get("joined_at"):
-                    result["joined_at"] = entry.value["joined_at"]
+                for field in ("joined_at", "statuses_count"):
+                    if field in entry.value and field not in result:
+                        result[field] = entry.value[field]
                 entry.value = result
             entry.ready_at = now + (SUCCESS_TTL if result else FAILURE_TTL)
             entry.pending = None

@@ -16,7 +16,7 @@ from .tweet_identity import repost_text
 from .provider_read import request_observer
 from .cookies import CookieAccessError
 from .api_keys import api_key
-from .tweet_timeline import HOST as FX, MAX_PAGE_BYTES, cursor_value, validate_status, page_metrics, account_created
+from .tweet_timeline import HOST as FX, MAX_PAGE_BYTES, cursor_value, validate_status, page_metrics, account_created, account_statuses
 from .tweet_fetch import TweetResponse
 
 HOST = "api.twexapi.io"
@@ -289,11 +289,17 @@ def normalize(url: str, obj: dict, payload: dict | list, *, include_reposts=Fals
     if not isinstance(rows, list):
         raise ValueError
     nodes = []
+    profile_counts = {}
     for row in rows:
         if row is None:
             continue
         structured = bool(row.get("retweeted_tweet"))
         if url in (PAGE, SEARCH):
+            user = row.get("user")
+            # Zero is the provider's default for missing metadata on posts.
+            if (isinstance(user,dict) and isinstance(handle:=user.get("screen_name"),str)
+                    and (count:=account_statuses(user))):
+                profile_counts.setdefault(handle.lower(),count)
             if not include_reposts and (structured or repost_text(row.get("full_text") or row.get("text"))):
                 continue
         elif structured and url == THREAD and str(row.get("tweet_id") or row.get("id")) != payload["tweet_id"]:
@@ -316,6 +322,7 @@ def normalize(url: str, obj: dict, payload: dict | list, *, include_reposts=Fals
         if not rows:
             metrics["has_more"]=more
         return {"code": 200, "results": nodes, "page_metrics": metrics,
+                "profile_counts": profile_counts,
                 "filtered_page": bool(rows) and not nodes, "billable_rows": len(rows),
                 "cursor": {"bottom": cursor_value(PREFIX + cursor) if more else None}}
     sid = payload["tweet_id"] if url == THREAD else payload[0]

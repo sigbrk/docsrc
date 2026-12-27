@@ -69,6 +69,15 @@ def profile_protected(url: str, get: Fetcher) -> bool | None:
     return protected if type(protected) is bool else None
 
 
+def account_statuses(user: dict) -> int | None:
+    """Public lifetime post count, including reposts. Zero is valid on a profile."""
+    for key in ("statuses","statuses_count"):
+        value=user.get(key)
+        if type(value) is int and 0<=value<=2**53-1:
+            return value
+    return None
+
+
 def account_created(user: dict, *, before: datetime | None = None) -> str | None:
     """Read a matched user's creation time. A post's own date is never a substitute."""
     for key in ("joined","joined_at","created_at","created_at_datetime","created_at_timestamp"):
@@ -557,9 +566,17 @@ def _decode_page(raw: bytes, response: dict, metrics: dict, *, handle: str, begi
     page_nodes={}
     page_revisions={}
     usable=set()
+    # TwexAPI filters reposts during normalization. Its embedded user model
+    # can supply a total even when the entire result page was filtered.
+    if isinstance(raw,TweetResponse) and (total:=response.get("profile_counts",{}).get(handle)):
+        metrics["statuses_count"]=total
     for raw_node in results:
         if not isinstance(raw_node,dict):
             raise ProviderResponseError("invalid timeline result")
+        if "statuses_count" not in metrics and isinstance(owner:=raw_node.get("author"),dict):
+            name=owner.get("screen_name")
+            if isinstance(name,str) and name.lower()==handle and (total:=account_statuses(owner)):
+                metrics["statuses_count"]=total
         repost=bool(raw_node.get("retweeted_tweet")) or repost_text(raw_node.get("text"))
         if repost and not include_reposts:
             filtered+=1

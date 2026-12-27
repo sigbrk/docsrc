@@ -47,6 +47,13 @@ def record(root: dict, key: str, metrics: dict) -> None:
     member = root.get("author_schedule", {}).get(key)
     if member and metrics.get("account_joined"):
         member["account_joined"]=metrics["account_joined"]
+    # Search rows cannot measure repost share, but their matched author
+    # metadata can fill a missing total. Prefer a live head over older pages.
+    if member and metrics.get("statuses_count"):
+        if metrics.get("dated_search") or metrics.get("request_cursor_id"):
+            member.setdefault("statuses_count",metrics["statuses_count"])
+        else:
+            member["statuses_count"]=metrics["statuses_count"]
     if not member or not (page := _page(metrics)):
         return
     pages = _retained(root, key, member)

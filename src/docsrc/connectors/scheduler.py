@@ -878,6 +878,10 @@ class Scheduler:
                     AND json_extract(plan,'$.buffered_for') IS NOT NULL GROUP BY 1""",(row["id"],)))
                 for source,account in zip(authors,config.accounts):
                     member=schedules[ws.member_key(account)]
+                    # Existing sources may already have a count recorded by
+                    # live freshness checks before estimates retained their own.
+                    source["statuses_count"]=member.get("statuses_count",
+                        twitter_freshness.profile_total(member.get("freshness",{})))
                     source["timeline_sample"]=twitter_samples.summary(
                         accounting,ws.member_key(account),source.get("archive"),account.include_reposts)
                     source["backfill_queued_pages"]=buffered.get(ws.member_key(account),0)
@@ -2238,6 +2242,8 @@ class Scheduler:
                     twitter_freshness.observe_catchup(target,result,late)
                 elif lease.usage_lane!="history":
                     cached=self.twitter_counts(lease.definition.collection) if self.twitter_counts else {}
+                    if lease.author_key in cached:
+                        target["statuses_count"]=cached[lease.author_key]
                     twitter_freshness.observe(target,accounting["window"],result,cached.get(lease.author_key),
                                               self.clock(),late=late)
                 else:

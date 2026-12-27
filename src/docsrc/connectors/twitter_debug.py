@@ -197,7 +197,7 @@ def author_debug(scheduler,actor,collection,*,generation,source_ref,started_at):
         "connector":{**_pick(view,"id generation revision enabled due_at lease_until classifier_revision"),
                      "configuration_pending":bool(view.get("pending_configuration")),
                      "source_lease":root.get("backend_leases",{}).get(key)},
-        "author":_pick(source,"""author_url source_ref monitoring_started_at account_joined enabled protected priority
+        "author":_pick(source,"""author_url source_ref monitoring_started_at account_joined statuses_count enabled protected priority
             initial_mode backfill_days poll_tier reply_mode backend_override configured_backend effective_backend
             thread_policy last_backend backend_active"""),
         "settings":{k:v for k,v in settings.items() if k!="accounts" and isinstance(v,(int,bool,str))},

@@ -1551,6 +1551,26 @@ async function assertArchiveHttpInspector(page,publication){
       assert.match(await emptyEstimate.innerText(),/0 posts · 0 pages/);
       assert.match(await emptyEstimate.innerText(),/617.280 credits/);
       assert.match(await emptyEstimate.locator("dd").last().innerText(),/^—/);
+      const [sampleOnly,retained]=await page.evaluate(()=>{
+        const item=connectorItems.find(i=>i.definition.kind==="twitter");
+        const source={author_url:"https://x.com/uncached",timeline_sample:{returned:387,reposts:176,pages:16}};
+        const render=()=>{
+          const host=document.createElement("div");
+          archiveEstimatePanel(host,item,source,{});
+          return host.textContent;
+        };
+        const sample=render();
+        source.statuses_count=1000;
+        return [sample,render()];
+      });
+      assert.match(sampleOnly,/sample cost comparison/);
+      assert.match(sampleOnly,/211 originals \+ replies/);
+      assert.match(sampleOnly,/1.935 credits/);
+      assert.match(sampleOnly,/3.165 credits/);
+      assert.match(sampleOnly,/Costs cover only the sampled timeline posts/);
+      assert.match(retained,/full history estimate/);
+      assert.match(retained,/5.000 credits/);
+      assert.match(retained,/8.175 credits/);
       const estimates=await page.evaluate(()=>{
         const costs=connectorItems.find(i=>i.definition.kind==="twitter").twex_result_costs;
         const estimate=(total,reposts,include=false)=>archiveEstimate(total,{returned:30,reposts},include,costs);

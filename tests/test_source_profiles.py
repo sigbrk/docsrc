@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+from concurrent.futures import Future
 from threading import Event
 import time
 import unittest
@@ -56,6 +57,19 @@ class SourceProfilesTest(unittest.TestCase):
                         self.assertEqual(result["statuses_count"],value)
                     else:
                         self.assertNotIn("statuses_count",result)
+            fetch.return_value=json.dumps({"code":200,"user":dict(user,statuses_count=42)}).encode()
+            self.assertEqual(profiles.twitter_profile("https://x.com/fixture")["statuses_count"],42)
+
+    def test_partial_twitter_refresh_keeps_reported_total_until_replaced(self):
+        cache=profiles.SourceProfileCache()
+        self.addCleanup(cache.close)
+        url="https://x.com/fixture"
+        entry=profiles._Entry({"statuses_count":42},0)
+        cache._entries[("reference","twitter",url)]=entry
+        for result,expected in [({"display_name":"Fixture"},42),({"statuses_count":0},0)]:
+            entry.pending=Future()
+            entry.pending.set_result(result)
+            self.assertEqual(cache.twitter_counts("reference"),{url:expected})
 
     def test_favicon_follows_declared_same_site_raster_and_blocks_unrelated_origins(self):
         def fetch(url,limit,host,**kwargs):

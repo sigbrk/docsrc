@@ -321,7 +321,9 @@ class TwexTest(unittest.TestCase):
         self.s.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",settings={"accounts":[
             {"author_url":"https://x.com/Fixture","media":"none","include_reposts":True,
              "include_thread":False},{"author_url":"https://x.com/Other","enabled":False}]}))
-        self.s.get=lambda *_:page(dict(node(40),text="RT @other: forwarded"),node(41))
+        post=node(41)
+        post["author"]["statuses"]=123456
+        self.s.get=lambda *_:page(dict(node(40),text="RT @other: forwarded"),post)
         for _ in range(2):
             view=self.poll()
             self.assertEqual(view["authors"][0]["timeline_sample"],dict(pages=1,returned=2,reposts=1))
@@ -330,8 +332,27 @@ class TwexTest(unittest.TestCase):
             with self.db:
                 self.db.execute("UPDATE connector_runtime SET counts=json_remove(counts,'$.backend_metrics','$.live_polls')")
             self.s=Scheduler(self.s.library,get=self.s.get,clock=lambda:self.now)
-            self.assertEqual(self.s.list(LOCAL_OWNER)[0]["authors"][0]["timeline_sample"],view["authors"][0]["timeline_sample"])
+            authors=self.s.list(LOCAL_OWNER)[0]["authors"]
+            self.assertEqual(authors[0]["timeline_sample"],view["authors"][0]["timeline_sample"])
+            self.assertEqual(authors[0]["statuses_count"],123456)
+            self.assertIsNone(authors[1]["statuses_count"])
         self.assertEqual(self.calls,[])
+
+    def test_dated_search_retains_matching_profile_total_without_sampling(self):
+        self.start_buffered_search(days=1)
+        def post(sid,author,count):
+            row=tweet(str(sid))
+            row["user"].update(screen_name=author,statuses_count=count)
+            return row
+        rows=[post(101,"Other",999),post(102,"Fixture",0),post(103,"Fixture",123456)]
+        response=json.dumps({"data":rows,"has_next_page":False}).encode()
+        with patch.object(twex.network,"fetch",return_value=response) as read:
+            self.archive_slice("twexapi")
+        read.assert_called_once()
+        self.s=Scheduler(self.s.library,get=self.fx,clock=lambda:self.now)
+        source=self.s.list(LOCAL_OWNER)[0]["authors"][0]
+        self.assertEqual(source["statuses_count"],123456)
+        self.assertEqual(source["timeline_sample"],dict(pages=0,returned=0,reposts=0))
 
     def test_existing_timeline_samples_and_bounded_history(self):
         from docsrc.connectors import twitter_samples
@@ -352,10 +373,11 @@ class TwexTest(unittest.TestCase):
             return twitter_samples.summary(root,key,{"last_page":archived},include)
         self.assertEqual(sample(),dict(pages=2,returned=15,reposts=8))
         self.assertEqual(sample(True),dict(pages=1,returned=10,reposts=8))
-        twitter_samples.record(root,key,dict(live,reposts=2))
+        twitter_samples.record(root,key,dict(live,reposts=2,statuses_count=123))
         twitter_samples.record(root,key,dict(archived,reposts=8))
         twitter_samples.record(root,key,dict(returned=0,estimated_credits=5))
-        twitter_samples.record(root,key,dict(archived,signature="search",dated_search=True,reposts=8))
+        twitter_samples.record(root,key,dict(archived,signature="search",dated_search=True,reposts=8,statuses_count=90))
+        self.assertEqual(root["author_schedule"][key]["statuses_count"],123)
         root.pop("backend_metrics")
         root.pop("live_polls")
         self.assertEqual(sample(True),dict(pages=2,returned=15,reposts=10))
@@ -3014,6 +3036,12 @@ class TwexTest(unittest.TestCase):
         self.poll()
         prior=self.poll()["authors"][0]
         self.assertEqual(prior["freshness"]["reason"],"profile")
+        self.assertEqual(prior["statuses_count"],14)
+        # Older installations kept the last reported total in the freshness model.
+        with self.db:
+            self.db.execute("""UPDATE connector_runtime SET counts=json_remove(counts,
+                '$.author_schedule."https://x.com/fixture".statuses_count')""")
+        self.assertEqual(self.s.list(LOCAL_OWNER)[0]["authors"][0]["statuses_count"],14)
         self.assertFalse(self.calls)
         self.now+=timedelta(days=1)
         def empty(url,*args,**kw):
