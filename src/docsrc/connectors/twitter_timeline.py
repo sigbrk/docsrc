@@ -124,7 +124,8 @@ def _records(db,row,root,members):
         where="s.author_key IN (SELECT key FROM json_each(?))"
         params=(json.dumps(members),)
     return db.execute(sql+f"""
-        SELECT {_POST_FIELDS},s.saved AND d.id IS NOT NULL AS saved,s.author_key,s.post_type,s.observed_at
+        SELECT {_POST_FIELDS},s.saved AND d.id IS NOT NULL AS saved,s.author_key,s.post_type,s.observed_at,
+               s.historical,s.disposition
         FROM routed s
         LEFT JOIN stage_candidates c ON c.id=s.candidate_id AND c.collection=s.collection
         LEFT JOIN stage_payloads p ON p.id=c.input_payload AND p.collection=s.collection AND p.candidate_id=c.id
@@ -154,22 +155,35 @@ def seed_freshness(db: sqlite3.Connection) -> None:
               AND NOT EXISTS (SELECT 1 FROM collection_transfers t WHERE t.collection=i.collection)"""):
         root=json.loads(row["counts"])
         states=root.get("author_schedule",{})
+        seed_totals={key for key,s in states.items() if "live_totals" not in s}
         members={key:s["created_at"] for key,s in states.items()
-                 if not s.get("freshness",{}).get("history_seeded")}
+                 if key in seed_totals or not s.get("freshness",{}).get("history_seeded")}
         if not members:
             continue
         accounts=json.loads(row["definition"])["settings"]["accounts"]
         skip_replies={watch_schedule.watch_key(a["author_url"],"twitter") for a in accounts
                       if a.get("include_replies") is False}
         batches={key:set() for key in members}
-        for ident,published,locator,_,key,kind,observed in _records(db,row,root,members):
-            if observed<members[key] or (kind=="reply" and key in skip_replies):
+        for key in seed_totals:
+            # Older versions kept replay counts only for the latest window.
+            window=states[key]["counts"]["window"] or {}
+            known=0 if window.get("initial_backfill") or window.get("reconcile") else window.get("counts",{}).get("replayed",0)
+            states[key]["live_totals"]={"estimated":True,"replayed":known}
+        for ident,published,locator,_,key,kind,observed,historical,outcome in _records(db,row,root,members):
+            if observed<members[key]:
                 continue
             try:
                 instant=_publication(ident,published,locator)[1]
-                batches[key].add(int(instant.timestamp()))
             except (ValueError,TypeError,OverflowError,OSError):
                 continue
+            state=states[key]
+            if key in seed_totals and not historical and instant>=datetime.fromisoformat(
+                    state.get("shared_head") or state.get("backfill_end") or members[key]):
+                totals=state["live_totals"]
+                totals[outcome]=totals.get(outcome,0)+1
+            if kind=="reply" and key in skip_replies:
+                continue
+            batches[key].add(int(instant.timestamp()))
             if len(batches[key])>=twitter_freshness.MAX_SAMPLE:
                 twitter_freshness.add_history(states[key].setdefault("freshness",{}),batches[key])
                 batches[key].clear()
@@ -260,6 +274,8 @@ def author_timeline(scheduler,actor,collection,**scope):
                 at=page.get("oldest_eligible") or page.get("oldest")
                 break
     mark(active,cursor,at)
+    if tail:=state.get("verification_tail"):
+        mark("TwexAPI catch-up",tail["cursor"]["cursor"],tail.get("reached_at"))
     edges,segments,head,target=_segments(state,job,parked)
     missing,latest_saved=_count_posts(scheduler.db,row,root,key,scope["started_at"],edges,segments)
     return dict(segments=segments,undated_receipts=missing,cursors=cursors,trace=state.get("live_trace"),

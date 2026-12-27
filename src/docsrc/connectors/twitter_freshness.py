@@ -122,12 +122,87 @@ def observe(state, window, page, profile_count, now, *, late):
         model.pop("reason",None)
 
 
+def observe_catchup(state,page,late):
+    """Older pages contribute dates and late posts, never a new head check."""
+    model=state.setdefault("freshness",{})
+    model["dates"]=sorted(set(model.get("dates",())).union(page.eligible_times))[-MAX_SAMPLE:]
+    model["missed"]=model.get("missed",0)+late
+
+
+def fail_catchup(state,now,rejected):
+    tail=state["verification_tail"]
+    if rejected or tail.get("failed"):
+        # A fresh check can establish a new position after a rejected token.
+        # Never automatically restart a paid scan at the head in this poll.
+        state.pop("verification_tail")
+        state.setdefault("freshness",{}).update(suspect_since=stamp(now),reason="catchup_failed")
+    else:
+        tail.update(failed=True,paused_at=stamp(now))
+
+
 def available(state, pending, *, retry_head=False):
     window=state["counts"]["window"] or {}
     retry=retry_head and window.get("failed_head") and not window["pages"] and state.get("error_code")
     return bool(state.get("last_completed_end") and not (pending or state.get("protected")
         or (state.get("window_begin") and not retry) or state.get("verify_due") or state.get("history_retry")
-        or state.get("freshness_catchup") or state.get("fallback_pending")))
+        or state.get("fallback_pending")))
+
+
+def catchup_at(tail,delay,limit):
+    """Automatic batches wait at least one verification interval at the limit."""
+    if not limit or not (delay or tail.get("manual")):
+        return None
+    if tail.get("paused_at") or tail["used"]>=limit:
+        if not delay:
+            return None
+        return stamp(datetime.fromisoformat(tail.get("paused_at") or tail["at"])+timedelta(hours=delay))
+    return tail["at"]
+
+
+def settle_verification(state,window,plan,now,limit):
+    """Advance a private paid position only after the associated intake settles."""
+    page=plan.get("live_page",{})
+    prior=state.pop("verification_tail",None)
+    state.pop("freshness_catchup",None)
+    if not page.get("sample_limited"):
+        return
+    # The verification sample looks farther back than the gap we need
+    # to close. It may already span the previous head and its overlap.
+    if (limit and window.get("catchup_start") and page.get("oldest_eligible")
+            and datetime.fromisoformat(page["oldest_eligible"])<datetime.fromisoformat(window["catchup_start"])):
+        page.pop("sample_limited")
+        page["decision"]="crossed_window"
+        return
+    window["sample_limited"]=True
+    if not window.get("catchup") and not plan["items"]:
+        return
+    cursor=plan["cursor"]
+    if not limit or not cursor.get("cursor") or not page.get("returned"):
+        # No continuation budget, including upgraded one-page samples.
+        # Ordinary live polling and future verifications remain eligible.
+        state["freshness_catchup"]=window.get("catchup_start",window["begin"])
+        return
+    used=window.get("catchup_used",0)
+    tail=state["verification_tail"]={
+        "cursor":cursor,"begin":window.get("catchup_start",window["begin"]),"end":window["end"],
+        "at":stamp(now),"used":used,"manual":window.get("manual_check",False),
+        "reached_at":page.get("oldest_eligible") or page.get("oldest"),
+        "recent_pages":(prior or {}).get("recent_pages",[])[-31:]+[plan["page_signature"]]}
+    if used>=limit:
+        tail["paused_at"]=tail["at"]
+    page["decision"]="catchup_limit" if used>=limit else "catchup"
+
+
+def catchup_info(state,config,account):
+    limit=config.catchup_limit(account)
+    info={"catchup_pages":limit}
+    if tail:=state.get("verification_tail"):
+        next_at=catchup_at(tail,config.verification_delay(account),limit)
+        info["catchup"]={"used":tail["used"],"pages":tail["cursor"]["pages"],
+            "begin":tail["begin"],"end":tail["end"],"reached_at":tail.get("reached_at"),
+            "paused":bool(tail.get("paused_at") or tail["used"]>=limit),"failed":bool(tail.get("failed")),
+            "next_at":next_at}
+    return info
 
 
 def check_at(state, delay: int):
@@ -159,7 +234,7 @@ def describe(state, now):
         status="suspected"
     if model.get("missed") and recent:
         status="recovered"
-    if state.get("freshness_catchup"):
+    if state.get("freshness_catchup") or state.get("verification_tail"):
         status="behind"
     if state.get("protected"):
         status="protected"

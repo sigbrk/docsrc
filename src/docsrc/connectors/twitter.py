@@ -47,6 +47,7 @@ class TwitterAccount(SourceMetadata):
     backend: Backend | None = None
     hybrid_threads: bool | None = None
     verification_hours: int | None = Field(default=None,ge=0,le=168,strict=True)
+    catchup_pages: int | None = Field(default=None,ge=0,le=10,strict=True)
     author_url: str = Field(max_length=2048)
     media: Literal["none","images","videos","all"] | None = None
     image_max_bytes: int = Field(default=8*1024**2,ge=1,le=25*1024**2)
@@ -92,6 +93,7 @@ class TwitterSettings(Config):
     backend: Backend = "fxtwitter"
     hybrid_threads: bool = False
     verification_hours: int = Field(default=24,ge=0,le=168,strict=True)
+    catchup_pages: int = Field(default=2,ge=0,le=10,strict=True)
     # Preserve the billing policy of installations that already store a
     # default verification delay, even when all live sources use FxTwitter.
     verification_scope: Literal["adaptive","all"] = "adaptive"
@@ -120,6 +122,9 @@ class TwitterSettings(Config):
 
     def adaptive(self,account: TwitterAccount) -> bool:
         return (account.backend or self.backend)=="adaptive"
+
+    def catchup_limit(self,account: TwitterAccount) -> int:
+        return self.catchup_pages if account.catchup_pages is None else account.catchup_pages
 
     def verification_delay(self,account: TwitterAccount) -> int:
         if (account.backend or self.backend)=="twexapi":
@@ -185,7 +190,7 @@ class TwitterConnector:
         from .twitter_schedule import live_provider
         from docsrc.acquisition import twex
         # Resolve credentials once per selection pass, even on large lists.
-        ready=(any(config.uses_twex(a) or config.verification_delay(a) for a in config.accounts) and twex.configured(installation)
+        ready=(any(config.uses_twex(a) or config.verification_delay(a) or config.catchup_limit(a) for a in config.accounts) and twex.configured(installation)
                and not twex.status(installation).get("exhausted"))
         return lambda account,state: live_provider(config,account,state) if ready else "twitter"
 
@@ -278,11 +283,12 @@ class TwitterConnector:
                 summary["decision"]="crossed_window"
             else:
                 summary["decision"]="continue" if more else "end"
-            if context.head_sample and (more or not page.eligible_times):
-                # Return to the configured provider at its previous live
-                # watermark. An empty sample cannot establish coverage.
-                more=False
+            if context.head_sample and (more or not page.eligible_times and not current):
+                # Freeze the actual paid continuation with intake. Only the
+                # scheduler knows whether these were previously unseen posts.
                 summary.update(sample_limited=True,decision="sample_limit")
+                if not summary.get("returned"):
+                    more=False
         return TwitterPage(discoveries,next_cursor if more else reset,"continuation" if more else "provider_window",
                            page.usable,sample,page.has_older,page.scanned,page.signature,page.filtered_page,summary,
                            page.eligible_times)

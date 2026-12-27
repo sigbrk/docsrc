@@ -309,7 +309,7 @@ and a day of history, even if the newest 256 posts span less time. Repeated
 empty pages or a rising cached profile count can also indicate a problem.
 A profile count includes reposts. No additional profile request is made for this signal.
 
-**Automatic TwexAPI verification** checks one paid page after a possible gap persists.
+**Automatic TwexAPI verification** starts with one paid page after a possible gap persists.
 To keep routine polls and failure retries free, choose **Timeline backend → FxTwitter**.
 In **Connector settings → Backend and polling**, set **Automatic TwexAPI verification**
 to **FxTwitter and Adaptive** and **First check** to **After 24 h**. The default
@@ -331,15 +331,30 @@ the next checks are eligible after 48 hours, then 4 days, then every 7 days.
 Previously suppressed quiet checks count as the first such check. An increase
 in the cached profile count can shorten the wait to the configured interval.
 Newer eligible posts reset the sequence. Checks run on eligible live polls.
-Use **Verify freshness** on an author to explicitly check one TwexAPI page
-even with FxTwitter-only monitoring. New posts go through normal processing.
-If late posts indicate more work, catch-up uses the configured live backend.
-It starts at the head and deduplicates discoveries from the sample. If FxTwitter
-is the only live provider and keeps failing, catch-up remains open and blocks
-further spot checks. Switching that source to a TwexAPI timeline allows paid
-pagination. The archive method has no effect on live catch-up.
-Normal lookups and catch-up may incur their own charges. A single page cannot
-establish complete coverage. Automatic checks do not start dated searches.
+Use **Verify freshness** in the author's **Live monitoring** card to check
+TwexAPI manually, even with FxTwitter-only monitoring. New posts go through
+normal processing. If the check finds unseen posts and the requested window
+continues, the connector follows the TwexAPI cursor for up to two extra pages
+by default. Lookups and extra pages can cost credits.
+
+Set **Connector settings → Backend and polling → TwexAPI catch-up pages** or
+**Sources → author → Edit → TwexAPI catch-up pages**. Set `catchup_pages` in
+`[settings]` or `[[settings.accounts]]` to 0–10. Omit the author setting to
+inherit the default. **Off** (0) keeps verification to a single paid page.
+At the limit, ordinary polling continues independently. **Live monitoring →
+Post freshness** shows progress. **Continue catch-up** starts another batch
+from the saved cursor. Automatic verification can also continue on an eligible
+poll after the configured first-check delay, even if FxTwitter is still failing.
+With automatic verification off, further batches require manual confirmation.
+Each page is checkpointed after intake. A restart keeps the next cursor and
+remaining budget. Catch-up never starts a dated search or changes an archive.
+
+The line with **Next poll** and **Latest saved** in **Live monitoring** shows
+cumulative live intake, including verification and catch-up, plus the current
+pending count. **Already known** includes repeat sightings. For existing authors,
+earlier totals are estimated from dated intake records. **≥** marks a lower
+bound because older versions kept repeat counts only for the last window.
+
 Previously recorded gaps keep their recovery path. **Telemetry → Overview**
 shows per-author routes, free pages, fallbacks, checks and late discoveries.
 Estimated savings use 5 credits per free result before extra checks and retries.

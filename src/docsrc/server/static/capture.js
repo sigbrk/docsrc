@@ -5349,7 +5349,7 @@ function timelineActivity(parent,item,source,data){
         append(lane,"small","Next poll "+absoluteDate(source.live_due_at));
     }
     if(!data)continue;
-    const positions=data.cursors.filter(c=>archive!==["Live","Gap check"].includes(c.role));
+    const positions=data.cursors.filter(c=>archive!==["Live","Gap check","TwexAPI catch-up"].includes(c.role));
     for(const c of positions){
       const state=c.role==="Paused archive"||c.role==="Parked"||c.role==="Backfill"&&job?"parked":
         c.role==="Buffer tail"?"buffered":archive&&job?.can_restore?"retained":blocked?"on hold":runs.length?"in use":"saved";
@@ -5514,7 +5514,8 @@ function timelineWindow(parent,item,source,trace,cost=null){
     append(range,"small",[start&&finish?connectorDateRange(start,finish):"",description].filter(Boolean).join(" · "));
   }
   band("Target",begin,end,"");
-  const reasons={continue:"Continued",crossed_window:"Stopped at window start",end:"End of results",sample_limit:"One-page verification limit",
+  const reasons={continue:"Continued",crossed_window:"Stopped at window start",end:"End of results",sample_limit:"Verification sample ended",
+    catchup:"TwexAPI catch-up queued",catchup_limit:"Catch-up limit reached · cursor saved",
     retry_empty:"Empty page · retry same cursor once",empty_end:"Empty page · stopped"};
   for(const page of pages){
     band("Page "+page.number,page.oldest,page.newest,[timelineProvider(page.backend),plural(page.returned,"post"),
@@ -5935,6 +5936,7 @@ function freshnessInfo(source){
     quiet:["Unusually quiet","neutral","This gap exceeds 95% of recent posting intervals."],
     suspected:["Possible gap","warn",({empty:"Repeated empty timeline responses.",silence:"Longer silence than 99% of recent posting intervals.",
       failed_head:"FxTwitter repeatedly failed to load the newest timeline page.",
+      catchup_failed:"TwexAPI could not continue from the saved cursor. Live polling and delayed verification remain available.",
       unchanged:"No new activity since the previous TwexAPI check.",
       profile:"The cached post count rose while the eligible timeline stood still. Reposts can also raise this count."})[f.reason]],
     verified:["Checked","good","The TwexAPI sample found no late posts. A single page cannot prove complete coverage."],
@@ -5943,6 +5945,14 @@ function freshnessInfo(source){
     recovered:["Late posts","warn","TwexAPI found previously unseen posts in a completed window. Check intake outcomes below."],
     protected:["Protected","neutral","Monitoring is on hold."]
   })[f.status]||["—","neutral","No activity sample yet."];
+  if(f.catchup){
+    const c=f.catchup;
+    const state=!f.catchup_pages?"Catch-up off":c.failed?"Request failed":c.paused?"Page limit reached":
+      c.next_at?"Catching up":"Catch-up paused";
+    const next=c.next_at?c.paused?"Eligible again "+absoluteDate(c.next_at):"Next available slot":"Automatic continuation off";
+    return {label:state,tone:"warn",reason:"TwexAPI catch-up · "+plural(c.pages,"page")+
+      " checked in total. "+next+". The next cursor is saved."};
+  }
   return {label,tone,reason};
 }
 function verificationDue(item,source){
@@ -6082,7 +6092,7 @@ function livePollView(item,run,history=false){
     pollDelay(Math.max(0,now-Date.parse(run.started_at)))+" elapsed";
   const route=find(archive?"archive_prepare":"discovery");
   const task=route?.lookahead?(archive?"Archive lookahead":"Backfill lookahead"):({backfill:"Backfill",live:"Live poll",gap:"Gap check",
-    verification:"Freshness check",recovery:"Date recovery",archive:"Archive step"})[route?.workload];
+    verification:"Freshness check",catchup:"TwexAPI catch-up",recovery:"Date recovery",archive:"Archive step"})[route?.workload];
   const preference=threadPreference(route?.thread_policy);
   const buffer=!run.outcome&&route?.workload==="backfill"&&watched?.backfill_queued_pages!=null&&
     route.thread_policy==="free_first"&&item.definition.settings?.archive_buffer_pages;
@@ -7025,7 +7035,7 @@ async function authorCommand(card,action,send){
   if(!panel)return send();
   if(panel.command?.pending)return;
   const command=panel.command={action,pending:true,at:new Date().toISOString(),
-    message:({pause:"Pausing monitoring…",resume:"Resuming monitoring…",poll:"Poll requested…",verify:"Checking one TwexAPI page…"})[action]};
+    message:({pause:"Pausing monitoring…",resume:"Resuming monitoring…",poll:"Poll requested…",verify:"Checking TwexAPI…"})[action]};
   preserveViewport(()=>showAuthorCommand(panel));
   try{
     command.message=await send()||"Request finished";
@@ -7214,10 +7224,18 @@ function inspectXAuthor(panel,card,item,source,{poll,pause,remove,tier,status,in
   next.append(!item.enabled?"Connector paused":!source.enabled?"Monitoring paused":"Next poll ",
     item.enabled&&source.enabled?nextLivePoll(item,source,inProgress):""," · ");
   append(next,"span","Latest saved …").className="author-latest-saved";
+  const intake=source.live_totals||{};
+  const liveCounts=append(next,"span"," · "+recoverySummary({...intake,saved:intake.saved||0})+
+    " · "+(intake.estimated?"≥":"")+formatNumber((intake.replayed||0)+(intake.duplicate||0))+
+    " already known · "+formatNumber(intake.pending||0)+" pending");
+  liveCounts.className="live-intake-totals";
+  liveCounts.title="Live intake including verification and catch-up. Already known counts repeat sightings."+
+    (intake.estimated?" Earlier totals use dated intake records. Only the last window’s repeat count was available at upgrade.":"");
   const info=freshnessInfo(source),f=source.freshness||{};
   const live=authorSnapshot(pair,"Live monitoring",status==="Monitoring"&&source.live_checked_at?"On schedule":status,
     identity.querySelector(".state-pill")?.dataset.tone,inProgress?"Checking timeline…":checked,next,[
-      ["Post freshness",info.label+(f.missed&&["behind","recovered"].includes(f.status)?" · "+plural(f.missed,"late post"):""),info.tone],
+      ["Post freshness",info.label+(f.catchup&&f.catchup_pages?" · "+f.catchup.used+"/"+f.catchup_pages+" extra pages":
+        f.missed&&["behind","recovered"].includes(f.status)?" · "+plural(f.missed,"late post"):""),info.tone],
       [source.window_begin?"Current live window":"Last live window",summary&&!summary.initial_backfill&&!summary.reconcile?
         [plural(summary.pages,"page"),formatNumber(summary.counts?.saved||0)+" saved",
           summary.counts?.replayed&&formatNumber(summary.counts.replayed)+" already known"].filter(Boolean).join(" · "):"—"],
@@ -7235,16 +7253,22 @@ function inspectXAuthor(panel,card,item,source,{poll,pause,remove,tier,status,in
   const controls=panelActions(live);controls.classList.add("sheet-controls");
   poll.classList.add("primary");poll.dataset.authorCommand="poll";pause.dataset.authorCommand=pause.textContent.startsWith("Pause")?"pause":"resume";
   controls.append(poll,pause);
-  const check=button(controls,"Verify freshness",async()=>{
-    if(!await confirmDashboardAction("Verify freshness for "+connectorHandle(source)+"?",
-      "Check one recent TwexAPI timeline page now. This costs about "+(item.twex_result_costs?.page??5)+" credits per returned post, including reposts. New posts go through normal processing. Lookups and any subsequent catch-up polls may cost extra.",
-      "Check one paid page"))return;
+  const continuing=!!f.catchup&&f.catchup_pages>0;
+  const label=continuing?"Continue catch-up":"Verify freshness";
+  const limit=f.catchup_pages??0;
+  const budget=continuing?"Continue from the saved TwexAPI cursor for up to "+plural(f.catchup.paused?limit:limit-f.catchup.used,"page")+".":
+    "Check one recent TwexAPI timeline page now."+(limit?" If posts were missed, allow up to "+plural(limit,"extra page")+".":"");
+  const check=button(controls,label,async()=>{
+    if(!await confirmDashboardAction(label+" for "+connectorHandle(source)+"?",
+      budget+" This costs about "+(item.twex_result_costs?.page??5)+" credits per returned post, including reposts. New posts go through normal processing. Lookups can cost extra."+
+      (limit&&f.verification_hours?" If unfinished, another batch can run after "+f.verification_hours+" h.":""),
+      continuing?"Continue from cursor":limit?"Verify and catch up":"Check one paid page"))return;
     if(panel.open)await authorCommand(panel.querySelector(".watched-author")||card,"verify",verify);
   },"quiet");
   check.dataset.authorCommand="verify";
   check.disabled=!f.can_verify||inProgress||poll.disabled;
   check.title=!twexReady?"Add a TwexAPI key to verify freshness.":item.twexapi?.exhausted?"TwexAPI credits exhausted.":
-    source.protected?"Account protected.":check.disabled?"Available after the live window finishes.":"Check one TwexAPI page using credits.";
+    source.protected?"Account protected.":check.disabled?"Available after the live window finishes.":budget;
   const feedback=append(live,"small",source.last_attempt?pollTime(source.last_attempt)+" · Last attempt":"Awaiting first attempt");
   feedback.className="author-command sheet-note";feedback.setAttribute("role","status");
   const held=source.protected||!item.enabled;
@@ -7336,7 +7360,10 @@ function inspectXAuthor(panel,card,item,source,{poll,pause,remove,tier,status,in
     ["Sample",plural(f.samples||0,"post")],["Profile count change",f.profile_delta==null?"—":"+"+formatNumber(f.profile_delta)],
     ["Suspected since",f.suspect_since?dateStamp(f.suspect_since):"—"],
     ["Last TwexAPI check",f.verified_at?dateStamp(f.verified_at):"—"],
-    ["Late posts found",f.missed==null?"—":formatNumber(f.missed)],["Automatic paid check",verificationDue(item,source)]]);
+    ["Late posts found",f.missed==null?"—":formatNumber(f.missed)],["Automatic paid check",verificationDue(item,source)],
+    ["TwexAPI catch-up",f.catchup_pages?plural(f.catchup_pages,"extra page")+" per batch":"Off"],
+    ...(f.catchup?[["Catch-up window",connectorDateRange(f.catchup.begin,f.catchup.end)],
+      ["Next catch-up",!f.catchup_pages?"Off":f.catchup.next_at?slotStamp(f.catchup.next_at):"Manual"]]:[])]);
   quietText(freshness,"Posting intervals use live polls and dated local and archived posts. Only live checks advance monitoring. Profile totals include reposts. A quiet period alone cannot prove a gap.");
   const results=authorFold(content,key+"outcomes","Collection outcomes",accepted?[ratio+" accepted",percent].filter(Boolean).join(" · "):"");
   results.append(metrics);
@@ -7937,7 +7964,8 @@ function renderConnectorsContent(items,force=false){
         const captionStatus=captionUploads.length?captionQueueSummary(captionUploads,result.definition.settings.caption_delay_seconds,connectorNow(result)):"";
         const verified=verify&&result?.authors?.find(a=>a.author_url===authorUrl)?.freshness;
         const pollStatus=verified?(verified.inconclusive?"TwexAPI returned no eligible posts. Freshness remains uncertain.":
-          "TwexAPI checked one page · "+plural(verified.missed||0,"late post")+(verified.status==="behind"?" · Catch-up due":"")):action==="poll"&&(result?.coverage==="continuation"?
+          verified.catchup?freshnessInfo({freshness:verified}).reason:
+          "TwexAPI checked one page · "+plural(verified.missed||0,"late post")+(verified.status==="behind"?" · Live polling will continue":"")):action==="poll"&&(result?.coverage==="continuation"?
           "Page processed. More pages remain in this window.":result?.last_completed_end?
           "Polling window finished through "+shortDate(result.last_completed_end)+".":"Collection page completed.");
         const message=sweep?summary()+(stop?" · "+stop:"")+(captionStatus?" · "+captionStatus:""):
@@ -8946,8 +8974,15 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
       {choices:[["off","Off"],["adaptive","Adaptive only"],["all","FxTwitter and Adaptive"]]});
     const delay=control(paidChecks,"First check",Math.max(24,wait),{choices:delays(wait)});
     delay.disabled=scope.value==="off";
-    const verificationHelp="One paid TwexAPI page per check. Quiet checks double the wait up to a week. A rising profile count can shorten it. Requires a TwexAPI key and credits.";
+    const verificationHelp="Verification starts with one paid page. Quiet checks double the wait up to a week. A rising profile count can shorten it. Requires a TwexAPI key and credits.";
     help(scope,verificationHelp);help(delay,verificationHelp);
+    const catchupLabel="TwexAPI catch-up pages";
+    const catchupChoices=Array.from({length:twitterSettingSpec("catchup_pages").maximum+1},(_,i)=>i);
+    const catchupText=v=>v?plural(v,"extra page"):"Off";
+    const catchupHelp="Extra paid pages after verification finds missed posts. At the limit, live polling resumes. Automatic verification can continue from the saved cursor after the first-check delay. Off keeps checks to one page.";
+    const catchup=choiceSlider(fields(routing,1),catchupLabel,catchupChoices,twitterSetting(values,"catchup_pages"),catchupText);
+    help(catchup.input,catchupHelp);
+    quietText(routing,catchupHelp);
     quietText(routing,"Author overrides take precedence. FxTwitter only uses paid checks for persistent gaps. Adaptive can also pay on the first failure. TwexAPI timelines already use paid polling.");
     help(backend,backendHelp);
     const toggles=fields(routing,1);toggles.classList.add("x-toggles");
@@ -9055,6 +9090,9 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
       const verify=control(row,"Automatic TwexAPI verification",value.verification_hours?Math.max(24,value.verification_hours):value.verification_hours??"",
         {choices:[["","Inherit"],["0","Off"],...delays(value.verification_hours)]});
       help(verify,verificationHelp+" This overrides the connector default for this author.");
+      const extraPages=choiceSlider(row,catchupLabel,[null,...catchupChoices],value.catchup_pages??null,
+        v=>v==null?"Inherit · "+catchupText(focused?twitterSetting(settingsParent(),"catchup_pages"):catchup.read()):catchupText(v));
+      help(extraPages.input,catchupHelp);
       const authorBackend=control(row,"Timeline backend",value.backend??"",{choices:[["","Inherit default"],...backends]});
       for(const option of authorBackend.querySelectorAll("option[value=twexapi],option[value=adaptive]"))option.disabled=!twexReady;
       const threadRoute=control(row,"Post/thread lookup backend",value.hybrid_threads==null?"":String(value.hybrid_threads),
@@ -9080,6 +9118,7 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
         verify.options[0].textContent="Inherit · "+(inherits?"After "+Math.max(24,hours)+" h":"Off");
         verify.disabled=timeline==="twexapi";
         verify.parentElement.hidden=verify.disabled;
+        extraPages.input.dispatchEvent(new Event("input"));
         const follows={fxtwitter:"FxTwitter",twexapi:"TwexAPI first",adaptive:"FxTwitter live, TwexAPI for history"};
         threadRoute.options[0].textContent="Inherit · "+(inheritedHybrid?"FxTwitter first":follows[timeline]+" (follow timeline)");
         const parentMedia=focused?(settingsParent().default_media||"images"):defaultMedia.value;
@@ -9116,7 +9155,7 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
       const archive=existing?null:historyFields(row,{optional:true,route:()=>({
         backend:authorBackend.value||(focused?settingsParent().backend:backend.value)||"fxtwitter",
         hybrid:threadRoute.value?threadRoute.value==="true":focused?settingsParent().hybrid_threads:hybrid.value==="true"})});
-      const entry={row,address:url,authorBackend,threadRoute,verify,media,captionLanguage,image,video,thread,reposts,replies,readCriteria,policy,source,readOrigin,archive,interval,tier,updateMedia,existing,value};entries.push(entry);
+      const entry={row,address:url,authorBackend,threadRoute,verify,extraPages,media,captionLanguage,image,video,thread,reposts,replies,readCriteria,policy,source,readOrigin,archive,interval,tier,updateMedia,existing,value};entries.push(entry);
       if(existing){
         // FxTwitter lookup can be case-sensitive. Permit spelling-case
         // corrections inline, without a separate unlock button or identity change.
@@ -9134,7 +9173,7 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
     }else if(values.accounts?.length)for(const account of values.accounts)addAccount(account,editing);
     else addAccount();
     hybrid.onchange=backend.onchange=defaultMedia.onchange=()=>entries.forEach(e=>{e.updateMedia();e.archive?.refresh();});
-    scope.onchange=delay.onchange=()=>{
+    scope.onchange=delay.onchange=catchup.input.oninput=()=>{
       delay.disabled=scope.value==="off";
       entries.forEach(e=>e.updateMedia());
     };
@@ -9155,6 +9194,7 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
         backfill_days:e.existing?(e.value.backfill_days??null):null,...e.archive?.initial(),
         poll_interval_seconds:e.interval.value?Math.round(Number(e.interval.value)*60):null,
         verification_hours:e.verify.value===""?null:Number(e.verify.value),
+        catchup_pages:e.extraPages.read(),
         backend:e.authorBackend.value||null,hybrid_threads:e.threadRoute.value===""?null:e.threadRoute.value==="true",media:e.media.value||null,caption_language:e.captionLanguage.value.trim()||null,image_max_bytes:e.image.read(),video_max_bytes:e.video.read(),
         include_thread:e.thread.checked,include_reposts:e.reposts.checked,include_replies:e.replies.checked,
         reply_criteria:e.readCriteria(),
@@ -9164,6 +9204,7 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
       if(accounts.filter(a=>xPollTier(a)==="high").length>readLimit())throw Error("Move authors out of the High tier before saving a lower limit.");
       return {adaptive_polling:adaptive.checked,...Object.fromEntries(numericFields.map(x=>[x.key,x.read()])),
         verification_scope:scope.value==="all"?"all":"adaptive",verification_hours:scope.value==="off"?0:Number(delay.value),
+        catchup_pages:catchup.read(),
         backend:backend.value,hybrid_threads:hybrid.value==="true",default_media:defaultMedia.value,accounts};
     };
   }

@@ -237,8 +237,15 @@ def project_route(definition,config,account,state,now):
     routing=state.setdefault("routing",{})
     routing.pop("check_at",None)
     state.pop("freshness_due",None)
+    state.pop("catchup_due",None)
     delay=config.verification_delay(account)
-    if (due:=twitter_freshness.check_at(state,delay)) and twitter_freshness.available(state,False,retry_head=not adaptive):
+    if (tail:=state.get("verification_tail")) and config.catchup_limit(account):
+        due=twitter_freshness.catchup_at(tail,delay,config.catchup_limit(account))
+        if due and twitter_freshness.available(state,False,retry_head=True):
+            routing["check_at"]=due
+            if due<=stamp(now):
+                state["catchup_due"]=True
+    elif (due:=twitter_freshness.check_at(state,delay)) and twitter_freshness.available(state,False,retry_head=not adaptive):
         routing["check_at"]=due
         # A free retry after Adaptive's author cooldown goes first. A stale
         # cooldown from a former route cannot suppress FxTwitter-only checks.
@@ -252,7 +259,7 @@ def project_route(definition,config,account,state,now):
     if state.get("window_begin"):
         initial=window.get("initial_backfill") or window.get("reconcile")
     state["adaptive_paid"]=bool(initial or routing.get("until","")>stamp(now)
-        or state.get("freshness_due")
+        or state.get("freshness_due") or state.get("catchup_due")
         or (state.get("history_retry") and not state["history_retry"].get("blocked"))
         or state.get("verify_due"))
 
@@ -297,7 +304,7 @@ def live_provider(config,account,state):
     if state.get("fallback_pending"):
         return "twitter"
     cursor=(json.loads(state["cursor"]) or {}).get("cursor") if state.get("cursor") else None
-    if not cursor and state.get("freshness_due") and config.verification_delay(account):
+    if not cursor and (state.get("catchup_due") or state.get("freshness_due") and config.verification_delay(account)):
         return "twexapi"
     if config.uses_twex(account) and state.get("twex_resume") and state.get("window_begin"):
         return "twexapi"

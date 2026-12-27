@@ -150,7 +150,7 @@ class PollContext:
     previous_pages: tuple[str, ...] = ()
     # The initial mode can remain "backfill" long after live monitoring starts.
     live_window: bool = False
-    # A paid head sample must not retry a failed page or follow a successor.
+    # Verification requests get one attempt. The scheduler owns follow-up pages.
     head_sample: bool = False
 
 

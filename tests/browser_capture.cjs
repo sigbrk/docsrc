@@ -1503,6 +1503,9 @@ async function assertArchiveHttpInspector(page,publication){
       assert.ok(await checkDelay.isDisabled());
       await verification.selectOption("all");
       await checkDelay.selectOption("48");
+      const catchup=defaults.getByRole("slider",{name:"TwexAPI catch-up pages"});
+      assert.equal(await catchup.getAttribute("aria-valuetext"),"2 extra pages");
+      await catchup.press("ArrowRight");
       await card.getByRole("slider",{name:/Hybrid page buffer/}).press("ArrowLeft");
       const queued=await page.evaluate(()=>{
         const at="2026-01-01T07:00:18Z";
@@ -1539,6 +1542,7 @@ async function assertArchiveHttpInspector(page,publication){
       assert.deepEqual(await page.evaluate(()=>connectorItems.find(c=>c.definition.kind==="twitter").definition.archive_by_priority),rules);
       assert.equal(await page.evaluate(()=>connectorItems.find(c=>c.definition.kind==="twitter").definition.settings.verification_scope),"all");
       assert.equal(await page.evaluate(()=>connectorItems.find(c=>c.definition.kind==="twitter").definition.settings.verification_hours),48);
+      assert.equal(await page.evaluate(()=>connectorItems.find(c=>c.definition.kind==="twitter").definition.settings.catchup_pages),3);
       await providerView(card,"details");
       await card.locator(".watched-author").filter({hasText:"@Fixture"}).getByText(/123.456 total posts/).waitFor();
       await card.locator(".watched-author").filter({hasText:"@Other"}).getByText(/0 total posts/).waitFor();
@@ -1793,7 +1797,8 @@ async function assertArchiveHttpInspector(page,publication){
             lookups:2000,search_results:666,daily:{combined:500},days:{combined:20}}};
         if(showFallback){
           const item=data.items[0],source=item.authors[0],reason="TwexAPI HTTP 401";
-          source.freshness={status:"suspected",reason:"empty",can_verify:!!balance,samples:32};
+          source.freshness={status:"suspected",reason:"empty",can_verify:!!balance,samples:32,catchup_pages:3};
+          source.live_totals={saved:1068,replayed:31,pending:2};
           source.discovery={latest_published_at:new Date(Date.now()-330*60000).toISOString(),
             latest_observed_at:new Date().toISOString(),latest_origin:"verification"};
           const timeline={number:149,returned:25,filtered_reposts:24,signature:"0123456789ab",estimated_credits:125,
@@ -1864,6 +1869,7 @@ async function assertArchiveHttpInspector(page,publication){
       const sourceDialog=card.locator("dialog.source-inspector[open]");
       await sourceDialog.waitFor({timeout:4000});
       assert.ok(await sourceDialog.getByRole("heading",{name:"Live monitoring"}).isVisible());
+      assert.match(await sourceDialog.locator(".live-intake-totals").innerText(),/1.068 saved · 31 already known · 2 pending/);
       await sourceDialog.locator(".sheet-rows").getByText("Possible gap",{exact:true}).waitFor({timeout:2000});
       await sourceDialog.getByRole("button",{name:"Verify freshness",exact:true}).click({timeout:2000});
       const verifyDialog=page.getByRole("dialog",{name:/Verify freshness for/});
@@ -1876,7 +1882,8 @@ async function assertArchiveHttpInspector(page,publication){
         verificationRequest=route.request().postDataJSON();
         await route.fulfill({json:sampleResult});
       },{times:1});
-      await verifyDialog.getByRole("button",{name:"Check one paid page"}).click();
+      assert.ok(await verifyDialog.getByText(/allow up to 3 extra pages/).isVisible());
+      await verifyDialog.getByRole("button",{name:"Verify and catch up"}).click();
       await sourceDialog.locator(".author-command").filter({hasText:/TwexAPI checked one page · 2 late posts/}).waitFor({timeout:3000});
       assert.equal(verificationRequest.verify_freshness,true);
       assert.equal(verificationRequest.author_url,sampleResult.authors[0].author_url);
@@ -2441,6 +2448,10 @@ async function assertArchiveHttpInspector(page,publication){
       await authorBackend.selectOption("fxtwitter");
       assert.equal(await inherited.textContent(),"Inherit · FxTwitter (follow timeline)");
       const authorVerification=authorFields.getByLabel("Automatic TwexAPI verification",{exact:true});
+      const authorCatchup=authorFields.getByRole("slider",{name:"TwexAPI catch-up pages"});
+      assert.equal(await authorCatchup.getAttribute("aria-valuetext"),"Inherit · 3 extra pages");
+      await authorCatchup.press("ArrowRight");
+      assert.equal(await authorCatchup.getAttribute("aria-valuetext"),"Off");
       assert.equal(await authorVerification.locator("option:checked").textContent(),"Inherit · After 48 h");
       await authorVerification.selectOption("24");
       await card.getByRole("button",{name:"Save changes",exact:true}).click();
@@ -2452,6 +2463,8 @@ async function assertArchiveHttpInspector(page,publication){
       assert.equal(saved.backend,"twexapi");
       assert.equal(saved.accounts[0].backend,"fxtwitter");
       assert.equal(saved.accounts[0].verification_hours,24);
+      assert.equal(saved.accounts[0].catchup_pages,0);
+      assert.equal(saved.accounts[1].catchup_pages,null);
       assert.equal(saved.accounts[1].verification_hours,null);
       assert.equal(saved.accounts[0].include_reposts,true);
       assert.equal(saved.accounts[1].include_reposts,false);
