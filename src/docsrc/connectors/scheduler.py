@@ -871,6 +871,7 @@ class Scheduler:
                         accounting,ws.member_key(account),source.get("archive"),account.include_reposts)
                     source["backfill_queued_pages"]=buffered.get(ws.member_key(account),0)
                     source["timeline_checked"]=member.get("timeline_checked",{})
+                    source["account_joined"]=member.get("account_joined")
                     source["protected"]=member.get("protected",False)
                     source["thread_policy"]=config.lookup_policy(account)
                     if config.adaptive(account):

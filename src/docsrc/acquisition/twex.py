@@ -16,7 +16,7 @@ from .tweet_identity import repost_text
 from .provider_read import request_observer
 from .cookies import CookieAccessError
 from .api_keys import api_key
-from .tweet_timeline import HOST as FX, MAX_PAGE_BYTES, cursor_value, validate_status, page_metrics
+from .tweet_timeline import HOST as FX, MAX_PAGE_BYTES, cursor_value, validate_status, page_metrics, account_created
 from .tweet_fetch import TweetResponse
 
 HOST = "api.twexapi.io"
@@ -241,6 +241,8 @@ def post(item: dict, *, quoted: bool = False) -> dict:
             "author": {k: user[k] for k in ("id", "screen_name", "name") if user.get(k)},
             "text": item.get("full_text") or item.get("text"),
             "created_at": item.get("created_at") or item.get("created_at_datetime")}
+    if joined:=account_created(user):
+        node["author"]["joined_at"]=joined
     if item.get("lang"):
         node["lang"] = item["lang"]
     if item.get("in_reply_to") or item.get("in_reply_to_screen_name"):

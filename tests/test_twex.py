@@ -816,6 +816,89 @@ class TwexTest(unittest.TestCase):
         self.assertTrue(any("/2/thread/42" in url for url in self.calls),self.calls)
         self.assertEqual(self.s.list(LOCAL_OWNER)[0]["authors"][0]["effective_backend"],"twitter")
 
+    def test_dated_archive_recovers_existing_author_from_saved_record(self):
+        item=self.configure()
+        item=self.s.control(LOCAL_OWNER,item["id"],item["revision"],enabled=True)
+        joined=NOW-timedelta(days=1000)
+        post=tweet()
+        post["user"]["id"]=str((int(joined.timestamp()*1000)-1288834974657)<<22)
+        def read(url,*args,**kwargs):
+            if url==twex.PAGE:
+                return json.dumps({"data":[post],"has_next_page":False}).encode()
+            return self.read(url,*args,**kwargs)
+        with patch.object(twex.network,"fetch",read):
+            self.poll()
+        self.calls.clear()
+        self.s.archives.control(LOCAL_OWNER,item["id"],"https://x.com/Fixture","archive_start",
+            item["revision"],item["generation"],None,None,archive_options={"method":"search"})
+        job=self.archive_slice()
+        self.assertEqual(job["account_joined"],archive.stamp(joined),job)
+        self.assertTrue(job["join_estimated"])
+        self.assertEqual(self.archive_slice()["search"]["begin"],archive.stamp(joined))
+        self.assertEqual(self.calls,[])
+
+    def test_dated_archive_reuses_poll_date_after_restart(self):
+        item=self.configure()
+        item=self.s.control(LOCAL_OWNER,item["id"],item["revision"],enabled=True)
+        post=tweet()
+        joined=NOW-timedelta(days=1000)
+        post["user"].update(joined="unknown",created_at_timestamp=int(joined.timestamp()*1000))
+        def read(url,*args,**kwargs):
+            if url==twex.PAGE:
+                return json.dumps({"data":[post],"has_next_page":False}).encode()
+            return self.read(url,*args,**kwargs)
+        with patch.object(twex.network,"fetch",read):
+            source=self.poll()["authors"][0]
+        self.assertEqual(source["account_joined"],archive.stamp(joined))
+        self.s=Scheduler(self.s.library,get=self.fx,clock=lambda:self.now)
+        self.calls.clear()
+        self.s.archives.control(LOCAL_OWNER,item["id"],"https://x.com/Fixture","archive_start",
+            item["revision"],item["generation"],None,None,archive_options={"method":"search"})
+        self.assertEqual(self.archive_slice()["search"]["begin"],archive.stamp(joined))
+        self.assertEqual(self.calls,[])
+
+    def test_dated_archive_missing_date_allows_manual_scope(self):
+        job=self.stalled_archive()
+        item=self.stalled
+        def update(**options):
+            return self.s.archives.control(LOCAL_OWNER,item["id"],"https://x.com/Fixture","archive_update",
+                item["revision"],item["generation"],job["revision"],job["job_id"],
+                archive_options={"method":"search",**options})["authors"][0]["archive"]
+        job=update()
+        self.stalled_control(job,"archive_resume")
+        job=self.archive_slice()
+        self.assertEqual(job["status"],"paused",job)
+        self.assertIn("Back to a date",job["last_error"]["detail"])
+        with self.assertRaises(CoreError):
+            update(begin=archive.stamp(NOW-timedelta(days=1)))
+        start=archive.stamp(NOW-timedelta(days=30))
+        job=update(begin=start)
+        self.assertEqual(job["status"],"paused")
+        self.stalled_control(job,"archive_resume")
+        resumed=self.archive_slice()
+        self.assertEqual(resumed["search"]["begin"],start)
+        self.assertEqual(resumed["pages"],304)
+
+    def test_dated_archive_resume_with_newly_available_profile(self):
+        job=self.stalled_archive()
+        item=self.stalled
+        def control(action,options):
+            return self.s.archives.control(LOCAL_OWNER,item["id"],"https://x.com/Fixture",action,
+                item["revision"],item["generation"],job["revision"],job["job_id"],
+                archive_options=options)["authors"][0]["archive"]
+        job=control("archive_update",{"method":"search"})
+        self.stalled_control(job,"archive_resume")
+        job=self.archive_slice()
+        self.assertEqual(job["status"],"paused")
+        self.calls.clear()
+        start=archive.stamp(NOW-timedelta(days=40))
+        with self.assertRaises(CoreError):
+            control("archive_resume",{"joined_at":start,"normal_processing":True})
+        control("archive_resume",{"joined_at":start})
+        resumed=self.archive_slice()
+        self.assertEqual(resumed["search"]["begin"],start)
+        self.assertEqual(self.calls,[])
+
     def test_switch_stalled_archive_to_search_keeps_checkpoint(self):
         job=self.stalled_archive(normal=True)
         item=self.stalled

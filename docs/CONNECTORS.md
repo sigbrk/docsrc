@@ -538,9 +538,11 @@ A rejected deep cursor pauses the job to avoid a paid restart at page one.
 
 The creation date of the X account marks **Archive target start** for a full
 archive. **Original backfill start** marks the separate source processing
-boundary. Docsrc remembers the last available creation date in this browser
-for the monitored account. An unavailable date leaves the target at full
-history. The source card timestamps control requests and subsequent pauses.
+boundary. Docsrc keeps the account date from matching timeline authors and
+remembers profile dates in this browser. **Last live window** summarizes the
+poll range, outcomes and estimated credits. Open **Page breakdown and timing**
+to compare returned posts with the requested interval and inspect scan times.
+The source card timestamps control requests and subsequent pauses.
 Notifications with no recorded event time show when the dashboard displayed them.
 
 For an active X archive, **Cancel archive** stops processing and retains
@@ -944,7 +946,8 @@ When adding an X author or a Substack publication, leave **Start historical arch
 On an existing source card, open **Historical archival**. Choose **Archive history** for Substack or **Archive options → Archive history** for X. Both use the same controls as source creation.
 
 - **Archive scope** offers the entire available history or **Back to a date**, inclusive from midnight in your browser’s time zone. Provider history can end before your target.
-- **Archive method → Dated search · TwexAPI** is the default on X with a configured key. Full history uses the account creation date cached on the author card or requests it once from FxTwitter. If the date is unavailable, choose **Back to a date** and resume. Each search covers up to one day. TwexAPI receives `-filter:retweets` unless the author has **Include reposts** enabled. Search may miss posts. The card shows the current day, the last settled date, result count and estimated credits. **Maximum archive pages** applies across the job, including earlier timeline pages. Raise it in Connector settings and resume if the archive reaches the limit.
+- **Archive method → Dated search · TwexAPI** is the default on X with a configured key. Full history reuses a known creation date. If missing, Docsrc checks up to three saved timeline records for this monitored author, then tries FxTwitter if necessary. A modern X account ID can supply an estimated creation date, labeled on the timeline. If the job pauses for a missing date, choose **Edit archive → Archive scope → Back to a date**, save, then **Resume archive**. Use a date at or before the saved position and current search window.
+- Each search covers up to one day. TwexAPI receives `-filter:retweets` unless the author has **Include reposts** enabled. Search may miss posts. The card shows the current day, the last settled date, result count and estimated credits. **Maximum archive pages** applies across the job, including earlier timeline pages. Raise it in Connector settings and resume if the archive reaches the limit.
 - **Timeline pagination** remains available and is the default without a TwexAPI key. Choose **Archive timeline backend → TwexAPI with FxTwitter fallback** and **Archive post/thread lookup backend → FxTwitter first** to buffer timeline pages and use free lookups. Both archive methods allow separate lookup settings. For free live monitoring, set the author’s **Timeline backend** to **FxTwitter**. Live polling and archive discovery can run concurrently even for the same author. Intake remains serialized.
 - To switch an existing timeline job, choose **Pause archive** if running, then **Edit archive… → Archive method → Dated search · TwexAPI → Save archive changes → Resume archive**. A timeline that ran out of pages with a known position offers **Continue with dated search…**. The same job drains retained items and buffered pages first. Search starts at the last processed second or inherited archive position and reuses compatible completed ranges. The boundary second can overlap. Known posts are deduplicated before lookup. Both profile cursors remain parked. A dated search cannot generate a new profile cursor, so returning to timeline pagination requires a separate scan and can repeat paid requests.
 - **Archive only** is the default. It saves locally without classification or delivery. **Apply normal source processing** uses source rules, including possible classification, staging and forwarding. X respects the source’s reply setting in this mode. The processing choice stays fixed for this job.

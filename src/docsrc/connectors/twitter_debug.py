@@ -166,7 +166,7 @@ def author_debug(scheduler,actor,collection,*,generation,source_ref,started_at):
         archive=_pick(archive,"""job_id revision status due_at last_backend fallback_reason started_at oldest_at
             last_control last_step_at paused_at can_restore has_cursor checkpoint_retained
             last_page resumed_from searched_to restored_backfill replay_pause options target_reached dated
-            shared_backfill search recovery has_paused_archive recovery_history verification_pending cursor_restarted
+            shared_backfill search account_joined join_estimated recovery has_paused_archive recovery_history verification_pending cursor_restarted
             counts pending queued_pages paid_retries waiting_for_quota pages focal_only skipped_failed wait
             can_skip search_before""")
         archive["fallback_error"]=_failure(source["archive"].get("fallback_error"))
@@ -187,7 +187,7 @@ def author_debug(scheduler,actor,collection,*,generation,source_ref,started_at):
         "connector":{**_pick(view,"id generation revision enabled due_at lease_until classifier_revision"),
                      "configuration_pending":bool(view.get("pending_configuration")),
                      "source_lease":root.get("backend_leases",{}).get(key)},
-        "author":_pick(source,"""author_url source_ref monitoring_started_at enabled protected priority
+        "author":_pick(source,"""author_url source_ref monitoring_started_at account_joined enabled protected priority
             initial_mode backfill_days poll_tier reply_mode backend_override configured_backend effective_backend
             thread_policy last_backend backend_active"""),
         "settings":{k:v for k,v in settings.items() if k!="accounts" and isinstance(v,(int,bool,str))},

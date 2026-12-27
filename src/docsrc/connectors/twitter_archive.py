@@ -19,11 +19,12 @@ from urllib.parse import urlsplit
 from docsrc.acquisition.dispatch import produce
 from docsrc.acquisition import twex
 from docsrc.acquisition.tweet_fetch import TweetRequestNeeded, check_api_retryable_status, live_check_http_url, live_http
-from docsrc.acquisition.tweet_identity import twitter_key_from_url, repost_text, live_date_fields
+from docsrc.acquisition.tweet_identity import twitter_key_from_url, repost_text
 from docsrc.acquisition.x_article import ArticleBodyUnavailable
 from docsrc.acquisition.tweet_timeline import TimelinePaginationStalled, TimelineReplay, remember_page, HOST, MAX_PAGE_BYTES, fetch_page, canonical_author, cursor_value, profile_protected, matching_profile
-from docsrc.core.commands import IntakeRequest
-from docsrc.core.filesystem import artifact_limit
+from docsrc.acquisition.tweet_timeline import account_created, MAX_RECORD_BYTES, status_time
+from docsrc.core.commands import IntakeRequest, IntegrityError
+from docsrc.core.filesystem import artifact_limit, verify
 from docsrc.core.models import AdmissionPolicy, DocumentIdentity, DocumentPacket, fingerprint, sha256
 from docsrc.core.prepared import encode_request, decode_request_bytes
 from docsrc.core.retention import identity_digest, suppressed
@@ -368,17 +369,69 @@ class TwitterHistory:
             if phase in ("retry_paid","retry_fx"):
                 entry["lookup_fallback"]=[phase,value,failure]
 
+    @staticmethod
+    def _creation(user,before):
+        if joined:=account_created(user,before=before):
+            return "joined",joined
+        # Modern X account IDs encode the assignment time. Never decode a
+        # status ID or the small sequential IDs used by older accounts.
+        uid=str(user.get("id",""))
+        if len(uid) in (18,19) and uid.isascii() and uid.isdigit() and not uid.startswith("0"):
+            millis=(int(uid)>>22)+1288834974657
+            date=datetime.fromtimestamp(millis//1000,timezone.utc)
+            if 2016<=date.year and date<=before:
+                return "estimated_join",date.isoformat(timespec="microseconds")
+        return "joined",None
+
+    def _saved_creation(self,state):
+        # Legacy timeline observations can predate the account date cache.
+        # Only inspect evidence from this membership and connector generation.
+        rows=self.db.execute("""SELECT a.path,a.sha256,a.size,t.status_id
+            FROM connector_items ci JOIN requests r ON r.id=ci.request_id
+            JOIN versions v ON v.id=r.version_id JOIN tweet_match_index t ON t.document_id=v.document_id
+            JOIN documents d ON d.id=t.document_id
+            JOIN observation_artifacts a ON (a.collection,a.actor,a.request_id)=(r.collection,r.actor,r.id)
+            JOIN connector_instances i ON i.id=ci.instance_id
+            WHERE ci.instance_id=? AND r.collection=? AND r.actor='connector-'||i.generation
+            AND t.author_key=? AND d.visibility='active' AND ci.disposition IN ('saved','duplicate')
+            AND ci.observed_at>=(SELECT json_extract(counts,?) FROM connector_runtime WHERE instance_id=?)
+            AND a.role='provider_record'
+            AND a.name='timeline-status.json' AND a.size<=? ORDER BY ci.observed_at DESC LIMIT 3""",
+            (self.definition.id,self.collection,self.author,
+             f'$.author_schedule."https://x.com/{self.author}".created_at',self.definition.id,MAX_RECORD_BYTES)).fetchall()
+        if not rows:
+            return None
+        def check():
+            fallback=("no_saved_date",None)
+            for path,digest,size,sid in rows:
+                try:
+                    node=json.loads(verify(self.lib._path(path),digest,size))
+                    user=node["author"]
+                    if (user["screen_name"].lower()!=self.author or str(node["id"])!=sid
+                            or str(user.get("id"))==sid):
+                        continue
+                    result=self._creation(user,min(status_time(node),datetime.fromisoformat(state["anchor"])))
+                except (IntegrityError,ValueError,KeyError,TypeError,AttributeError,RecursionError,OverflowError):
+                    continue
+                if result[1]:
+                    if result[0]=="joined":
+                        return result
+                    fallback=result
+            return fallback
+        return HistoricalStep(check,provider_request=False,listing=True)
+
     def _start_search(self,state):
         """Switch only after the paid timeline queue has settled, including lookahead."""
         options=state["options"]
         floor=options["begin"] or options.get("joined_at") or state.get("account_joined")
         if not floor:
+            if not state.get("checked_local_join") and (check:=self._saved_creation(state)):
+                return check
             def profile():
                 user=matching_profile(self.account.author_url,self._get) or {}
                 if user.get("protected") is True:
                     return "profile",True
-                _,joined=live_date_fields(user.get("joined") or user.get("created_at"),True)
-                return "joined",joined
+                return self._creation(user,datetime.fromisoformat(state["anchor"]))
             return HistoricalStep(profile,quota_provider="twitter",listing=True)
         if state.pop("needs_join_date",False):
             state["search"]["begin"]=floor
@@ -622,9 +675,13 @@ class TwitterHistory:
 
     def accept(self,state,result):
         phase,value=result
-        if phase=="joined":
+        if phase=="no_saved_date":
+            state["checked_local_join"]=True
+            return
+        if phase in ("joined","estimated_join"):
             if not value or datetime.fromisoformat(value).year<2006 or datetime.fromisoformat(value)>=datetime.fromisoformat(state["anchor"]):
-                raise TwitterArchiveError("FxTwitter could not confirm the account creation date. Edit archive, choose Back to a date and resume.")
+                raise TwitterArchiveError("Account creation date unavailable. In Edit archive, set Archive scope to Back to a date, save and resume. Your progress is safe.")
+            state["join_estimated"]=phase=="estimated_join"
             state["account_joined"]=datetime.fromisoformat(value).astimezone(timezone.utc).isoformat(timespec="microseconds")
             return
         if phase=="profile":

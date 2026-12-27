@@ -18,12 +18,11 @@ import unicodedata
 from urllib.parse import urljoin, urlsplit, urlunsplit
 
 from docsrc.acquisition import network
-from docsrc.acquisition.tweet_identity import live_date_fields
 from docsrc.acquisition.author_urls import YOUTUBE_CHANNEL_ID, youtube_channel_locator
 from docsrc.acquisition.media_native import youtube_channel_profile
 from docsrc.core.commands import CoreError
 from docsrc.acquisition.tweet_fetch import live_media_extension
-from docsrc.acquisition.tweet_timeline import HOST, author_handle, provider_author_url
+from docsrc.acquisition.tweet_timeline import HOST, account_created, author_handle, provider_author_url
 
 PROFILE_BYTES = 128 * 1024
 ICON_BYTES = 64 * 1024
@@ -55,7 +54,7 @@ def twitter_profile(url: str) -> dict:
     if not name:
         raise ValueError("profile has no display name")
     profile: dict = {"display_name": name, "description": _text(user.get("description"), 512, multiline=True)}
-    _, joined = live_date_fields(user.get("joined") or user.get("created_at"), True)
+    joined = account_created(user)
     if joined:
         profile["joined_at"] = joined
     statuses = user.get("statuses")

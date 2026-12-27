@@ -1377,7 +1377,7 @@ class Handler(BaseHTTPRequestHandler):
         match=re.fullmatch(r"/api/v2/connectors/([A-Za-z0-9_-][A-Za-z0-9_.:-]{0,127})/actions",path)
         if match and post:
             m=self._model(ConnectorControlInput)
-            if m.archive_options is not None and m.action not in ("archive_start","archive_start_full","archive_update"):
+            if m.archive_options is not None and m.action not in ("archive_start","archive_start_full","archive_update","archive_resume"):
                 raise ValueError("Archive settings require a regular archive.")
             if (m.archive_range is not None)!=(m.action=="archive_start_range"):
                 raise ValueError("Supply dates only when starting a range archive.")

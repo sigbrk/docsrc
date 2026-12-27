@@ -647,6 +647,9 @@ class ArchiveManager:
             json_extract(state,'$.shared_backfill') AS shared_backfill,
             json_extract(state,'$.recovery') AS recovery,
             json_extract(state,'$.search') AS search,
+            coalesce(json_extract(state,'$.account_joined'),json_extract(state,'$.paused_archive.state.account_joined'),
+                     json_extract(state,'$.paused_archive.state.options.joined_at')) AS account_joined,
+            coalesce(json_extract(state,'$.join_estimated'),json_extract(state,'$.paused_archive.state.join_estimated'),0) AS join_estimated,
             json_extract(state,'$.needs_join_date') AS needs_join_date,
             json_type(state,'$.paused_archive') IS NOT NULL AS has_paused_archive,
             json_extract(state,'$.recovery_history') AS recovery_history,
@@ -789,8 +792,16 @@ class ArchiveManager:
         floor=previous.get("begin")
         if state.get("needs_join_date"):
             floor=state["search"]["begin"]
-        missing_floor=old_method=="search" and not floor and not previous.get("joined_at") and not state.get("search")
-        if begin and not missing_floor and (not floor or begin>floor):
+        if begin and not floor and kind=="twitter":
+            if row["status"]=="running":
+                raise Conflict("Pause the archive before changing the full history target.")
+            # The old backfill dates control processing, not the archive target.
+            # Preserve the current paid search query and any retained items.
+            edges=[state.get("oldest_at"),state.get("resumed_from"),state.get("searched_to"),
+                   (state.get("search") or {}).get("window_begin")]
+            if any(edge and datetime.fromisoformat(begin)>datetime.fromisoformat(edge) for edge in edges):
+                raise Conflict("Choose an archive start on or before the saved position and current search window.")
+        elif begin and (not floor or begin>floor):
             raise Conflict("An archive can only be extended to an earlier date or all history.")
         if settings["normal_processing"]!=previous.get("normal_processing",False):
             raise Conflict("Processing is fixed for this archive. Start a new archive to change it.")
@@ -846,6 +857,8 @@ class ArchiveManager:
             raise Conflict("Protected account. Use Poll now to check for public access first.")
         if (archive_range is not None)!=(action=="archive_start_range") or (archive_range and definition.kind!="twitter"):
             raise ValueError("Date ranges require a new X archive.")
+        if action=="archive_resume" and archive_options is not None and definition.kind!="twitter":
+            raise ValueError("Only an X archive can resume with an account creation date.")
         with self.db:
             if action=="archive_update":
                 settings=self._update(row,definition.kind,archive_options,now)
@@ -967,6 +980,14 @@ class ArchiveManager:
                 if after=="running":
                     state.pop("paused_at",None)
                 if action=="archive_resume" and definition.kind=="twitter":
+                    if archive_options is not None:
+                        hint=ArchiveOptions.model_validate(archive_options)
+                        settings=state.get("options",{})
+                        if (hint.model_fields_set!={"joined_at"} or not hint.joined_at or settings.get("begin") or state.get("recovery")
+                                or settings.get("method")!="search" or settings.get("joined_at")
+                                or state.get("search") and not state.get("needs_join_date")):
+                            raise Conflict("Only a missing creation date can be supplied on resume.")
+                        settings["joined_at"]=archive_settings("twitter",hint,state["anchor"])["joined_at"]
                     account=next(a for a in config.accounts if ws.member_key(a)==source_key)
                     account=archive_account(account,state.get("options",{}))
                     self._join_history(connector,definition,config,account,state)
@@ -1177,6 +1198,9 @@ class ArchiveManager:
                         continue
             row={**dict(candidate),**dict(self.row(candidate["instance_id"],candidate["source_key"]))}
             state = json.loads(row["state"])
+            if (definition.kind=="twitter" and not state.get("account_joined") and
+                    (joined:=members[row["source_key"]].get("account_joined")) and joined<state["anchor"]):
+                state["account_joined"]=joined
             if overlap and not state.get("joined") and publication.enabled and ws.effective_initial(
                     definition,publication)[0]=="backfill":
                 # Never move a legacy live cursor until its page settles.

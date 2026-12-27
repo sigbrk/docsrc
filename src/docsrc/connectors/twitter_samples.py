@@ -45,6 +45,8 @@ def _retained(root: dict, key: str, member: dict) -> list[Page]:
 
 def record(root: dict, key: str, metrics: dict) -> None:
     member = root.get("author_schedule", {}).get(key)
+    if member and metrics.get("account_joined"):
+        member["account_joined"]=metrics["account_joined"]
     if not member or not (page := _page(metrics)):
         return
     pages = _retained(root, key, member)

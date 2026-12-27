@@ -1717,6 +1717,9 @@ async function assertArchiveHttpInspector(page,publication){
       await rangeAuthor.getByRole("button",{name:"Edit archive…"}).click();
       await rangeDialog.getByLabel("Archive method").selectOption("search");
       assert.ok(await rangeDialog.getByLabel("Archive timeline backend").isHidden());
+      await rangeDialog.getByLabel("Archive scope").selectOption("date",{timeout:3000});
+      await rangeDialog.getByLabel("Archive back to").fill("2021-12-08");
+      await rangeDialog.getByLabel("Archive scope").selectOption("all");
       await rangeDialog.getByRole("button",{name:"Save archive changes"}).click();
       await rangeAuthor.getByText("Dated search · TwexAPI",{exact:true}).waitFor({timeout:5000});
       assert.ok(await rangeAuthor.getByRole("button",{name:"Resume archive"}).isVisible());
@@ -1947,6 +1950,26 @@ async function assertArchiveHttpInspector(page,publication){
           for(const label of ["Live ↓ · Working","Archive ↑ · Working","Thread request","Timeline request"])
             if(!parent.textContent.includes(label))throw Error("Missing timeline activity "+label);
           if(parent.textContent.includes("stalled on empty pages"))throw Error("Stale stall marker");
+          source.window_begin=source.window_end=null;
+          source.author_url="https://x.com/legacy_fixture";
+          source.window_summary={begin:middle,end,pages:1,counts:{}};
+          source.timeline_checked={};
+          source.archive={status:"paused",options:{method:"search"},account_joined:"2021-12-08T12:00:00Z",join_estimated:true};
+          item.live_polls=[];
+          data.segments.unshift({begin:null,end:begin,kind:"earlier",posts:0});
+          const host=document.createElement("div");
+          parent.replaceChildren(host);
+          connectorWindowStats(parent,source,"fixture",item);
+          renderAuthorTimeline(host,item,source,data);
+          const details=parent.querySelector("details");
+          if(!details||details.open||parent.textContent.split("Last live window").length!==2||
+              !parent.innerText.includes("130 est. credits")||parent.innerText.includes("14 outside polling window")||
+              !parent.innerText.includes("Estimated from account ID")||!parent.innerText.includes("2021"))
+            throw Error("Unexpected live window summary "+parent.innerText);
+          details.querySelector("summary").click();
+          renderAuthorTimeline(host,item,source,data);
+          if(!details.open||!parent.innerText.includes("14 outside polling window")||!parent.innerText.includes("Last successful page"))
+            throw Error("Live poll details lost on refresh");
           for(const width of [300,900]){
             parent.style.width=width+"px";
             if(parent.scrollWidth>parent.clientWidth+1)throw Error("Timeline overflow at "+width);

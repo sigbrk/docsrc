@@ -69,6 +69,28 @@ def profile_protected(url: str, get: Fetcher) -> bool | None:
     return protected if type(protected) is bool else None
 
 
+def account_created(user: dict, *, before: datetime | None = None) -> str | None:
+    """Read a matched user's creation time. A post's own date is never a substitute."""
+    for key in ("joined","joined_at","created_at","created_at_datetime","created_at_timestamp"):
+        value=user.get(key)
+        if type(value) in (int,float) or isinstance(value,str) and value.isascii() and value.isdigit():
+            try:
+                epoch=int(value)
+                date=datetime.fromtimestamp(epoch/1000 if epoch>=10**12 else epoch,timezone.utc)
+            except (ValueError,OverflowError,OSError):
+                continue
+        else:
+            if isinstance(value,str) and re.fullmatch(r"\d{4}-\d\d-\d\d",value):
+                value+="T00:00:00Z"
+            _,iso=live_date_fields(value,True)
+            if not iso:
+                continue
+            date=datetime.fromisoformat(iso).astimezone(timezone.utc)
+        if date.year>=2006 and date<=(before or datetime.now(timezone.utc)):
+            return date.isoformat(timespec="microseconds")
+    return None
+
+
 def canonical_author(url: str) -> str:
     return "https://x.com/"+author_handle(url)
 
@@ -573,6 +595,8 @@ def _decode_page(raw: bytes, response: dict, metrics: dict, *, handle: str, begi
         if normalize_twitter_author_key(author["screen_name"])!=handle:
             other+=1
             continue
+        if "account_joined" not in metrics and (joined:=account_created(author,before=published)):
+            metrics["account_joined"]=joined
         if include_replies or not any(LiveTweetFetcher.parent(node)):
             usable.add(sid)
             if published<end and (oldest_eligible is None or published<oldest_eligible):
