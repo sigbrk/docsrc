@@ -338,16 +338,35 @@ continues, the connector follows the TwexAPI cursor for up to two extra pages
 by default. Lookups and extra pages can cost credits.
 
 Set **Connector settings → Backend and polling → TwexAPI catch-up pages** or
-**Sources → author → Edit → TwexAPI catch-up pages**. Set `catchup_pages` in
-`[settings]` or `[[settings.accounts]]` to 0–10. Omit the author setting to
-inherit the default. **Off** (0) keeps verification to a single paid page.
-At the limit, ordinary polling continues independently. **Live monitoring →
-Post freshness** shows progress. **Continue catch-up** starts another batch
-from the saved cursor. Automatic verification can also continue on an eligible
-poll after the configured first-check delay, even if FxTwitter is still failing.
-With automatic verification off, further batches require manual confirmation.
-Each page is checkpointed after intake. A restart keeps the next cursor and
-remaining budget. Catch-up never starts a dated search or changes an archive.
+**Sources → author → Edit → TwexAPI catch-up pages**. The corresponding
+`catchup_pages` setting belongs in `[settings]` or `[[settings.accounts]]`.
+Omit the author setting to inherit the connector default.
+
+- **Entire gap (0)** continues until the gap is covered or the provider runs
+  out of results. There is no page limit. This can use substantial credits.
+- A positive integer limits extra paid pages per batch. Use **Custom…** for
+  an exact count. At the limit, the next batch can run after the configured
+  first-check delay. With automatic verification off, start it manually.
+- **Off** (`-1`) keeps checks to one page. Previously saved Off settings are
+  preserved on upgrade. Change old configuration files from `0` to `-1`
+  before reapplying them if you want to keep catch-up off.
+
+After intake of the verification page, live polling proceeds from the check
+time with the usual 10-minute overlap. The remaining interval and TwexAPI
+cursor are saved separately. FxTwitter starts at the newest post and never
+receives the paid cursor. Each settled page narrows the gap. A restart keeps
+the position, any pending intake and the batch budget. Older partial catch-ups
+with saved cursors are separated from the live checkpoint at startup.
+
+In **Sources → author → Timeline coverage**, the amber **Open gap · TwexAPI
+catch-up** interval shows what remains. **Checked by TwexAPI** marks the
+portion already checked. **Show cursors** displays the cursor ID. Expand
+**Post freshness** for the remaining dates and next eligible time.
+**Live monitoring → Poll now** checks for new posts. **Continue catch-up**
+resumes the saved TwexAPI position. Repeated
+pages or an empty page advertising a continuation halt automatic spending
+and retain the gap for manual retry. Provider pacing and replay checks apply
+even with no page limit. Catch-up never starts a dated search or changes an archive.
 
 The line with **Next poll** and **Latest saved** in **Live monitoring** shows
 cumulative live intake, including verification and catch-up, plus the current

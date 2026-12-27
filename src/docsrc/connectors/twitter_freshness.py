@@ -131,13 +131,34 @@ def observe_catchup(state,page,late):
 
 def fail_catchup(state,now,rejected):
     tail=state["verification_tail"]
-    if rejected or tail.get("failed"):
-        # A fresh check can establish a new position after a rejected token.
-        # Never automatically restart a paid scan at the head in this poll.
-        state.pop("verification_tail")
-        state.setdefault("freshness",{}).update(suspect_since=stamp(now),reason="catchup_failed")
-    else:
-        tail.update(failed=True,paused_at=stamp(now))
+    # A rejected position is not evidence of coverage. Keep the gap and
+    # token for an explicit retry rather than buying the head again.
+    tail.update(blocked=bool(rejected or tail.get("failed")),failed=True,paused_at=stamp(now))
+
+
+def upgrade_tail(state):
+    """Split an old paid continuation from its previously shared live floor."""
+    tail=state.get("verification_tail")
+    if not tail or "gap_begin" in tail:
+        return False
+    tail["gap_begin"]=tail["begin"]
+    tail["live_due_at"]=state["due_at"]
+    state["last_completed_end"]=max(state.get("last_completed_end") or "",tail["end"])
+    # The old free retry path can otherwise push the next head scan back
+    # behind the just-verified interval.
+    state.get("freshness",{}).pop("empty_since",None)
+    return True
+
+
+def gap_end(tail):
+    reached=tail.get("reached_at")
+    if reached and datetime.fromisoformat(reached)>datetime.fromisoformat(tail["gap_begin"]):
+        return min(tail["end"],stamp(datetime.fromisoformat(reached)))
+    return tail["end"]
+
+
+def at_limit(tail,limit):
+    return limit>0 and tail["used"]>=limit
 
 
 def available(state, pending, *, retry_head=False):
@@ -150,9 +171,9 @@ def available(state, pending, *, retry_head=False):
 
 def catchup_at(tail,delay,limit):
     """Automatic batches wait at least one verification interval at the limit."""
-    if not limit or not (delay or tail.get("manual")):
+    if limit<0 or tail.get("blocked") or not (delay or tail.get("manual")):
         return None
-    if tail.get("paused_at") or tail["used"]>=limit:
+    if tail.get("failed") or at_limit(tail,limit):
         if not delay:
             return None
         return stamp(datetime.fromisoformat(tail.get("paused_at") or tail["at"])+timedelta(hours=delay))
@@ -162,35 +183,50 @@ def catchup_at(tail,delay,limit):
 def settle_verification(state,window,plan,now,limit):
     """Advance a private paid position only after the associated intake settles."""
     page=plan.get("live_page",{})
-    prior=state.pop("verification_tail",None)
+    prior=state.get("verification_tail")
     state.pop("freshness_catchup",None)
+    if prior:
+        window["live_due_at"]=prior.get("live_due_at")
+        if not page.get("returned") and (page.get("has_more") or page.get("next_cursor_id") or page.get("sample_limited")):
+            fail_catchup(state,now,True)
+            page["decision"]="catchup_stalled"
+            return
+        state.pop("verification_tail")
     if not page.get("sample_limited"):
         return
     # The verification sample looks farther back than the gap we need
     # to close. It may already span the previous head and its overlap.
-    if (limit and window.get("catchup_start") and page.get("oldest_eligible")
-            and datetime.fromisoformat(page["oldest_eligible"])<datetime.fromisoformat(window["catchup_start"])):
+    start=prior["gap_begin"] if prior else window.get("gap_begin",window.get("catchup_start",window["begin"]))
+    if (limit>=0 and page.get("oldest_eligible")
+            and datetime.fromisoformat(page["oldest_eligible"])<=datetime.fromisoformat(start)):
         page.pop("sample_limited")
         page["decision"]="crossed_window"
         return
-    window["sample_limited"]=True
     if not window.get("catchup") and not plan["items"]:
+        window["sample_limited"]=True
         return
     cursor=plan["cursor"]
-    if not limit or not cursor.get("cursor") or not page.get("returned"):
+    if limit<0 or not cursor.get("cursor") or not page.get("returned"):
         # No continuation budget, including upgraded one-page samples.
         # Ordinary live polling and future verifications remain eligible.
+        window["sample_limited"]=True
         state["freshness_catchup"]=window.get("catchup_start",window["begin"])
         return
     used=window.get("catchup_used",0)
+    reached=page.get("oldest_eligible") or page.get("oldest")
+    if prior and prior.get("reached_at"):
+        reached=min(prior["reached_at"],reached or prior["reached_at"],key=datetime.fromisoformat)
+    # This settlement advances the live head and records its exact exception
+    # together. The private cursor always uses the original fixed query bounds.
+    state.get("freshness",{}).pop("empty_since",None)
     tail=state["verification_tail"]={
         "cursor":cursor,"begin":window.get("catchup_start",window["begin"]),"end":window["end"],
         "at":stamp(now),"used":used,"manual":window.get("manual_check",False),
-        "reached_at":page.get("oldest_eligible") or page.get("oldest"),
+        "gap_begin":start,"reached_at":reached,
         "recent_pages":(prior or {}).get("recent_pages",[])[-31:]+[plan["page_signature"]]}
-    if used>=limit:
+    if at_limit(tail,limit):
         tail["paused_at"]=tail["at"]
-    page["decision"]="catchup_limit" if used>=limit else "catchup"
+    page["decision"]="catchup_limit" if at_limit(tail,limit) else "catchup"
 
 
 def catchup_info(state,config,account):
@@ -200,7 +236,8 @@ def catchup_info(state,config,account):
         next_at=catchup_at(tail,config.verification_delay(account),limit)
         info["catchup"]={"used":tail["used"],"pages":tail["cursor"]["pages"],
             "begin":tail["begin"],"end":tail["end"],"reached_at":tail.get("reached_at"),
-            "paused":bool(tail.get("paused_at") or tail["used"]>=limit),"failed":bool(tail.get("failed")),
+            "gap_begin":tail["gap_begin"],"gap_end":gap_end(tail),"blocked":bool(tail.get("blocked")),
+            "paused":bool(tail.get("failed") or at_limit(tail,limit)),"failed":bool(tail.get("failed")),
             "next_at":next_at}
     return info
 

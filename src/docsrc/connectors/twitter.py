@@ -47,7 +47,7 @@ class TwitterAccount(SourceMetadata):
     backend: Backend | None = None
     hybrid_threads: bool | None = None
     verification_hours: int | None = Field(default=None,ge=0,le=168,strict=True)
-    catchup_pages: int | None = Field(default=None,ge=0,le=10,strict=True)
+    catchup_pages: int | None = Field(default=None,ge=-1,strict=True)
     author_url: str = Field(max_length=2048)
     media: Literal["none","images","videos","all"] | None = None
     image_max_bytes: int = Field(default=8*1024**2,ge=1,le=25*1024**2)
@@ -93,7 +93,10 @@ class TwitterSettings(Config):
     backend: Backend = "fxtwitter"
     hybrid_threads: bool = False
     verification_hours: int = Field(default=24,ge=0,le=168,strict=True)
-    catchup_pages: int = Field(default=2,ge=0,le=10,strict=True)
+    # Old persisted settings used zero for Off. Version newly saved settings
+    # so startup can safely distinguish those from an explicit full gap.
+    catchup_version: Literal[2] = 2
+    catchup_pages: int = Field(default=2,ge=-1,strict=True)
     # Preserve the billing policy of installations that already store a
     # default verification delay, even when all live sources use FxTwitter.
     verification_scope: Literal["adaptive","all"] = "adaptive"
@@ -190,7 +193,7 @@ class TwitterConnector:
         from .twitter_schedule import live_provider
         from docsrc.acquisition import twex
         # Resolve credentials once per selection pass, even on large lists.
-        ready=(any(config.uses_twex(a) or config.verification_delay(a) or config.catchup_limit(a) for a in config.accounts) and twex.configured(installation)
+        ready=(any(config.uses_twex(a) or config.verification_delay(a) or config.catchup_limit(a)>=0 for a in config.accounts) and twex.configured(installation)
                and not twex.status(installation).get("exhausted"))
         return lambda account,state: live_provider(config,account,state) if ready else "twitter"
 
@@ -218,8 +221,11 @@ class TwitterConnector:
             raise ValueError("invalid author cutoff")
         pages=state["pages"]
         seen=state["seen"]
-        if (type(pages) is not int or not 0<=pages<=MAX_SCAN_PAGES or not isinstance(seen,list)
-                or len(seen)!=pages or any(not isinstance(x,str) or len(x)!=64 for x in seen)
+        # Paid gap recovery can be arbitrarily long. Keep the same bounded
+        # cursor history, independently of the absolute page number.
+        if (type(pages) is not int or pages<0 or not isinstance(seen,list)
+                or len(seen)!=(min(pages,MAX_SCAN_PAGES) if context.head_sample else pages)
+                or any(not isinstance(x,str) or len(x)!=64 for x in seen)
                 or type(older) is not int or not 0<=older<OLDER_PAGE_BOUNDARY or older>pages):
             raise ValueError("invalid author pagination checkpoint")
         current=cursor_value(state["cursor"])
@@ -229,7 +235,7 @@ class TwitterConnector:
         reset={"floor":floor.isoformat(),"pages":0,"cursor":None,"seen":[],"older_pages":0}
         if begin>=context.end:
             return PollResult((),reset,"provider_window")
-        if pages>=MAX_SCAN_PAGES:
+        if pages>=MAX_SCAN_PAGES and not context.head_sample:
             raise PollBudgetExceeded("timeline scan safety ceiling reached before the window boundary")
         account=config.accounts[0]
         requested=min(config.page_size,context.limits.items)
@@ -258,6 +264,8 @@ class TwitterConnector:
         history=[*seen,current_digest]
         if page.next_cursor is not None and fingerprint(page.next_cursor) in history:
             page=page.finish_at_repeated_cursor()
+        if context.head_sample:
+            history=history[-MAX_SCAN_PAGES:]
         # Historical scans keep the two-page guard for pins and context.
         # In live windows finish intake of the whole crossing page first.
         older=older+1 if page.all_before_window else 0

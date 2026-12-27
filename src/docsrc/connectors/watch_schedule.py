@@ -245,6 +245,14 @@ def update_configuration(old_definition: ScheduleDefinition,old_config: WatchSet
                 state["due_at"]=min(state["due_at"],stamp(now))
         if account.enabled and not previous.enabled:
             resume_schedule(state,now)
+        if isinstance(config,TwitterSettings) and (tail:=state.get("verification_tail")) and not state.get("window_begin"):
+            if (config.catchup_limit(account)!=old_config.catchup_limit(previous)
+                    or config.verification_delay(account)!=old_config.verification_delay(previous)):
+                from .twitter_freshness import catchup_at
+                ready=catchup_at(tail,config.verification_delay(account),config.catchup_limit(account))
+                if not state.get("error_code"):
+                    live=tail.get("live_due_at") or state["due_at"]
+                    state["due_at"]=min(live,max(ready,stamp(now))) if ready else live
         result[key]=state
     return result
 

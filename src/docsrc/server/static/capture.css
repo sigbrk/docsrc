@@ -1214,11 +1214,11 @@ time:is([data-relative="compact"],[data-relative="slot"]){white-space:nowrap;fon
 .xt-flow [data-kind=live]{--mark:var(--good)}
 .xt-flow [data-kind=checking]{--mark:var(--info,var(--accent))}
 .xt-flow [data-kind=checking] i:after{outline:2px solid var(--mark);outline-offset:2px}
-.xt-flow [data-kind=recovered]{--mark:var(--info,var(--good))}
+.xt-flow :is([data-kind=recovered],[data-kind=verified]){--mark:var(--info,var(--good))}
 .xt-flow :is([data-kind=earlier],[data-kind=unexplored],[data-kind=pending]){--mark:var(--muted)}
-.xt-flow :is([data-kind=gap],[data-kind=unverified]){--mark:var(--warn)}
-.xt-flow :is([data-kind=gap],[data-kind=unverified]) strong{color:var(--warn)}
-.xt-flow :is([data-kind=gap],[data-kind=unverified],[data-kind=unexplored],[data-kind=earlier],[data-kind=pending]) i:before{background:repeating-linear-gradient(var(--mark) 0 4px,transparent 4px 8px)}
+.xt-flow :is([data-kind=gap],[data-kind=unverified],[data-kind=catchup]){--mark:var(--warn)}
+.xt-flow :is([data-kind=gap],[data-kind=unverified],[data-kind=catchup]) strong{color:var(--warn)}
+.xt-flow :is([data-kind=gap],[data-kind=unverified],[data-kind=catchup],[data-kind=unexplored],[data-kind=earlier],[data-kind=pending]) i:before{background:repeating-linear-gradient(var(--mark) 0 4px,transparent 4px 8px)}
 .xt-axis{margin-left:calc(6em + 12px);display:flex;justify-content:space-between;gap:4px;color:var(--muted)}
 .xt-axis span{font-size:11px}
 .xt-axis span:last-child{text-align:right}

@@ -2390,7 +2390,8 @@ class TwexTest(unittest.TestCase):
                                "has_next_page":i<3,"next_cursor":"private-"+str(i)}).encode()
         self.enterContext(patch.object(twex.network,"fetch",side_effect=sample))
         checked=self.poll()["authors"][0]
-        self.assertEqual(checked["last_completed_end"],last["last_completed_end"])
+        self.assertGreater(checked["last_completed_end"],last["last_completed_end"])
+        self.assertEqual(checked["last_completed_end"],checked["live_checked_at"])
         self.assertEqual(checked["effective_backend"],"twexapi")
         self.assertEqual(checked["freshness"]["status"],"behind")
         self.assertEqual(checked["intake_progress"]["discovered"],2)
@@ -2402,7 +2403,7 @@ class TwexTest(unittest.TestCase):
         self.assertEqual(limited["effective_backend"],"twitter")
         self.assertTrue(limited["freshness"]["catchup"]["paused"])
         self.assertEqual(limited["live_checked_at"],checked["live_checked_at"])
-        self.assertEqual(limited["last_completed_end"],last["last_completed_end"])
+        self.assertEqual(limited["last_completed_end"],checked["last_completed_end"])
         self.assertNotIn("private-",json.dumps(limited))
         due=self.now+timedelta(hours=48)
         self.assertEqual(limited["freshness"]["catchup"]["next_at"],archive.stamp(due))
@@ -2442,6 +2443,123 @@ class TwexTest(unittest.TestCase):
             recover_interrupted_polls(self.db)
             self.assertEqual(self.s.list(LOCAL_OWNER)[0]["authors"][0]["live_totals"],
                              dict(expected,estimated=True,replayed=0))
+
+    def test_freshness_whole_gap_upgrades_old_tail_and_interleaves_free_head_across_restarts(self):
+        from docsrc.core.io_steps import run_inline
+        # Exercise crossing the rolling cursor history size without a long test.
+        self.enterContext(patch("docsrc.connectors.twitter.MAX_SCAN_PAGES",4))
+        item=self.s.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="from_now",admission_default="auto_save",
+            settings={"backend":"fxtwitter","catchup_pages":37,"accounts":[{"author_url":"https://x.com/Fixture",
+                "catchup_pages":0,"media":"none","include_thread":False}]}))
+        self.s.get=lambda *_:page(node(81,date=NOW+timedelta(minutes=29)))
+        first=self.poll()["authors"][0]
+        cursors=[]
+        def sample(url,*args,**kw):
+            if url!=twex.PAGE:
+                return self.read(url,*args,**kw)
+            cursors.append(kw["json_body"].get("next_cursor"))
+            i=len(cursors)
+            return json.dumps({"data":[dict(tweet(str(90+i)),created_at=(NOW+timedelta(minutes=180-5*i)).isoformat())],
+                               "has_next_page":i<13,"next_cursor":"private-"+str(i)}).encode()
+        self.enterContext(patch.object(twex.network,"fetch",side_effect=sample))
+        self.now=NOW+timedelta(hours=3)
+        head=self.now
+        checked=run_inline(self.s.poll_steps(LOCAL_OWNER,item["id"],author_url="https://x.com/Fixture",verify=True),
+                           provider_reads=True)
+        rows=self.timeline(checked)["segments"]
+        gap=next(r for r in rows if r["kind"]=="catchup")
+        self.assertEqual(datetime.fromisoformat(gap["end"]),head-timedelta(minutes=5))
+        self.assertEqual(next(r for r in rows if r["kind"]=="verified")["posts"],1)
+        # Recreate the stored shape before live and paid checkpoints were split.
+        root=json.loads(self.db.execute("SELECT counts FROM connector_runtime").fetchone()[0])
+        state=root["author_schedule"]["https://x.com/fixture"]
+        state["last_completed_end"]=first["last_completed_end"]
+        for key in ("gap_begin","live_due_at"):
+            state["verification_tail"].pop(key)
+        with self.db:
+            self.db.execute("UPDATE connector_runtime SET counts=?",(json.dumps(root),))
+        recover_interrupted_polls(self.db)
+        self.s=Scheduler(self.s.library,get=lambda *_:page(node(88,date=head+timedelta(minutes=8))),clock=lambda:self.now)
+        self.now+=timedelta(minutes=10)
+        live=self.s.poll(LOCAL_OWNER,item["id"])["authors"][0]
+        self.assertEqual(cursors,[None])
+        self.assertEqual(datetime.fromisoformat(live["window_summary"]["begin"]),head-twitter_schedule.TIMELINE_OVERLAP)
+        self.assertEqual(live["last_completed_end"],archive.stamp(self.now))
+        self.assertEqual(live["freshness"]["catchup_pages"],0)
+        self.now+=timedelta(seconds=30)
+        live=self.s.poll(LOCAL_OWNER,item["id"],author_url="https://x.com/Fixture")["authors"][0]
+        self.assertEqual(cursors,[None])
+        self.assertEqual(live["last_completed_end"],archive.stamp(self.now))
+        for i in range(12):
+            if i==5:
+                recover_interrupted_polls(self.db)
+                self.s=Scheduler(self.s.library,get=self.s.get,clock=lambda:self.now)
+            self.now+=timedelta(seconds=10)
+            if i==7:
+                class Stopped(BaseException):
+                    pass
+                with patch.object(self.s,"_admit_steps",side_effect=Stopped),self.assertRaises(Stopped):
+                    self.s.poll(LOCAL_OWNER,item["id"])
+                recover_interrupted_polls(self.db)
+                self.s=Scheduler(self.s.library,get=self.s.get,clock=lambda:self.now)
+                self.assertTrue(self.s.list(LOCAL_OWNER)[0]["authors"][0]["pending_batch"])
+                self.now+=timedelta(seconds=10)
+            current=self.s.poll(LOCAL_OWNER,item["id"])
+            self.assertIsNone(current["error_code"])
+            status=current["authors"][0]
+            self.assertEqual(status["last_completed_end"],live["last_completed_end"])
+            self.assertEqual(status["live_checked_at"],live["live_checked_at"])
+            if i<11:
+                self.assertEqual(datetime.fromisoformat(status["freshness"]["catchup"]["gap_end"]),
+                                 head-timedelta(minutes=5*(i+2)))
+        self.assertEqual(cursors,[None]+["private-"+str(i) for i in range(1,13)])
+        self.assertNotIn("catchup",status["freshness"])
+        self.assertNotIn("catchup",[r["kind"] for r in self.timeline(current)["segments"]])
+        self.assertEqual(status["intake_progress"]["discovered"],15)
+
+    def test_freshness_empty_gap_page_keeps_cursor_and_pauses_paid_requests(self):
+        from docsrc.core.io_steps import run_inline
+        item=self.s.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="from_now",
+            settings={"backend":"fxtwitter","catchup_pages":0,"accounts":[{"author_url":"https://x.com/Fixture",
+                "verification_hours":24,"media":"none","include_thread":False}]}))
+        self.s.get=lambda *_:page(node(81,date=NOW+timedelta(minutes=2)))
+        self.poll()
+        cursors=[]
+        def sample(url,*args,**kw):
+            if url!=twex.PAGE:
+                return self.read(url,*args,**kw)
+            cursors.append(kw["json_body"].get("next_cursor"))
+            i=len(cursors)
+            data=[] if i==2 else [dict(tweet(str(81+i)),created_at=(NOW+timedelta(minutes=25-i)).isoformat())]
+            return json.dumps({"data":data,"has_next_page":i<3,"next_cursor":"private-"+str(i)}).encode()
+        self.enterContext(patch.object(twex.network,"fetch",side_effect=sample))
+        def manual():
+            self.now+=timedelta(minutes=30)
+            return run_inline(self.s.poll_steps(LOCAL_OWNER,item["id"],author_url="https://x.com/Fixture",
+                              verify=True),provider_reads=True)
+        self.assertTrue(any(r["kind"]=="catchup" for r in self.timeline(manual())["segments"]))
+        paused=self.poll()
+        self.assertTrue(paused["authors"][0]["freshness"]["catchup"]["blocked"])
+        self.assertNotIn("private-",json.dumps(paused))
+        recover_interrupted_polls(self.db)
+        self.now+=timedelta(days=2)
+        self.assertTrue(any(r["kind"]=="catchup" for r in self.timeline(self.poll())["segments"]))
+        self.assertEqual(cursors,[None,"private-1"])
+        self.assertNotIn("catchup",manual()["authors"][0]["freshness"])
+        self.assertEqual(cursors,[None,"private-1","private-1"])
+
+    def test_freshness_upgrade_preserves_old_off_and_new_zero_across_restarts(self):
+        self.s.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="from_now",
+            settings={"catchup_pages":0,"accounts":[{"author_url":"https://x.com/Fixture","catchup_pages":0}]}))
+        recover_interrupted_polls(self.db)
+        self.assertEqual(self.s.list(LOCAL_OWNER)[0]["authors"][0]["freshness"]["catchup_pages"],0)
+        with self.db:
+            self.db.execute("UPDATE connector_instances SET definition=json_remove(definition,'$.settings.catchup_version')")
+        for _ in range(2):
+            recover_interrupted_polls(self.db)
+            settings=self.s.list(LOCAL_OWNER)[0]["definition"]["settings"]
+            self.assertEqual(settings["catchup_pages"],-1)
+            self.assertEqual(settings["accounts"][0]["catchup_pages"],-1)
 
     def test_freshness_sample_crossing_known_head_needs_no_extra_page(self):
         from docsrc.core.io_steps import run_inline
@@ -2656,7 +2774,7 @@ class TwexTest(unittest.TestCase):
 
     def test_freshness_one_paid_page_processes_late_posts_and_preserves_live_progress(self):
         item=self.s.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="from_now",
-            settings={"backend":"fxtwitter","catchup_pages":0,"accounts":[{"author_url":"https://x.com/Fixture",
+            settings={"backend":"fxtwitter","catchup_pages":-1,"accounts":[{"author_url":"https://x.com/Fixture",
                 "media":"none","include_thread":False}]}))
         self.s.get=lambda *_:page(node(81,date=NOW+timedelta(minutes=2)))
         first=self.poll()["authors"][0]

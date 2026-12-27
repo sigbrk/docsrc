@@ -30,7 +30,8 @@ def _position(state):
     if not state:
         return None
     position=_pick(state,"""floor pages older_pages empty_retry backend oldest closed exhausted include_reposts
-                            begin end reached_at blocked replay_pause recent_pages live_due counts""")
+                            begin end reached_at blocked replay_pause recent_pages live_due counts
+                            gap_begin live_due_at used paused_at failed manual""")
     cursor=state.get("cursor")
     position["cursor"]=_position(cursor) if isinstance(cursor,dict) else _token(cursor)
     if "seen" in state:

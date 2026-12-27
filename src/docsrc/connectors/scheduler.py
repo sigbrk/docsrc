@@ -190,11 +190,13 @@ def _live_monitoring(state: dict, window: dict|None, now: datetime, target: int,
     # due_at is the next unit of work. It may be a continuation, an intake
     # retry or a gap search instead of the next live check.
     due=state["due_at"]
+    if tail:=state.get("verification_tail"):
+        due=tail.get("live_due_at") or due
     if not active or initial:
         due=None
     elif (saved:=state.get("history_retry",{}).get("live_due")):
         due=saved
-    elif state.get("window_begin") or state.get("verify_due"):
+    elif (state.get("window_begin") and not window.get("catchup")) or state.get("verify_due"):
         due=None
     return {"live_checked_at":checked,"live_due_at":due,"live_status":status,
             "coverage_target_seconds":target,"coverage_anchor":None if initial else anchor,
@@ -700,7 +702,7 @@ class Scheduler:
             raise CoreError("unknown connector instance")
         return row
 
-    def _watch_state(self,row):
+    def _watch_state(self,row,*,live_only=False):
         definition=ScheduleDefinition.model_validate_json(row["definition"])
         config=ws.settings(definition)
         accounts,selected=ws.states(row,config)
@@ -710,7 +712,7 @@ class Scheduler:
                 member=accounts[ws.member_key(account)]
                 ts.repair_backfill(member,config.recovery_history_limit)
                 ts.split_legacy_history(member,config.recovery_history_limit,pending=True)
-                ts.project_route(definition,config,account,member,self.clock())
+                ts.project_route(definition,config,account,member,self.clock(),live_only=live_only)
                 if exhausted and config.adaptive(account):
                     member["adaptive_paid"]=False
         return definition,config,accounts,selected
@@ -891,6 +893,7 @@ class Scheduler:
                                                **twitter_freshness.catchup_info(member,config,account),
                                                check_at=member.get("routing",{}).get("check_at"))
                     source["freshness"]["can_verify"]=bool(paid_available and
+                        (not member.get("verification_tail") or config.catchup_limit(account)>=0) and
                         twitter_freshness.available(member,source["pending_batch"],retry_head=True))
                     source["account_joined"]=member.get("account_joined")
                     source["protected"]=member.get("protected",False)
@@ -1609,7 +1612,7 @@ class Scheduler:
         return key,current if key else min(waits,default=current)
 
     def _claim(self,actor: Actor,instance_id: str,expected_revision: int | None,expected_generation: str | None=None,
-               *,author_key: str | None=None,verify=False) -> Lease:
+               *,author_key: str | None=None,verify=False,live_only=False) -> Lease:
         row=self._row(instance_id)
         self._owner(actor,row["collection"])
         if (expected_revision is not None and expected_revision!=row["config_revision"]
@@ -1633,7 +1636,7 @@ class Scheduler:
                 raise Conflict("source is already active")
             if author_key is None:
                 raise CoreError("select an eligible source before polling")
-            _,_,accounts,_=self._watch_state(row)
+            _,_,accounts,_=self._watch_state(row,live_only=live_only)
             services=backends(adapter)
             member=next(a for a in config.accounts if ws.member_key(a)==author_key)
             service=(adapter.backend_selector(config,self.library.installation.state)(member,accounts[author_key])
@@ -1656,6 +1659,13 @@ class Scheduler:
             if definition.kind=="twitter":
                 ts.repair_backfill(state,config.recovery_history_limit)
                 retained=author_key in self._pending_sources(instance_id)
+                window=state["counts"]["window"] or {}
+                if (not retained and state.get("verification_tail") and state.get("window_begin")
+                        and window.get("failed_head") and not window["pages"]
+                        and _parse(state["window_begin"])<_parse(state["last_completed_end"])-ts.TIMELINE_OVERLAP):
+                    # A first-page retry from before the split still targets
+                    # the old floor. Keep real continuations and frozen intake.
+                    state.update(window_begin=None,window_end=None)
                 if is_twex and (verify or state.get("freshness_due") or state.get("catchup_due")) and state.get("window_begin") and not retained:
                     # No page of the failed head was frozen. Start the sample
                     # from the last completed watermark, never a continuation.
@@ -1702,7 +1712,7 @@ class Scheduler:
                 and end-begin>timedelta(days=90)):
             end=begin+timedelta(days=90)
         spot_check=verify or (definition.kind=="twitter" and is_twex and (state.get("freshness_due") or state.get("catchup_due")))
-        tail=state.get("verification_tail") if spot_check and config.catchup_limit(account) else None
+        tail=state.get("verification_tail") if spot_check else None
         if tail:
             begin,end=_parse(tail["begin"]),_parse(tail["end"])
         elif spot_check:
@@ -1740,13 +1750,16 @@ class Scheduler:
                 if tail:
                     # Keep this cursor out of the ordinary live checkpoint.
                     # Each paid page owns one lease and its own durable batch.
-                    restart=tail.get("paused_at") or tail["used"]>=config.catchup_limit(account)
+                    restart=tail.get("failed") or twitter_freshness.at_limit(tail,config.catchup_limit(account))
                     window.update(catchup=True,pages=tail["cursor"]["pages"],
                         catchup_used=1 if restart else tail["used"]+1,
                         manual_check=verify or (not restart and tail["manual"]))
-                elif previous:=state.get("discovery",{}).get("latest_published_at"):
-                    anchor=min(_parse(previous),_parse(row["last_completed_end"]))
-                    accounting["window"]["catchup_start"]=_stamp(max(begin,anchor-ts.TIMELINE_OVERLAP))
+                else:
+                    anchor=_parse(row["last_completed_end"])
+                    if previous:=state.get("discovery",{}).get("latest_published_at"):
+                        anchor=min(_parse(previous),anchor)
+                        window["catchup_start"]=_stamp(max(begin,anchor-ts.TIMELINE_OVERLAP))
+                    window["gap_begin"]=_stamp(max(begin,anchor))
             elif definition.kind=="twitter" and state.get("freshness_catchup") and not reconcile:
                 accounting["window"]["freshness_catchup"]=True
             if reconcile:
@@ -2725,7 +2738,7 @@ class Scheduler:
             seconds=(lease.end-start).total_seconds()
             if definition.kind=="twitter":
                 window=root["window"]
-                limited=lease.spot_check and bool(window.get("sample_limited"))
+                limited=lease.spot_check and bool(window.get("sample_limited") or state.get("verification_tail"))
                 if not lease.history_retry and not lease.spot_check:
                     ts.complete_scan(state,window)
 
@@ -2763,12 +2776,16 @@ class Scheduler:
                 gap=ts.provider_pacing(self.db,"twexapi").page_gap_seconds
             cutoff=_parse(state["last_completed_end"]) if lease.reconcile or lease.history_retry else lease.end
             state["due_at"]=ws.next_due(config,account,state["interval_seconds"],cutoff,self.clock(),gap)
+            if lease.catchup and root["window"].get("live_due_at"):
+                # An older paid page neither advances nor delays live polling.
+                state["due_at"]=root["window"]["live_due_at"]
             if (retry:=state.get("history_retry")) and not lease.reconcile:
                 if not retry.get("blocked") and (root["window"].get("backend")=="twexapi" or retry.get("free_resume")):
                     retry["live_due"]=state["due_at"]
                 else:
                     retry.pop("live_due",None)
             if tail:=state.get("verification_tail"):
+                tail["live_due_at"]=state["due_at"]
                 ready=twitter_freshness.catchup_at(tail,config.verification_delay(account),config.catchup_limit(account))
                 if ready:
                     state["due_at"]=min(state["due_at"],max(ready,_stamp(self.clock()+timedelta(seconds=gap))))
@@ -3053,6 +3070,9 @@ class Scheduler:
                 if lease.catchup:
                     member=accounting["author_schedule"][lease.author_key]
                     twitter_freshness.fail_catchup(member,now,rejected or isinstance(exc,TimelineReplay))
+                    if isinstance(exc,TimelineReplay):
+                        detail=f"Repeated TwexAPI catch-up page #{exc.signature}. Gap and cursor retained for manual retry."
+                        accounting["last_poll_error"]["detail"]=detail
                 self.db.execute("UPDATE connector_runtime SET window_begin=NULL,window_end=NULL WHERE instance_id=?",
                                 (lease.instance_id,))
             elif lease.definition.kind=="twitter" and not admitting and not lease.reconcile and not lease.history_retry:
@@ -3197,12 +3217,15 @@ class Scheduler:
             expected_revision=self._row(instance_id)["config_revision"]
         row=self._row(instance_id)
         author_key=None
+        # The author's Poll now button checks the head. Continue catch-up
+        # explicitly selects the paid gap, even when both lanes are due.
+        live_only=author_url is not None and not verify
         if verify and (not manual or not author_url or json.loads(row["definition"])["kind"]!="twitter"):
             raise CoreError("Select an X author to verify freshness.")
         if json.loads(row["definition"])["kind"] in ws.WATCH_KINDS:
             if row["lease_until"] and row["lease_until"]>_stamp(self.clock()) and not self._leases(row,_stamp(self.clock())):
                 raise Conflict("connector lease is still active")
-            _,config,accounts,_=self._watch_state(row)
+            _,config,accounts,_=self._watch_state(row,live_only=live_only)
             pending=self._pending_sources(instance_id)
             requested=ws.watch_key(author_url,json.loads(row["definition"])["kind"]) if author_url is not None else None
             if requested is not None:
@@ -3218,6 +3241,9 @@ class Scheduler:
                     raise CoreError("A TwexAPI key and available credits are required.")
                 if not twitter_freshness.available(state,requested in pending,retry_head=True):
                     raise Conflict("Wait for a completed live window before verifying freshness.")
+                if state.get("verification_tail") and config.catchup_limit(next(
+                        a for a in config.accounts if ws.member_key(a)==requested))<0:
+                    raise Conflict("Enable TwexAPI catch-up pages to continue the saved gap.")
                 author_key=requested
                 gate,_=ts.provider_timing(self.db,instant,"twexapi")
             else:
@@ -3240,7 +3266,8 @@ class Scheduler:
             gate=rate_limits.live_gate(self.db,kind,instant)
             if gate>_stamp(instant):
                 return self._deferred_poll(row,None,gate,kind)
-        lease=self._claim(actor,instance_id,expected_revision,expected_generation,author_key=author_key,verify=verify)
+        lease=self._claim(actor,instance_id,expected_revision,expected_generation,author_key=author_key,
+                          verify=verify,live_only=live_only)
         live=self.live_polls.start(lease.definition.collection,lease.generation,lease.definition.kind,
             author_key,"manual" if manual else "scheduled",lease.page,mutate=mutate)
         lease=replace(lease,live=live)

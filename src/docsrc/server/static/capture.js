@@ -5279,7 +5279,8 @@ function syncAuthorTimeline(items){
   const receipt=panel.querySelector(".source-archive .archive-receipt");
   if(receipt)archiveReceipt(receipt,item,source);
   const key=JSON.stringify([source.last_success,source.window_begin,source.live_checked_at,source.window_summary?.pages,
-    source.verify_since,source.history_retry?.reached_at,job?.revision,job?.status,job?.job_id,
+    source.verify_since,source.freshness?.catchup?.gap_end,source.freshness?.catchup?.pages,
+    source.history_retry?.reached_at,job?.revision,job?.status,job?.job_id,
     job?.pages,job?.queued_pages,job?.oldest_at,job?.searched_to,source.acceptance?.saved_only,
     source.acceptance?.saved_and_forwarded,source.intake_totals?.saved]);
   renderAuthorTimeline(host,item,source,cache.data,cache.error);
@@ -5387,6 +5388,7 @@ function renderAuthorTimeline(host,item,source,data,error=false){
     const joined=estimated?job.account_joined:confirmed;
     const full=job&&!job.options?.begin&&(!job.dated||job.search)&&!job.recovery||data.full_history;
     const labels={earlier:full?"Start of full archive":"Before monitoring",unexplored:"Unexplored",gap:"Unconfirmed gap",recovered:"Manual recovery",
+      catchup:"Open gap · TwexAPI catch-up",verified:"Checked by TwexAPI",
       backfill:"Backfill",archive:"Archive",unverified:"Unverified interval",live:"Live monitoring",checking:"Open live window",pending:"Since last check"};
     const day=new Intl.DateTimeFormat(undefined,{dateStyle:"medium"});
     const clock=new Intl.DateTimeFormat(undefined,{timeStyle:"medium"});
@@ -5420,20 +5422,25 @@ function renderAuthorTimeline(host,item,source,data,error=false){
       const method=({search:"Dated search",pagination:"Timeline pagination"})[segment.method];
       const note=!begin&&full?(first?(estimated?"Estimated from account ID":"Account created")+" · Full history":"Full history · Account creation date unavailable"):
         kind==="pending"?(source.live_checked_at?"Since last check":"Awaiting first check"):method||labels[kind];
-      append(detail,"strong",marker||note);
+      append(detail,"strong",kind==="catchup"?note:marker||note);
       append(line,"span",plural(posts,"post"));
       const recovery=kind==="recovered"&&job?.recovery_history?.find(r=>r.status==="completed"&&
         Date.parse(r.begin)<=Date.parse(begin)&&Date.parse(r.end)>=Date.parse(end));
       const minutes=Math.floor((Date.parse(end)-Date.parse(begin))/60000);
       const duration=minutes>=1440?Math.floor(minutes/1440)+" d "+Math.floor(minutes/60%24)+" h":
         Math.floor(minutes/60)+" h "+minutes%60+" min";
-      append(detail,"small",[marker&&marker!==note?note:"",segment.handoff?"Switched to dated search here":"",
+      const gap=kind==="catchup"&&source.freshness?.catchup;
+      append(detail,"small",[marker&&marker!==note?(kind==="catchup"?marker:note):"",segment.handoff?"Switched to dated search here":"",
         end?"Until "+exactDateFormat.format(new Date(end)):"To now",
-        kind==="gap"||kind==="unverified"?duration:"",
+        ["gap","unverified","catchup"].includes(kind)?duration:"",
+        gap&&freshnessInfo(source).label,gap&&"Cursor saved",
+        gap?.next_at&&Date.parse(gap.next_at)>Date.now()?"Next eligible "+absoluteDate(gap.next_at):"",
         recovery?"Run "+absoluteDate(recovery.finished_at)+" · "+formatNumber(recovery.estimated_credits)+" est. credits":"",
         at(data.head)&&source.monitoring_started_at&&!at(source.monitoring_started_at)?"Added "+exactDateFormat.format(new Date(source.monitoring_started_at)):""].filter(Boolean).join(" · "));
       for(const cursor of data.cursors){
-        if(!cursor.at||begin&&Date.parse(cursor.at)<Date.parse(begin)||end&&Date.parse(cursor.at)>=Date.parse(end))continue;
+        if(cursor.role==="TwexAPI catch-up"){
+          if(kind!=="catchup"||!cursor.at||gap&&Date.parse(end)!==Date.parse(gap.gap_end))continue;
+        }else if(!cursor.at||begin&&Date.parse(cursor.at)<Date.parse(begin)||end&&Date.parse(cursor.at)>=Date.parse(end))continue;
         append(detail,"small",["↳ "+cursor.role+" cursor",timelineProvider(cursor.backend),"#"+cursor.id,
           "near "+absoluteDate(cursor.at)].filter(Boolean).join(" · ")).className="xt-cursor";
       }
@@ -5484,7 +5491,7 @@ function timelineWindow(parent,item,source,trace,cost=null){
   }else{
     const heading=append(parent,"div","");
     heading.className="xt-heading";heading.dataset.readingKey="chart";
-    append(heading,"strong",source.window_end===end?"Current live window":"Last live window");
+    append(heading,"strong",summary?.catchup?"TwexAPI catch-up":source.window_end===end?"Current live window":"Last live window");
     append(heading,"span",[shown,credits].filter(Boolean).join(" · "));
   }
   const times=[begin,end,...pages.flatMap(p=>[p.oldest,p.newest])].map(Date.parse).filter(Number.isFinite);
@@ -5516,6 +5523,7 @@ function timelineWindow(parent,item,source,trace,cost=null){
   band("Target",begin,end,"");
   const reasons={continue:"Continued",crossed_window:"Stopped at window start",end:"End of results",sample_limit:"Verification sample ended",
     catchup:"TwexAPI catch-up queued",catchup_limit:"Catch-up limit reached · cursor saved",
+    catchup_stalled:"Empty continuation · gap and cursor retained for manual retry",
     retry_empty:"Empty page · retry same cursor once",empty_end:"Empty page · stopped"};
   for(const page of pages){
     band("Page "+page.number,page.oldest,page.newest,[timelineProvider(page.backend),plural(page.returned,"post"),
@@ -5545,7 +5553,7 @@ function connectorWindowStats(parent,source,key,item){
   const group=append(parent,"section","");group.className="connector-window-summary";group.dataset.scrollKey="connector-window:"+key;
   const heading=append(group,"h5","");
   const label=source.history_retry?.replay_pause&&summary?.initial_backfill?"Paused backfill":summary?.history_retry&&source.history_retry?"Resuming backfill":summary?.reconcile?(source.window_begin?"Checking gap with TwexAPI":"Last gap check"):summary?(summary.initial_backfill?(source.window_begin?"Backfill window":"Last backfill"):
-    source.timeline_checked?(source.window_begin?"Current live window":"Last live window"):
+    summary.catchup?"TwexAPI catch-up":source.timeline_checked?(source.window_begin?"Current live window":"Last live window"):
     source.window_begin?"Current window":"Last window"):"Polling details";
   const queued=source.backfill_queued_pages;
   append(heading,"span",label+(queued?" · "+plural(queued,"page")+" buffered ahead":"")).className="window-title";
@@ -5947,7 +5955,7 @@ function freshnessInfo(source){
   })[f.status]||["—","neutral","No activity sample yet."];
   if(f.catchup){
     const c=f.catchup;
-    const state=!f.catchup_pages?"Catch-up off":c.failed?"Request failed":c.paused?"Page limit reached":
+    const state=f.catchup_pages<0?"Catch-up off":c.blocked?"Stalled · retry manually":c.failed?"Request failed":c.paused?"Page limit reached":
       c.next_at?"Catching up":"Catch-up paused";
     const next=c.next_at?c.paused?"Eligible again "+absoluteDate(c.next_at):"Next available slot":"Automatic continuation off";
     return {label:state,tone:"warn",reason:"TwexAPI catch-up · "+plural(c.pages,"page")+
@@ -7234,9 +7242,10 @@ function inspectXAuthor(panel,card,item,source,{poll,pause,remove,tier,status,in
   const info=freshnessInfo(source),f=source.freshness||{};
   const live=authorSnapshot(pair,"Live monitoring",status==="Monitoring"&&source.live_checked_at?"On schedule":status,
     identity.querySelector(".state-pill")?.dataset.tone,inProgress?"Checking timeline…":checked,next,[
-      ["Post freshness",info.label+(f.catchup&&f.catchup_pages?" · "+f.catchup.used+"/"+f.catchup_pages+" extra pages":
+      ["Post freshness",info.label+(f.catchup&&f.catchup_pages>=0?" · "+(f.catchup_pages===0?
+        plural(f.catchup.used,"extra page")+" · no limit":f.catchup.used+"/"+f.catchup_pages+" extra pages"):
         f.missed&&["behind","recovered"].includes(f.status)?" · "+plural(f.missed,"late post"):""),info.tone],
-      [source.window_begin?"Current live window":"Last live window",summary&&!summary.initial_backfill&&!summary.reconcile?
+      [summary?.catchup?"TwexAPI catch-up":source.window_begin?"Current live window":"Last live window",summary&&!summary.initial_backfill&&!summary.reconcile?
         [plural(summary.pages,"page"),formatNumber(summary.counts?.saved||0)+" saved",
           summary.counts?.replayed&&formatNumber(summary.counts.replayed)+" already known"].filter(Boolean).join(" · "):"—"],
       ["Recent activity",source.rate_per_day==null?"—":formatNumber(Math.round(source.rate_per_day*10)/10)+" posts / day"],
@@ -7253,22 +7262,25 @@ function inspectXAuthor(panel,card,item,source,{poll,pause,remove,tier,status,in
   const controls=panelActions(live);controls.classList.add("sheet-controls");
   poll.classList.add("primary");poll.dataset.authorCommand="poll";pause.dataset.authorCommand=pause.textContent.startsWith("Pause")?"pause":"resume";
   controls.append(poll,pause);
-  const continuing=!!f.catchup&&f.catchup_pages>0;
+  const continuing=!!f.catchup&&f.catchup_pages>=0;
   const label=continuing?"Continue catch-up":"Verify freshness";
-  const limit=f.catchup_pages??0;
-  const budget=continuing?"Continue from the saved TwexAPI cursor for up to "+plural(f.catchup.paused?limit:limit-f.catchup.used,"page")+".":
-    "Check one recent TwexAPI timeline page now."+(limit?" If posts were missed, allow up to "+plural(limit,"extra page")+".":"");
+  const limit=f.catchup_pages??-1;
+  const budget=limit===0?(continuing?"Continue from the saved TwexAPI cursor.":"Check the latest TwexAPI page.")+
+    " Recover the entire gap with no page limit. This may spend substantial credits.":
+    continuing?"Continue from the saved TwexAPI cursor for up to "+plural(f.catchup.paused?limit:limit-f.catchup.used,"page")+".":
+    "Check one recent TwexAPI timeline page now."+(limit>0?" If posts were missed, allow up to "+plural(limit,"extra page")+".":"");
   const check=button(controls,label,async()=>{
     if(!await confirmDashboardAction(label+" for "+connectorHandle(source)+"?",
       budget+" This costs about "+(item.twex_result_costs?.page??5)+" credits per returned post, including reposts. New posts go through normal processing. Lookups can cost extra."+
-      (limit&&f.verification_hours?" If unfinished, another batch can run after "+f.verification_hours+" h.":""),
-      continuing?"Continue from cursor":limit?"Verify and catch up":"Check one paid page"))return;
+      (limit>0&&f.verification_hours?" If unfinished, another batch can run after "+f.verification_hours+" h.":""),
+      continuing?"Continue from cursor":limit>=0?"Verify and catch up":"Check one paid page"))return;
     if(panel.open)await authorCommand(panel.querySelector(".watched-author")||card,"verify",verify);
   },"quiet");
   check.dataset.authorCommand="verify";
   check.disabled=!f.can_verify||inProgress||poll.disabled;
   check.title=!twexReady?"Add a TwexAPI key to verify freshness.":item.twexapi?.exhausted?"TwexAPI credits exhausted.":
-    source.protected?"Account protected.":check.disabled?"Available after the live window finishes.":budget;
+    source.protected?"Account protected.":f.catchup&&limit<0?"Enable TwexAPI catch-up pages to continue the saved gap.":
+    check.disabled?"Available after the live window finishes.":budget;
   const feedback=append(live,"small",source.last_attempt?pollTime(source.last_attempt)+" · Last attempt":"Awaiting first attempt");
   feedback.className="author-command sheet-note";feedback.setAttribute("role","status");
   const held=source.protected||!item.enabled;
@@ -7361,9 +7373,9 @@ function inspectXAuthor(panel,card,item,source,{poll,pause,remove,tier,status,in
     ["Suspected since",f.suspect_since?dateStamp(f.suspect_since):"—"],
     ["Last TwexAPI check",f.verified_at?dateStamp(f.verified_at):"—"],
     ["Late posts found",f.missed==null?"—":formatNumber(f.missed)],["Automatic paid check",verificationDue(item,source)],
-    ["TwexAPI catch-up",f.catchup_pages?plural(f.catchup_pages,"extra page")+" per batch":"Off"],
-    ...(f.catchup?[["Catch-up window",connectorDateRange(f.catchup.begin,f.catchup.end)],
-      ["Next catch-up",!f.catchup_pages?"Off":f.catchup.next_at?slotStamp(f.catchup.next_at):"Manual"]]:[])]);
+    ["TwexAPI catch-up",f.catchup_pages===0?"Entire gap · no limit":f.catchup_pages>0?plural(f.catchup_pages,"extra page")+" per batch":"Off"],
+    ...(f.catchup?[["Remaining gap",connectorDateRange(f.catchup.gap_begin,f.catchup.gap_end)],
+      ["Next catch-up",f.catchup_pages<0?"Off":f.catchup.next_at?slotStamp(f.catchup.next_at):"Manual"]]:[])]);
   quietText(freshness,"Posting intervals use live polls and dated local and archived posts. Only live checks advance monitoring. Profile totals include reposts. A quiet period alone cannot prove a gap.");
   const results=authorFold(content,key+"outcomes","Collection outcomes",accepted?[ratio+" accepted",percent].filter(Boolean).join(" · "):"");
   results.append(metrics);
@@ -8977,11 +8989,33 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
     const verificationHelp="Verification starts with one paid page. Quiet checks double the wait up to a week. A rising profile count can shorten it. Requires a TwexAPI key and credits.";
     help(scope,verificationHelp);help(delay,verificationHelp);
     const catchupLabel="TwexAPI catch-up pages";
-    const catchupChoices=Array.from({length:twitterSettingSpec("catchup_pages").maximum+1},(_,i)=>i);
-    const catchupText=v=>v?plural(v,"extra page"):"Off";
-    const catchupHelp="Extra paid pages after verification finds missed posts. At the limit, live polling resumes. Automatic verification can continue from the saved cursor after the first-check delay. Off keeps checks to one page.";
-    const catchup=choiceSlider(fields(routing,1),catchupLabel,catchupChoices,twitterSetting(values,"catchup_pages"),catchupText);
-    help(catchup.input,catchupHelp);
+    const catchupHelp="Extra paid pages after a check finds missed posts. Entire gap (0) has no page limit and may use substantial credits. Off keeps checks to one page. At a limit, the cursor is saved for the next batch. Live polling continues independently.";
+    const catchupText=v=>v===Infinity?"Custom…":v<0?"Off":v===0?"Entire gap (0)":plural(v,"extra page");
+    function catchupControl(parent,value,inherit){
+      const choices=[-1,0,1,2,3,4,5,6,7,8,9,10,...powersOfTwo(16,512),Infinity];
+      const slider=choiceSlider(parent,catchupLabel,inherit?[null,...choices]:choices,value,
+        v=>v==null?"Inherit · "+catchupText(inherit()):catchupText(v));
+      help(slider.input,catchupHelp);
+      const custom=control(parent,"Custom catch-up pages",value>0?value:"");
+      custom.inputMode="numeric";
+      custom.placeholder="Positive whole number";
+      const field=custom.parentElement;
+      const update=()=>{
+        custom.disabled=slider.read()!==Infinity;
+        if(custom.disabled)field.remove();
+        else slider.input.parentElement.after(field);
+      };
+      slider.input.addEventListener("input",update);
+      update();
+      return {input:slider.input,current:()=>custom.disabled?slider.read():Number(custom.value)||Infinity,
+        read:()=>{
+          if(custom.disabled)return slider.read();
+          const pages=Number(custom.value);
+          if(!Number.isSafeInteger(pages)||pages<1)throw Error("Enter a positive whole number of catch-up pages or select Entire gap.");
+          return pages;
+        }};
+    }
+    const catchup=catchupControl(fields(routing,1),twitterSetting(values,"catchup_pages"));
     quietText(routing,catchupHelp);
     quietText(routing,"Author overrides take precedence. FxTwitter only uses paid checks for persistent gaps. Adaptive can also pay on the first failure. TwexAPI timelines already use paid polling.");
     help(backend,backendHelp);
@@ -9090,9 +9124,8 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
       const verify=control(row,"Automatic TwexAPI verification",value.verification_hours?Math.max(24,value.verification_hours):value.verification_hours??"",
         {choices:[["","Inherit"],["0","Off"],...delays(value.verification_hours)]});
       help(verify,verificationHelp+" This overrides the connector default for this author.");
-      const extraPages=choiceSlider(row,catchupLabel,[null,...catchupChoices],value.catchup_pages??null,
-        v=>v==null?"Inherit · "+catchupText(focused?twitterSetting(settingsParent(),"catchup_pages"):catchup.read()):catchupText(v));
-      help(extraPages.input,catchupHelp);
+      const extraPages=catchupControl(row,value.catchup_pages??null,
+        ()=>focused?twitterSetting(settingsParent(),"catchup_pages"):catchup.current());
       const authorBackend=control(row,"Timeline backend",value.backend??"",{choices:[["","Inherit default"],...backends]});
       for(const option of authorBackend.querySelectorAll("option[value=twexapi],option[value=adaptive]"))option.disabled=!twexReady;
       const threadRoute=control(row,"Post/thread lookup backend",value.hybrid_threads==null?"":String(value.hybrid_threads),

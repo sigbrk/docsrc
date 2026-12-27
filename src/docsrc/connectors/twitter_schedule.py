@@ -231,19 +231,23 @@ def complete_scan(state,window):
         state["verify_due"]=backend=="twexapi"
 
 
-def project_route(definition,config,account,state,now):
+def project_route(definition,config,account,state,now,*,live_only=False):
     """Make scheduler selection and transport use the same per-author decision."""
+    twitter_freshness.upgrade_tail(state)
     adaptive=config.adaptive(account)
     routing=state.setdefault("routing",{})
     routing.pop("check_at",None)
     state.pop("freshness_due",None)
     state.pop("catchup_due",None)
     delay=config.verification_delay(account)
-    if (tail:=state.get("verification_tail")) and config.catchup_limit(account):
+    if tail:=state.get("verification_tail"):
         due=twitter_freshness.catchup_at(tail,delay,config.catchup_limit(account))
         if due and twitter_freshness.available(state,False,retry_head=True):
             routing["check_at"]=due
-            if due<=stamp(now):
+            # Give the head its own deadline even during a whole-gap run.
+            # A failed first page may yield to paid recovery on its next turn.
+            head_due=tail.get("live_due_at")
+            if not live_only and due<=stamp(now) and (not head_due or head_due>stamp(now) or state.get("error_code")):
                 state["catchup_due"]=True
     elif (due:=twitter_freshness.check_at(state,delay)) and twitter_freshness.available(state,False,retry_head=not adaptive):
         routing["check_at"]=due

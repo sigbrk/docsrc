@@ -1505,7 +1505,8 @@ async function assertArchiveHttpInspector(page,publication){
       await checkDelay.selectOption("48");
       const catchup=defaults.getByRole("slider",{name:"TwexAPI catch-up pages"});
       assert.equal(await catchup.getAttribute("aria-valuetext"),"2 extra pages");
-      await catchup.press("ArrowRight");
+      await catchup.press("End");
+      await defaults.getByLabel("Custom catch-up pages").fill("37");
       await card.getByRole("slider",{name:/Hybrid page buffer/}).press("ArrowLeft");
       const queued=await page.evaluate(()=>{
         const at="2026-01-01T07:00:18Z";
@@ -1542,7 +1543,7 @@ async function assertArchiveHttpInspector(page,publication){
       assert.deepEqual(await page.evaluate(()=>connectorItems.find(c=>c.definition.kind==="twitter").definition.archive_by_priority),rules);
       assert.equal(await page.evaluate(()=>connectorItems.find(c=>c.definition.kind==="twitter").definition.settings.verification_scope),"all");
       assert.equal(await page.evaluate(()=>connectorItems.find(c=>c.definition.kind==="twitter").definition.settings.verification_hours),48);
-      assert.equal(await page.evaluate(()=>connectorItems.find(c=>c.definition.kind==="twitter").definition.settings.catchup_pages),3);
+      assert.equal(await page.evaluate(()=>connectorItems.find(c=>c.definition.kind==="twitter").definition.settings.catchup_pages),37);
       await providerView(card,"details");
       await card.locator(".watched-author").filter({hasText:"@Fixture"}).getByText(/123.456 total posts/).waitFor();
       await card.locator(".watched-author").filter({hasText:"@Other"}).getByText(/0 total posts/).waitFor();
@@ -2135,6 +2136,15 @@ async function assertArchiveHttpInspector(page,publication){
           const coverage=parent.querySelector(".xt-flow").textContent;
           if(!coverage.includes("Dated search")||!coverage.includes("Timeline pagination")||
              !coverage.includes("Switched to dated search here")||coverage.includes("backfill"))throw Error(coverage);
+          source.freshness={status:"behind",catchup_pages:0,catchup:{gap_begin:begin,gap_end:middle,pages:12,used:11,next_at:end}};
+          renderAuthorTimeline(parent,item,source,{head:begin,cursors:[{role:"TwexAPI catch-up",
+            id:"feedfacefeedface",backend:"twexapi",at:middle}],segments:[
+            {begin,end:middle,kind:"catchup",posts:3},{begin:middle,end,kind:"verified",posts:12}]});
+          const gap=parent.querySelector("[data-kind=catchup]").textContent;
+          for(const label of ["Open gap · TwexAPI catch-up","Cursor saved","3 posts","#feedfacefeedface"])
+            if(!gap.includes(label))throw Error(gap);
+          if(!parent.querySelector("[data-kind=verified]").textContent.includes("Checked by TwexAPI"))throw Error("Missing paid span");
+          delete source.freshness;
           item.live_polls=["archive","scheduled"].map((origin,i)=>({origin,source_ref:"demo",started_at:end,
             steps:[{phase:i?"thread":"timeline",host:i?"api.fxtwitter.com":"api.twexapi.io",seconds:40,at:end}]}));
           renderAuthorTimeline(parent,item,source,data);
@@ -2449,9 +2459,11 @@ async function assertArchiveHttpInspector(page,publication){
       assert.equal(await inherited.textContent(),"Inherit · FxTwitter (follow timeline)");
       const authorVerification=authorFields.getByLabel("Automatic TwexAPI verification",{exact:true});
       const authorCatchup=authorFields.getByRole("slider",{name:"TwexAPI catch-up pages"});
-      assert.equal(await authorCatchup.getAttribute("aria-valuetext"),"Inherit · 3 extra pages");
+      assert.equal(await authorCatchup.getAttribute("aria-valuetext"),"Inherit · 37 extra pages");
       await authorCatchup.press("ArrowRight");
       assert.equal(await authorCatchup.getAttribute("aria-valuetext"),"Off");
+      await authorCatchup.press("ArrowRight");
+      assert.equal(await authorCatchup.getAttribute("aria-valuetext"),"Entire gap (0)");
       assert.equal(await authorVerification.locator("option:checked").textContent(),"Inherit · After 48 h");
       await authorVerification.selectOption("24");
       await card.getByRole("button",{name:"Save changes",exact:true}).click();

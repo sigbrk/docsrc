@@ -30,6 +30,7 @@ def _segments(state, job, parked):
                 stamps.update((left,right))
                 spans.append((left,right,label))
 
+    twitter_freshness.upgrade_tail(state)
     window=state["counts"]["window"] or {}
     backfill=state.get("history_retry") or state.get("backfill_range") or {}
     if window.get("initial_backfill") and state.get("window_begin"):
@@ -83,6 +84,10 @@ def _segments(state, job, parked):
         cover(left,right,"unverified")
     shortfall=state.get("history_shortfall") or {}
     cover(shortfall.get("begin"),shortfall.get("end"),"unverified")
+    if tail:=state.get("verification_tail"):
+        frontier=twitter_freshness.gap_end(tail)
+        cover(frontier,tail["end"],"verified")
+        cover(tail["gap_begin"],frontier,"catchup")
     boundaries=sorted(stamps)
     edges=[]
     rows=[]
@@ -147,20 +152,44 @@ def _publication(ident,published,locator):
     return ident,instant
 
 
+def _upgrade_limits(definition):
+    settings=definition["settings"]
+    if "catchup_version" in settings:
+        return False
+    changed=False
+    for config in [settings,*settings["accounts"]]:
+        if config.get("catchup_pages")==0:
+            config["catchup_pages"]=-1
+            changed=True
+    if changed:
+        settings["catchup_version"]=2
+    return changed
+
+
 def seed_freshness(db: sqlite3.Connection) -> None:
-    """Once per membership, reuse dated receipts without advancing live coverage."""
+    """Upgrade paid positions and reuse dated receipts once per membership."""
     for row in db.execute("""SELECT i.*,r.counts FROM connector_instances i
             JOIN connector_runtime r ON r.instance_id=i.id
             WHERE json_extract(i.definition,'$.kind')='twitter' AND json_valid(r.counts)
               AND NOT EXISTS (SELECT 1 FROM collection_transfers t WHERE t.collection=i.collection)"""):
         root=json.loads(row["counts"])
         states=root.get("author_schedule",{})
+        definition=json.loads(row["definition"])
+        if _upgrade_limits(definition):
+            db.execute("UPDATE connector_instances SET definition=? WHERE id=?",
+                       (json.dumps(definition,separators=(",",":")),row["id"]))
+        changed=False
+        if pending:=root.get("pending_configuration"):
+            changed=_upgrade_limits(pending["definition"])
+        for state in states.values():
+            if twitter_freshness.upgrade_tail(state):
+                changed=True
         seed_totals={key for key,s in states.items() if "live_totals" not in s}
         members={key:s["created_at"] for key,s in states.items()
                  if key in seed_totals or not s.get("freshness",{}).get("history_seeded")}
-        if not members:
+        if not members and not changed:
             continue
-        accounts=json.loads(row["definition"])["settings"]["accounts"]
+        accounts=definition["settings"]["accounts"]
         skip_replies={watch_schedule.watch_key(a["author_url"],"twitter") for a in accounts
                       if a.get("include_replies") is False}
         batches={key:set() for key in members}
@@ -169,7 +198,8 @@ def seed_freshness(db: sqlite3.Connection) -> None:
             window=states[key]["counts"]["window"] or {}
             known=0 if window.get("initial_backfill") or window.get("reconcile") else window.get("counts",{}).get("replayed",0)
             states[key]["live_totals"]={"estimated":True,"replayed":known}
-        for ident,published,locator,_,key,kind,observed,historical,outcome in _records(db,row,root,members):
+        records=_records(db,row,root,members) if members else ()
+        for ident,published,locator,_,key,kind,observed,historical,outcome in records:
             if observed<members[key]:
                 continue
             try:
