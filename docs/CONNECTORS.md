@@ -229,6 +229,8 @@ API word counts are only corroborating evidence. Until a live paid session is te
 
 Open an author from **Sources** in the X connector or follow a source link in **Telemetry**. The author card separates **Live monitoring** from **Historical archive**. Each shows its own actions, current state and latest receipt. The **•••** menu holds additional actions, including removal, cancellation during an archive and date recovery when available. For an idle source, choose **Archive options** to start a new job.
 
+The header shows **Accepted / discovered** across live and historical intake. Accepted includes posts forwarded without saving. **Checked** gives the last successful live check. **Latest discovered** can include posts awaiting review. **Latest saved post** shows the newest publication date and time among posts this source saved to the library. Archiving older posts leaves that date unchanged.
+
 **Activity** combines recent and running polls, archives and recoveries. Expand a run for request and processing details. Scrolling down holds the list in place until you return to the top or select the new runs button. The two status lines above the list continue updating. During buffered search they show TwexAPI pagination and thread lookups separately. The buffer count includes the page being processed.
 
 **Timeline coverage** shows dates and local post counts. Choose **Show cursors** to locate saved positions. Expand the sections below the timeline for live window details, archive checkpoints and recovery history. **Collection outcomes** includes intake and classification counts. **Usage and estimates** shows the existing sample and cost estimates. Use **Source and scheduling** to change the polling tier and **Routing and diagnostics** for provider and cursor details.
@@ -592,8 +594,11 @@ restores the previous archive position.
 
 The X author card measures backward progress by date. For full history,
 the timeline starts at account creation when known, marks estimates and
-explicitly labels an unknown start. The original backfill start can still
-appear as a separate boundary. The oldest processed date can stay still on
+explicitly labels an unknown start. The timeline omits obsolete backfill
+cutoffs and keeps an explicitly selected archive target. When pagination
+and dated search meet, the timeline labels the switch at their shared boundary.
+Manual recoveries and unverified gaps stay separate.
+The oldest processed date can stay still on
 repost-only pages. Reaching a date does not certify that every post was saved.
 
 Days left use hourly totals for the past seven days, with at least one day

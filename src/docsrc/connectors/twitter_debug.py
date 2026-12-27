@@ -82,20 +82,29 @@ def _batches(db,instance,key):
     return result
 
 
+# Input payloads can be acquisition requests or already acquired packets.
+# Use only the focal post, never the publication date of a parent or quote.
+_POST_FIELDS="""CASE WHEN d.id IS NOT NULL THEN d.external_id
+                     WHEN json_extract(p.plan,'$.packets[0].identity.namespace')='tweet_status'
+                     THEN json_extract(p.plan,'$.packets[0].identity.external_id') END AS post_id,
+                CASE WHEN d.id IS NOT NULL THEN json_extract(v.metadata,'$.published_at')
+                     WHEN json_extract(p.plan,'$.packets[0].identity.namespace')='tweet_status'
+                     THEN json_extract(p.plan,'$.packets[0].metadata.published_at') END AS published_at,
+                json_extract(p.plan,'$.request.locator') AS locator"""
+
+
 def _receipts(db,row,root,key,since):
     # Cover both edges of the intake ledger without growing the clipboard with
     # the account. Discarded entries may have no surviving document or payload.
     sql,args=_routed_intake(row,root)
-    rows=db.execute(sql+""", ranked AS (
+    rows=db.execute(sql+f""", ranked AS (
         SELECT *,row_number() OVER (ORDER BY observed_at DESC,request_id,actor) AS n,
                count(*) OVER () AS total
         FROM routed WHERE author_key=? AND observed_at>=?
     )
     SELECT s.total,s.observed_at,s.request_id,s.disposition,s.outcome,s.post_type,
            s.historical AS archive_only,c.state AS staging,
-           CASE WHEN d.id IS NOT NULL THEN d.external_id END AS saved_id,
-           CASE WHEN d.id IS NOT NULL THEN json_extract(v.metadata,'$.published_at') END AS published_at,
-           json_extract(p.plan,'$.request.locator') AS locator
+           {_POST_FIELDS}
     FROM ranked s
     LEFT JOIN requests r ON (r.collection,r.actor,r.id)=(s.collection,s.actor,s.request_id)
     LEFT JOIN versions v ON v.id=r.version_id
@@ -110,7 +119,7 @@ def _receipts(db,row,root,key,since):
         post=dict(receipt)
         total=post.pop("total")
         locator=post.pop("locator")
-        ident=post.pop("saved_id")
+        ident=post.pop("post_id")
         if not ident and locator:
             try:
                 ident=live_status_id(locator)

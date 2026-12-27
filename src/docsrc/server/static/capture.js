@@ -3434,7 +3434,10 @@ field("connector-list").addEventListener("scroll",event=>{
   if(event.target.matches?.("dialog.source-inspector[open]"))connectorViewportMovedAt=performance.now();
 },{capture:true,passive:true});
 function connectorViewportMoving(){
-  return activePage==="connectors-page"&&performance.now()-connectorViewportMovedAt<250;
+  // A refresh between pointerdown and click can remove the summary before
+  // the browser toggles it. A discarded background tick retries normally.
+  return activePage==="connectors-page"&&(performance.now()-connectorViewportMovedAt<250||
+    !!field("connector-list").querySelector("dialog.inspection-sheet[open] :is(summary,button,select):active"));
 }
 function renderConnectorScheduler(status,stale=false){
   return preserveViewport(()=>{
@@ -5258,7 +5261,8 @@ function syncAuthorTimeline(items){
   if(receipt)archiveReceipt(receipt,item,source);
   const key=JSON.stringify([source.last_success,source.window_begin,source.live_checked_at,source.window_summary?.pages,
     source.verify_since,source.history_retry?.reached_at,job?.revision,job?.status,job?.job_id,
-    job?.pages,job?.queued_pages,job?.oldest_at,job?.searched_to]);
+    job?.pages,job?.queued_pages,job?.oldest_at,job?.searched_to,source.acceptance?.saved_only,
+    source.acceptance?.saved_and_forwarded,source.intake_totals?.saved]);
   renderAuthorTimeline(host,item,source,cache.data,cache.error);
   if(cache.loading||Date.now()<cache.after||cache.key===key&&Date.now()<cache.expires)return;
   cache.loading=true;
@@ -5343,6 +5347,10 @@ function renderAuthorTimeline(host,item,source,data,error=false){
   const content=document.createDocumentFragment();
   const sheet=host.closest(".inspection-sheet");
   if(sheet){
+    const latest=sheet.querySelector(".author-latest-saved");
+    const published=data?.latest_saved_published_at;
+    pollText(latest,published?absoluteDate(published):error?"Unavailable":data?"No dated saves":"Loading…");
+    latest.title=published?exactDateFormat.format(new Date(published)):"";
     const diagnostics=sheet.querySelector(".author-positions");
     diagnostics.replaceChildren();
     timelineActivity(diagnostics,item,source,data);
@@ -5386,12 +5394,12 @@ function renderAuthorTimeline(host,item,source,data,error=false){
       const detail=append(line,"div","");
       const at=value=>!!begin&&Date.parse(begin)===Date.parse(value);
       const frontier=data.archive_reached||job?.searched_to||job?.oldest_at||job?.resumed_from;
-      const days=Math.round((Date.parse(data.head)-Date.parse(data.target))/86400000);
       const marker=!begin&&full?"Archive target start":first?(estimated?"Account created · estimated":"Account created"):at(data.head)?"Live monitoring started":at(frontier)?
         (data.archive_reached||job?.status==="paused"?"Archive paused here":job?.status==="cancelled"?"Last archive position":"Archive reached here"):
-        at(job?.options?.begin)?"Archive target start":at(data.target)?"Original backfill start"+(days>0?" · "+days+" days":""):null;
+        at(data.archive_target||(!job?.recovery&&job?.options?.begin))?"Archive target start":null;
+      const method=({search:"Dated search",pagination:"Timeline pagination"})[segment.method];
       const note=!begin&&full?(first?(estimated?"Estimated from account ID":"Account created")+" · Full history":"Full history · Account creation date unavailable"):
-        kind==="pending"?(source.live_checked_at?"Since last check":"Awaiting first check"):labels[kind];
+        kind==="pending"?(source.live_checked_at?"Since last check":"Awaiting first check"):method||labels[kind];
       append(detail,"strong",marker||note);
       append(line,"span",plural(posts,"post"));
       const recovery=kind==="recovered"&&job?.recovery_history?.find(r=>r.status==="completed"&&
@@ -5399,7 +5407,8 @@ function renderAuthorTimeline(host,item,source,data,error=false){
       const minutes=Math.floor((Date.parse(end)-Date.parse(begin))/60000);
       const duration=minutes>=1440?Math.floor(minutes/1440)+" d "+Math.floor(minutes/60%24)+" h":
         Math.floor(minutes/60)+" h "+minutes%60+" min";
-      append(detail,"small",[marker&&marker!==note?note:"",end?"Until "+exactDateFormat.format(new Date(end)):"To now",
+      append(detail,"small",[marker&&marker!==note?note:"",segment.handoff?"Switched to dated search here":"",
+        end?"Until "+exactDateFormat.format(new Date(end)):"To now",
         kind==="gap"||kind==="unverified"?duration:"",
         recovery?"Run "+absoluteDate(recovery.finished_at)+" · "+formatNumber(recovery.estimated_credits)+" est. credits":"",
         at(data.head)&&source.monitoring_started_at&&!at(source.monitoring_started_at)?"Added "+exactDateFormat.format(new Date(source.monitoring_started_at)):""].filter(Boolean).join(" · "));
@@ -7108,6 +7117,16 @@ function inspectXAuthor(panel,card,item,source,{poll,pause,remove,tier,status,in
     title.replaceChildren(link);
   }
   identity.prepend(connectorProviderIcon("twitter"));
+  const accepted=source.acceptance;
+  const rate=accepted?.discovered?Math.round(100*accepted.accepted/accepted.discovered):null;
+  const lowerBound=accepted?.unattributed?"≥":"";
+  const ratio=accepted?lowerBound+formatNumber(accepted.accepted)+" / "+formatNumber(accepted.discovered):"—";
+  const percent=rate==null?"":lowerBound+rate+"%";
+  const totals=append(header,"div","");
+  totals.title="All-time source intake, including live monitoring and historical processing";
+  append(totals,"div","Accepted / discovered").className="sheet-note";
+  append(totals,"strong",ratio+(percent?" ("+percent+")":""));
+  actions.before(totals);
   const menu=append(actions,"details","");
   menu.className="sheet-menu";menu.dataset.scrollKey=key+"actions";
   const trigger=append(menu,"summary","•••");
@@ -7130,7 +7149,7 @@ function inspectXAuthor(panel,card,item,source,{poll,pause,remove,tier,status,in
   const checked=source.live_checked_at?compactStamp(source.live_checked_at,"Checked "):"No live check yet";
   const next=document.createDocumentFragment();
   next.append(!item.enabled?"Connector paused":!source.enabled?"Monitoring paused":"Next poll ",
-    item.enabled&&source.enabled?nextLivePoll(item,source,inProgress):""," · ",source.discovery?.latest_published_at?"Latest post ":"",latestPostValue(source));
+    item.enabled&&source.enabled?nextLivePoll(item,source,inProgress):""," · ",source.discovery?.latest_published_at?"Latest discovered ":"",latestPostValue(source));
   const live=authorSnapshot(pair,"Live monitoring",status==="Monitoring"&&source.live_checked_at?"Up to date":status,
     identity.querySelector(".state-pill")?.dataset.tone,inProgress?"Checking timeline…":checked,next,[
       [source.window_begin?"Current live window":"Last live window",summary&&!summary.initial_backfill&&!summary.reconcile?
@@ -7139,6 +7158,11 @@ function inspectXAuthor(panel,card,item,source,{poll,pause,remove,tier,status,in
       ["Recent activity",source.rate_per_day==null?"—":formatNumber(Math.round(source.rate_per_day*10)/10)+" posts / day"],
       ["Timeline / threads",[timelineProvider(source.effective_backend)||"—",threadPreference(source.thread_policy)].filter(Boolean).join(" / ")]]);
   live.querySelector(".sheet-value").title=liveCheckHelp(source);
+  const saved=append(live,"div","");
+  saved.title="Newest publication time among posts saved to the library by this source, including historical archives.";
+  append(saved,"div","Latest saved post").className="sheet-note";
+  append(saved,"div","Loading…").className="author-latest-saved sheet-value";
+  live.querySelector(".sheet-rows").before(saved);
   const controls=panelActions(live);controls.classList.add("sheet-controls");
   poll.classList.add("primary");poll.dataset.authorCommand="poll";pause.dataset.authorCommand=pause.textContent.startsWith("Pause")?"pause":"resume";
   controls.append(poll,pause);
@@ -7224,11 +7248,7 @@ function inspectXAuthor(panel,card,item,source,{poll,pause,remove,tier,status,in
       cov.append(history);
     }
   }
-  const accepted=source.acceptance;
-  const rate=accepted?.discovered?Math.round(100*accepted.accepted/accepted.discovered):null;
-  const results=authorFold(content,key+"outcomes","Collection outcomes",accepted?
-    (accepted.unattributed?"≥":"")+formatNumber(accepted.accepted)+" / "+formatNumber(accepted.discovered)+" accepted"+
-      (rate==null?"":" · "+(accepted.unattributed?"≥":"")+rate+"%"):"");
+  const results=authorFold(content,key+"outcomes","Collection outcomes",accepted?[ratio+" accepted",percent].filter(Boolean).join(" · "):"");
   results.append(metrics);
   // A live batch can also contain counts and pending-item links that aren't ladder steps.
   results.append(...polling.querySelectorAll(".connector-progress > :not(.source-steps)"));
@@ -7930,7 +7950,12 @@ function renderConnectorsContent(items,force=false){
         button(tools,"Remove author",()=>removeWatchMember(item,queued.author_url,connectorHandle(queued),a.dataset.undoKey),"danger");
         reattachWatchEditor(item,queued,a,authorHeader);
       }
-      for(const author of orderWatchMembers(filtered.visible,memberOrder)){
+      // A modal refresh only needs this author's detailed controls. The
+      // sources table still uses the full list and close rebuilds all cards.
+      const inspected=row.querySelector("dialog.inspection-sheet[open]")?.locator;
+      const needed=inspected&&row.dataset.view!=="details"?
+        filtered.visible.filter(a=>a.author_url===inspected||authorDrafts.has(authorDraftKey(item,a.author_url))):filtered.visible;
+      for(const author of orderWatchMembers(needed,memberOrder)){
         if(author.queued_addition){renderQueuedAuthor(author);continue;}
         const a=append(author.enabled?group:pausedGroup,"section","");a.className="watched-author";
         a.dataset.author=author.author_url;a.dataset.undoKey="author:"+item.generation+":"+author.author_url;

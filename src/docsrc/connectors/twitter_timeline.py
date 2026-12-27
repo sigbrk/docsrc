@@ -1,12 +1,12 @@
 """Date segments and cursor markers for the open X author inspector only."""
 from bisect import bisect_right
-from datetime import datetime
+from datetime import datetime, timedelta
 import json
 
 from docsrc.acquisition.tweet_identity import live_status_id
 from docsrc.core.staging import _status_date
 from .scheduler import _routed_intake
-from .twitter_debug import author_state, _token
+from .twitter_debug import _POST_FIELDS, author_state, _token
 
 
 def _segments(state, job, parked):
@@ -14,15 +14,18 @@ def _segments(state, job, parked):
     # times are not evidence of coverage. All boundaries are half-open.
     stamps=set()
     spans=[]
+    def instant(value):
+        return datetime.fromisoformat(value) if isinstance(value,str) else value
     def point(value):
         if value:
-            value=datetime.fromisoformat(value)
+            value=instant(value)
             stamps.add(value)
         return value
     def cover(start,end,label):
         if start and end:
-            left,right=point(start),point(end)
+            left,right=instant(start),instant(end)
             if right>left:
+                stamps.update((left,right))
                 spans.append((left,right,label))
 
     window=state["counts"]["window"] or {}
@@ -30,21 +33,43 @@ def _segments(state, job, parked):
     if window.get("initial_backfill") and state.get("window_begin"):
         backfill=window
     base=state.get("shared_range") or backfill
-    point(base.get("begin"))
-    cover(backfill.get("reached_at"),backfill.get("end"),"backfill")
+    # A legacy processing window isn't a coverage boundary. Keep the actual
+    # pages it contributed, even when the archive has since been extended.
+    cover(backfill.get("reached_at"),backfill.get("end"),"pagination")
     head=state.get("shared_head") or state.get("backfill_end") or state["created_at"]
     point(head)
     # The head check is fresh as soon as discovery succeeds. Only settlement
     # closes a window, so keep an in-flight catch-up visibly separate.
     checked=state.get("last_completed_end")
     target=parked or ({} if job.get("recovery") else job)
-    point((target.get("options") or {}).get("begin"))
-    reached=target.get("searched_to") or target.get("oldest_at") or target.get("resumed_from")
+    floor=point((target.get("options") or {}).get("begin"))
+    reached=instant(target.get("searched_to") or target.get("oldest_at") or target.get("resumed_from"))
     anchor=target.get("started_at")
     if reached and anchor:
         # An archive started after monitoring may overlap the live interval.
         # Keep the split at the monitoring watermark.
-        cover(reached,min(anchor,head,key=datetime.fromisoformat),"archive")
+        left=reached
+        right=min(datetime.fromisoformat(anchor),datetime.fromisoformat(head))
+        search_end=(target.get("search") or {}).get("end")
+        if search_end:
+            # This fixed bound survives page advances and window changes.
+            # search_boundary includes the last processed second. Attribute
+            # that overlap to the known timeline checkpoint just once.
+            cut=datetime.fromisoformat(search_end)
+            if cut<right:
+                for value in (target.get("resumed_from"),backfill.get("reached_at"),target.get("oldest_at")):
+                    if value and cut-timedelta(seconds=1)<=datetime.fromisoformat(value)<cut:
+                        cut=datetime.fromisoformat(value)
+                        break
+            cover(left,min(right,cut),"search")
+            cover(max(left,cut),right,"pagination")
+        elif target.get("dated") and target.get("resumed_from"):
+            # Older continuations predate the multi-window search object.
+            cut=datetime.fromisoformat(target["resumed_from"])
+            cover(left,min(right,cut),"search")
+            cover(max(left,cut),right,"pagination")
+        else:
+            cover(left,right,"pagination")
     if checked and datetime.fromisoformat(checked)>datetime.fromisoformat(head):
         cover(head,checked,"live")
     if state.get("window_begin") and not (window.get("initial_backfill") or window.get("reconcile")):
@@ -56,9 +81,10 @@ def _segments(state, job, parked):
         cover(left,right,"unverified")
     shortfall=state.get("history_shortfall") or {}
     cover(shortfall.get("begin"),shortfall.get("end"),"unverified")
-    edges=sorted(stamps)
+    boundaries=sorted(stamps)
+    edges=[]
     rows=[]
-    for start,end in zip([None,*edges],[*edges,None]):
+    for start,end in zip([None,*boundaries],[*boundaries,None]):
         labels=[label for a,b,label in spans if start and end and a<=start and end<=b]
         if labels:
             status=labels[-1]
@@ -68,8 +94,20 @@ def _segments(state, job, parked):
             status="earlier"
         else:
             status="gap" if any(b<=start for _,b,_ in spans) else "unexplored"
-        rows.append(dict(begin=start.isoformat() if start else None,end=end.isoformat() if end else None,
-                         kind=status,posts=0))
+        row=dict(begin=start.isoformat() if start else None,end=end.isoformat() if end else None,
+                 kind=status,posts=0)
+        if status in ("pagination","search"):
+            row.update(kind="archive",method=status)
+            # Overlapping older checkpoints must not fragment one continuous
+            # method. Coalesce before counting so each status still lands once.
+            if rows and rows[-1].get("method")==status and start not in (floor,reached):
+                rows[-1]["end"]=row["end"]
+                continue
+            if status=="pagination" and rows and rows[-1].get("method")=="search":
+                row["handoff"]=True
+        if start:
+            edges.append(start)
+        rows.append(row)
     return edges,rows,head,base.get("begin")
 
 
@@ -77,36 +115,41 @@ def _count_posts(db,row,root,key,since,edges,rows):
     # Read the full source ledger, not the clipboard's bounded receipt sample.
     # One ID can have multiple revisions and both staged and saved receipts.
     sql,args=_routed_intake(row,root)
-    records=db.execute(sql+"""
-        SELECT d.external_id,CASE WHEN d.id IS NOT NULL THEN json_extract(v.metadata,'$.published_at') END,
-               json_extract(p.plan,'$.request.locator')
+    records=db.execute(sql+f"""
+        SELECT {_POST_FIELDS},s.saved AND d.id IS NOT NULL AS saved
         FROM routed s
         LEFT JOIN stage_candidates c ON c.id=s.candidate_id AND c.collection=s.collection
         LEFT JOIN stage_payloads p ON p.id=c.input_payload AND p.collection=s.collection AND p.candidate_id=c.id
-        LEFT JOIN requests r ON (r.collection,r.actor,r.id)=(s.collection,s.actor,s.request_id)
-        LEFT JOIN requests promoted ON (promoted.collection,promoted.actor,promoted.id)=
-                                       (c.collection,c.promotion_actor,c.promotion_id)
-        LEFT JOIN versions v ON v.id=coalesce(r.version_id,promoted.version_id)
+        LEFT JOIN acquisition_requests q ON q.ordinal=1 AND (q.collection,q.actor,q.parent_id)=
+            (s.collection,coalesce(c.promotion_actor,s.actor),coalesce(c.promotion_id,s.request_id))
+        LEFT JOIN requests r ON r.status='saved' AND (r.collection,r.actor,r.id)=
+            (s.collection,coalesce(c.promotion_actor,s.actor),coalesce(q.id,c.promotion_id,s.request_id))
+        LEFT JOIN versions v ON v.id=r.version_id
         LEFT JOIN documents d ON d.id=v.document_id AND d.collection=s.collection
              AND d.visibility='active' AND d.namespace='tweet_status'
         WHERE s.author_key=? AND s.observed_at>=?""",(*args,key,since))
     missing=0
     seen=set()
-    for ident,published,locator in records:
+    latest_saved=None
+    for ident,published,locator,saved in records:
         try:
             if not ident:
                 ident=live_status_id(locator)
-            if ident in seen:
-                continue
             date=published or _status_date("https://x.com/i/web/status/"+ident)
             instant=datetime.fromisoformat(date)
             index=bisect_right(edges,instant)
         except (ValueError,TypeError,OverflowError):
             missing+=1
             continue
+        # A staged receipt can precede the save of the same status. The
+        # newest publication is independent of receipt order and intake time.
+        if saved and (latest_saved is None or instant>latest_saved):
+            latest_saved=instant
+        if ident in seen:
+            continue
         seen.add(ident)
         rows[index]["posts"]+=1
-    return missing
+    return missing,latest_saved.isoformat() if latest_saved else None
 
 
 def author_timeline(scheduler,actor,collection,**scope):
@@ -123,6 +166,8 @@ def author_timeline(scheduler,actor,collection,**scope):
         json_extract(state,'$.paused_archive.state.cursor') AS parked,
         json_extract(state,'$.paused_archive.state.anchor') AS anchor,
         json_extract(state,'$.paused_archive.state.options.begin') AS parked_begin,
+        json_extract(state,'$.paused_archive.state.search.end') AS parked_search_end,
+        json_extract(state,'$.paused_archive.state.search_until') IS NOT NULL AS parked_dated,
         json_extract(state,'$.paused_archive.state.oldest_at') AS oldest,
         json_extract(state,'$.paused_archive.state.resumed_from') AS resumed,
         json_extract(state,'$.paused_archive.state.searched_to') AS searched
@@ -137,7 +182,8 @@ def author_timeline(scheduler,actor,collection,**scope):
     if record:
         if record["anchor"]:
             parked=dict(started_at=record["anchor"],options={"begin":record["parked_begin"]},oldest_at=record["oldest"],
-                        resumed_from=record["resumed"],searched_to=record["searched"])
+                        resumed_from=record["resumed"],searched_to=record["searched"],
+                        dated=record["parked_dated"],search={"end":record["parked_search_end"]})
             mark("Paused archive",record["parked"],record["oldest"] or record["resumed"])
         last=job.get("last_page") or {}
         mark("Search" if job.get("dated") else "Archive",record["cursor"],
@@ -164,9 +210,11 @@ def author_timeline(scheduler,actor,collection,**scope):
                 break
     mark(active,cursor,at)
     edges,segments,head,target=_segments(state,job,parked)
-    missing=_count_posts(scheduler.db,row,root,key,scope["started_at"],edges,segments)
+    missing,latest_saved=_count_posts(scheduler.db,row,root,key,scope["started_at"],edges,segments)
     return dict(segments=segments,undated_receipts=missing,cursors=cursors,trace=state.get("live_trace"),
+                latest_saved_published_at=latest_saved,
                 full_history=bool(parked and not parked["options"]["begin"]),
+                archive_target=parked.get("options",{}).get("begin") if parked else None,
                 archive_reached=parked.get("searched_to") or parked.get("oldest_at") or parked.get("resumed_from"),
                 empty_retry=bool(position.get("empty_retry")),last_step=record["last_step"] if record else None,
                 head=head,target=target)

@@ -1838,6 +1838,7 @@ async function assertArchiveHttpInspector(page,publication){
       await sourceDialog.waitFor({timeout:4000});
       assert.ok(await sourceDialog.getByRole("heading",{name:"Live monitoring"}).isVisible());
       assert.ok(await sourceDialog.getByRole("heading",{name:"Historical archive",exact:true}).isVisible());
+      assert.ok(await sourceDialog.locator(".sheet-head").getByText("Accepted / discovered",{exact:true}).isVisible());
       const originalViewport=page.viewportSize();
       for(const width of [1240,390]){
         await page.setViewportSize({width,height:860});
@@ -1847,6 +1848,14 @@ async function assertArchiveHttpInspector(page,publication){
       }
       await page.setViewportSize(originalViewport);
       await sourceDialog.locator(".xt-flow").getByText(/2020/).first().waitFor({timeout:4000});
+      await sourceDialog.evaluate(panel=>{
+        const {host,item,source,data}=panel.timeline;
+        const date="2026-01-02T10:30:00Z";
+        renderAuthorTimeline(host,item,source,{...data,latest_saved_published_at:date});
+        const latest=panel.querySelector(".sheet-pair .author-latest-saved");
+        if(latest.innerText!==absoluteDate(date)||!latest.offsetHeight)throw Error("Missing saved post publication time");
+        renderAuthorTimeline(host,item,source,data);
+      });
       await sourceDialog.getByLabel("More author actions").click();
       await sourceDialog.getByRole("button",{name:"Remove author",exact:true}).waitFor({timeout:2000});
       await page.keyboard.press("Escape");
@@ -1862,7 +1871,17 @@ async function assertArchiveHttpInspector(page,publication){
       assert.ok(debugSnapshot.time_zone&&debugSnapshot.cached_profile.joined_at);
       assert.ok(debugSnapshot.live&&debugSnapshot.history&&debugSnapshot.receipts&&debugSnapshot.backends.twexapi);
       assert.doesNotMatch(JSON.stringify(debugSnapshot),/x\.com\/other/i);
-      await sourceDialog.locator("summary").filter({hasText:"Usage and estimates"}).click();
+      const usage=sourceDialog.locator("summary").filter({hasText:"Usage and estimates"});
+      await usage.evaluate(el=>el.scrollIntoView({block:"center"}));
+      await usage.hover();
+      await page.mouse.down();
+      try{
+        await page.evaluate(()=>{
+          connectorViewportMovedAt=-Infinity;
+          if(!connectorViewportMoving())throw Error("A pending click must survive background refresh");
+        });
+      }finally{await page.mouse.up();}
+      assert.ok(await usage.evaluate(el=>el.parentElement.open));
       const estimateBox=sourceDialog.getByRole("region",{name:"TwexAPI · full history estimate"});
       const estimateText=await estimateBox.innerText();
       assert.match(estimateText,/25 posts · 1 page/);
@@ -1969,7 +1988,9 @@ async function assertArchiveHttpInspector(page,publication){
           get(headline).scrollIntoView({block:"start"});
           const y=get(headline).getBoundingClientRect().top;
           source.history_retry=null;
+          source.acceptance={accepted:251,discovered:500};
           redraw();
+          if(!get(".sheet-head").innerText.includes("251 / 500 (50%)"))throw Error("Stale header acceptance totals");
           if(Math.abs(get(headline).getBoundingClientRect().top-y)>1||
               !get(".x-timeline.show-cursors")||get(".sheet-tabs [aria-pressed=true]").innerText!=="Archive")
             throw Error("Lost reading position, cursor toggle or filter during a height change");
@@ -2040,6 +2061,12 @@ async function assertArchiveHttpInspector(page,publication){
           for(const label of ["Paused · stalled on empty pages","#0123456789abcdef","Unconfirmed gap","12 local posts","14 outside polling window","Stopped at window start"])
             if(!parent.textContent.includes(label))throw Error("Missing timeline detail "+label);
           source.archive={status:"running",pages:27};
+          renderAuthorTimeline(parent,item,source,{head:end,target:begin,cursors:[],segments:[
+            {begin,end:middle,kind:"archive",method:"search",posts:7},
+            {begin:middle,end,kind:"archive",method:"pagination",handoff:true,posts:5}]});
+          const coverage=parent.querySelector(".xt-flow").textContent;
+          if(!coverage.includes("Dated search")||!coverage.includes("Timeline pagination")||
+             !coverage.includes("Switched to dated search here")||coverage.includes("backfill"))throw Error(coverage);
           item.live_polls=["archive","scheduled"].map((origin,i)=>({origin,source_ref:"demo",started_at:end,
             steps:[{phase:i?"thread":"timeline",host:i?"api.fxtwitter.com":"api.twexapi.io",seconds:40,at:end}]}));
           renderAuthorTimeline(parent,item,source,data);

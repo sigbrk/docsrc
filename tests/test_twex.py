@@ -1,5 +1,5 @@
 """Synthetic TwexAPI reads through the production scheduler and history lane."""
-from datetime import timedelta
+from datetime import datetime, timedelta
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -12,6 +12,7 @@ from docsrc.connectors import archive, rate_limits, twitter_schedule
 from docsrc.connectors.base import ScheduleDefinition
 from docsrc.connectors.scheduler import Scheduler
 from docsrc.connectors.twitter_debug import author_debug
+from docsrc.connectors.twitter_timeline import _segments, author_timeline
 from docsrc.core.commands import Actor, CoreError, LOCAL_OWNER
 from docsrc.core.installation import initialize, open_installation
 from docsrc.core.library import Library
@@ -815,6 +816,8 @@ class TwexTest(unittest.TestCase):
         self.assertTrue(any("/statuses" in url for url in self.calls))
         self.assertTrue(any("/2/thread/42" in url for url in self.calls),self.calls)
         self.assertEqual(self.s.list(LOCAL_OWNER)[0]["authors"][0]["effective_backend"],"twitter")
+        # The newer live discovery awaiting review can't supersede this archived save.
+        self.assertEqual(datetime.fromisoformat(self.timeline(item)["latest_saved_published_at"]),NOW-timedelta(hours=1))
 
     def test_dated_archive_recovers_existing_author_from_saved_record(self):
         item=self.configure()
@@ -899,6 +902,43 @@ class TwexTest(unittest.TestCase):
         self.assertEqual(resumed["search"]["begin"],start)
         self.assertEqual(self.calls,[])
 
+    def timeline(self,item):
+        source=item["authors"][0]
+        return author_timeline(self.s,LOCAL_OWNER,"reference",generation=item["generation"],
+                               source_ref=source["source_ref"],started_at=source["monitoring_started_at"])
+
+    def test_ladder_dates_saved_post_by_publication(self):
+        item=self.configure()
+        self.s.control(LOCAL_OWNER,item["id"],item["revision"],enabled=True)
+        ladder=self.timeline(self.poll())
+        self.assertEqual(datetime.fromisoformat(ladder["latest_saved_published_at"]),NOW-timedelta(hours=1))
+        self.assertEqual(sum(row["posts"] for row in ladder["segments"]),1)
+
+    def test_archive_ladder_uses_method_cutoff_and_preserves_recovery(self):
+        head=NOW.isoformat()
+        checkpoint=(NOW-timedelta(days=6)).isoformat()
+        recovery=dict(begin=(NOW-timedelta(days=8)).isoformat(),end=(NOW-timedelta(days=7)).isoformat(),status="completed")
+        state=dict(created_at=head,counts={"window":None},backfill_range={
+            "begin":(NOW-timedelta(days=180)).isoformat(),"end":head,"reached_at":checkpoint})
+        reached=(NOW-timedelta(days=27)).isoformat()
+        target=dict(started_at=head,searched_to=reached,resumed_from=checkpoint,
+                    search={"end":(NOW-timedelta(days=6)+timedelta(seconds=1)).isoformat()})
+        job=dict(**target,recovery_history=[recovery])
+        edges,rows,_,_=_segments(state,job,{})
+        self.assertEqual([t.isoformat() for t in edges],[reached,recovery["begin"],recovery["end"],checkpoint,head])
+        self.assertEqual([r.get("method",r["kind"]) for r in rows],
+                         ["earlier","search","recovered","search","pagination","pending"])
+        self.assertEqual([r["begin"] for r in rows if r.get("handoff")],[checkpoint])
+        # The same history stays visible while a new manual recovery runs.
+        active=dict(recovery={"begin":head},recovery_history=[recovery])
+        self.assertEqual(_segments(state,active,target)[1],rows)
+        # A stale checkpoint inside one method doesn't imply a handoff.
+        target["search"]["end"]=head
+        target["options"]={"begin":state["backfill_range"]["begin"]}
+        _,rows,_,_=_segments(state,target,{})
+        self.assertEqual([r.get("method",r["kind"]) for r in rows],["earlier","unexplored","search","pending"])
+        self.assertFalse(any(r.get("handoff") for r in rows))
+
     def test_switch_stalled_archive_to_search_keeps_checkpoint(self):
         job=self.stalled_archive(normal=True)
         item=self.stalled
@@ -934,6 +974,12 @@ class TwexTest(unittest.TestCase):
         self.assertIn("until_time:"+str(int((NOW-timedelta(days=9)).timestamp())),queries[0]["searchTerms"][0])
         state=json.loads(self.s.archives.row(item["id"],"https://x.com/fixture")["state"])
         self.assertEqual(state["profile_cursors"],{"twexapi":"twexapi:drifted","twitter":"free"})
+        ladder=self.timeline(item)
+        self.assertIsNone(ladder["latest_saved_published_at"])  # Staging isn't a save.
+        rows=[s for s in ladder["segments"] if s["kind"]=="archive"]
+        self.assertEqual([r["method"] for r in rows],["search","pagination"])
+        self.assertTrue(rows[1]["handoff"])
+        self.assertEqual(rows[0]["posts"],1)
 
     def test_dated_archive_runs_while_fx_live_request_is_outstanding(self):
         self.dated_archive_during_live(hybrid=False)
