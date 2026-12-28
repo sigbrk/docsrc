@@ -122,7 +122,7 @@ class SourceDirectoryTest(unittest.TestCase):
             scheduler.configure(LOCAL_OWNER, ScheduleDefinition.model_validate(definition),
                                 expected_revision=original["revision"])
 
-            def save(key, handle, indexed=True, url_id=None):
+            def save(key, handle, indexed=True, url_id=None, owner=LOCAL_OWNER):
                 identity = {"status_id":key, "author_key":handle.lower(), "text":"Post "+key,
                             "timestamp_minute":None, "timestamp_date":None}
                 assets = (Artifact("tweet_identity","identity.json","application/json",json.dumps(identity).encode()),)
@@ -131,7 +131,7 @@ class SourceDirectoryTest(unittest.TestCase):
                                      source_url=f"https://x.com/{handle}/status/{url_id or key}"),
                     ("Post "+key).encode(),assets if indexed else (), "partial" if indexed else "full_text",
                     Provenance("native-tweet-fetch" if indexed else "native-x-article", datetime.now(timezone.utc)))
-                lib.save(LOCAL_OWNER,IntakeRequest("save-"+key,"reference",AdmissionPolicy.AUTO_SAVE,packet))
+                lib.save(owner,IntakeRequest("save-"+key,"reference",AdmissionPolicy.AUTO_SAVE,packet))
 
             save("101","MixedCase")
             save("102","SecondHandle")
@@ -143,6 +143,7 @@ class SourceDirectoryTest(unittest.TestCase):
             result = catalog.search(LOCAL_OWNER,monitored_source=binding["id"],limit=2)
             self.assertEqual(result["total"],3)
             self.assertEqual(result["source_endpoint_count"],2)
+            self.assertEqual(result["source_x_handles"],["mixedcase","secondhandle"])
             self.assertEqual(result["semantic_coverage"]["sources"],3)
             more = catalog.search(LOCAL_OWNER,monitored_source=binding["id"],offset=result["next_offset"])
             self.assertEqual({item["external_id"] for item in result["items"]+more["items"]},{"101","102","103"})
@@ -154,9 +155,53 @@ class SourceDirectoryTest(unittest.TestCase):
             job = db.execute("SELECT job_id FROM connector_archives WHERE instance_id=? AND source_key=?",
                              (original["id"], "https://x.com/secondhandle")).fetchone()[0]
             archive = replace(LOCAL_OWNER, id="archive-"+job)
+            save("107","Other",owner=archive)
             lib.save(archive, IntakeRequest("archive-post","reference",AdmissionPolicy.AUTO_SAVE,
                                             packet("archive-post","Archived document")))
             self.assertEqual(catalog.search(LOCAL_OWNER,monitored_source=binding["id"])["total"],4)
+
+            # Older captures can still have an explicit Library author
+            # projection even when neither the match row nor a permalink survives.
+            save("108","MixedCase",url_id="999")
+            db.execute("""DELETE FROM tweet_match_index WHERE document_id IN
+                          (SELECT id FROM documents WHERE namespace='tweet_status' AND external_id='108')""")
+            db.commit()
+            result = catalog.search(LOCAL_OWNER,monitored_source=binding["id"])
+            self.assertIn("108",{item["external_id"] for item in result["items"]})
+            self.assertNotIn("107",{item["external_id"] for item in result["items"]})
+
+    def test_library_source_does_not_rescan_intake_history_for_every_receipt(self):
+        from docsrc.core.catalog import Catalog
+        from docsrc.core.models import AdmissionPolicy
+        from test_staging import command, packet
+
+        with open_installation(self.state) as (i, db):
+            lib = Library(i, db)
+            connector = Scheduler(lib).configure(LOCAL_OWNER, X)
+            ident = connector["definition"]["settings"]["accounts"][0]["source_identity"]["id"]
+            saved = lib.save(LOCAL_OWNER, command("unrelated", packet("other", "Other"), AdmissionPolicy.AUTO_SAVE))
+            actor = "connector-"+connector["generation"]
+            stamp = "2026-01-01T00:00:00+00:00"
+            for n in range(1000):
+                key = "poll-other-"+str(n)
+                db.execute("INSERT INTO requests VALUES (?,'reference',?,?,'duplicate',?,NULL)",
+                           (actor,key,key,saved.version_id))
+                db.execute("""INSERT INTO connector_items VALUES
+                           (?,?,?,?,'auto_save','duplicate',?,'post','https://x.com/other')""",
+                           (connector["id"],key,key,key,stamp))
+                db.execute("""INSERT INTO stage_candidates VALUES
+                           (?,'reference',?,'discarded','none',1,NULL,NULL,NULL,?,?,NULL,NULL)""",
+                           (key,key,stamp,stamp))
+                db.execute("INSERT INTO stage_requests VALUES (?,'reference',?,?,'stage',?)",
+                           (actor,key,key,key))
+            db.commit()
+            # Bound SQLite instructions independently of machine speed. Even
+            # one full ledger scan per receipt exceeds this by several times.
+            db.set_progress_handler(lambda: 1, 2_000_000)
+            try:
+                self.assertEqual(Catalog(lib).search(LOCAL_OWNER,monitored_source=ident)["total"],0)
+            finally:
+                db.set_progress_handler(None, 0)
 
     def test_source_shortcuts_scope_merged_accounts_and_retained_receipts(self):
         from dataclasses import replace

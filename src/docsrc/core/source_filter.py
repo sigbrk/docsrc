@@ -24,6 +24,8 @@ class SourceFilter:
 
     def receipt(self, alias: str, request: str | None = None) -> tuple[str, list]:
         """Match source-attributed receipts, including retained watch prefixes."""
+        # Resolve the connector first. Otherwise SQLite can scan its entire
+        # item ledger for every receipt instead of using (instance_id, request_id).
         request = request or alias+".id"
         clause = f"""(({alias}.actor IN (SELECT value FROM json_each(?))) OR
             ({alias}.actor LIKE 'connector-%' AND (
@@ -31,8 +33,9 @@ class SourceFilter:
              OR EXISTS (SELECT 1 FROM admission_decisions d
                 WHERE (d.collection,d.actor,d.request_id)=({alias}.collection,{alias}.actor,{request})
                 AND d.author_key IN (SELECT value FROM json_each(?)))
-             OR EXISTS (SELECT 1 FROM connector_instances i JOIN connector_items ci ON ci.instance_id=i.id
-                WHERE i.collection={alias}.collection AND {alias}.actor='connector-'||i.generation
+             OR EXISTS (SELECT 1 FROM connector_instances i CROSS JOIN connector_items ci ON ci.instance_id=i.id
+                WHERE i.collection={alias}.collection AND i.generation=substr({alias}.actor,length('connector-')+1)
+                AND {alias}.actor='connector-'||i.generation
                 AND ci.request_id={request} AND ci.source_key IN (SELECT value FROM json_each(?))))))"""
         return clause, [json.dumps(x) for x in (self.connector_actors,self.receipt_prefixes,self.watch_locators,(*self.feed_locators,*self.watch_locators))]
 
@@ -51,33 +54,44 @@ class SourceFilter:
         # endpoint, independent of which archive job originally saved them.
         publication_prefixes=[locator[:-len("/feed")]+"/p/" for locator in self.feed_locators
                               if urlsplit(locator).path=="/feed"]
+        # Build matching promotion keys and publication IDs once per query.
+        # A correlated scan here multiplies the entire history by the library size.
         # X articles and some older status captures have a canonical permalink
         # but no tweet match row. Require the exact handle AND the document ID.
-        return f"""(EXISTS (SELECT 1 FROM tweet_match_index t
-                  WHERE t.document_id=s.id AND t.author_key IN (SELECT value FROM json_each(?)))
-            OR (s.namespace='tweet_status'
-                AND NOT EXISTS (SELECT 1 FROM tweet_match_index t WHERE t.document_id=s.id AND t.author_key!='')
+        # A verified focal author takes precedence over the account whose
+        # poll or archive happened to bring the post into the library.
+        return f"""(CASE WHEN s.namespace='tweet_status' AND EXISTS (
+                SELECT 1 FROM tweet_match_index t WHERE t.document_id=s.id AND t.author_key!='')
+            THEN EXISTS (SELECT 1 FROM tweet_match_index t WHERE t.document_id=s.id
+                AND lower(ltrim(t.author_key,'@')) IN (SELECT value FROM json_each(?)))
+            ELSE (s.namespace='tweet_status'
                 AND EXISTS (SELECT 1 FROM versions current, json_each(?) endpoint
                     WHERE current.id=s.current_version_id AND current.document_id=s.id
                     AND rtrim(lower(json_extract(current.metadata,'$.source_url')),'/')=endpoint.value||s.external_id))
+            OR (c.kind='tweet' AND EXISTS (SELECT 1 FROM library_authors u
+                  WHERE u.document_id=s.id AND u.author_key IN (SELECT value FROM json_each(?))
+                  AND (lower(u.display)='@'||u.author_key OR
+                       substr(lower(u.display),-length(u.author_key)-4)=' (@'||u.author_key||')')))
             OR (c.kind!='tweet' AND EXISTS (SELECT 1 FROM library_authors u
                   WHERE u.document_id=s.id AND u.author_key IN (SELECT value FROM json_each(?))))
             OR EXISTS (SELECT 1 FROM library_authors u
                   WHERE u.document_id=s.id AND u.author_key IN (SELECT value FROM json_each(?))
                   AND NOT EXISTS (SELECT 1 FROM tweet_match_index t
                       WHERE t.document_id=u.document_id AND t.status_id IS NOT NULL AND t.author_key=u.author_key))
-            OR EXISTS (SELECT 1 FROM document_aliases a,json_each(?) p
-                       WHERE a.document_id=s.id AND a.collection=s.collection
+            OR s.id IN (SELECT a.document_id FROM document_aliases a,json_each(?) p
+                       WHERE a.collection=?
                        AND a.namespace='substack_post_url' AND instr(a.external_id,p.value)=1)
             OR s.id IN (SELECT original.document_id FROM requests r JOIN versions original ON original.id=r.version_id
                 LEFT JOIN acquisition_requests q ON (q.collection,q.actor,q.id)=(r.collection,r.actor,r.id)
                 WHERE r.collection=? AND
-                ({direct} OR EXISTS (SELECT 1 FROM stage_candidates st JOIN stage_requests sr
+                ({direct} OR (q.parent_id IS NOT NULL AND (r.actor,q.parent_id) IN (
+                  SELECT st.promotion_actor,st.promotion_id FROM stage_requests sr JOIN stage_candidates st
                   ON (sr.collection,sr.candidate_id)=(st.collection,st.id)
-                  WHERE (st.collection,st.promotion_actor,st.promotion_id)=(r.collection,r.actor,q.parent_id)
-                  AND {staged}))))""", [json.dumps(self.handles),json.dumps(self.status_prefixes()),
+                  WHERE sr.collection=? AND st.promotion_actor IS NOT NULL AND st.promotion_id IS NOT NULL
+                  AND {staged})))) END)""", [json.dumps(self.handles),json.dumps(self.status_prefixes()),
+                                        json.dumps(self.handles),
                                         json.dumps(self.names),json.dumps(self.library_bylines),
-                                        json.dumps(publication_prefixes),collection,*direct_args,*staged_args]
+                                        json.dumps(publication_prefixes),collection,collection,*direct_args,collection,*staged_args]
 
     def candidate(self) -> tuple[str, list]:
         receipt, args = self.receipt("sr")

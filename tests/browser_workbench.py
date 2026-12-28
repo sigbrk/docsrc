@@ -1115,6 +1115,26 @@ def check_sources_from_library(page, origin):
     expect(row).to_contain_text("Research")
     expect(source.get_by_role("button", name="Table", exact=True)).to_have_attribute("aria-pressed","true")
 
+    # A scoped search must never show the previous Library under the new label.
+    opener.click()
+    page.route("**/library/search*",lambda route:route.fulfill(status=503,json={"detail":"Unavailable"}),times=1)
+    panel.get_by_role("button", name="Library", exact=True).click()
+    results = page.locator("#library-results")
+    expect(results.get_by_role("alert")).to_contain_text("Could not load documents")
+    expect(page.locator("#library-page .desk-row")).to_have_count(0)
+    expect(page.locator("#library-match-count")).to_have_text("")
+    results.get_by_role("button",name="Retry",exact=True).click()
+    expect(page.locator("#library-match-count")).to_have_attribute("data-total","2")
+    expect(results.locator(".library-card")).to_have_count(2)
+
+    sequence = page.evaluate("libraryApplied.sequence")
+    arrival = envelope("Unrelated arrival during a source search")
+    page.evaluate("(capture) => call('/api/v2/captures',capture)",arrival)
+    page.wait_for_function("before => libraryApplied.sequence !== before",arg=sequence)
+    expect(page.locator("#library-match-count")).to_have_attribute("data-total","2")
+    expect(results.locator(".library-card")).to_have_count(2)
+    expect(results).not_to_contain_text("Unrelated arrival")
+
 
 def check_twitter_initial_collection(page, origin):
     page.goto(origin+"/#collection=reference&page=connectors-page")

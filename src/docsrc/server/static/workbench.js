@@ -726,10 +726,14 @@ const desk=(()=>{
   function rememberOrder(prefix){
     write(scoped(prefix+"-sort"),field(prefix+"-sort").value);
   }
-  function loading(prefix){
+  function loading(prefix,clear=false){
     const q=queues[prefix];
-    if(!q||q.route===location.hash)return;
+    if(!q||(!clear&&q.route===location.hash))return;
     rememberPosition(q);q.loaded=false;q.resume=null;
+    if(clear){
+      q.observer.disconnect();q.items=[];q.key=null;q.full=false;
+      q.rows.replaceChildren();layout(q);
+    }
     q.panel.setAttribute("aria-busy","true");
   }
   function loaded(prefix){

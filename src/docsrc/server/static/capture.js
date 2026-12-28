@@ -12418,16 +12418,32 @@ async function refreshSearchSuggestions(prefix,collection){
 }
 const LIBRARY_PAGE_SIZE=25;
 async function libraryPage(filters,offset){
-  return call("/api/v2/library/search",{...filters,limit:LIBRARY_PAGE_SIZE,offset,dashboard_previews:true});
+  const data=await call("/api/v2/library/search",{...filters,limit:LIBRARY_PAGE_SIZE,offset,dashboard_previews:true});
+  if(filters.monitored_source&&!Number.isSafeInteger(data.source_endpoint_count))
+    throw Error("The server did not confirm the source filter. Check the server version and reload.");
+  return data;
+}
+function showLibrarySource(filters,data){
+  if(!filters.monitored_source)return;
+  const count=data.source_endpoint_count,handles=data.source_x_handles||[];
+  const label=field("library-source-label");
+  label.textContent="Source: "+librarySourceScope.name+
+    (count>1?" · All "+formatNumber(count)+" endpoints":"")+
+    (handles.length>1?" · "+handles.slice(0,4).map(handle=>"@"+handle).join(", ")+(handles.length>4?"…":""):"");
+  label.title=handles.map(handle=>"@"+handle).join(", ");
 }
 function libraryNextOffset(data,offset){
   return Number.isSafeInteger(data.next_offset)&&data.next_offset>offset?data.next_offset:null;
 }
 
+function libraryScopeMatches(filters){
+  return (filters.monitored_source||null)===(activeLibraryTab==="sources"?librarySourceScope?.id||null:null);
+}
+
 async function refreshOpenLibrary(sequence){
   const applied=libraryApplied,epoch=libraryLoadEpoch,scope=undoScope(),mode=activeLibraryTab;
   const current=()=>activePage==="library-page"&&activeLibraryTab===mode&&
-    scope===undoScope()&&libraryApplied===applied&&epoch===libraryLoadEpoch&&
+    scope===undoScope()&&libraryApplied===applied&&epoch===libraryLoadEpoch&&libraryScopeMatches(applied.filters)&&
     !document.hidden&&!sessionSuspended&&!librarySelectionLocked()&&!document.querySelector("dialog[open]");
   if(!["sources","bookmarks","notes"].includes(mode)||!applied||!Number.isSafeInteger(applied.sequence)||
       sequence===applied.sequence||libraryRefreshInFlight||!current())return;
@@ -12468,6 +12484,7 @@ async function refreshOpenLibrary(sequence){
       panel.scrollTop=scroll;
       libraryRows=items;
       matchCount("library-match-count",first.total);
+      showLibrarySource(applied.filters,first);
       libraryNext=next;libraryPaginationFailed=false;applied.sequence=first.library_sequence;
       desk.loaded("library");syncLibrarySelection();syncLibraryPagination();
     });
@@ -12503,12 +12520,21 @@ async function library(offset=0,keepSelection=false,refreshTags=true) {
     indexed:librarySearch.indexed?librarySearch.indexed==="true":null,
     tags:librarySearch.tag?[librarySearch.tag]:[],
     since:librarySearch.since||null,until:librarySearch.until||null,tag_origin:origin};
-  const signature=JSON.stringify([mode,filters]),epoch=++libraryLoadEpoch,collection=selectedCollection;
-  if(appendPage&&(signature!==libraryFilterSignature||libraryApplied.collection!==collection))return;
+  const collection=selectedCollection,signature=JSON.stringify([collection,mode,filters]);
+  if(appendPage&&(signature!==libraryFilterSignature||!libraryScopeMatches(filters)))return;
+  const epoch=++libraryLoadEpoch;
+  const current=()=>epoch===libraryLoadEpoch&&collection===selectedCollection&&activePage==="library-page"&&
+    mode===activeLibraryTab&&libraryScopeMatches(filters);
   const scope={all:"",manual:"Manual tags · ",automated:"Automated tags · ",semantic:"Semantic tags · "}[origin];
   field("library-tag-context").textContent=scope+(librarySelectedTag?librarySelectedTag+" · includes child tags":origin==="all"?"All saved documents":"All documents with these tags");
   if(!appendPage){
-    desk.loading("library");
+    const clear=signature!==libraryFilterSignature||!libraryApplied;
+    desk.loading("library",clear);
+    if(clear){
+      closeLibraryAction();libraryRows=[];matchCount("library-match-count",null);
+      const panel=field("library-results");
+      panel.replaceChildren();emptyState(panel,"Loading documents…").setAttribute("role","status");
+    }
     if(!keepSelection||signature!==libraryFilterSignature)librarySelection.clear();
     resetLibraryPagination();libraryFilterSignature=signature;
   }
@@ -12517,20 +12543,16 @@ async function library(offset=0,keepSelection=false,refreshTags=true) {
   try{
     if(tagMode&&(refreshTags||!libraryTagsLoaded)){
       const tags=await call("/api/v2/library/tags?"+new URLSearchParams({origin}));
-      if(epoch!==libraryLoadEpoch||collection!==selectedCollection||activePage!=="library-page")return;
+      if(!current())return;
       libraryTagTree=buildLibraryTagTree(tags.items);libraryTagSourceCount=tags.source_count;
       libraryTagsLoaded=true;renderLibraryTags();
     }
     const data=await libraryPage(filters,offset);
-    if(epoch!==libraryLoadEpoch||collection!==selectedCollection||activePage!=="library-page")return;
+    if(!current())return;
     const panel=field("library-results"),scrollPosition=appendPage?window.scrollY:null;
     preserveViewport(()=>{
     matchCount("library-match-count",data.total);
-    if(filters.monitored_source&&librarySourceScope?.id===filters.monitored_source){
-      const count=data.source_endpoint_count;
-      field("library-source-label").textContent="Source: "+librarySourceScope.name+
-        (count>1?" · All "+formatNumber(count)+" endpoints":"");
-    }
+    showLibrarySource(filters,data);
     if(!appendPage)appliedQueueFilters("library",tagMode?[]:[queueSearches.library.text&&"Keyword: "+queueSearches.library.text],
       !!filters.query||!!queueSearches.library.chips.length);
     if(!appendPage){
@@ -12553,6 +12575,14 @@ async function library(offset=0,keepSelection=false,refreshTags=true) {
     libraryApplied={origin,filters,collection,sequence:appendPage?libraryApplied.sequence:data.library_sequence};
     libraryNext=libraryNextOffset(data,offset);
     if(!appendPage&&!tagMode)void refreshSearchSuggestions("library",collection);
+  }catch(error){
+    if(!current())return;
+    if(appendPage||libraryRows.length)throw error;
+    const panel=field("library-results");
+    panel.replaceChildren();
+    emptyState(panel,"Could not load documents. "+error.message).setAttribute("role","alert");
+    button(panel,"Retry",()=>library(),"quiet");
+    desk.loaded("library");
   }finally{
     if(epoch===libraryLoadEpoch){
       libraryLoading=false;syncLibrarySelection();syncLibraryPagination();
@@ -14739,6 +14769,7 @@ function readMonitoredScope(route){
 function setMonitoredScope(prefix,scope){
   if(prefix==="stage")stageSourceScope=scope;else librarySourceScope=scope;
   field(prefix+"-source-scope").hidden=!scope;
+  field(prefix+"-source-label").title="";
   field(prefix+"-source-label").textContent=scope?"Source: "+scope.name:"";
 }
 function restoreLibrarySearch(){
