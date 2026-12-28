@@ -1744,6 +1744,33 @@ runtime.serve(root,0,authentication="required")""")
         self.assertNotIn("private",json.dumps(record))
         self.assertEqual(self.owner_call("GET","/api/v2/operations")["operations"]["http_failures"],[record])
 
+    def test_youtube_backfill_runs_without_opening_the_dashboard(self):
+        from docsrc.connectors.base import ScheduleDefinition
+        from docsrc.connectors.scheduler import Scheduler
+        from docsrc.core.commands import LOCAL_OWNER
+        from docsrc.core.library import Library
+
+        with open_installation(self.state) as (installation, db):
+            scheduler = Scheduler(Library(installation, db))
+            scheduler.configure(LOCAL_OWNER, ScheduleDefinition(kind="youtube", settings={
+                "channels": [{"channel_id": "UC" + str(i).zfill(22)} for i in range(40)]}))
+        self.start(launcher="""import sys
+from pathlib import Path
+from docsrc.server import source_profiles
+from docsrc.server.runtime import serve
+source_profiles._lookup=lambda kind, locator: {"display_name":"Channel " + locator[-2:]}
+serve(Path(sys.argv[1]), port=0, authentication="required")
+""")
+        self.login()
+        # The status route only reads the registry. More channels than the
+        # worker queue can accept at once must finish without a profile GET.
+        for _ in range(100):
+            records = self.owner_call("GET", "/api/v2/connectors/status")["profiles"]
+            if len(records) == 40:
+                break
+            time.sleep(.1)
+        self.assertEqual(sorted(p["display_name"] for p in records), [f"Channel {i:02}" for i in range(40)])
+
     def test_connector_channel_url_resolution_runs_on_io_worker(self):
         launcher="""import sys, threading
 from pathlib import Path
@@ -1752,7 +1779,7 @@ from docsrc.server.runtime import serve
 def resolve(locator):
     assert threading.current_thread().name.startswith("docsrc-io")
     assert locator=="https://www.youtube.com/@TraderXO"
-    return "UC"+"a"*22
+    return "UC"+"a"*22, {"display_name":"Fixture Channel"}
 youtube.resolve_youtube_channel=resolve
 serve(Path(sys.argv[1]),0,authentication="required")
 """
@@ -1764,6 +1791,12 @@ serve(Path(sys.argv[1]),0,authentication="required")
         self.assertFalse(saved["enabled"])
         self.assertEqual(saved["definition"]["settings"]["channels"][0]["channel_id"],"UC"+"a"*22)
         self.assertEqual(self.owner_call("GET","/api/v2/connectors")["items"][0]["definition"],saved["definition"])
+        self.stop()
+        self.start()
+        self.login()
+        for route in ("connectors", "connectors/status", "sources"):
+            profiles = self.owner_call("GET","/api/v2/"+route)["profiles"]
+            self.assertEqual(profiles[0]["display_name"], "Fixture Channel")
 
     def test_server_transfer_expiry_settings_are_installation_wide_and_owner_only(self):
         self.start()
@@ -2143,7 +2176,12 @@ serve(Path(sys.argv[1]),port=0,authentication="required")
         self.assertEqual(self.owner_call("GET",path+"/profiles?platform=youtube"),{"items":[],"pending":False})
         self.assertEqual(self.owner_call("GET",path+"/profiles?platform=twitter"),profiles)
         self.assertEqual(self.http("GET",path+"/profiles?platform=invalid",headers={"Cookie":self.cookie})[0],400)
-        self.assertEqual(self.owner_call("GET",path),result)
+        self.assertEqual(self.owner_call("GET",path)["items"],result["items"])
+        self.stop()
+        self.start()
+        self.login()
+        self.assertEqual(self.owner_call("GET",path)["profiles"], [
+            {"platform":"twitter","locator":"https://x.com/fixture","display_name":"Fixture profile"}])
         x,rss=sorted(result["items"],key=lambda s:s["name"])
         body={"id":x["id"],"revision":x["revision"],"name":"Fixture analyst","kind":"person",
               "aliases":["Alternate name"],"categories":["Macro"],"monitoring_reason":"Shared rates"}

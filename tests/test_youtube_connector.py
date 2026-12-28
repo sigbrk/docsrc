@@ -83,6 +83,54 @@ class YouTubeTest(unittest.TestCase):
             settings={"caption_delay_seconds":0,"channels":[{"channel_id":A,"poll_interval_seconds":3600},
                                   {"channel_id":B,"initial_mode":"available"}],**options})
 
+    def test_background_backfill_retains_names_across_restart_and_failed_refresh(self):
+        from docsrc.server.source_profiles import SourceProfileCache
+        from docsrc.core.source_directory import endpoint_profiles
+        with open_installation(self.state) as (installation, db):
+            scheduler=Scheduler(Library(installation,db),get=self.get,clock=lambda:self.now)
+            scheduler.configure(LOCAL_OWNER,self.definition())
+            with patch("docsrc.server.source_profiles._lookup",return_value={"display_name":"Saved channel"}) as lookup:
+                cache=SourceProfileCache()
+                cache.maintain(db)
+                for entry in cache._entries.values():
+                    entry.pending.result(timeout=2)
+                cache.close()
+                cache.flush(db)
+                self.assertEqual(lookup.call_count,2)
+            saved=endpoint_profiles(db,"reference")
+            self.assertEqual([p["display_name"] for p in saved],["Saved channel"]*2)
+        with open_installation(self.state) as (_, db), patch(
+                "docsrc.server.source_profiles._lookup",return_value={}) as lookup:
+            cache=SourceProfileCache()
+            cache.maintain(db)
+            cache.close()
+            lookup.assert_not_called()
+            with db:
+                db.execute("UPDATE endpoint_profiles SET checked_at=0")
+            cache=SourceProfileCache()
+            cache.maintain(db)
+            for entry in cache._entries.values():
+                entry.pending.result(timeout=2)
+            cache.close()
+            cache.flush(db)
+            self.assertEqual(lookup.call_count,2)
+            self.assertEqual(endpoint_profiles(db,"reference"),saved)
+
+    def test_verified_feed_title_survives_handle_only_refresh(self):
+        from docsrc.core.source_directory import save_endpoint_profile, endpoint_profiles
+        self.raw[A]=feed(A,[]).replace(b"</feed>",b"<title>Fixture Channel</title></feed>")
+        with open_installation(self.state) as (installation,db):
+            scheduler=Scheduler(Library(installation,db),get=self.get,clock=lambda:self.now)
+            created=scheduler.configure(LOCAL_OWNER,self.definition())
+            scheduler.poll(LOCAL_OWNER,created["id"],author_url=A)
+            locator="https://www.youtube.com/channel/"+A
+            with db:
+                save_endpoint_profile(db,"reference","youtube",locator,
+                    {"display_name":"@fixture","profile_url":"https://www.youtube.com/@fixture"})
+            self.assertEqual(endpoint_profiles(db,"reference"), [
+                {"platform":"youtube","locator":locator,"display_name":"Fixture Channel",
+                 "profile_url":"https://www.youtube.com/@fixture"}])
+
     def test_independent_checkpoints_and_existing_native_caption_flow(self):
         self.raw[A]=feed(A,[(ONE,NOW-timedelta(days=2))])
         self.raw[B]=feed(B,[(THREE,NOW-timedelta(days=2))])
@@ -541,7 +589,7 @@ class YouTubeTest(unittest.TestCase):
                 youtube_channel_locator(value)
 
     def test_configure_resolves_handle_once_and_persists_canonical_id(self):
-        metadata={"_type":"playlist","id":A,"channel_id":A,
+        metadata={"_type":"playlist","id":A,"channel_id":A,"channel":"Fixture Channel","uploader_id":"@TraderXO",
                   "channel_url":"https://www.youtube.com/channel/"+A,"entries":[]}
         definition=self.definition()
         definition.settings["channels"][0]["channel_id"]="https://youtube.com/@TraderXO/streams?si=x#top"
@@ -552,6 +600,8 @@ class YouTubeTest(unittest.TestCase):
             scheduler=Scheduler(Library(installation,db),get=self.get,clock=lambda:self.now)
             saved=scheduler.configure(LOCAL_OWNER,definition)
             self.assertFalse(saved["enabled"])
+            self.assertEqual(tuple(db.execute("SELECT display_name,profile_url FROM endpoint_profiles").fetchone()),
+                             ("Fixture Channel","https://www.youtube.com/@TraderXO"))
             self.assertEqual([x["channel_id"] for x in saved["definition"]["settings"]["channels"]],[A,B])
             self.assertEqual(probe.call_count,1)
             argv=probe.call_args.args[0]
@@ -570,7 +620,7 @@ class YouTubeTest(unittest.TestCase):
         definition.settings["channels"][1]["channel_id"]="https://youtube.com/c/other"
         with open_installation(self.state) as (installation,db):
             scheduler=Scheduler(Library(installation,db),get=self.get,clock=lambda:self.now)
-            with patch("docsrc.connectors.youtube.resolve_youtube_channel",return_value=A):
+            with patch("docsrc.connectors.youtube.resolve_youtube_channel",return_value=(A,{})):
                 with self.assertRaisesRegex(ValueError,"duplicate watched channel"):
                     scheduler.configure(LOCAL_OWNER,definition)
             self.assertEqual(scheduler.list(LOCAL_OWNER),[])
@@ -593,7 +643,7 @@ class YouTubeTest(unittest.TestCase):
             steps=scheduler.configure_steps(LOCAL_OWNER,proposed,expected_revision=saved["revision"])
             pending=next(steps)
             self.assertIsInstance(pending,IO)
-            with patch("docsrc.connectors.youtube.resolve_youtube_channel",return_value=B):
+            with patch("docsrc.connectors.youtube.resolve_youtube_channel",return_value=(B,{})):
                 resolved=pending.work()
             definition.settings["caption_delay_seconds"]=3600
             updated=scheduler.configure(LOCAL_OWNER,definition,expected_revision=saved["revision"])

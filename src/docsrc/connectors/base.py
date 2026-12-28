@@ -1,7 +1,7 @@
 """Database-independent, typed discovery contract."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 import json
 import time
@@ -212,6 +212,7 @@ class PollResult:
     items: tuple[Discovery, ...]
     next_cursor: JsonValue
     coverage: Coverage
+    feed_title: str = field(default="", kw_only=True)
 
 
 C = TypeVar("C", bound=Config)

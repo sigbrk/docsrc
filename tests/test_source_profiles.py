@@ -152,6 +152,11 @@ class SourceProfilesTest(unittest.TestCase):
             self.assertIn("--skip-download",argv)
             probe.return_value=json.dumps({**metadata,"channel_id":"UC"+"b"*22}).encode()
             with self.assertRaises(CoreError):youtube_channel_profile(locator)
+            probe.return_value=json.dumps({**metadata,"channel":"Public channel title"}).encode()
+            self.assertEqual(youtube_channel_profile(locator),{**expected,"display_name":"Public channel title"})
+            probe.return_value=json.dumps({**metadata,"channel":"Public channel title","uploader_url":None,
+                                           "uploader_id":None}).encode()
+            self.assertEqual(youtube_channel_profile(locator),{"display_name":"Public channel title"})
             probe.return_value=json.dumps({**metadata,"uploader_url":"https://www.youtube.com/@Other"}).encode()
             self.assertEqual(youtube_channel_profile(locator),{})
             probe.return_value=json.dumps({**metadata,"uploader_id":None,"uploader_url":None}).encode()

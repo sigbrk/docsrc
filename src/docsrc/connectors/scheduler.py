@@ -1077,6 +1077,7 @@ class Scheduler:
 
     def configure_steps(self,actor: Actor,definition: ScheduleDefinition,*,expected_revision: int | None=None):
         self._owner(actor,definition.collection)
+        profiles = {}
         if definition.kind=="youtube":
             from .youtube import CHANNEL_ID, YouTubeSettings, resolve_channels
             config=YouTubeSettings.model_validate(definition.settings,context={"resolve_channel_urls":True})
@@ -1099,16 +1100,16 @@ class Scheduler:
                         raise Conflict("connector revision changed; inspect before editing")
                 elif expected_revision is not None:
                     raise Conflict("connector does not exist")
-                settings=yield IO(lambda:resolve_channels(config))
+                settings, profiles=yield IO(lambda:resolve_channels(config))
                 self._owner(actor,definition.collection)
                 current=self.db.execute("SELECT generation FROM connector_instances WHERE id=?",(definition.id,)).fetchone()
                 if (current["generation"] if current else None)!=generation:
                     raise Conflict("connector changed during channel lookup; inspect before editing")
                 definition=definition.model_copy(update={"settings":settings})
-        return self._configure(definition,expected_revision=expected_revision)
+        return self._configure(definition,expected_revision=expected_revision,profiles=profiles)
 
     def _configure(self,definition: ScheduleDefinition,*,expected_revision: int | None=None,
-                   update_source_directory: bool=True) -> dict:
+                   update_source_directory: bool=True, profiles: dict | None=None) -> dict:
         # Only called after authorization by configure or the single-author API.
         if not self.db.execute("SELECT 1 FROM collections WHERE id=?",(definition.collection,)).fetchone():
             raise CoreError("unknown connector collection")
@@ -1185,6 +1186,8 @@ class Scheduler:
                         "revision":max(edit_revision,row["config_revision"])+1}
                     self.db.execute("UPDATE connector_runtime SET counts=? WHERE instance_id=?",
                                     (_json(accounting),normalized.id))
+            for locator, profile in (profiles or {}).items():
+                directory.save_endpoint_profile(self.db, normalized.collection, "youtube", locator, profile)
         self._apply_pending_configuration(normalized.id)
         return self._view(self._row(normalized.id))
 
@@ -2231,6 +2234,9 @@ class Scheduler:
             self._fence(lease)
             accounting=_poll_counts(self._row(lease.instance_id)["counts"])
             target=accounting["author_schedule"][lease.author_key] if lease.author_key else accounting
+            if result.feed_title and lease.author_key and lease.definition.kind in {"rss", "substack", "youtube"}:
+                directory.save_endpoint_profile(self.db, lease.definition.collection, lease.definition.kind,
+                                                lease.author_key, {"display_name": result.feed_title}, from_feed=True)
             # Record the validated head even for an empty poll or blocked
             # intake. Oldest-first adapters reach the head on their last page.
             # Use the scan cutoff so retrying a frozen window cannot move it.

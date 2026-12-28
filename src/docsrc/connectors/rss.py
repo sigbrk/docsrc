@@ -158,6 +158,10 @@ def item_key(node: ET.Element) -> str:
 
 
 def feed_nodes(raw: bytes, limit: int = 100, *, max_bytes: int | None = None) -> list[ET.Element]:
+    return parse_feed(raw, limit, max_bytes=max_bytes)[1]
+
+
+def parse_feed(raw: bytes, limit: int, *, max_bytes: int | None) -> tuple[ET.Element, list[ET.Element]]:
     size = default_feed_bytes() if max_bytes is None else max_bytes
     if not raw or len(raw) > size:
         raise ProviderResponseError(f"feed is empty or exceeds configured feed byte budget ({size} bytes)")
@@ -178,7 +182,7 @@ def feed_nodes(raw: bytes, limit: int = 100, *, max_bytes: int | None = None) ->
         raise ValueError("feed exceeds batch budget")
     if len({item_key(node) for node in nodes}) != len(nodes):
         raise ValueError("ambiguous duplicate feed identity")
-    return nodes
+    return root, nodes
 
 
 def _details(node: ET.Element) -> tuple[DocumentMetadata, str, bool]:
@@ -223,7 +227,7 @@ class RSSConnector:
         config = config.feeds[0]
         feed_limit = min(config.max_feed_bytes, context.limits.bytes)
         raw = context.fetch(config.endpoint, feed_limit, urlsplit(config.endpoint).hostname or "")
-        nodes = feed_nodes(raw, context.limits.items, max_bytes=feed_limit)
+        root, nodes = parse_feed(raw, context.limits.items, max_bytes=feed_limit)
         feed_evidence = Artifact("provider_response", "feed.xml", "application/xml", raw)
         discoveries = []
         cursor=context.cursor
@@ -297,4 +301,5 @@ class RSSConnector:
         cursor = {"baseline_ids": sorted(baseline)}
         if old_baseline:
             cursor["baseline"] = sorted(old_baseline)
-        return PollResult(tuple(discoveries), cursor, "provider_window")
+        return PollResult(tuple(discoveries), cursor, "provider_window",
+                          feed_title=_text(root, "channel/title", ATOM + "title")[:256])

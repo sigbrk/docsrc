@@ -14,7 +14,7 @@ from docsrc.acquisition.native_io import conversion_budget
 from docsrc.core.admission_policy import PolicyOverride, SourcePolicy, legacy_override
 from docsrc.core.models import AcquisitionRequest, AdmissionPolicy, Artifact, DocumentMetadata, DocumentIdentity, fingerprint
 from .base import Config, SourceMetadata, Discovery, PollContext, PollResult
-from .rss import ATOM, default_feed_bytes, _bounded, _text, feed_nodes
+from .rss import ATOM, default_feed_bytes, _bounded, _text, parse_feed
 import xml.etree.ElementTree as ET
 
 YT = "{http://www.youtube.com/xml/schemas/2015}"
@@ -103,17 +103,20 @@ class YouTubeSettings(Config):
         return self
 
 
-def resolve_channels(config: YouTubeSettings) -> dict:
-    """Pure I/O for a complete configuration; return canonical settings or fail atomically."""
+def resolve_channels(config: YouTubeSettings) -> tuple[dict, dict[str, dict]]:
+    """Return canonical settings and verified presentation data from the same lookup."""
+    channels, profiles = [], {}
     with conversion_budget(90):
-        channels = [
-            channel.model_copy(update={"channel_id":resolve_youtube_channel(channel.channel_id)})
-            if not CHANNEL_ID.fullmatch(channel.channel_id) else channel
-            for channel in config.channels
-        ]
+        for channel in config.channels:
+            if not CHANNEL_ID.fullmatch(channel.channel_id):
+                sid, profile = resolve_youtube_channel(channel.channel_id)
+                channel = channel.model_copy(update={"channel_id": sid})
+                if profile:
+                    profiles[channel_key(sid)] = profile
+            channels.append(channel)
     # Revalidate after URL aliases have been resolved, including duplicate IDs.
     settings = {**config.model_dump(mode="json"),"channels":[a.model_dump(mode="json") for a in channels]}
-    return YouTubeSettings.model_validate(settings).model_dump(mode="json")
+    return YouTubeSettings.model_validate(settings).model_dump(mode="json"), profiles
 
 
 def _date(text: str) -> datetime:
@@ -217,8 +220,7 @@ class YouTubeConnector:
         feed_limit = min(default_feed_bytes(), context.limits.bytes)
         raw = context.fetch(f"https://{HOST}/feeds/videos.xml?channel_id={channel.channel_id}",
                             feed_limit, HOST)
-        nodes = feed_nodes(raw, context.limits.items, max_bytes=feed_limit)
-        root = ET.fromstring(raw)
+        root, nodes = parse_feed(raw, context.limits.items, max_bytes=feed_limit)
         # YouTube's feed-level ID can omit UC; entry IDs retain it.
         if root.tag != ATOM + "feed" or _text(root, YT + "channelId") not in (channel.channel_id, channel.channel_id[2:]):
             raise ValueError("YouTube feed channel identity mismatch")
@@ -296,7 +298,8 @@ class YouTubeConnector:
                       "last_ids": current, "gap_detected": gap, "pending": pending}
         if len(json.dumps(next_state, ensure_ascii=True, sort_keys=True, separators=(",", ":")).encode()) > MAX_PENDING_CURSOR_BYTES:
             raise ValueError("delayed YouTube entries exceed cursor budget; reduce the caption delay")
-        return PollResult(tuple(discoveries), next_state, "provider_window")
+        return PollResult(tuple(discoveries), next_state, "provider_window",
+                          feed_title=_text(root, ATOM + "title", ATOM + "author/" + ATOM + "name")[:256])
 
 
 def retry_attempt(cursor: dict | None, sid: str) -> int:

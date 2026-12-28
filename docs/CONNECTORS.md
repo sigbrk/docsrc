@@ -1071,20 +1071,25 @@ Rows marked **Byline only** group documents by their indexed byline and carry
 no account attribution. Adding any of these rows leaves monitoring off.
 
 Use **Delete source** from a source’s details to remove an inactive directory entry. Docsrc checks for configured or pending endpoints and associated saved or withdrawn documents before allowing deletion. The dashboard uses the configured Undo window and checks the source again when the deletion takes effect.
-The endpoint row uses its platform icon and verified X profile display name
-and optional public description, queried through FxTwitter v2. Profile data
-is separate from the owner-assigned source name, aliases and monitoring
-reason. YouTube handles and profile URLs are resolved from verified public
-channel metadata via the same bounded yt-dlp metadata lookup, on Sources and
-Connectors. Stable UC identifiers remain stored; if lookup fails the configured
-identifier is shown. Other known platforms use their platform marks with the configured
-endpoint label. For arbitrary RSS
-websites, Docsrc tries a same-site HTTPS favicon (raster only), falling
-back to the RSS icon. Opening Sources schedules these best-effort lookups
-in a bounded presentation-only service cache (24-hour success, 15-minute
-failure retry); they never delay or alter connector polling. Names and icons
-fall back to the existing labels when unavailable. The server makes the
-third-party presentation requests independently of the browser.
+
+Sources and Connectors receive the last known platform names with their initial
+response. SQLite stores these names by collection, platform and endpoint, separately
+from the shared source name, aliases and monitoring reason. Platform updates leave
+the connector identity and source revision unchanged.
+
+YouTube URL resolution saves the verified channel title and handle when available.
+The service backfills existing channels and raw UC IDs in the background, including
+paused channels. It refreshes public metadata after 24 hours and retries failed
+lookups after 15 minutes while running. A failed lookup keeps the last good name.
+Until a title is available, the dashboard uses the verified handle or, as a last
+resort, the configured ID. Verified YouTube feeds can also supply the channel title.
+
+X names are saved when the dashboard retrieves verified FxTwitter profiles. RSS,
+Atom and Substack publication titles come from normal feed polling, including
+empty feeds. Until then the configured handle or feed label remains visible.
+Descriptions, counts and same-site raster favicons use a bounded in-memory cache.
+These optional lookups run separately from connector polling.
+
 Double-click a category heading (or press F2) to rename it across all members,
 including removed or filtered sources; existing category-name collisions are
 rejected rather than silently merging categories. Source tags are separate

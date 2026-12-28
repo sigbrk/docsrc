@@ -129,7 +129,13 @@ class CollectionTransferTest(unittest.TestCase):
                     due_at=? WHERE instance_id='biology-substack'""",
                     (archive.stamp(NOW+timedelta(hours=1)),))
             job=scheduler.archives.view("biology-substack","https://fixture.substack.com/feed")
+            with db:
+                directory.save_endpoint_profile(db, "biology", "rss", "https://example.org/feed",
+                                                {"display_name":"Biology feed"}, from_feed=True)
+                directory.save_endpoint_profile(db, "finance", "rss", "https://private-finance-marker.example/feed",
+                                                {"display_name":"Finance feed"}, from_feed=True)
             bio_directory = directory.list_sources(db,bio,"biology")
+            self.assertEqual([p["display_name"] for p in bio_directory["profiles"]], ["Biology feed"])
             self.assertIsNone(scheduler.poll(bio, "biology-rss")["error_code"])
             cursor = db.execute("SELECT cursor FROM connector_runtime WHERE instance_id='biology-rss'").fetchone()[0]
             items = db.execute("SELECT count(*) FROM connector_items").fetchone()[0]

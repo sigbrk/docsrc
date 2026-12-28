@@ -99,6 +99,20 @@ class RSSWatchlistTest(unittest.TestCase):
             self.assertIsNone(result["lease_until"])
             self.assertEqual(archive.quota(db,"rss",self.now)["live_attempts"],2)
 
+    def test_feed_titles_are_scoped_and_retained_across_empty_polls(self):
+        initialize(self.state,self.notes)
+        with open_installation(self.state) as (i, db):
+            scheduler=self.scheduler(Library(i,db))
+            for kind, endpoint in (("rss", A), ("substack", "https://fixture.substack.com/feed")):
+                cfg=scheduler.configure(LOCAL_OWNER, ScheduleDefinition(
+                    kind=kind, settings={"feeds":[{"endpoint":endpoint}]}))
+                scheduler.control(LOCAL_OWNER,cfg["id"],cfg["revision"],enabled=True)
+                for title in ("Fixture &amp; Co", ""):
+                    self.responses[endpoint]=f"<rss><channel><title>{title}</title></channel></rss>".encode()
+                    scheduler.poll(LOCAL_OWNER,cfg["id"])
+                    self.assertEqual(db.execute("SELECT display_name FROM endpoint_profiles WHERE platform=? AND locator=?",
+                                                (kind, endpoint)).fetchone()[0], "Fixture & Co")
+
     def test_independent_baselines_intervals_and_failures_across_restart(self):
         initialize(self.state,self.notes)
         definition=self.definition({"endpoint":A,"poll_interval_seconds":300},{"endpoint":B,"poll_interval_seconds":1800})

@@ -68,12 +68,13 @@ def require_completed_video(metadata: dict) -> None:
         raise YouTubeAcquisitionError("YouTube did not report a confirmed completed upload; video metadata is incomplete.")
 
 
-def resolve_youtube_channel(locator: str) -> str:
+def resolve_youtube_channel(locator: str) -> tuple[str, dict]:
     """Resolve only public channel-level metadata; never enumerate or download videos."""
     target = youtube_channel_locator(locator)
     if YOUTUBE_CHANNEL_ID.fullmatch(target):
-        return target
-    return _youtube_channel_metadata(target)["channel_id"]
+        return target, {}
+    info = _youtube_channel_metadata(target)
+    return info["channel_id"], _channel_profile(info)
 
 
 def _youtube_channel_metadata(locator: str) -> dict:
@@ -111,7 +112,13 @@ def youtube_channel_profile(locator: str) -> dict:
     target = youtube_channel_locator(locator)
     if not YOUTUBE_CHANNEL_ID.fullmatch(target):
         raise ValueError("expected a canonical YouTube channel ID")
-    info = _youtube_channel_metadata(target)
+    return _channel_profile(_youtube_channel_metadata(target))
+
+
+def _channel_profile(info: dict) -> dict:
+    # The about playlist title can include a tab suffix. Prefer the channel field.
+    title = next((v.strip()[:256] for v in (info.get("channel"), info.get("uploader"))
+                  if isinstance(v, str) and v.strip()), "")
     handles = []
     for field in ("uploader_id", "uploader_url"):
         value = info.get(field)
@@ -121,12 +128,16 @@ def youtube_channel_profile(locator: str) -> dict:
             if not isinstance(value, str) or not value.startswith("@"):
                 continue
             value = f"https://{YOUTUBE_HOST}/{value}"
-        normalized = youtube_channel_locator(value)
+        try:
+            normalized = youtube_channel_locator(value)
+        except ValueError:
+            # Reject a malformed handle without losing the verified channel title.
+            return {"display_name": title} if title else {}
         if normalized.startswith(f"https://{YOUTUBE_HOST}/@"):
             handles.append(normalized)
     if not handles or any(unquote(h).casefold() != unquote(handles[0]).casefold() for h in handles):
-        return {}
-    return {"display_name": unquote(handles[0].rsplit("/", 1)[-1]), "profile_url": handles[0]}
+        return {"display_name": title} if title else {}
+    return {"display_name": title or unquote(handles[0].rsplit("/", 1)[-1]), "profile_url": handles[0]}
 
 
 def video_id(locator: str) -> str:

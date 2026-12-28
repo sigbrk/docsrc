@@ -677,6 +677,7 @@ class RegistryMigrationTest(unittest.TestCase):
         with open_installation(self.state) as (_, db), db:
             _new_source(db, "reference", "Fixture source", "person")
             before = [tuple(row) for row in db.execute("SELECT * FROM sources")]
+            db.execute("DROP TABLE endpoint_profiles")
             db.execute("DROP TABLE capture_archive_forwards")
             db.execute("DROP TABLE source_library_bylines")
             db.execute("PRAGMA user_version=35")
@@ -685,6 +686,18 @@ class RegistryMigrationTest(unittest.TestCase):
         with open_installation(self.state) as (_, db):
             self.assertEqual([tuple(row) for row in db.execute("SELECT * FROM sources")], before)
             self.assertEqual(db.execute("SELECT count(*) FROM source_library_bylines").fetchone()[0], 0)
+
+    def test_v37_adds_endpoint_profiles_without_renaming_sources(self):
+        migration.migrate(self.state, apply=True)
+        with open_installation(self.state) as (_, db), db:
+            db.execute("DROP TABLE endpoint_profiles")
+            db.execute("PRAGMA user_version=37")
+            before = list(map(tuple, db.execute("SELECT * FROM sources")))
+        report = migration.migrate(self.state, apply=True)
+        self.assertEqual((report["from_version"], report["to_version"]), (37, SCHEMA_VERSION))
+        with open_installation(self.state) as (_, db):
+            self.assertEqual(list(map(tuple, db.execute("SELECT * FROM sources"))), before)
+            self.assertEqual(db.execute("SELECT count(*) FROM endpoint_profiles").fetchone()[0], 0)
 
     def test_v36_preserves_existing_capture_receipts(self):
         from docsrc.core.commands import LOCAL_OWNER
@@ -696,6 +709,7 @@ class RegistryMigrationTest(unittest.TestCase):
         with open_installation(self.state) as (i, db):
             before=submit(Library(i,db),LOCAL_OWNER,json.dumps(envelope()).encode())
             with db:
+                db.execute("DROP TABLE endpoint_profiles")
                 db.execute("DROP TABLE capture_archive_forwards")
                 db.execute("PRAGMA user_version=36")
         report=migration.migrate(self.state,apply=True)
@@ -724,6 +738,7 @@ class RegistryMigrationTest(unittest.TestCase):
                     self.connector_batches_v33(db)
                     db.execute("UPDATE connector_runtime SET due_at=?",(blocked["authors"][0]["due_at"],))
                 else:
+                    db.execute("DROP TABLE endpoint_profiles")
                     db.execute("DROP TABLE capture_archive_forwards")
                     db.execute("DROP TABLE source_library_bylines")
                 if version==33 or polling:
@@ -754,6 +769,7 @@ class RegistryMigrationTest(unittest.TestCase):
 
     @staticmethod
     def connector_batches_v33(db):
+        db.execute("DROP TABLE IF EXISTS endpoint_profiles")
         db.execute("DROP TABLE IF EXISTS capture_archive_forwards")
         db.execute("DROP TABLE IF EXISTS source_library_bylines")
         db.execute("ALTER TABLE connector_batches RENAME TO batches_v34")

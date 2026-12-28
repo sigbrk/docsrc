@@ -533,6 +533,10 @@ def serve(state: Path,port: int=8765, *, lan: str | None=None, authentication: s
                         transfer_cleanup_job=transfer_cleanup.submit(expire_workspaces,installation.state,installation.id)
                         next_transfer_cleanup=now+60
                     if now>=next_limits:
+                        try:
+                            app.source_profiles.maintain(db)
+                        except (CoreError, sqlite3.Error, ValueError) as exc:
+                            report_lane("source profiles", exc)
                         rates={b:rate_limits.configuration(db,b) for b in scheduler.lanes}
                         next_limits=now+1
                     for lane,work in jobs.items():
@@ -579,6 +583,10 @@ def serve(state: Path,port: int=8765, *, lan: str | None=None, authentication: s
             if http is not None:
                 http.server_close()
             app.source_profiles.close()
+            try:
+                app.source_profiles.flush(db)
+            except (CoreError, sqlite3.Error) as exc:
+                logger.warning("Could not save source names before shutdown (exception=%s)", type(exc).__name__)
             app.tool_health.close()
             if local is not None:
                 local.server_close()

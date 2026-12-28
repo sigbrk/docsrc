@@ -8,6 +8,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import json
 import sqlite3
+import time
 from typing import Literal
 import unicodedata
 from urllib.parse import urlsplit
@@ -376,6 +377,35 @@ def _endpoint_policies(db, definition: dict, defaults):
         yield ep, {"effective_policy":policy.model_dump(exclude={"classifier"}), "routing_mixed":mixed}
 
 
+def save_endpoint_profile(db: sqlite3.Connection, collection: str, platform: str, locator: str,
+                          profile: dict, *, from_feed: bool = False) -> None:
+    """Write on the existing writer, inside the caller's transaction. Never recreate a deleted endpoint."""
+    require_collection_writable(db, collection)
+    name = "".join(c for c in profile.get("display_name", "") if unicodedata.category(c) != "Cc").strip()[:MAX_LABEL]
+    if not name:
+        return
+    url = profile.get("profile_url") if platform == "youtube" else None
+    # A handle alone is useful on first lookup but must never displace a title.
+    fallback = platform == "youtube" and url and name.startswith("@") and not from_feed
+    db.execute("""INSERT INTO endpoint_profiles(collection,platform,locator,display_name,profile_url,checked_at)
+        SELECT collection,platform,locator,?,?,? FROM source_endpoints
+        WHERE collection=? AND platform=? AND locator=?
+        ON CONFLICT(collection,platform,locator) DO UPDATE SET
+            display_name=CASE WHEN ? AND display_name NOT LIKE '@%' THEN display_name ELSE excluded.display_name END,
+            profile_url=coalesce(excluded.profile_url,profile_url),
+            checked_at=coalesce(nullif(excluded.checked_at,0),checked_at)
+        WHERE display_name!=excluded.display_name OR excluded.checked_at!=0""",
+        (name, url, 0 if from_feed else int(time.time()), collection, platform, locator, bool(fallback)))
+
+
+def endpoint_profiles(db: sqlite3.Connection, collection: str) -> list[dict]:
+    return [{"platform": platform, "locator": locator, "display_name": name,
+             **({"profile_url": url} if url else {})}
+            for platform, locator, name, url in db.execute(
+                "SELECT platform,locator,display_name,profile_url FROM endpoint_profiles WHERE collection=?",
+                (collection,))]
+
+
 def list_sources(db: sqlite3.Connection, actor: Actor, collection: str) -> dict:
     _owner(db, actor, collection)
     from .admission_classifier import settings
@@ -419,7 +449,7 @@ def list_sources(db: sqlite3.Connection, actor: Actor, collection: str) -> dict:
     for item in ordered:
         for key in item["category_keys"]:
             groups.setdefault(key,[]).append((item["id"],item["revision"]))
-    return {"items":ordered,"category_revisions":{key:fingerprint(sorted(members)) for key,members in groups.items()}}
+    return {"items":ordered,"profiles":endpoint_profiles(db, collection),"category_revisions":{key:fingerprint(sorted(members)) for key,members in groups.items()}}
 
 
 def source_choices(db: sqlite3.Connection, collection: str) -> list[dict]:

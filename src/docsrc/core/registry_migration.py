@@ -17,8 +17,8 @@ from .filesystem import fsync_dir
 from .installation import Installation, normalized_root, require_migration_ready, writer_lock
 from .schema import SCHEMA, SCHEMA_VERSION, SOURCE_RESEARCH_PRIORITY_COLUMN
 
-SOURCE_VERSIONS = (13, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36)
-TARGET_VERSION = 37
+SOURCE_VERSIONS = (13, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37)
+TARGET_VERSION = 38
 CAPTURE_LOOKUP_INDEXES = {"versions_capture_url", "delivery_assessments_capture_url"}
 BOOKMARK_OBJECTS = {"library_bookmarks", "library_bookmarks_recent", "consumer_deliveries_event_state"}
 CAPTURE_FORWARD_LINKS_V32 = """CREATE TABLE capture_forwards (
@@ -77,7 +77,8 @@ def _schemas() -> tuple[dict[int, dict], dict]:
         target = _objects(fresh)
     # Reconstruct the exact previous subscription DDL solely for offline
     # upgrades. The ordinary runtime has one subscription table and contract.
-    v36 = {name: obj for name, obj in target.items() if name != "capture_archive_forwards"}
+    v37 = {name: obj for name, obj in target.items() if name != "endpoint_profiles"}
+    v36 = {name: obj for name, obj in v37.items() if name != "capture_archive_forwards"}
     v35 = {name: obj for name, obj in v36.items() if name != "source_library_bylines"}
     v34 = dict(v35)
     del v34["connector_ready_source"]
@@ -151,7 +152,7 @@ def _schemas() -> tuple[dict[int, dict], dict]:
     sql = sql.replace("role IN ('capture','reader') AND collection IS NOT NULL",
                       "role='capture' AND collection IS NOT NULL")
     old["service_credentials"] = kind, table, sql
-    return {13: old, 15: v15, 16: v16, 17: v17, 18: v18, 19: v19, 20: v20, 21: v21, 22: v22, 23: v23, 24: v24, 25: v25, 26: v26, 27: v27, 28: v28, 29: v29, 30: v30, 31: v31, 32: v32, 33: v33, 34: v34, 35: v35, 36: v36}, target
+    return {13: old, 15: v15, 16: v16, 17: v17, 18: v18, 19: v19, 20: v20, 21: v21, 22: v22, 23: v23, 24: v24, 25: v25, 26: v26, 27: v27, 28: v28, 29: v29, 30: v30, 31: v31, 32: v32, 33: v33, 34: v34, 35: v35, 36: v36, 37: v37}, target
 
 
 def _check(db: sqlite3.Connection) -> None:
@@ -215,9 +216,9 @@ def _quiescent(db: sqlite3.Connection, version: int) -> None:
         )
     if version >= 19:
         checks += (("delivery_ext_transients WHERE state IN ('writing','cleanup')", "unfinished transient payload operation"),)
-        # v36 -> v37 only adds a capture table. Review bindings, staged bytes
+        # Upgrades from v36 and v37 only add tables. Review bindings, staged bytes
         # and delivery receipts remain valid for an authorized retry.
-        if (version, TARGET_VERSION) != (36, 37):
+        if version < 36:
             checks += (("delivery_ext_reviews WHERE completed_at IS NULL", "unfinished independent review"),)
     if version >= 18:
         checks += (("admission_runs WHERE state='running'", "unfinished admission inference"),)
@@ -720,12 +721,14 @@ def _migrate(db: sqlite3.Connection, state: Path, path: Path, *,
         report["changes"].append("isolate retained connector batches by watched source")
     if version<36:
         report["changes"].append("store explicit source links for library bylines")
-    report["changes"].append("record browser capture Save & forward consent and delivery receipts")
+    report["changes"].append("store last known platform names by collection and endpoint")
+    if version < 37:
+        report["changes"].append("record browser capture Save & forward consent and delivery receipts")
     outstanding=db.execute("SELECT count(*) FROM consumer_deliveries WHERE state='leased'").fetchone()[0] if version<23 else 0
     if outstanding:
         report["changes"].append("return outstanding consumer leases to the pending queue without changing subscriptions")
     report["leases_requeued"]=outstanding
-    if (version, TARGET_VERSION) == (36, 37):
+    if version >= 36:
         pending = dict(db.execute("""SELECT CASE
             WHEN disposition='delivery' THEN 'forward'
             WHEN json_extract(result,'$.save_and_forward')=1 THEN 'save_and_forward'
@@ -770,7 +773,7 @@ def _migrate(db: sqlite3.Connection, state: Path, path: Path, *,
             _upgrade_rss_watches(db,old[27])
         # For the table-only upgrade reuse the preflight digest and check
         # all original tables once, after the final DDL.
-        table_only = (version, TARGET_VERSION) == (36, 37)
+        table_only = version >= 36
         if not table_only:
             preserved_tables = _tables(db)
             preserved_digest = _data_digest(db, preserved_tables)
@@ -805,7 +808,9 @@ def _migrate(db: sqlite3.Connection, state: Path, path: Path, *,
             db.execute("ALTER TABLE sources ADD COLUMN "+SOURCE_RESEARCH_PRIORITY_COLUMN)
         if version<36:
             db.execute(target["source_library_bylines"][2])
-        db.execute(target["capture_archive_forwards"][2])
+        if version < 37:
+            db.execute(target["capture_archive_forwards"][2])
+        db.execute(target["endpoint_profiles"][2])
         # A retained transient was already explicitly approved for delivery.
         # The audit excerpt alone never creates a hold or reconstructs payloads.
         if version < 31:

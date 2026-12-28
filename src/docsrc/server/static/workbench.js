@@ -1234,7 +1234,8 @@ const desk=(()=>{
   function tableView(parent,item,state,sources){
     const kind=item.definition.kind,desired=editableConnectorDefinition(item).settings[watchMemberField(kind)];
     const columns=[
-      ["Source",s=>isFeedKind(kind)?rssFeedName(s.endpoint):connectorHandle(s)||s.endpoint],
+      ["Source",s=>isFeedKind(kind)?rssFeedName(s.endpoint,kind):
+        kind==="twitter"?sourceEndpointName(twitterEndpoint(s)):connectorHandle(s)||s.endpoint],
       ["Status",s=>s.queued_addition?"Queued":s.protected?"Protected":s.error_code?"Failed":s.pending_batch?"Pending":!s.enabled||!item.enabled?"Paused":
         s.backend_active||item.progress?.account===s.author_url&&["discovering","admitting"].includes(item.progress.phase)?"Polling":s.overdue_seconds>0?"Live poll overdue":s.live_status==="initial_backfill"?"Initial backfill":"Enabled"],
       ["Last live check",s=>s.live_checked_at],

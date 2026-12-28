@@ -12,6 +12,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from html.parser import HTMLParser
 import json
+import sqlite3
 from threading import Lock
 import time
 import unicodedata
@@ -21,6 +22,8 @@ from docsrc.acquisition import network
 from docsrc.acquisition.author_urls import YOUTUBE_CHANNEL_ID, youtube_channel_locator
 from docsrc.acquisition.media_native import youtube_channel_profile
 from docsrc.core.commands import CoreError
+from docsrc.core.collections import require_collection_writable
+from docsrc.core.source_directory import endpoints, save_endpoint_profile
 from docsrc.acquisition.tweet_fetch import live_media_extension
 from docsrc.acquisition.tweet_timeline import HOST, account_created, account_statuses, author_handle, provider_author_url
 
@@ -186,9 +189,11 @@ class SourceProfileCache:
         self._entries: OrderedDict[tuple, _Entry] = OrderedDict()
         self._executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="docsrc-source-profile")
         self._closed = False
+        self._updates: dict[tuple[str, str, str], dict] = {}
+        self._next_scan = 0.0
 
     def _settle(self, now: float) -> None:
-        for entry in self._entries.values():
+        for key, entry in self._entries.items():
             if entry.pending is None or not entry.pending.done():
                 continue
             try:
@@ -200,8 +205,43 @@ class SourceProfileCache:
                     if field in entry.value and field not in result:
                         result[field] = entry.value[field]
                 entry.value = result
+                if key[1] in {"youtube", "twitter"} and result.get("display_name"):
+                    self._updates[key] = result
             entry.ready_at = now + (SUCCESS_TTL if result else FAILURE_TTL)
             entry.pending = None
+
+    def flush(self, db: sqlite3.Connection) -> None:
+        """Only the service writer touches SQLite. Never hold the cache lock during a write."""
+        with self._lock:
+            self._settle(time.monotonic())
+            updates = self._updates
+            self._updates = {}
+        if not updates:
+            return
+        try:
+            with db:
+                for key, profile in updates.items():
+                    save_endpoint_profile(db, *key, profile)
+        except Exception:
+            with self._lock:
+                self._updates = {**updates, **self._updates}
+            raise
+
+    def maintain(self, db: sqlite3.Connection) -> None:
+        """Backfill tracked channels even when no browser is open, using the shared bounded pool."""
+        self.flush(db)
+        now = time.monotonic()
+        if now < self._next_scan:
+            return
+        self._next_scan = now + 60
+        for collection, definition in db.execute("""SELECT collection,definition FROM connector_instances
+                WHERE json_extract(definition,'$.kind')='youtube'
+                AND collection NOT IN (SELECT collection FROM collection_transfers)"""):
+            channels = [{"platform": ep.platform, "locator": ep.locator, "status": "monitoring"}
+                        for ep in endpoints(json.loads(definition))]
+            result = self.profiles(collection, {"items": [{"endpoints": channels}]}, db=db)
+            if result["pending"]:
+                self._next_scan = now + 1
 
     def twitter_counts(self, collection: str) -> dict[str, int]:
         """Read cached public counts only. Never enqueue a profile request here."""
@@ -219,9 +259,16 @@ class SourceProfileCache:
                     for (scope,platform,locator),entry in self._entries.items()
                     if scope==collection and platform=="twitter" and entry.value.get("display_name")}
 
-    def profiles(self, collection: str, directory: dict, *, platform: str | None = None) -> dict:
+    def profiles(self, collection: str, directory: dict, *, platform: str | None = None,
+                 db: sqlite3.Connection | None = None) -> dict:
         """Read immediately, scheduling bounded work for tracked endpoints."""
         selected_platform = platform
+        fresh = set()
+        if db is not None:
+            require_collection_writable(db, collection)
+            fresh = {r[0] for r in db.execute("""SELECT locator FROM endpoint_profiles
+                WHERE collection=? AND platform='youtube' AND checked_at>?""",
+                (collection, time.time() - SUCCESS_TTL))}
         now = time.monotonic()
         items, pending = [], False
         with self._lock:
@@ -245,6 +292,8 @@ class SourceProfileCache:
                         key = (collection, platform, origin)
                         request = origin
                     elif platform == "youtube":
+                        if locator in fresh:
+                            continue
                         try:
                             if not YOUTUBE_CHANNEL_ID.fullmatch(youtube_channel_locator(locator)):
                                 continue
@@ -283,7 +332,17 @@ class SourceProfileCache:
                     pending |= tracked and entry.pending is not None
                     if entry.value:
                         items.append({"platform": platform, "locator": locator, **entry.value})
-        return {"items": items, "pending": pending}
+        # Feed titles and verified channel titles take precedence over stale memory
+        # or a handle-only lookup. Preserve transient icons and X profile details.
+        by_key = {(item["platform"], item["locator"]): item for item in items}
+        for saved in directory.get("profiles", []):
+            key = saved["platform"], saved["locator"]
+            if selected_platform and key[0] != selected_platform:
+                continue
+            if key[0] == "twitter" and key in by_key:
+                continue
+            by_key[key] = {**by_key.get(key, {}), **saved}
+        return {"items": list(by_key.values()), "pending": pending}
 
     def close(self):
         with self._lock:

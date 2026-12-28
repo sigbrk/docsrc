@@ -1761,7 +1761,7 @@ setInterval(()=>{
 function connectorErrorSource(error){
   const source=error?.author_url||error?.author_key;
   if(!source)return null;
-  if(isFeedKind(error.kind))return source.includes("://")?rssFeedName(source):source;
+  if(isFeedKind(error.kind))return source.includes("://")?rssFeedName(source,error.kind):source;
   if(source.includes("://"))return connectorHandle({author_url:source});
   return error.kind==="twitter"?"@"+source:error.kind==="youtube"?youtubeChannelName({channel_id:source}):source;
 }
@@ -4234,7 +4234,7 @@ function syncConnectorProgressNotices(items){
       if(job.status!=="running"&&!progressNotices.has(key))continue;
       const status=source.protected&&job.status==="running"?"On hold · protected":archiveProgressStatus(item,job),waiting=job.status==="running"&&status!=="Running";
       const saved=job.recovery?recoverySummary(job.counts):formatNumber(job.counts.saved)+" saved";
-      const title="Archiving "+(item.definition.kind==="twitter"?connectorHandle(source):rssFeedName(source.endpoint));
+      const title="Archiving "+(item.definition.kind==="twitter"?connectorHandle(source):rssFeedName(source.endpoint,item.definition.kind));
       progressNotice(key,title,{state:waiting?"waiting":job.status,detail:status+" · "+saved,
         at:job.status==="paused"?job.paused_at:latestArchiveEvent(job)});
       const notice=progressNotices.get(key);if(notice)notice.jobId=job.job_id;
@@ -4323,7 +4323,7 @@ function archiveControls(tools,item,source,desired){
 }
 let connectorProfileRequest=null,connectorProfileTimer=null;
 function twitterEndpoint(author){
-  return {platform:"twitter",locator:author.author_url.toLowerCase()};
+  return {platform:"twitter",locator:author.author_url.toLowerCase(),label:"@"+author.author_url.split("/").pop()};
 }
 // Remember just the creation date for this monitored account, so a service
 // restart or partial profile response cannot remove a known archive target.
@@ -4389,6 +4389,7 @@ async function refreshConnectors({background=false}={}){
     if(!Array.isArray(data.items))throw Error("Invalid connector status.");
     // New forms can use current source metadata while the visible list waits.
     connectorSourceChoices=data.source_choices||[];
+    seedSourceProfiles(data.profiles);
     // The reader can start scrolling after the status request is sent.
     if(background&&connectorViewportMoving())return;
     const items=data.items.map(next=>newestConnectorSnapshot(connectorItems.find(item=>item.generation===next.generation),next));
@@ -4541,6 +4542,7 @@ async function connectors() {
   connectorArchiveQuotas=data.archive_quotas||[];
   setTwexReady(data.twexapi_ready);
   connectorSourceChoices=data.source_choices||[];
+  seedSourceProfiles(data.profiles);
   syncConnectorProgressNotices(connectorItems);
   connectorSignature="";
   renderConnectorScheduler(data.scheduler);
@@ -7018,6 +7020,7 @@ function connectorDisplaySignature(items){
       due_state:dueState(item),authors:item.authors?.map(a=>({...a,provider_next_at:future(a.provider_next_at),due_state:dueState(a),
         caption_ready:a.caption_queue?.map(upload=>Date.parse(upload.eligible_at)<=connectorNow(item))})),
       twitter_totals:item.definition.kind==="twitter"?item.authors.map(a=>sourceProfile(twitterEndpoint(a))):null,
+      feed_names:isFeedKind(item.definition.kind)?item.authors.map(a=>rssFeedName(a.endpoint,item.definition.kind)):null,
       youtube_profiles:item.definition.kind==="youtube"?editableConnectorDefinition(item).settings.channels.map(a=>sourceProfile(youtubeEndpoint(a))):null};
   });
   return JSON.stringify([view,twexReady,connectorClassifier?.revision,[...connectorBusy],[...connectorControlsBusy],
@@ -8205,7 +8208,7 @@ function renderConnectorsContent(items,force=false){
       function renderQueuedAuthor(queued){
         const a=append(queued.enabled?group:pausedGroup,"section","");a.className="watched-author";
         a.dataset.author=queued.author_url;a.dataset.undoKey="author:"+item.generation+":"+queued.author_url;
-        const {header:authorHeader,identity:heading}=panelHeading(a,"@"+queued.author_url.split("/").pop());
+        const {header:authorHeader,identity:heading}=panelHeading(a,sourceEndpointName(twitterEndpoint(queued)));
         badge(heading,"Addition queued","warn");
         filtered.sourceBadges(heading,queued);
         const tools=watchEditControl(item,queued,a,authorHeader).parentElement;
@@ -8221,7 +8224,7 @@ function renderConnectorsContent(items,force=false){
         if(author.queued_addition){renderQueuedAuthor(author);continue;}
         const a=append(author.enabled?group:pausedGroup,"section","");a.className="watched-author";
         a.dataset.author=author.author_url;a.dataset.undoKey="author:"+item.generation+":"+author.author_url;
-        const {header:authorHeader,identity:heading}=panelHeading(a,"@"+author.author_url.split("/").pop());
+        const {header:authorHeader,identity:heading}=panelHeading(a,sourceEndpointName(twitterEndpoint(author)));
         const authorEdit=watchEditControl(item,author,a,authorHeader);
         const authorProgress=author.progress||(progress.account===author.author_url&&(running||item.pending_batch)?progress:null);
         const localAuthor=author.backend_active||connectorPollAuthor.get(item.generation)===author.author_url;
@@ -8305,7 +8308,7 @@ function renderConnectorsContent(items,force=false){
       for(const channel of orderWatchMembers(filtered.visible,memberOrder)){
         const section=append(channel.enabled?group:pausedGroup,"section","");section.className="watched-author";
         section.dataset.author=channel.author_url;section.dataset.undoKey="author:"+item.generation+":"+channel.author_url;
-        const name=rss?rssFeedName(channel.endpoint):reddit?connectorHandle(channel):youtubeChannelName(channel);
+        const name=rss?rssFeedName(channel.endpoint,definition.kind):reddit?connectorHandle(channel):youtubeChannelName(channel);
         const {header,identity:heading}=panelHeading(section,name);
         const channelProgress=channel.progress||(progress.account===channel.author_url&&(running||item.pending_batch)?progress:null);
         const localChannel=connectorPollAuthor.get(item.generation)===channel.author_url;
@@ -14406,7 +14409,15 @@ const sourceProfileCaches=new Map();
 const SOURCE_PROFILE_SUCCESS_MS=24*60*60*1000,SOURCE_PROFILE_FAILURE_MS=15*60*1000;
 const SOURCE_PROFILE_SCOPE_LIMIT=4,SOURCE_PROFILE_CACHE_LIMIT=1024;
 const sourceProfileKey=endpoint=>JSON.stringify([endpoint.platform,endpoint.platform==="twitter"?endpoint.locator.toLowerCase():endpoint.locator]);
-const sourceProfile=endpoint=>sourceProfileCaches.get(undoScope())?.get(sourceProfileKey(endpoint))?.profile||{};
+// Saved names belong to the directory snapshot, outside the bounded icon/bio cache.
+const savedSourceProfiles=new WeakMap();
+function sourceProfile(endpoint){
+  const cache=sourceProfileCaches.get(undoScope()),key=sourceProfileKey(endpoint);
+  const saved=savedSourceProfiles.get(cache)?.get(key),live=cache?.get(key)?.profile;
+  if(!saved)return live||{};
+  if(!live)return saved;
+  return endpoint.platform==="twitter"?{...saved,...live}:{...live,...saved};
+}
 function sourceProfileCache(scope){
   const cache=sourceProfileCaches.get(scope)||new Map();
   sourceProfileCaches.delete(scope);sourceProfileCaches.set(scope,cache);
@@ -14414,9 +14425,15 @@ function sourceProfileCache(scope){
     sourceProfileCaches.delete(sourceProfileCaches.keys().next().value);
   return cache;
 }
+function seedSourceProfiles(profiles){
+  if(!profiles)return;
+  savedSourceProfiles.set(sourceProfileCache(undoScope()),new Map(profiles.map(item=>[sourceProfileKey(item),item])));
+}
 function sourceProfileKeys(endpoints){
+  const saved=savedSourceProfiles.get(sourceProfileCaches.get(undoScope()));
   return new Set(endpoints.filter(ep=>ep.status!=="removed"&&(
-    ["twitter","youtube"].includes(ep.platform)||ep.platform==="rss"&&sourceEndpointBrand(ep)==="rss"
+    ep.platform==="twitter"||ep.platform==="youtube"&&!saved?.has(sourceProfileKey(ep))||
+    ep.platform==="rss"&&sourceEndpointBrand(ep)==="rss"
   )).map(sourceProfileKey));
 }
 function sourceProfilesFresh(cache,keys,now=Date.now()){
@@ -14498,7 +14515,9 @@ function sourceEndpointIcon(endpoint,metadata){
   }
   return sourcePlatformIcon(brand);
 }
-function rssFeedName(locator){
+function rssFeedName(locator,platform){
+  const title=platform&&sourceProfile({platform,locator}).display_name;
+  if(title)return title;
   const source=connectorSourceChoices.find(s=>s.endpoints.includes(locator));
   if(source?.name)return source.name;
   try{
@@ -14542,7 +14561,7 @@ function connectorFinderEntries({items=connectorItems,choices=connectorSourceCho
         const source=byId.get(member.source_identity?.id)||byLocator.get(key);
         const endpoint={platform:kind,locator:kind==="twitter"?key:locator,label:kind==="twitter"?"@"+locator.split("/").pop():kind==="reddit"?"u/"+locator.split("/").pop():locator};
         const endpointName=local?sourceEndpointName(endpoint):kind==="youtube"?locator.split("/").pop():endpoint.label;
-        const name=kind==="pubmed"?(source?.name||locator):isFeedKind(kind)?(source?.name||endpointName):endpointName;
+        const name=kind==="pubmed"?(source?.name||locator):isFeedKind(kind)?(local&&sourceProfile(endpoint).display_name||source?.name||endpointName):endpointName;
         const profileUrl=local?sourceEndpointUrl(endpoint):locator;
         const secondary=[provider,...(source?.name&&source.name!==name?[source.name]:[]),profileUrl].filter((x,i,a)=>x&&x!==name&&a.indexOf(x)===i).join(" · ");
         entries.push({key:identity,name,secondary,kind,generation:item.generation,author_key:watch?locator:null,
@@ -14765,6 +14784,7 @@ async function loadSourceDirectory(){
     sourceDirectoryRefreshPending=true;
     return;
   }
+  seedSourceProfiles(data.profiles);
   sourceDirectoryItems=data.items;sourceCategoryRevisions=data.category_revisions;
   preserveViewport(()=>{updateSourceCategoryFilter();renderSourceDirectory();});
   void refreshSourceProfiles(epoch,collection);
@@ -15004,6 +15024,7 @@ function renameSourceCategory(label,key){
       const data=await call("/api/v2/sources/rename-category",{key,name:requested,revision});
       if(collection!==selectedCollection)return;
       const selected=field("source-directory-category").value==="tag:"+key;
+      seedSourceProfiles(data.profiles);
       sourceDirectoryItems=data.items;sourceCategoryRevisions=data.category_revisions;sourceDirectoryRename=null;
       preserveViewport(()=>{
         setSourceDirectoryEditing(false);updateSourceCategoryFilter();
