@@ -407,6 +407,7 @@ class TimelinePage:
     newest: str | None = None
     metrics: dict | None = None
     eligible_times: tuple[int,...] = ()
+    eligible_head_ids: tuple[str,...] = ()
     # Provider order is not guaranteed (e.g. pinned posts), so do not claim
     # complete history or stop solely because an old date appeared.
 
@@ -557,6 +558,8 @@ def _decode_page(raw: bytes, response: dict, metrics: dict, *, handle: str, begi
     other=outside=duplicates=before=0
     oldest_eligible=None
     eligible_times=set()
+    eligible_head_ids=set()
+    newest_eligible=None
     # TwexAPI normalization already removed disabled reposts and null rows.
     # FxTwitter rows pass through these filters in the loop below.
     filtered=metrics["filtered_reposts"] if isinstance(raw,TweetResponse) else 0
@@ -624,6 +627,13 @@ def _decode_page(raw: bytes, response: dict, metrics: dict, *, handle: str, begi
             usable.add(sid)
             if published<end:
                 eligible_times.add(int(published.timestamp()))
+                # Compare the newest eligible IDs even outside the intake window.
+                # A pinned post or a repost must not stand in for the author’s head.
+                if newest_eligible is None or published>newest_eligible:
+                    newest_eligible=published
+                    eligible_head_ids.clear()
+                if published==newest_eligible:
+                    eligible_head_ids.add(sid)
             if published<end and (oldest_eligible is None or published<oldest_eligible):
                 oldest_eligible=published
         if published<begin:
@@ -683,7 +693,7 @@ def _decode_page(raw: bytes, response: dict, metrics: dict, *, handle: str, begi
     page=TimelinePage(tuple(entries),bottom,len(results),other,outside,page_digest,
                       all_before,len(usable),has_older,
                       signature=signature, newest=metrics.get("newest"), metrics=metrics,
-                      eligible_times=tuple(sorted(eligible_times)),
+                      eligible_times=tuple(sorted(eligible_times)),eligible_head_ids=tuple(sorted(eligible_head_ids)),
                       filtered_page=provider=="twexapi" and response.get("filtered_page") is True,
                       billable_rows=response.get("billable_rows",0) if provider=="twexapi" else 0)
     if bottom is not None and bottom==cursor:

@@ -45,7 +45,8 @@ def profile_total(model):
     return None
 
 
-def _upgrade(model):
+def upgrade_recovery(model):
+    """Restore unresolved checks from earlier versions without inventing post IDs."""
     # The old flag was set even for a productive check. Only a quiet result
     # counts as the first unsuccessful verification of an existing episode.
     if model.pop("checked_episode",False) and model.get("quiet") and model.get("verified_at"):
@@ -54,11 +55,47 @@ def _upgrade(model):
         model.setdefault("reason","unchanged")
         model["verified_count"]=profile_total(model)
 
+    # Old versions dropped the failure reason and quiet-check counter on a
+    # stale HTTP 200. Only automatic quiet episodes stored verified_count.
+    if (model.get("quiet") and model.get("verified_at") and "verified_count" in model
+            and model.get("unchanged") and not model.get("suspect_since")):
+        model.update(suspect_since=model["verified_at"],reason="failed_head",
+                     quiet_checks=1,fx_recovery="unconfirmed")
+    if model.get("suspect_since") and (model.get("reason")=="failed_head" or model.get("quiet_checks")):
+        model.setdefault("fx_recovery","failed" if model.get("reason")=="failed_head" else "unconfirmed")
 
-def observe(state, window, page, profile_count, now, *, late, capped=False):
+
+def _recovery(model,window,page,previous,advanced):
+    """Only a fresh FxTwitter first page can end an active recovery."""
+    if window["pages"] or (page.live_page or {}).get("request_cursor_id"):
+        return False
+    checking=window.get("spot_check")
+    if checking and model.get("suspect_since"):
+        model.setdefault("fx_recovery","unconfirmed")
+    if not model.get("fx_recovery"):
+        return False
+    latest=max(page.eligible_times,default=None)
+    ids=page.eligible_head_ids
+    if page.listing_backend=="twexapi":
+        if ids and latest is not None and (previous is None or latest>=previous):
+            model["twex_head"]={"at":latest,"ids":list(ids)}
+        return False
+    if checking or page.listing_backend!="fxtwitter":
+        return False
+    proof=model.get("twex_head")
+    matched=(proof and latest==proof["at"] and latest==previous and set(proof["ids"]).issubset(ids))
+    if not advanced and not matched:
+        model["fx_recovery"]="empty" if latest is None else "stale"
+        return False
+    model.pop("fx_recovery")
+    model.pop("twex_head",None)
+    return True
+
+
+def observe(state, window, page, profile_count, now, *, late):
     """Commit a validated live page with its ready batch. Never sample archive work."""
     model=state.setdefault("freshness",{})
-    _upgrade(model)
+    upgrade_recovery(model)
     dates=model.get("dates",[])
     previous=_head(state)
     dates=sorted(set(dates).union(page.eligible_times))
@@ -67,11 +104,12 @@ def observe(state, window, page, profile_count, now, *, late, capped=False):
     model["dates"]=dates[-MAX_SAMPLE:]
     advanced=bool(dates and (previous is None or dates[-1]>previous))
     checking=window.get("spot_check")
-    # A productive paid check closes the content gap, but it cannot establish
-    # that a failing FxTwitter endpoint is working again.
-    failed_head=model.get("reason")=="failed_head"
-    if advanced or (checking and late):
-        for key in ("suspect_since","reason","quiet_checks","verified_count","profile_rise","profile_delta","quiet","empty","unchanged"):
+    recovered=_recovery(model,window,page,previous,advanced)
+    if advanced or recovered or (checking and late):
+        if not model.get("fx_recovery"):
+            model.pop("suspect_since",None)
+            model.pop("reason",None)
+        for key in ("quiet_checks","verified_count","profile_rise","profile_delta","quiet","empty","unchanged"):
             model.pop(key,None)
         if profile_count is not None:
             model["profile_count"]=profile_count
@@ -98,17 +136,13 @@ def observe(state, window, page, profile_count, now, *, late, capped=False):
     if checking:
         model.update(verified_at=stamp(now),missed=late,quiet=not late and not advanced,
                      inconclusive=not page.eligible_times)
-        if capped and failed_head and not model.get("suspect_since"):
-            model.update(suspect_since=stamp(now),reason="failed_head")
         if model["quiet"] and model.get("suspect_since"):
             model["quiet_checks"]=min(3,model.get("quiet_checks",0)+1)
             model["verified_count"]=profile_total(model)
             model.pop("profile_rise",None)
         return
-    if advanced:
+    if advanced or recovered or model.get("fx_recovery"):
         return
-    if failed_head and state.get("last_timeline_backend")=="twitter":
-        model.pop("quiet_checks",None)
     model["unchanged"]=model.get("unchanged",0)+1
     model["empty"]=model.get("empty",0)+1 if empty else 0
     head=_head(state)
@@ -251,7 +285,7 @@ def catchup_info(state,config,account):
 
 def check_at(state, delay: int, maximum: int = 168):
     model=state.get("freshness",{})
-    _upgrade(model)
+    upgrade_recovery(model)
     since=model.get("suspect_since")
     if not since or not delay:
         return None
@@ -264,7 +298,7 @@ def check_at(state, delay: int, maximum: int = 168):
 
 def describe(state, now):
     model=state.get("freshness",{})
-    _upgrade(model)
+    upgrade_recovery(model)
     head=_head(state)
     age=max(0,int(now.timestamp())-head) if head is not None else None
     count,intervals,span,limits=_cadence(model)
@@ -284,5 +318,5 @@ def describe(state, now):
         status="protected"
     return dict(status=status,samples=count,intervals=intervals,span_seconds=span,age_seconds=age,
                 latest_at=stamp(datetime.fromtimestamp(head,timezone.utc)) if head is not None else None,
-                **limits,**{key:model[key] for key in ("reason","suspect_since","profile_delta","verified_at","empty_since",
+                **limits,**{key:model[key] for key in ("fx_recovery","reason","suspect_since","profile_delta","verified_at","empty_since",
                     "attempted_at","missed","inconclusive") if key in model})

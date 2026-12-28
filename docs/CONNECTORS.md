@@ -333,6 +333,20 @@ work. A shorter cap can bring a check forward on a slow polling schedule.
 If necessary the scheduler tries FxTwitter halfway between paid checks to
 detect recovery. Each paid check uses credits even on an empty result.
 
+In **Sources → author → Live monitoring**, **Recovery mode** means FxTwitter
+has yet to demonstrate recovery. **FxTwitter timeline** shows the latest
+failure or stale response. **Next TwexAPI verification** shows the remaining
+wait. Hover over the time for the exact deadline. A pending catch-up has its
+own schedule and cursor.
+
+A successful empty or stale first page keeps recovery active. To end it,
+FxTwitter must return a newer eligible post or match the newest eligible
+post IDs confirmed by TwexAPI, including ties. The comparison includes posts
+outside the current intake window. Archive pages and older catch-up pages
+cannot confirm recovery. Existing authors reuse saved evidence on upgrade.
+If the previous version retained a failed check but no matching IDs, the
+card shows **Recovery unconfirmed** until the next observation.
+
 On FxTwitter, repeated failures to load the first page
 after a completed live check can also indicate a gap. Verification waits for the
 same delay and never replaces a continuation or a retained intake batch.

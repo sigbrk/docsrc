@@ -2675,9 +2675,55 @@ class TwexTest(unittest.TestCase):
                 source=self.s.run_due(LOCAL_OWNER)[0]["authors"][0]
             self.assertEqual(source["freshness"]["check_at"],archive.stamp(self.now+timedelta(hours=1)))
             self.assertEqual(self.calls.count(twex.PAGE),hour+1)
-        self.now+=timedelta(minutes=30)
-        recovered=self.s.run_due(LOCAL_OWNER)[0]["authors"][0]
+        # The last Twex page was older. Keep the strongest paid evidence
+        # across restarts and compare eligible IDs even outside intake.
+        confirmed=due+timedelta(hours=2,minutes=-1)
+        for result,reason in [(page(),"empty"),(page(node(42)),"stale"),
+                              (page(node(501,date=confirmed)),"stale")]:
+            self.now+=timedelta(minutes=5)
+            self.s.get=lambda *_:result
+            source=self.s.poll(LOCAL_OWNER,item["id"])["authors"][0]
+            self.assertEqual(source["freshness"]["fx_recovery"],reason)
+            self.assertEqual(source["freshness"]["check_at"],archive.stamp(due+timedelta(hours=4)))
+        self.now=due+timedelta(hours=4)
+        self.assertEqual(self.s.due(backend="twexapi"),[item["id"]])
+        self.s.run_due(LOCAL_OWNER)
+        self.assertEqual(self.calls.count(twex.PAGE),5)
+        self.s=Scheduler(self.s.library,get=lambda *_:page(node(500,date=confirmed)),clock=lambda:self.now)
+        self.now+=timedelta(minutes=5)
+        recovered=self.s.poll(LOCAL_OWNER,item["id"])["authors"][0]
         self.assertIsNone(recovered["freshness"]["check_at"])
+        self.assertNotIn("fx_recovery",recovered["freshness"])
+
+    def test_freshness_legacy_dropped_failure_needs_newer_fx_head(self):
+        self.s.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="from_now",
+            settings={"backend":"fxtwitter","verification_hours":1,"verification_max_hours":1,
+                "verification_scope":"all","accounts":[{"author_url":"https://x.com/Fixture",
+                "media":"none","include_thread":False}]}))
+        self.s.get=lambda *_:page(node(81,date=NOW+timedelta(minutes=2)))
+        self.poll()
+        root=json.loads(self.db.execute("SELECT counts FROM connector_runtime").fetchone()[0])
+        member=root["author_schedule"]["https://x.com/fixture"]
+        member["freshness"].update(verified_at=archive.stamp(self.now),quiet=True,
+            verified_count=None,unchanged=1,inconclusive=True)
+        member["due_at"]=archive.stamp(self.now+timedelta(hours=4))
+        with self.db:
+            self.db.execute("UPDATE connector_runtime SET counts=?,due_at=?",(json.dumps(root),member["due_at"]))
+        recover_interrupted_polls(self.db)
+        saved=self.db.execute("SELECT counts,due_at FROM connector_runtime").fetchone()
+        self.assertEqual(saved["due_at"],archive.stamp(self.now+timedelta(hours=1)))
+        self.assertIn("fx_recovery",json.loads(saved["counts"])["author_schedule"]["https://x.com/fixture"]["freshness"])
+        self.s=Scheduler(self.s.library,get=self.s.get,clock=lambda:self.now)
+        status=self.s.list(LOCAL_OWNER)[0]["authors"][0]["freshness"]
+        self.assertEqual(status["fx_recovery"],"unconfirmed")
+        self.assertEqual(status["check_at"],archive.stamp(self.now+timedelta(hours=1)))
+        self.assertEqual(self.poll()["authors"][0]["freshness"]["fx_recovery"],"stale")
+        self.now+=timedelta(minutes=5)
+        self.s.get=lambda *_:page(node(82,date=self.now-timedelta(minutes=1)))
+        status=self.s.poll(LOCAL_OWNER,"reference-twitter")["authors"][0]["freshness"]
+        self.assertNotIn("fx_recovery",status)
+        self.assertIsNone(status["check_at"])
+        self.assertFalse(self.calls)
 
     def test_freshness_fx_automatic_verification_survives_repeated_errors(self):
         item=self.s.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="from_now",
@@ -2786,7 +2832,12 @@ class TwexTest(unittest.TestCase):
         self.assertEqual(resumed["live_totals"]["staged"],4)
         self.assertEqual(resumed["last_completed_end"],checked["live_checked_at"])
         self.assertNotIn("catchup",resumed["freshness"])
-        self.assertEqual(resumed["effective_backend"],"twitter")
+        # The older cursor finished after the next head check became due.
+        # Failed FxTwitter reads cannot clear that check.
+        self.assertEqual(resumed["effective_backend"],"twexapi")
+        self.assertLessEqual(resumed["freshness"]["check_at"],archive.stamp(self.now))
+        self.poll()
+        self.assertEqual(cursors,[None,"private-1","private-2",None])
         self.assertNotIn(twex.SEARCH,self.calls)
 
     def test_live_totals_accumulate_repeats_and_seed_old_installations_once(self):

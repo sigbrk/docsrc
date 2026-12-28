@@ -272,7 +272,7 @@ def schedule_verification(config,account,state,now):
     model=state.get("freshness",{})
     # If paid checks would occupy every poll, leave a free retry between
     # checks so FxTwitter can demonstrate recovery and end the episode.
-    if (model.get("reason")=="failed_head" and model.get("verified_at")
+    if (model.get("fx_recovery") and model.get("verified_at")
             and state.get("last_timeline_backend")=="twexapi" and state["due_at"]>=ready):
         last=datetime.fromisoformat(model["verified_at"])
         ready=stamp(last+(datetime.fromisoformat(ready)-last)/2)

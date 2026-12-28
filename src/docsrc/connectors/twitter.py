@@ -42,6 +42,7 @@ class TwitterPage(PollResult):
     live_page: dict | None = None
     eligible_times: tuple[int,...] = ()
     listing_backend: str | None = None
+    eligible_head_ids: tuple[str,...] = ()
 
 
 class TwitterAccount(SourceMetadata):
@@ -310,4 +311,4 @@ class TwitterConnector:
                     more=False
         return TwitterPage(discoveries,next_cursor if more else reset,"continuation" if more else "provider_window",
                            page.usable,sample,page.has_older,page.scanned,page.signature,page.filtered_page,summary,
-                           page.eligible_times,(page.metrics or {}).get("listing_backend"))
+                           page.eligible_times,(page.metrics or {}).get("listing_backend"),page.eligible_head_ids)

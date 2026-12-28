@@ -7,6 +7,7 @@ import sqlite3
 from docsrc.acquisition.tweet_identity import live_status_id
 from docsrc.core.staging import _status_date
 from .scheduler import _routed_intake
+from .twitter import TwitterSettings
 from . import twitter_coverage, twitter_freshness, watch_schedule
 from .twitter_debug import _POST_FIELDS, author_state, _token
 
@@ -209,7 +210,25 @@ def seed_freshness(db: sqlite3.Connection) -> None:
             changed=_upgrade_limits(pending["definition"])
         accounts=definition["settings"]["accounts"]
         by_key={watch_schedule.watch_key(a["author_url"],"twitter"):a for a in accounts}
+        recovery_config=None
         for key,state in states.items():
+            model=state.get("freshness",{})
+            if model and not model.get("fx_recovery"):
+                twitter_freshness.upgrade_recovery(model)
+                if model.get("fx_recovery") and key in by_key:
+                    changed=True
+                    # A cleared episode may have left a slow routine poll in
+                    # the queue. Restore the earlier deadline without a fetch.
+                    if recovery_config is None:
+                        recovery_config=TwitterSettings.model_validate(definition["settings"])
+                    account=next(a for a in recovery_config.accounts if watch_schedule.member_key(a)==key)
+                    if account.enabled and model.get("verified_at"):
+                        previous=state["due_at"]
+                        watch_schedule.schedule_verification(recovery_config,account,state,
+                            datetime.fromisoformat(model["verified_at"]))
+                        if state["due_at"]<previous:
+                            db.execute("UPDATE connector_runtime SET due_at=min(due_at,?) WHERE instance_id=?",
+                                       (state["due_at"],row["id"]))
             if twitter_freshness.upgrade_tail(state):
                 changed=True
             if "coverage_intervals" not in state or not state.get("coverage_providers_seeded"):

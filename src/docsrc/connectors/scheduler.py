@@ -2245,9 +2245,8 @@ class Scheduler:
                     cached=self.twitter_counts(lease.definition.collection) if self.twitter_counts else {}
                     if lease.author_key in cached:
                         target["statuses_count"]=cached[lease.author_key]
-                    selected=ws.settings(lease.definition) if lease.spot_check else None
                     twitter_freshness.observe(target,accounting["window"],result,cached.get(lease.author_key),
-                        self.clock(),late=late,capped=selected is not None and selected.verification_capped(selected.accounts[0]))
+                        self.clock(),late=late)
                 else:
                     twitter_freshness.add_history(target.setdefault("freshness",{}),result.eligible_times)
                 twitter_health.record_efficiency(accounting,self.clock(),pages=1,new_posts=len(fresh),
@@ -3108,6 +3107,7 @@ class Scheduler:
                             model=member.setdefault("freshness",{})
                             model.setdefault("suspect_since",window["failed_head"])
                             model.setdefault("reason","failed_head")
+                            model["fx_recovery"]="failed"
                         window.setdefault("failed_head",_stamp(now))
                         author=selected.accounts[0]
                         if selected.verification_capped(author) and not member.get("verification_tail"):

@@ -1824,7 +1824,10 @@ async function assertArchiveHttpInspector(page,publication){
             lookups:2000,search_results:666,daily:{combined:500},days:{combined:20}}};
         if(showFallback){
           const item=data.items[0],source=item.authors[0],reason="TwexAPI HTTP 401";
-          source.freshness={status:"suspected",reason:"empty",can_verify:!!balance,samples:32,catchup_pages:3};
+          source.configured_backend="fxtwitter";
+          source.enabled=item.enabled=true;
+          source.freshness={status:"suspected",reason:"empty",can_verify:!!balance,samples:32,catchup_pages:3,
+            fx_recovery:"empty",verification_hours:1,check_at:new Date(Date.now()+1800000).toISOString()};
           source.live_totals={saved:1068,replayed:31,pending:2};
           source.discovery={latest_published_at:new Date(Date.now()-330*60000).toISOString(),
             latest_observed_at:new Date().toISOString(),latest_origin:"verification"};
@@ -1896,6 +1899,11 @@ async function assertArchiveHttpInspector(page,publication){
       const sourceDialog=card.locator("dialog.source-inspector[open]");
       await sourceDialog.waitFor({timeout:4000});
       assert.ok(await sourceDialog.getByRole("heading",{name:"Live monitoring"}).isVisible());
+      assert.ok(await sourceDialog.getByText("Recovery mode",{exact:true}).isVisible());
+      assert.ok(await sourceDialog.getByText("Stale · no eligible posts",{exact:true}).isVisible());
+      const nextCheck=sourceDialog.locator(".sheet-rows div").filter({hasText:"Next TwexAPI verification"}).locator("time");
+      assert.match(await nextCheck.innerText(),/in \d+ min/);
+      assert.ok(await nextCheck.getAttribute("title"));
       assert.match(await sourceDialog.locator(".live-intake-totals").innerText(),/1.068 saved · 31 already known · 2 pending/);
       await sourceDialog.locator(".sheet-rows").getByText("Possible gap",{exact:true}).waitFor({timeout:2000});
       await sourceDialog.getByRole("button",{name:"Verify freshness",exact:true}).click({timeout:2000});

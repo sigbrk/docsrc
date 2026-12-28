@@ -6061,6 +6061,17 @@ function freshnessInfo(source){
   }
   return {label,tone,reason};
 }
+function nextTwexVerification(item,source){
+  const f=source.freshness||{};
+  if(source.configured_backend==="twexapi")return "TwexAPI is primary";
+  if(!f.verification_hours)return "Off";
+  if(source.protected||!item.enabled||!source.enabled)return "Paused";
+  if(!twexReady)return "API key required";
+  if(item.twexapi?.exhausted)return "Out of credits";
+  if(f.catchup)return f.catchup.blocked?"Catch-up stalled":"After catch-up";
+  if(f.check_at)return slotStamp(f.check_at);
+  return f.fx_recovery?"After current window":"No check scheduled";
+}
 function verificationDue(item,source){
   const at=source.freshness?.check_at;
   if(source.protected)return "On hold";
@@ -7344,18 +7355,25 @@ function inspectXAuthor(panel,card,item,source,{poll,pause,remove,tier,status,in
   liveCounts.title="Live intake including verification and catch-up. Already known counts repeat sightings."+
     (intake.estimated?" Earlier totals use dated intake records. Only the last window’s repeat count was available at upgrade.":"");
   const info=freshnessInfo(source),f=source.freshness||{};
-  const live=authorSnapshot(pair,"Live monitoring",status==="Monitoring"&&source.live_checked_at?"On schedule":status,
-    identity.querySelector(".state-pill")?.dataset.tone,inProgress?"Checking timeline…":checked,next,[
+  const fx=source.configured_backend!=="twexapi"&&f.fx_recovery;
+  const recovering=fx&&item.enabled&&source.enabled&&!source.protected&&f.verification_hours;
+  const fxState=({failed:"Request failed",empty:"Stale · no eligible posts",stale:"Stale · latest post missing",
+    unconfirmed:"Recovery unconfirmed"})[fx];
+  const live=authorSnapshot(pair,"Live monitoring",recovering?"Recovery mode":status==="Monitoring"&&source.live_checked_at?"On schedule":status,
+    recovering?"warn":identity.querySelector(".state-pill")?.dataset.tone,inProgress?"Checking timeline…":checked,next,[
       ["Post freshness",info.label+(f.catchup&&f.catchup_pages>=0?" · "+(f.catchup_pages===0?
         plural(f.catchup.used,"extra page")+" · no limit":f.catchup.used+"/"+f.catchup_pages+" extra pages"):
         f.missed&&["behind","recovered"].includes(f.status)?" · "+plural(f.missed,"late post"):""),info.tone],
       [summary?.catchup?"TwexAPI catch-up":source.window_begin?"Current live window":"Last live window",summary&&!summary.initial_backfill&&!summary.reconcile?
         [plural(summary.pages,"page"),formatNumber(summary.counts?.saved||0)+" saved",
           summary.counts?.replayed&&formatNumber(summary.counts.replayed)+" already known"].filter(Boolean).join(" · "):"—"],
+      ["FxTwitter timeline",fxState||(source.configured_backend==="twexapi"?"Fallback only":"No issue detected"),fx?"warn":null],
+      ["Next TwexAPI verification",nextTwexVerification(item,source)],
       ["Recent activity",source.rate_per_day==null?"—":formatNumber(Math.round(source.rate_per_day*10)/10)+" posts / day"],
       ["Timeline / threads",[timelineProvider(source.effective_backend)||"—",threadPreference(source.thread_policy)].filter(Boolean).join(" / ")]]);
   live.querySelector(".sheet-value").title=liveCheckHelp(source);
   live.querySelector(".sheet-rows dd").title=info.reason;
+  if(fx)live.querySelector(".sheet-rows").children[2].title="FxTwitter needs to return a newer eligible post or match the newest post IDs confirmed by TwexAPI.";
   const discovered=source.discovery?.latest_published_at;
   const latest=append(live,"div",discovered?dateStamp(discovered,"Latest "):latestPostValue(source));
   latest.className="author-latest-discovered sheet-value";
