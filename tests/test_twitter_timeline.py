@@ -670,7 +670,8 @@ class TimelineTest(unittest.TestCase):
             packet=produce(request("none"))
             self.assertEqual(calls,[])
             self.assertIn(b"Media not archived",packet.markdown)
-            self.assertIn(b"Timeline capture",packet.markdown)
+            self.assertNotIn(b"Timeline capture",packet.markdown)
+            self.assertEqual(packet.coverage,"partial")
             self.assertEqual(len([a for a in packet.assets if a.role=="media"]),0)
             packet=produce(request("images"))
             self.assertEqual(calls,[(PHOTO+"?name=medium",1024)])
@@ -686,6 +687,18 @@ class TimelineTest(unittest.TestCase):
             self.assertFalse(any(a.role=="media" for a in packet.assets))
             self.assertIn(b"Media archive incomplete",packet.markdown)
         self.assertIn("timeline-status.json",[a.name for a in packet.observation_assets])
+
+    def test_single_post_with_thread_lookup_has_no_routine_notice(self):
+        focal=node(42)
+        item,=fetch_page("https://x.com/fixture",begin=BEGIN,end=NOW,include_thread=True,
+            media="none",get=lambda *_:page(focal)).items
+        response=json.dumps({"code":200,"status":focal,"thread":[focal]}).encode()
+        with patch("docsrc.acquisition.tweet.live_http",return_value=response):
+            packet=produce(item.request)
+        self.assertIn(b"Synthetic post 42",packet.markdown)
+        self.assertNotIn(b"Thread capture:",packet.markdown)
+        self.assertNotIn(b"Thread lookup failed",packet.markdown)
+        self.assertEqual(packet.coverage,"partial")
 
     def test_cli_full_thread_default_cursor_resume_and_source_dedup(self):
         focal=node(42)
@@ -715,8 +728,10 @@ class TimelineTest(unittest.TestCase):
                 self.assertEqual(first["coverage"],"continuation")
                 saved=first["items"][0]
                 self.assertEqual(saved["status"],"saved")
-                self.assertIn(b"Synthetic post 41",lib.read_markdown(LOCAL_OWNER,saved["source_id"]))
-                self.assertIn(b"Synthetic post 42",lib.read_markdown(LOCAL_OWNER,saved["source_id"]))
+                body=lib.read_markdown(LOCAL_OWNER,saved["source_id"])
+                self.assertIn(b"Synthetic post 41",body)
+                self.assertIn(b"Synthetic post 42",body)
+                self.assertNotIn(b"Thread capture:",body)
                 replay=save_authors(lib,LOCAL_OWNER,"reference",("https://x.com/fixture",),
                     since=BEGIN.isoformat(),until=NOW.isoformat(),media="none")
                 self.assertEqual(replay["authors"][0]["items"][0]["status"],"duplicate")

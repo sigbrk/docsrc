@@ -61,7 +61,8 @@ class ApprovedReplyThreadTest(unittest.TestCase):
         for paragraph in (b"Opening argument",b"Verified parent",b"Approved focal reply",br"Author follow\-up"):
             self.assertIn(paragraph,body)
         self.assertNotIn(b"A later edit",body)
-        self.assertIn(b"Partial conversation capture",body)
+        self.assertNotIn(b"Partial conversation capture",body)
+        self.assertNotIn(b"Thread lookup failed",body)
 
     def assert_delivery_thread(self, lib):
         assessment, = lib.db.execute("SELECT assessment FROM delivery_ext_assessments").fetchone()
@@ -80,7 +81,7 @@ class ApprovedReplyThreadTest(unittest.TestCase):
         if partial:
             self.assertIn(b"Approved focal reply",body)
             self.assertIn(b"Verified parent",body)
-            self.assertIn(b"Partial conversation capture",body)
+            self.assertIn(b"Thread lookup failed",body)
         else:
             self.assert_conversation(body)
             self.assert_delivery_thread(lib)

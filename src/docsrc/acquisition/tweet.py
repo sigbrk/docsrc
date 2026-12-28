@@ -214,15 +214,12 @@ def tweet(locator: str, *, record: Artifact | None = None, include_thread: bool 
     body = "\n\n".join(data["thread_texts"])
     if not body.strip():
         raise CoreError("tweet has no readable content or archived media")
-    if approved_reply:
-        body += "\n\n> Partial conversation capture. Includes the verified reply and any available thread context."
-    elif record is not None and include_thread and capture["provider"]=="fxtwitter":
-        body += "\n\n> Thread capture: available author thread context; completeness not verified."
-    elif capture["provider"] == "fxtwitter-timeline":
-        if include_thread:
-            report("timeline_fallback")
-            body += "\n\n> Partial capture. Thread lookup failed."
-        body += "\n\n> Timeline capture: focal post and available embedded context; thread completeness not verified."
+    # Routine coverage belongs in DocumentPacket metadata, not in the post.
+    lookup_failed = (not capture["thread_lookup_ok"] if approved_reply
+                     else include_thread and capture["provider"] == "fxtwitter-timeline")
+    if lookup_failed:
+        report("timeline_fallback")
+        body += "\n\n> Partial capture. Thread lookup failed."
     if capture["provider"] == "oembed":
         body = markdown_text(body) + "\n\n> Partial capture: oEmbed may omit media or truncate text."
     if any(m.get("skipped") for m in capture["media"]):

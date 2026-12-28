@@ -405,6 +405,7 @@ class LiveTweetFetcher:
             raise ValueError("retained reply author does not match requested status")
         reference, retained_parent = retained_reply_context(focal, observations)
         thread = [focal]
+        thread_lookup_ok = False
         try:
             response = self.fx_json('/2/thread/' + sid, translated=False)
             if response:
@@ -418,6 +419,7 @@ class LiveTweetFetcher:
                             thread.append(focal if live_node_id(node) == sid else validate_status(node))
                         except (ValueError, TypeError, AttributeError, OverflowError):
                             continue
+                    thread_lookup_ok = True
         except (OSError, ValueError, TypeError, AttributeError, OverflowError):
             pass
 
@@ -443,7 +445,7 @@ class LiveTweetFetcher:
                 pass
         result = self._fx_result(url, sid, focal, author, thread)
         result["capture"] = dict(schema_version=1, fetched_at=self.clock(), requested_url=url,
-            provider="fxtwitter" if len(thread)>1 else "fxtwitter-timeline",
+            thread_lookup_ok=thread_lookup_ok, provider="fxtwitter" if len(thread)>1 else "fxtwitter-timeline",
             responses=self.responses, media=self.media, media_inventory="available")
         return result
 
