@@ -214,11 +214,11 @@ class TwitterHistory:
             return "twexapi"
         return "twitter"
 
-    def _route(self,provider,search_until=None,search_reposts=False,search_since=None):
+    def _route(self,provider,search_until=None,search_reposts=False,search_since=None,*,fx_lookup_failed=False):
         # Use the exact backend reserved on the writer, even if a concurrent
         # poll changes the observed balance before the worker runs.
         return twex.route(self.lib.installation.state,provider=="twexapi",self._get,history=True,search_until=search_until,
-                          include_reposts=search_reposts,search_since=search_since)
+                          include_reposts=search_reposts,search_since=search_since,fx_lookup_failed=fx_lookup_failed)
 
     def _page(self, state):
         if state["pages"]>=self.config.archive_max_pages:
@@ -715,7 +715,8 @@ class TwitterHistory:
                 state["fallback_reason"]="Lookup requires FxTwitter"
             def get():
                 try:
-                    return ("response",(url,self._route(provider)(url,cap,host)))
+                    route=self._route(provider,fx_lookup_failed=bool(need.get("paid_retry")))
+                    return ("response",(url,route(url,cap,host)))
                 except twex.RetryFx as error:
                     if need.get("paid_retry"):
                         raise TwitterArchiveError("Both thread providers failed. Resume to retry or disable threads to keep focal posts.") from error

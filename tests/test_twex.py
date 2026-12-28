@@ -2632,6 +2632,34 @@ class TwexTest(unittest.TestCase):
             check=twitter_freshness.check_at(state,config.verification_delay(account),config.verification_limit(account))
             self.assertEqual(check,archive.stamp(NOW+timedelta(hours=hours)))
 
+    def test_freshness_deleted_head_requires_repeated_nonempty_agreement(self):
+        from types import SimpleNamespace
+        latest=int(NOW.timestamp())
+        state={"freshness":{"dates":[latest],"suspect_since":archive.stamp(NOW),
+                            "fx_recovery":"failed","twex_head":{"at":latest,"ids":["500"]}}}
+        def observe(backend,minutes,ids):
+            page=SimpleNamespace(listing_backend=backend,live_page={},items=[],scanned=len(ids),
+                                 filtered_page=False,eligible_head_ids=ids,
+                                 eligible_times=[latest-600] if ids else [])
+            window={"pages":0,"spot_check":backend=="twexapi","begin":archive.stamp(NOW)}
+            twitter_freshness.observe(state,window,page,None,NOW+timedelta(minutes=minutes),late=0)
+        observe("twexapi",0,["42"])
+        observe("twexapi",5,["42"])
+        observe("fxtwitter",10,["42"])
+        self.assertIn("fx_recovery",state["freshness"])
+        observe("twexapi",60,[])
+        observe("twexapi",120,["42"])
+        observe("fxtwitter",125,["42"])
+        self.assertIn("fx_recovery",state["freshness"])
+        state=json.loads(json.dumps(state))
+        observe("twexapi",180,["42"])
+        observe("fxtwitter",185,["43"])
+        self.assertIn("fx_recovery",state["freshness"])
+        observe("fxtwitter",190,["42"])
+        self.assertNotIn("fx_recovery",state["freshness"])
+        self.assertEqual(state["freshness"]["dates"][-1],latest)
+        self.assertIsNone(twitter_freshness.check_at(state,1,1))
+
     def test_freshness_fx_one_hour_override_after_errors(self):
         item=self.s.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="from_now",
             settings={"backend":"fxtwitter","accounts":[{"author_url":"https://x.com/Fixture",
@@ -3543,6 +3571,32 @@ class TwexTest(unittest.TestCase):
                 self.assertEqual(job["pages"],n,job)
         self.assertEqual(cursors,[("paid",None),("free",None),("paid","paid1"),("free","free2")])
         self.assertNotIn("paid1",str(job))
+
+    def test_dated_search_missing_paid_thread_keeps_verified_post(self):
+        self.start_buffered_search(days=1)
+        def missing(url,*args,**kwargs):
+            if url==twex.SEARCH:
+                return json.dumps({"data":[tweet()],"has_next_page":False}).encode()
+            self.calls.append(url)
+            raise HTTPError(url,404,"missing",{},None)
+        self.s.get=missing
+        with patch.object(twex.network,"fetch",missing):
+            for _ in range(8):
+                job=self.archive_slice()
+                if job["paid_retries"]:
+                    break
+            self.assertEqual(job["paid_retries"],1)
+            paused=self.stalled_control(job,"archive_pause")
+            self.s=Scheduler(self.s.library,get=missing,clock=lambda:self.now)
+            self.stalled_control(paused,"archive_resume")
+            for _ in range(12):
+                job=self.archive_slice()
+                if job["status"]!="running":
+                    break
+        self.assertEqual(job["status"],"completed",job)
+        self.assertEqual(job["counts"]["saved"],1)
+        self.assertEqual(job["focal_only"],1)
+        self.assertEqual(self.calls.count(twex.THREAD),1)
 
     def test_hybrid_paid_retry_once(self):
         self.hybrid_paid_retry(503)

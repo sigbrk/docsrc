@@ -373,6 +373,7 @@ def supports_lookup(url: str) -> bool:
 
 
 def route(state: Path, enabled: bool, get, *, history: bool = False, check_balance: bool = False,
+          fx_lookup_failed: bool = False,
           require_twex: bool = False, prefer_fx: bool = False, search_until: int | None = None, search_since: int | None = None, include_reposts: bool = False):
     """Route shared fetcher requests. A continuation always belongs to one provider."""
     def request(url: str, size: int, host: str) -> bytes:
@@ -434,6 +435,8 @@ def route(state: Path, enabled: bool, get, *, history: bool = False, check_balan
                 return get(endpoint, size, HOST, payload=payload)
             except (OSError, network.ProviderResponseError) as error:
                 if isinstance(error, HTTPError) and (error.code == 429 or
+                        # Preserve terminal status for historical focal replay.
+                        (history and lookup and fx_lookup_failed and error.code in (404, 410)) or
                         (timeline and cursor and error.code in (400,404,410,422))):
                     raise
                 if status(state).get("exhausted"):

@@ -65,7 +65,7 @@ def upgrade_recovery(model):
         model.setdefault("fx_recovery","failed" if model.get("reason")=="failed_head" else "unconfirmed")
 
 
-def _recovery(model,window,page,previous,advanced):
+def _recovery(model,window,page,previous,advanced,now):
     """Only a fresh FxTwitter first page can end an active recovery."""
     if window["pages"] or (page.live_page or {}).get("request_cursor_id"):
         return False
@@ -77,18 +77,35 @@ def _recovery(model,window,page,previous,advanced):
     latest=max(page.eligible_times,default=None)
     ids=page.eligible_head_ids
     if page.listing_backend=="twexapi":
-        if ids and latest is not None and (previous is None or latest>=previous):
+        # A deleted post may never appear on FxTwitter. Keep discovery
+        # monotonic and separately corroborate the currently visible head.
+        candidate=model.pop("older_twex_head",None)
+        if latest is None or not ids:
+            return False
+        if previous is None or latest>=previous:
             model["twex_head"]={"at":latest,"ids":list(ids)}
+        elif checking:
+            head={"at":latest,"ids":sorted(ids),"previous":previous}
+            if candidate and candidate["head"]==head:
+                if now.timestamp()-candidate["first"]>=3600:
+                    candidate["confirmed"]=True
+            else:
+                candidate={"head":head,"first":now.timestamp()}
+            model["older_twex_head"]=candidate
         return False
     if checking or page.listing_backend!="fxtwitter":
         return False
     proof=model.get("twex_head")
     matched=(proof and latest==proof["at"] and latest==previous and set(proof["ids"]).issubset(ids))
+    candidate=model.get("older_twex_head")
+    if candidate and candidate.get("confirmed") and latest is not None and ids:
+        matched=matched or candidate["head"]=={"at":latest,"ids":sorted(ids),"previous":previous}
     if not advanced and not matched:
         model["fx_recovery"]="empty" if latest is None else "stale"
         return False
     model.pop("fx_recovery")
     model.pop("twex_head",None)
+    model.pop("older_twex_head",None)
     return True
 
 
@@ -104,7 +121,7 @@ def observe(state, window, page, profile_count, now, *, late):
     model["dates"]=dates[-MAX_SAMPLE:]
     advanced=bool(dates and (previous is None or dates[-1]>previous))
     checking=window.get("spot_check")
-    recovered=_recovery(model,window,page,previous,advanced)
+    recovered=_recovery(model,window,page,previous,advanced,now)
     if advanced or recovered or (checking and late):
         if not model.get("fx_recovery"):
             model.pop("suspect_since",None)
