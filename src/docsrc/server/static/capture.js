@@ -1062,7 +1062,7 @@ function metricCard(parent,label,value,caption,tone,action) {
   return card;
 }
 const {createMeter:meter,updateMeter}=DardaUI;
-const progressNotices=new Map(),freshnessPanels=new Map();
+const progressNotices=new Map();
 function noticeTime(node,at,label){
   const date=new Date(at);
   node.dateTime=date.toISOString();
@@ -1115,7 +1115,6 @@ function removeProgressNotice(id){
   if(notice){removeNotice(notice.card);progressNotices.delete(id);desk.activity();}
 }
 function clearProgressNotices(){
-  freshnessPanels.clear();
   for(const id of progressNotices.keys())removeProgressNotice(id);
 }
 function progressIsActive(prefix){
@@ -6076,59 +6075,147 @@ function freshnessInfo(source){
   }
   return {label,tone,reason};
 }
-function freshnessWarning(source){
-  return source.freshness&&freshnessInfo(source).tone==="warn";
+const sweepLabels={queued:"Queued",checking:"Checking",continuing:"Catching up",current:"No missed posts found",
+  recovered:"Missed posts recovered",caught_up:"Catch-up complete",partial:"Partial catch-up",inconclusive:"Inconclusive",
+  private:"Private",unavailable:"Unavailable",error:"Failed",skipped:"Skipped",cancelled:"Cancelled"};
+const sweepPending=r=>["queued","checking","continuing"].includes(r.status);
+function freshnessReport(parent,item,job,open){
+  const entries=Object.values(job.sources),sum=key=>entries.reduce((n,r)=>n+(r[key]||0),0);
+  const counts={};
+  for(const r of entries)for(const [key,n] of Object.entries(r.counts))counts[key]=(counts[key]||0)+n;
+  const totals=values=>Object.entries(values).filter(([,n])=>n).map(([key,n])=>formatNumber(n)+" "+key).join(" · ");
+  const failures=new Map();
+  for(const [key,r] of Object.entries(job.sources)){
+    if(!["error","unavailable"].includes(r.status))continue;
+    let streak=1;
+    for(const older of item.freshness_runs.slice(item.freshness_runs.indexOf(job)+1)){
+      const prev=older.sources[key];
+      if(!prev)continue;
+      if(prev.membership!==r.membership||!["error","unavailable"].includes(prev.status))break;
+      streak++;
+    }
+    if(streak>1)failures.set(r,streak);
+  }
+  const summary=plural(sum("missed"),"late post")+" · "+formatNumber(sum("credits"))+" est. credits";
+  quietText(parent,summary+(totals(counts)?" · Intake across all checked pages · "+totals(counts):""));
+  if(failures.size)quietText(parent,"Repeated failures · "+plural(failures.size,"source"));
+  quietText(parent,"Timeline credits only. Lookups may cost extra. Results describe this run, including any gaps still open when it ended.");
+  for(const [status,label] of Object.entries(sweepLabels)){
+    const group=entries.filter(r=>r.status===status);
+    if(!group.length)continue;
+    const detail=collapsible(parent,label+" · "+group.length);
+    detail.dataset.scrollKey="freshness:"+job.id+":"+status;
+    const fill=()=>{
+      if(!detail.open||detail.children.length>1)return;
+      for(const entry of group){
+        const line=append(detail,"div","");line.className="freshness-source";
+        const author=item.authors.find(a=>a.author_url===entry.url&&a.monitoring_started_at===entry.membership);
+        const handle=connectorHandle({author_url:entry.url});
+        if(author)button(line,handle,()=>desk.showSource(line.closest(".connector-group"),entry.url),"quiet");
+        else append(line,"strong",handle);
+        append(line,"span",[plural(entry.pages,"page"),plural(entry.missed,"late post"),entry.credits+" est. credits",
+          totals(entry.counts),failures.has(entry)&&failures.get(entry)+" consecutive failed checks",entry.error&&entry.phase+" · "+connectorError(entry.error)+" ("+entry.error+")",
+          entry.reached_at&&"Reached "+absoluteDate(entry.reached_at)].filter(Boolean).join(" · "));
+        if(entry.at)line.append(dateStamp(entry.at));
+      }
+    };
+    detail.ontoggle=fill;
+    detail.open=open.has(detail.dataset.scrollKey);fill();
+  }
 }
-function canCheckGap(source){
-  return source.enabled&&!source.protected&&!source.pending_batch&&source.freshness?.can_verify&&freshnessWarning(source);
-}
-function startFreshnessPanel(item,total,outcomes){
-  const panel=document.createElement("section");
-  panel.className="freshness-progress";
-  panel.setAttribute("aria-label","Bulk freshness progress");
-  freshnessPanels.set(item.generation,panel);
-  const bar=meter(panel,"TwexAPI · Freshness checks",0,total);
-  const status=append(panel,"strong","");status.setAttribute("role","status");
-  const recent=append(panel,"div","");recent.className="freshness-recent";
-  const close=button(panel,"Dismiss results",()=>{
-    freshnessPanels.delete(item.generation);panel.remove();
-  },"quiet");
-  close.hidden=true;
-  const labels={complete:"Checked",protected:"Protected",skipped:"Skipped",continuation:"Catch-up pending",
-    failed:"Failed",inconclusive:"Inconclusive"};
-  return (message,finished=false)=>{
-    updateMeter(bar,outcomes.size,total);
-    status.textContent=message;
-    close.hidden=!finished;
-    recent.replaceChildren();
-    for(const [url,result] of [...outcomes].slice(-3).reverse()){
-      const line=append(recent,"span",connectorHandle({author_url:url})+" · "+labels[result]);
-      line.className=result==="complete"?"good-text":"warning-text";
+const pendingFreshness=new Set();
+function bulkFreshnessButton(tools,item,open){
+  const jobs=item.freshness_runs||[],job=jobs[0],actions=item.freshness_actions||{},id=item.generation;
+  const active=job&&["running","paused"].includes(job.status);
+  const send=async(action,digest)=>{
+    if(pendingFreshness.has(id)||!connectorItems.some(c=>c.generation===id))return;
+    pendingFreshness.add(id);
+    try{
+      const result=await call("/api/v2/connectors/"+item.id+"/actions",
+        {action:"freshness_"+action,revision:item.revision,generation:id,digest});
+      if(sessionSuspended||!connectorItems.some(c=>c.generation===id))return;
+      ++connectorStatusLoad;
+      connectorItems=connectorItems.map(c=>c.generation===id?newestConnectorSnapshot(c,result):c);
+      if(action==="apply")field("status").textContent=result.pending_configuration?"Timeline changes queued.":"Recommended sources switched to TwexAPI.";
+    }finally{
+      pendingFreshness.delete(id);
+      if(activePage==="connectors-page")renderConnectors(connectorItems,true);
     }
   };
-}
-function bulkFreshnessButton(tools,item,busy,run){
-  const panel=freshnessPanels.get(item.generation);
-  if(panel)tools.after(panel);
-  const flagged=item.authors.filter(freshnessWarning),targets=flagged.filter(canCheckGap);
-  const operation=progressNotices.get("poll:"+item.generation);
-  const label=busy&&operation?.freshnessSweep?"Checking freshness · "+operation.attempted+"/"+operation.targets:
-    "Check freshness & catch up ("+targets.length+")";
-  const check=button(tools,label,async()=>{
-    const unlimited=targets.filter(a=>a.freshness.catchup_pages===0).length;
-    const message="Check all eligible sources with freshness warnings across all filters. "+
-      "This includes possible gaps, late posts, inconclusive checks and pending catch-ups. "+
-      "TwexAPI costs about "+(item.twex_result_costs?.page??5)+" credits per returned post, including reposts. Lookups can cost extra. "+
-      "Saved cursors and each source’s catch-up settings apply."+
-      (unlimited?" "+plural(unlimited,"source")+" with no page limit. This may spend substantial credits.":"")+
-      (flagged.length>targets.length?" Skipping "+(flagged.length-targets.length)+" unavailable or paused.":"");
-    if(await confirmDashboardAction("Check freshness for "+plural(targets.length,"source")+"?",message,"Verify and catch up"))
-      await run();
-  },"quiet");
-  check.disabled=busy||!item.enabled||!targets.length;
-  check.title=busy?"Wait for the current poll to finish.":!item.enabled?"Resume the connector first.":
-    !flagged.length?"No freshness warnings.":!targets.length?"No eligible warnings. Check TwexAPI access, active windows and paused sources.":
-    "Check all eligible freshness warnings, including filtered sources. Review credit costs before starting.";
+  const launch=(parent,action,label)=>{
+    const proposal=actions[action],n=proposal?.count||0;
+    const check=button(parent,label+" ("+n+")",async()=>{
+      const text=(action==="retry"?"Retry only unresolved sources from the last run. Completed sources are excluded. ":
+        "Check all eligible freshness warnings across all filters, including previously checked warnings. ")+
+        "The service continues after you close this page. Saved cursors and source page limits apply. TwexAPI costs about "+
+        (item.twex_result_costs?.page??5)+" credits per returned post, including reposts. Lookups can cost extra."+
+        (proposal.unlimited?" "+plural(proposal.unlimited,"source")+" with no page limit. This may spend substantial credits.":"");
+      if(await confirmDashboardAction("Check freshness for "+plural(n,"source")+"?",text,"Verify and catch up"))
+        await send(action,proposal.digest);
+    },"quiet");
+    check.disabled=!n||!item.enabled||pendingFreshness.has(id)||!!item.pending_configuration;
+    check.title=!item.enabled?"Resume the connector first.":!n?"No eligible warnings. Check TwexAPI access, open windows and paused sources.":label;
+  };
+  if(!active)launch(tools,"start","Check freshness & catch up");
+  if(!job)return;
+  const panel=document.createElement("section");tools.after(panel);
+  panel.className="freshness-progress";panel.setAttribute("aria-label","Bulk freshness progress");
+  const entries=Object.values(job.sources),done=entries.filter(r=>!sweepPending(r));
+  const title=append(panel,"div","");title.className="toolbar";
+  append(title,"strong",active?"Bulk freshness · "+(item.enabled?humanLabel(job.status):"Connector paused"):
+    "Last freshness run · "+humanLabel(job.status));
+  title.append(dateStamp(job.started_at,"Started "));
+  if(job.finished_at)title.append(dateStamp(job.finished_at,"Finished "));
+  if(active){
+    meter(panel,"TwexAPI · Sources settled",done.length,entries.length);
+    const current=entries.find(r=>r.status==="checking")||entries.find(r=>r.status==="continuing");
+    const waiting=job.wait+(job.next_at?" · "+absoluteDate(job.next_at):"");
+    const status=quietText(panel,job.wait?waiting:current?sweepLabels[current.status]+" "+connectorHandle({author_url:current.url})+
+      " · "+plural(current.pages,"page")+" settled":"Waiting for next source");
+    status.setAttribute("role","status");
+    const recent=append(panel,"div","");recent.className="freshness-recent";
+    for(const r of done.sort((a,b)=>b.at.localeCompare(a.at)).slice(0,3))
+      append(recent,"span",connectorHandle({author_url:r.url})+" · "+sweepLabels[r.status]);
+    const buttons=panelActions(panel);
+    for(const action of [job.status==="running"?"pause":"resume","cancel"]){
+      const label=humanLabel(action)+" checks";
+      const control=button(buttons,label,async()=>{
+        if(action==="cancel"&&!await confirmDashboardAction("Cancel remaining checks?",
+          "A request already in progress can finish. Completed results and saved cursors are kept.","Cancel checks"))return;
+        await send(action,actions.control);
+      },"quiet");
+      control.disabled=pendingFreshness.has(id)||!item.enabled&&action==="resume";
+    }
+  }else if(actions.retry)launch(title,"retry","Retry unresolved sources");
+  if(actions.apply){
+    const advice=actions.apply.sources;
+    const cost=advice.every(a=>a.daily!=null)?"≈ "+formatNumber(advice.reduce((n,a)=>n+a.daily,0))+" credits/day":"Daily estimate unavailable";
+    const detail=collapsible(panel,"Recommended timeline switches · "+advice.length+" · "+cost);
+    detail.dataset.scrollKey="switch:"+job.id;detail.open=open.has(detail.dataset.scrollKey);
+    quietText(detail,"TwexAPI recovered late posts on at least two separate FxTwitter checks. Estimate assumes one timeline page per poll at current intervals and average page sizes, before subtracting existing checks. Extra pages and lookups cost more.");
+    for(const a of advice)quietText(detail,connectorHandle({author_url:a.url})+" · "+plural(a.runs,"recovery run")+" · "+
+      plural(a.missed,"late post")+(a.daily==null?"":" · ≈ "+formatNumber(a.daily)+" credits/day"));
+    button(detail,"Apply recommendations",async()=>{
+      if(await confirmDashboardAction("Switch "+plural(advice.length,"source")+" to TwexAPI?",
+        "Change only the timeline backend for "+advice.map(a=>connectorHandle({author_url:a.url})).join(", ")+
+        ". "+cost+" for first pages. Thread and archive settings stay unchanged.","Switch to TwexAPI"))
+        await send("apply",actions.apply.digest);
+    }).disabled=pendingFreshness.has(id)||!!item.pending_configuration;
+  }
+  const report=(parent,run,latest)=>{
+    const detail=collapsible(parent,(latest?"Run report":absoluteDate(run.started_at)+" · "+humanLabel(run.status))+
+      " · "+plural(Object.keys(run.sources).length,"source"));
+    detail.dataset.scrollKey="report:"+run.id;
+    const fill=()=>{if(detail.open&&detail.children.length===1)freshnessReport(detail,item,run,open);};
+    detail.ontoggle=fill;
+    detail.open=open.has(detail.dataset.scrollKey);fill();
+  };
+  report(panel,job,true);
+  if(jobs.length>1){
+    const history=collapsible(panel,"Previous freshness reports · "+(jobs.length-1));
+    history.dataset.scrollKey="history:"+id;history.open=open.has(history.dataset.scrollKey);
+    for(const old of jobs.slice(1))report(history,old,false);
+  }
 }
 function nextTwexVerification(item,source){
   const f=source.freshness||{};
@@ -8097,7 +8184,7 @@ function renderConnectorsContent(items,force=false){
         connectorItems.some(current=>current.generation===item.generation);
       const stillHere=()=>sameWorkspace()&&connectorLoad===load&&activePage==="connectors-page";
       const order=a=>twitter?xPollTiers.findIndex(([tier])=>tier===xPollTier(a)):Number(!a.priority);
-      const targets=sweep&&verify?item.authors.filter(canCheckGap).sort((a,b)=>order(a)-order(b)):sweep?[...batches,...item.authors.filter(a=>a.enabled&&!a.pending_batch).sort((a,b)=>order(a)-order(b))].filter(a=>!a.protected):
+      const targets=sweep?[...batches,...item.authors.filter(a=>a.enabled&&!a.pending_batch).sort((a,b)=>order(a)-order(b))].filter(a=>!a.protected):
         [item.authors?.find(a=>a.author_url===authorUrl)||{author_url:authorUrl,enabled:true}];
       if(!targets.length)return;
       const queues=new Map(),outcomes=new Map();
@@ -8106,16 +8193,13 @@ function renderConnectorsContent(items,force=false){
         if(!queues.has(service))queues.set(service,[]);
         queues.get(service).push(target);
       }
-      const showSweep=sweep&&verify?startFreshnessPanel(item,targets.length,outcomes):null;
       const operationId="poll:"+item.generation;
       const operationTitle=(verify?"Checking freshness for ":"Polling ")+(twitter&&authorUrl?connectorHandle({author_url:authorUrl}):connectorProviderName(definition.kind));
       const summary=()=>{
         const values=[...outcomes.values()];
-        return (verify?"Freshness check: ":"Watch-list poll: ")+(outcomes.size-values.filter(x=>x==="skipped").length)+"/"+targets.length+" "+watchMemberNoun(definition.kind)+"s attempted · "+
+        return "Watch-list poll: "+outcomes.size+"/"+targets.length+" "+watchMemberNoun(definition.kind)+"s attempted · "+
           values.filter(x=>x==="complete").length+" completed · "+
           values.filter(x=>x==="failed").length+" failed · "+
-          (values.includes("inconclusive")?values.filter(x=>x==="inconclusive").length+" inconclusive · ":"")+
-          (values.includes("skipped")?values.filter(x=>x==="skipped").length+" skipped · ":"")+
           (values.includes("protected")?values.filter(x=>x==="protected").length+" protected · ":"")+
           values.filter(x=>x==="continuation").length+" with more pages";
       };
@@ -8124,22 +8208,17 @@ function renderConnectorsContent(items,force=false){
         removeProgressNotice(operationId);
         progressNotice(operationId,operationTitle,{total:sweep?targets.length:null,detail:"Starting poll…"});
         const operation=progressNotices.get(operationId);
-        if(operation&&sweep){operation.targets=targets.length;operation.attempted=0;operation.freshnessSweep=verify;}
+        if(operation&&sweep){operation.targets=targets.length;operation.attempted=0;}
       }
       async function runQueue(queue,service){
-        let result,stop=null,revision=item.revision,latest=sweep&&verify?
-          connectorItems.find(c=>c.generation===item.generation):item;
+        let result,stop=null,revision=item.revision,latest=item;
         const schedule=()=>result.backend_telemetry?.find(b=>b.id===(result.deferred_backend||service));
         while(queue.length&&sameWorkspace()){
           const target=queue.shift(),url=target.author_url;
           if(action==="poll"&&url&&latest!==item){
             const currentAuthor=latest.authors?.find(a=>a.author_url===url||twitter&&a.author_url.toLowerCase()===url.toLowerCase());
-            if(sweep&&verify&&(!currentAuthor||!canCheckGap(currentAuthor)||
-                currentAuthor.freshness.catchup_pages!==target.freshness.catchup_pages)){outcomes.set(url,"skipped");continue;}
             if(!currentAuthor||sweep&&!currentAuthor.enabled&&!currentAuthor.pending_batch)continue;
           }
-          const checking=showSweep?"Checking "+connectorHandle(target)+(target.freshness.catchup?" · Continuing from saved cursor":" · Latest page"):"";
-          showSweep?.(checking);
           if(url)connectorPollAuthor.set(item.generation,url);
           if(stillHere())renderConnectors(connectorItems);
           if(sweep){
@@ -8153,9 +8232,7 @@ function renderConnectorsContent(items,force=false){
             if(!sameWorkspace())return;
             if(action==="poll"&&!result.deferred_reason){
               if(sweep){
-                const fresh=verify&&result.authors?.find(a=>a.author_url===url)?.freshness;
-                outcomes.set(url,result.error_code?"failed":fresh?.catchup||result.coverage==="continuation"?"continuation":
-                  fresh?.inconclusive?"inconclusive":"complete");
+                outcomes.set(url,result.error_code?"failed":result.coverage==="continuation"?"continuation":"complete");
                 const operation=progressNotices.get(operationId);
                 if(operation)operation.attempted=outcomes.size;
               }
@@ -8173,9 +8250,7 @@ function renderConnectorsContent(items,force=false){
             const waitLimit=(timing?.rate?.page_gap_seconds??result.provider_schedule?.page_gap_seconds??15)*1000+1000;
             if(!(timing?timing.rate?.blocked_until||timing.pause_until||timing.backoff_until:result.provider_pause_until||result.provider_backoff_until)&&Number.isFinite(delay)&&delay<=waitLimit&&pacingRetries++<4){
               progressNotice(operationId,operationTitle,{state:"waiting",value:outcomes.size,total:sweep?targets.length:null,detail:"Waiting for provider pacing"});
-              showSweep?.("Waiting for TwexAPI · "+connectorHandle(target)+" · Retry at "+pollTime(result.deferred_until));
               await new Promise(resolve=>setTimeout(resolve,Math.max(150,delay)));
-              showSweep?.(checking);
               if(sameWorkspace())progressNotice(operationId,operationTitle,{value:outcomes.size,total:sweep?targets.length:null,detail:"Retrieving provider page…"});
               continue;
             }
@@ -8238,7 +8313,6 @@ function renderConnectorsContent(items,force=false){
           stop|| (result?.error_code?(result.error_detail||connectorError(result.error_code)):
           pollStatus?pollStatus+(captionStatus?" "+captionStatus+".":""):
             "Connector "+action+" completed.");
-        showSweep?.((stop?"Stopped · ":"Finished · ")+message,true);
         if(stillHere()){
           if(action==="poll")field("status").textContent=message;
           else announce(message);
@@ -8247,7 +8321,6 @@ function renderConnectorsContent(items,force=false){
           value:outcomes.size,total:sweep?targets.length:null,detail:message});
         return message;
       }catch(error){
-        showSweep?.("Stopped · "+connectorHandle({author_url:connectorPollAuthor.get(item.generation)})+" · "+error.message,true);
         if(stillHere())throw Error(sweep?summary()+" · Stopped: "+error.message:error.message);
         if(action==="poll"&&sameWorkspace())progressNotice(operationId,operationTitle,{state:"failed",detail:error.message});
       }finally{
@@ -8529,11 +8602,7 @@ function renderConnectorsContent(items,force=false){
       details.open=openDisclosures.has(details.dataset.scrollKey);
     desk.provider(row,item,members,filtered?.visible);
     const sourceTools=twitter&&members.querySelector(".monitor-table > .desk-tools");
-    if(sourceTools)bulkFreshnessButton(sourceTools,item,running||localBusy||connectorControlsBusy.has(item.generation),()=>{
-      const current=connectorItems.find(c=>c.generation===item.generation);
-      if(!current||current.revision!==item.revision||!current.enabled)throw Error("Connector changed. Review freshness warnings again.");
-      return act("poll",null,null,true);
-    });
+    if(sourceTools)bulkFreshnessButton(sourceTools,item,openDisclosures);
   }
   if(!items.length)emptyState(panel,"No connectors configured.");
   updateConnectorCreate();syncAuthorDraftControls();syncUndoRows();

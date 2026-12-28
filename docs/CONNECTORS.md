@@ -342,14 +342,30 @@ A profile count includes reposts. No additional profile request is made for this
 all eligible freshness warnings across source filters after confirmation.
 It includes possible gaps, late posts, inconclusive results and outstanding
 catch-ups. It skips paused and protected sources and unavailable checks.
-Each source uses its own saved cursor and page budget. Keep the dashboard open
-while the pass runs. The progress bar above the table shows settled outcomes,
-the current source, pacing waits and the three latest results. The browser
-holds the remaining list. Restarting preserves committed progress and
-catch-up cursors but requires starting a new pass for remaining warnings.
-Individual checks use TwexAPI credits. Unusually quiet
-alone does not qualify. Archived pause warnings remain on the author card
-across reloads. Only new pause events generate a notification.
+Each source uses its own saved cursor and page budget. The service runs the
+queue independently of the dashboard. Pause or cancel stops new work after
+in-flight requests. Restart resumes unfinished work from committed pages.
+A provider may still bill twice if interrupted between a request and its
+durable checkpoint. Unusually quiet alone does not qualify.
+
+Above the table, **Last freshness run** shows the start and finish times.
+Expand **Run report** for outcomes by source, late posts, intake and estimated
+timeline credits. An empty check is inconclusive. Unavailable does not prove
+deletion or suspension. **Previous freshness reports** retains older results
+within the connector's recovery history limit (20 runs by default).
+**Retry unresolved sources** uses only eligible unfinished or unresolved
+sources from the latest run. Starting a new run can recheck old warnings.
+
+**Recommended timeline switches** lists enabled FxTwitter sources where two
+or more separate bulk checks found late posts and completed recovery. The
+daily estimate uses current polling intervals and one average timeline page
+per poll (configured page size if unknown). It excludes extra pages, lookups
+and savings from replacing existing verifications. **Apply recommendations**
+asks for confirmation before setting those sources' timeline overrides to
+TwexAPI. Archive and thread overrides are preserved.
+
+Archive pause warnings remain on the author card across reloads. Only new
+pause events generate a notification.
 
 **Automatic TwexAPI verification** starts with one paid page after a possible gap persists.
 To keep routine polls and failure retries free, choose **Timeline backend → FxTwitter**.

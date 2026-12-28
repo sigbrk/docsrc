@@ -45,6 +45,7 @@ from docsrc.core.models import AcquisitionRequest, AdmissionPolicy, DocumentPack
 from docsrc.core.prepared import encode_packets, encode_request, decode_packet, decode_request
 from docsrc.core.retention import identity_digest, request_revoked, require_no_deletion, suppressed
 from docsrc.acquisition import pacing, twex
+from . import twitter_bulk
 from .base import Discovery, Fetcher, PollContext, PollLimits, PollResult, PollBudgetExceeded, ScheduleDefinition, SourceConnector, scoped_fetch
 from .http_diagnostics import current_http_reference, http_failure, record_http_failure, MAX_ACTIVITY_ERRORS
 from . import rate_limits
@@ -1014,6 +1015,8 @@ class Scheduler:
                     if data["backoff_until"] or data["pause_until"]:
                         rate.update(effective_per_hour=0,reason=rate["reason"] or "provider_backoff")
                 view["backend_telemetry"].append(data)
+        if definition["kind"]=="twitter":
+            twitter_bulk.project(view,accounting)
         return view
 
     def list(self,actor: Actor) -> list[dict]:
@@ -2694,6 +2697,7 @@ class Scheduler:
                     totals["replayed"]=totals.get("replayed",0)+plan["replayed"]
                 if lease.spot_check:
                     twitter_freshness.settle_verification(state,window,plan,now,selected.catchup_limit(selected.accounts[0]))
+                    twitter_bulk.settle(accounting,lease.author_key,_stamp(now),plan,counts)
                     plan["cursor"]=ts.reset_cursor(plan["cursor"])
                 elif window.get("freshness_catchup") and not continuation:
                     state.pop("freshness_catchup",None)
@@ -2850,6 +2854,8 @@ class Scheduler:
             if (state.get("freshness_catchup") or state.get("history_retry",{}).get("live_due") or
                     state.get("verify_due") and not self.archives.recovering(lease.instance_id,lease.author_key)):
                 state["due_at"]=_stamp(self.clock()+timedelta(seconds=gap))
+        if lease.spot_check and (failure or state.get("protected")):
+            twitter_bulk.failed(root,lease.author_key,_stamp(self.clock()),failure)
         self._release_author(lease,root,config)
         return state["due_at"]
 
@@ -3689,6 +3695,10 @@ class Scheduler:
                 failed(row,"preparation",exc)
             else:
                 results.append(result)
+        if len(results)<limit and backend in (None,"twexapi") and actor.can_manage_identity and actor.can_review:
+            check=yield from twitter_bulk.step(self,actor,mutate)
+            if check is not None:
+                results.append(check)
         if len(results)<limit and not self.due(backend=backend,limit=1,collections=actor.collections,on_error=failed):
             historical=yield from self.archives.run_step(actor,backend=backend,mutate=mutate)
             if historical is not None:

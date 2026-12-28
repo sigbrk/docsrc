@@ -316,7 +316,7 @@ def available(state, pending, *, retry_head=False):
 
 def catchup_at(tail,delay,limit):
     """Automatic batches wait at least one verification interval at the limit."""
-    if limit<0 or tail.get("blocked") or not (delay or tail.get("manual")):
+    if tail.get("bulk_hold") or limit<0 or tail.get("blocked") or not (delay or tail.get("manual")):
         return None
     if tail.get("failed") or at_limit(tail,limit):
         if not delay:

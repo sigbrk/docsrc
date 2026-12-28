@@ -319,7 +319,7 @@ class ConnectorControlInput(Strict):
     archive_options: ArchiveOptions | None=None
     archive_range: ArchiveRangeInput | None=None
     revision: int=Field(ge=1)
-    action: str=Field(pattern=r"^(pause|resume|poll|discard_pending|delete|remove_source|archive_update|archive_start|archive_start_range|archive_start_full|archive_start_older|archive_pause|archive_resume|archive_restore|archive_resume_backfill|archive_skip|archive_cancel)$")
+    action: str=Field(pattern=r"^(pause|resume|poll|freshness_start|freshness_pause|freshness_resume|freshness_cancel|freshness_retry|freshness_apply|discard_pending|delete|remove_source|archive_update|archive_start|archive_start_range|archive_start_full|archive_start_older|archive_pause|archive_resume|archive_restore|archive_resume_backfill|archive_skip|archive_cancel)$")
     digest: str | None=Field(default=None,pattern=r"^[0-9a-f]{64}$")
     generation: str | None=Field(default=None,pattern=r"^[0-9a-f]{32}$")
     author_url: str | None=Field(default=None,max_length=2048)
@@ -1380,6 +1380,13 @@ class Handler(BaseHTTPRequestHandler):
         match=re.fullmatch(r"/api/v2/connectors/([A-Za-z0-9_-][A-Za-z0-9_.:-]{0,127})/actions",path)
         if match and post:
             m=self._model(ConnectorControlInput)
+            if m.action.startswith("freshness_"):
+                from docsrc.connectors import twitter_bulk
+                if not m.generation or not m.digest or m.verify_freshness or m.author_url or m.archive_options or m.archive_range:
+                    raise ValueError("Expected a confirmed freshness operation.")
+                result=twitter_bulk.control(scheduler,actor,match[1],m)
+                self._json(200,with_live_polls(result))
+                return
             if m.verify_freshness and (m.action!="poll" or not m.author_url or not m.generation):
                 raise ValueError("Select an X author and generation to verify freshness.")
             if m.archive_options is not None and m.action not in ("archive_start","archive_start_full","archive_update","archive_resume"):

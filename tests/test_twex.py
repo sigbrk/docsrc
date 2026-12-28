@@ -3390,6 +3390,119 @@ class TwexTest(unittest.TestCase):
         self.assertNotIn("empty_since",source["freshness"])
         self.assertFalse(self.calls)
 
+    def test_freshness_bulk_cursor_after_restart(self):
+        from types import SimpleNamespace
+        from docsrc.connectors import twitter_bulk
+        from docsrc.core.io_steps import run_inline
+        item=self.s.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="from_now",
+            settings={"backend":"fxtwitter","verification_hours":0,"catchup_pages":0,
+                "accounts":[{"author_url":"https://x.com/Fixture","media":"none","include_thread":False}]}))
+        self.s.get=lambda *_:page(node(81,date=NOW+timedelta(minutes=2)))
+        self.poll()
+        self.s.get=lambda *_:page()
+        self.poll()
+        self.poll()
+        self.s.control(LOCAL_OWNER,item["id"],item["revision"],enabled=True)
+        cursors=[]
+        def sample(url,*args,**kw):
+            if url!=twex.PAGE:
+                return self.read(url,*args,**kw)
+            cursors.append(kw["json_body"].get("next_cursor"))
+            i=len(cursors)
+            return json.dumps({"data":[dict(tweet(str(81+i)),created_at=(NOW+timedelta(minutes=45 if i==1 else 1)).isoformat())],
+                "has_next_page":i==1,"next_cursor":"paid-one" if i==1 else None}).encode()
+        self.enterContext(patch.object(twex.network,"fetch",side_effect=sample))
+        def action(name):
+            v=self.s.list(LOCAL_OWNER)[0]
+            options=v["freshness_actions"]
+            token=options.get("control") or options[name]["digest"]
+            return twitter_bulk.control(self.s,LOCAL_OWNER,item["id"],SimpleNamespace(action="freshness_"+name,
+                generation=v["generation"],revision=v["revision"],digest=token))
+        def advance():
+            self.now+=timedelta(seconds=20)
+            run_inline(self.s.run_due_steps(LOCAL_OWNER,backend="twexapi"),provider_reads=True)
+            return self.s.list(LOCAL_OWNER)[0]["freshness_runs"][0]
+        action("start")
+        action("cancel")
+        self.assertEqual(advance()["status"],"cancelled")
+        self.assertFalse(cursors)
+        action("retry")
+        self.assertEqual(advance()["status"],"running")
+        action("pause")
+        recover_interrupted_polls(self.db)
+        self.s=Scheduler(self.s.library,get=self.s.get,clock=lambda:self.now)
+        self.assertEqual(advance()["status"],"paused")
+        self.assertEqual(cursors,[None])
+        action("resume")
+        report=advance()
+        self.assertEqual(cursors,[None,"paid-one"])
+        self.assertEqual(report["status"],"completed")
+        self.assertEqual(next(iter(report["sources"].values()))["pages"],2)
+
+    def test_freshness_bulk_restart_retry_and_recommendation(self):
+        from types import SimpleNamespace
+        from docsrc.connectors import twitter_bulk
+        from docsrc.core.io_steps import run_inline
+        urls=["https://x.com/Fixture","https://x.com/Other"]
+        item=self.s.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="from_now",
+            settings={"backend":"fxtwitter","verification_hours":0,"accounts":[
+                {"author_url":url,"media":"none","include_thread":False} for url in urls]}))
+        def view():
+            return self.s.list(LOCAL_OWNER)[0]
+        def action(name):
+            v=view()
+            options=v["freshness_actions"]
+            token=options["control"] if name in ("pause","resume","cancel") else options[name]["digest"]
+            return twitter_bulk.control(self.s,LOCAL_OWNER,item["id"],SimpleNamespace(action="freshness_"+name,
+                generation=v["generation"],revision=v["revision"],digest=token))
+        def advance():
+            self.now+=timedelta(seconds=20)
+            run_inline(self.s.run_due_steps(LOCAL_OWNER,backend="twexapi"),provider_reads=True)
+            return view()["freshness_runs"][0]
+        for i,url in enumerate(urls):
+            self.s.get=lambda *_:page(node(81+i,author=url.split("/")[-1],date=NOW+timedelta(minutes=2)))
+            self.now+=timedelta(minutes=10)
+            self.s.poll(LOCAL_OWNER,item["id"],author_url=url)
+            self.s.get=lambda *_:page()
+            for _ in range(2):
+                self.now+=timedelta(minutes=10)
+                self.s.poll(LOCAL_OWNER,item["id"],author_url=url)
+        checks=[]
+        def sample(url,*args,**kw):
+            if url!=twex.PAGE:
+                return self.read(url,*args,**kw)
+            checks.append(kw["json_body"])
+            n=len(checks)
+            return json.dumps({"data":[] if n==2 else [dict(tweet(str(180+n)),user=node(1,"other" if n in (2,3,5) else "fixture")["author"],
+                created_at=(NOW+timedelta(minutes=4+n)).isoformat())],"has_next_page":False}).encode()
+        self.enterContext(patch.object(twex.network,"fetch",side_effect=sample))
+        self.s.control(LOCAL_OWNER,item["id"],item["revision"],enabled=True)
+        self.assertEqual(view()["freshness_actions"]["start"]["count"],2)
+        action("start")
+        self.assertEqual(advance()["status"],"running")
+        self.assertEqual(len(checks),1)
+        action("pause")
+        recover_interrupted_polls(self.db)
+        self.s=Scheduler(self.s.library,get=self.s.get,clock=lambda:self.now)
+        self.assertEqual(advance()["status"],"paused")
+        action("resume")
+        report=advance()
+        self.assertEqual(report["status"],"completed",report)
+        self.assertEqual(len(checks),2)
+        self.assertEqual([r["status"] for r in report["sources"].values()],["recovered","inconclusive"])
+        self.assertEqual(view()["freshness_actions"]["retry"]["count"],1)
+        action("retry")
+        self.assertEqual(advance()["status"],"completed")
+        self.assertEqual(len(checks),3)
+        self.assertEqual(len(view()["freshness_runs"]),2)
+        self.assertNotIn("retry",view()["freshness_actions"])
+        action("start")
+        advance()
+        advance()
+        self.assertIn("apply",view()["freshness_actions"])
+        action("apply")
+        self.assertEqual(view()["authors"][0]["configured_backend"],"twexapi")
+
     def test_freshness_one_paid_page_processes_late_posts_and_preserves_live_progress(self):
         item=self.s.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="from_now",
             settings={"backend":"fxtwitter","catchup_pages":-1,"accounts":[{"author_url":"https://x.com/Fixture",

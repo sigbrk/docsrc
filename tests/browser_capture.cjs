@@ -1845,6 +1845,16 @@ async function assertArchiveHttpInspector(page,publication){
             hourly_rates:Array.from({length:24},(_,i)=>i<6?0.1:2),quiet_hours_utc:[1,2,3,4,5],can_verify:!!balance,samples:32,catchup_pages:3,
             fx_recovery:"empty",verification_hours:1,check_at:new Date(Date.now()+1800000).toISOString()};
           if(sweepFixture){
+            const digest="b".repeat(64);
+            item.freshness_actions={start:{count:2,unlimited:0,digest}};
+            if(sweepFixture!==true){
+              const done=sweepFixture==="completed";
+              item.freshness_actions=done?{retry:{count:1,digest},apply:{digest,sources:[{url:source.author_url,daily:500,runs:2,missed:3}]}}:{control:digest};
+              item.freshness_runs=[{id:"run",started_at:failure.at,status:sweepFixture,sources:{
+                a:{url:source.author_url,status:"recovered",pages:1,credits:50,missed:3,counts:{saved:3},at:failure.at},
+                b:{url:"https://x.com/Late",status:done?"inconclusive":"checking",pages:0,credits:0,missed:0,counts:{},at:failure.at}
+              }}];
+            }
             for(const [handle,status,enabled] of [["Late","recovered",true],["Quiet","quiet",true],["Paused","suspected",false]]){
               const author_url="https://x.com/"+handle;
               item.authors.push({...source,author_url,enabled,source_ref:handle,freshness:{...source.freshness,status}});
@@ -2507,27 +2517,27 @@ async function assertArchiveHttpInspector(page,publication){
       const sweepDialog=page.getByRole("dialog",{name:"Check freshness for 2 sources?"});
       await sweepDialog.getByRole("button",{name:"Cancel"}).click({timeout:3000});
       await sweepButton.click({timeout:3000});
-      let releaseCheck;
-      const holdCheck=new Promise(resolve=>{releaseCheck=resolve;});
-      const bulkRequests=[],bulkResult=await page.evaluate(()=>connectorItems[0]);
+      const bulkRequests=[];
       await page.route(samplePath,async route=>{
         bulkRequests.push(route.request().postDataJSON());
-        if(bulkRequests.length===2)await holdCheck;
-        await route.fulfill({json:bulkResult});
-      },{times:2});
+        sweepFixture="running";
+        await route.fulfill({json:await page.evaluate(async()=>{await refreshConnectors();return connectorItems[0];})});
+      },{times:1});
       await sweepDialog.getByRole("button",{name:"Verify and catch up"}).click({timeout:3000});
-      await waitUntil(()=>bulkRequests.length===2,"two paid verifications");
       const progressPanel=card.locator(".freshness-progress");
-      try{
-        assert.ok(await progressPanel.isVisible());
-        assert.equal(await progressPanel.locator("progress").getAttribute("value"),"1");
-        assert.match(await progressPanel.innerText(),/Checking @/);
-      }finally{releaseCheck();}
-      await progressPanel.getByText(/Finished · Freshness check/).waitFor({timeout:4000});
-      assert.equal(await progressPanel.locator("progress").getAttribute("value"),"2");
-      await progressPanel.getByRole("button",{name:"Dismiss results"}).click();
-      assert.ok(bulkRequests.every(r=>r.verify_freshness));
-      assert.deepEqual(bulkRequests.map(r=>r.author_url).sort(),[sampleResult.authors[0].author_url,"https://x.com/Late"].sort());
+      await progressPanel.getByText(/Checking @/).waitFor({timeout:4000});
+      assert.equal(await progressPanel.locator("progress").getAttribute("value"),"1");
+      assert.deepEqual(bulkRequests.map(r=>r.action),["freshness_start"]);
+      sweepFixture="completed";
+      await page.evaluate(()=>refreshConnectors());
+      await progressPanel.getByText(/Last freshness run/).waitFor({timeout:4000});
+      await progressPanel.getByText(/Run report/).click();
+      await progressPanel.getByText(/Missed posts recovered/).click();
+      await page.evaluate(()=>refreshConnectors());
+      assert.match(await progressPanel.innerText(),/3 late posts/);
+      await progressPanel.getByText(/Recommended timeline switches/).click();
+      assert.match(await progressPanel.innerText(),/500 credits\/day/);
+      assert.ok(await progressPanel.getByText("Retry unresolved sources (1)").isVisible());
       sweepFixture=false;
       await page.evaluate(()=>refreshConnectors());
       await providerView(card,"details");
