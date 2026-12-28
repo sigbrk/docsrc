@@ -1027,12 +1027,17 @@ class AdmissionIntegrationTest(unittest.TestCase):
         media={"photos":[{"url":PHOTO}]}
         claim=node(47,text="Trainable policies will close the speed gap.",media=media)
         chart=node(48,text="This chart compares hardware-adjusted throughput on the three benchmark runs.",media=media)
+        vague=node(49,author="parent",text="The shipping office seems busy.")
+        question=node(50,text="Can you explain?",replying_to_status="49",replying_to="parent")
+        ethics=node(51,author="parent",text="Should traders in debt accept sponsorships from brokers?")
+        opinion=node(52,text="Debt makes no moral difference.",replying_to_status="51",replying_to="parent")
+        low_value={question["text"]:vague["text"],opinion["text"]:ethics["text"]}
         calls=[]
         def get(url,*_):
             path=urlsplit(url).path
             calls.append(path)
             if path.endswith("/statuses"):
-                return page(missing,useful,parent,ambiguous,short,bare,claim,chart)
+                return page(missing,useful,parent,ambiguous,short,bare,claim,chart,vague,question,ethics,opinion)
             # No exact parent is available for these replies. Do not infer
             # one from an adjacent status or a non-matching thread record.
             focal=missing if path.endswith("/43") else ambiguous if path.endswith("/44") else None
@@ -1050,12 +1055,20 @@ class AdmissionIntegrationTest(unittest.TestCase):
                 self.assertIn("near 1 (for example, 0.98) for an unmistakable mismatch",system)
                 self.assertIn('"Observe", "Exactly" or "Interesting"',system)
                 self.assertIn("A highly useful parent",system)
+                self.assertIn("both exchanges below are irrelevant",system)
+                self.assertIn("What does that mean?",system)
+                self.assertIn("Trading is incidental to a personal ethics debate",system)
+                self.assertIn("only describes a lack of useful information, return irrelevant with high confidence",system)
                 items=wire["items"]
-                self.assertEqual(len(items),6)  # bare URL still lacks usable evidence
+                self.assertEqual(len(items),8)  # bare URL still lacks usable evidence
                 judgments=[]
                 for item in items:
                     source=item["source"]
-                    if source["text"]=="Observe" and source["reply_context_status"]=="verified":
+                    if source["text"] in low_value:
+                        self.assertEqual(source["reply_context_status"],"verified")
+                        self.assertEqual(source["reply_context"],low_value[source["text"]])
+                        label="irrelevant"
+                    elif source["text"]=="Observe" and source["reply_context_status"]=="verified":
                         self.assertEqual(source["reply_context"],parent["text"])
                         label="relevant"
                     elif source["text"]=="Observe":
@@ -1083,7 +1096,7 @@ class AdmissionIntegrationTest(unittest.TestCase):
                 infer.assert_called_once()
             stage=Staging(lib)
             rejected={x["tweet_preview"]["url"].split("/")[-1]:x for x in stage.list(LOCAL_OWNER,state="filtered")["items"]}
-            self.assertEqual(set(rejected),{"43","45","47"})
+            self.assertEqual(set(rejected),{"43","45","47","50","52"})
             self.assertTrue(all(x["classifications"][0]["effective"]["relevance"]["label"]=="irrelevant" for x in rejected.values()))
             inbox={x["tweet_preview"]["url"].split("/")[-1]:x for x in stage.list(LOCAL_OWNER)["items"]}
             self.assertEqual(set(inbox),{"42","44","46","48"})

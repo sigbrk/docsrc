@@ -101,8 +101,18 @@ The operator's per-item reply_criteria sets the relevance bar:
   useful clarification or a genuinely valuable source). Filter generic topical overlap, routine
   chatter, banter, reactions to uninformative parents, repetition without substantive utility and
   marginal details more aggressively. A materially valuable parent still qualifies even when the
-  reply contributes little. Do not raise or confuse the confidence thresholds; choose uncertain
-  where evidence is genuinely insufficient, not merely because a chain is a reply.
+  reply contributes little. Apply this stricter bar to utility alone, keeping confidence
+  thresholds unchanged.
+For either reply mode, distinguish an unanswered question from an unresolved relevance decision.
+Under a finance rubric seeking market evidence or analysis, both exchanges below are irrelevant
+with high confidence (e.g. 0.98):
+- "The port authority seems more active lately." / "What does that mean?" Neither gives
+  a concrete development or poses a specific research question.
+- "Should a trader's losses affect the ethics of accepting exchange sponsorship?" / "Ethics
+  stay the same." Trading is incidental to a personal ethics debate.
+Before returning uncertain for relevance, check the rationale. It must name a specific potential
+contribution AND the missing fact that would change its value under the rubric. If the rationale
+only describes a lack of useful information, return irrelevant with high confidence.
 For non-reply social posts, evaluate what the focal author actually contributes or intentionally
 highlights. Do not transfer a quote's relevance or archival value to incidental commentary. A
 useful curated report may qualify if the rubric welcomes such reports; a substantive quote alone
