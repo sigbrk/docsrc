@@ -1495,13 +1495,15 @@ async function assertArchiveHttpInspector(page,publication){
       await page.evaluate(()=>refreshConnectors());
       await page.waitForFunction(()=>document.querySelector('option[value="twexapi"]:enabled'));
       await backend.selectOption("adaptive");
-      assert.equal(await backend.locator("option:checked").textContent(),"FxTwitter live · TwexAPI fallback & history");
+      assert.equal(await backend.locator("option:checked").textContent(),"FxTwitter with TwexAPI fallback");
       const verification=defaults.getByLabel("Automatic TwexAPI verification",{exact:true});
       assert.equal(await verification.inputValue(),"adaptive");
       await verification.selectOption("off");
       const checkDelay=defaults.getByLabel("First check",{exact:true});
       assert.ok(await checkDelay.isDisabled());
       await verification.selectOption("all");
+      await checkDelay.selectOption("1");
+      assert.equal(await checkDelay.locator("option:checked").textContent(),"After 1 h");
       await checkDelay.selectOption("48");
       const catchup=defaults.getByRole("slider",{name:"TwexAPI catch-up pages"});
       assert.equal(await catchup.getAttribute("aria-valuetext"),"2 extra pages");
@@ -1537,7 +1539,7 @@ async function assertArchiveHttpInspector(page,publication){
         }
       });
       await card.getByText(/TwexAPI · Balance unavailable/).waitFor();
-      await card.getByRole("region",{name:"Adaptive polling · cumulative estimates"}).waitFor();
+      await card.getByRole("region",{name:"FxTwitter with TwexAPI fallback · cumulative estimates"}).waitFor();
       assert.equal(await page.evaluate(()=>connectorItems.find(c=>c.definition.kind==="twitter").definition.settings.hybrid_threads),true);
       assert.equal(await page.evaluate(()=>connectorItems.find(c=>c.definition.kind==="twitter").definition.settings.archive_buffer_pages),2);
       assert.deepEqual(await page.evaluate(()=>connectorItems.find(c=>c.definition.kind==="twitter").definition.archive_by_priority),rules);
@@ -2556,7 +2558,7 @@ async function assertArchiveHttpInspector(page,publication){
       await authorCatchup.press("ArrowRight");
       assert.equal(await authorCatchup.getAttribute("aria-valuetext"),"Entire gap (0)");
       assert.equal(await authorVerification.locator("option:checked").textContent(),"Inherit · After 48 h");
-      await authorVerification.selectOption("24");
+      await authorVerification.selectOption("1");
       await card.getByRole("button",{name:"Save changes",exact:true}).click();
       await authorBackend.waitFor({state:"detached"});
       const saved=cli("connectors","list").items[0].definition.settings;
@@ -2565,7 +2567,7 @@ async function assertArchiveHttpInspector(page,publication){
       assert.deepEqual(cli("connectors","list").items[0].definition.archive_by_priority,rules);
       assert.equal(saved.backend,"twexapi");
       assert.equal(saved.accounts[0].backend,"fxtwitter");
-      assert.equal(saved.accounts[0].verification_hours,24);
+      assert.equal(saved.accounts[0].verification_hours,1);
       assert.equal(saved.accounts[0].catchup_pages,0);
       assert.equal(saved.accounts[1].catchup_pages,null);
       assert.equal(saved.accounts[1].verification_hours,null);

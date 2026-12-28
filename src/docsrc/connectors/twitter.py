@@ -138,7 +138,7 @@ class TwitterSettings(Config):
             if self.verification_scope=="adaptive" and not self.adaptive(account):
                 return 0
             hours=self.verification_hours
-        return max(24,hours) if hours else 0
+        return hours
 
     def lookup_policy(self,account: TwitterAccount,*,free_timeline=False) -> str:
         if not account.include_thread:

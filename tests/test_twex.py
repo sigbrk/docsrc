@@ -2616,9 +2616,30 @@ class TwexTest(unittest.TestCase):
         def delays(**options):
             settings=TwitterSettings(accounts=accounts,**options)
             return [settings.verification_delay(a) for a in settings.accounts]
+        self.assertEqual(delays(verification_scope="all",verification_hours=1),[1,1,0,48,0])
         self.assertEqual(delays(verification_hours=24),[0,24,0,48,0])
         self.assertEqual(delays(verification_scope="all"),[24,24,0,48,0])
         self.assertEqual(delays(verification_scope="all",verification_hours=0),[0,0,0,48,0])
+
+    def test_freshness_fx_one_hour_override_after_errors(self):
+        item=self.s.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="from_now",
+            settings={"backend":"fxtwitter","accounts":[{"author_url":"https://x.com/Fixture",
+                "verification_hours":1,"media":"none","include_thread":False}]}))
+        self.s.control(LOCAL_OWNER,item["id"],item["revision"],enabled=True)
+        self.s.get=lambda *_:page(node(81,date=NOW+timedelta(minutes=2)))
+        self.poll()
+        self.now+=timedelta(hours=1)
+        due=self.now+timedelta(hours=1)
+        with patch.object(self.s,"get",side_effect=HTTPError(twex.FX,500,"unavailable",{},None)):
+            self.s.poll(LOCAL_OWNER,item["id"])
+            self.now+=timedelta(minutes=30)
+            source=self.s.poll(LOCAL_OWNER,item["id"])["authors"][0]
+        self.assertEqual(source["freshness"]["check_at"],archive.stamp(due))
+        self.assertFalse(self.calls)
+        self.now=due
+        checked=self.s.run_due(LOCAL_OWNER)[0]["authors"][0]
+        self.assertEqual(self.calls,[twex.BALANCE,twex.PAGE])
+        self.assertEqual(checked["freshness"]["check_at"],archive.stamp(due+timedelta(hours=2)))
 
     def test_freshness_fx_automatic_verification_survives_repeated_errors(self):
         item=self.s.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="from_now",
@@ -2942,8 +2963,8 @@ class TwexTest(unittest.TestCase):
         self.now+=timedelta(hours=4)
         quiet=self.poll()["authors"][0]
         self.assertEqual(quiet["freshness"]["status"],"suspected")
-        self.assertEqual(quiet["routing"]["check_at"],archive.stamp(self.now+timedelta(days=1)))
-        self.now+=timedelta(hours=22)
+        self.assertEqual(quiet["routing"]["check_at"],archive.stamp(self.now+timedelta(hours=1)))
+        self.now+=timedelta(minutes=29)
         self.s.get=lambda *_:page(node(202,date=self.now-timedelta(minutes=2)))
         current=self.poll()["authors"][0]
         self.assertNotIn("check_at",current["routing"])

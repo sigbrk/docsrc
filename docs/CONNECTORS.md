@@ -259,7 +259,7 @@ The header shows **Accepted / discovered** across live and historical intake. Ac
 ### X backend and TwexAPI credits
 
 Under **Connectors → X / Twitter → Connector settings**, choose **Timeline backend**.
-FxTwitter remains the default. Adaptive and TwexAPI become selectable when Docsrc can read a key. To use a different provider for one watched author,
+FxTwitter remains the default. The two fallback options become selectable when Docsrc can read a key. To use a different provider for one watched author,
 choose **Edit → Timeline backend**. Both backend dropdowns show the inherited setting. Choose **Inherit** to follow future connector
 changes. In a definition, set `backend` to `"adaptive"`, `"twexapi"` or `"fxtwitter"`
 in `[settings]` or on an individual `[[settings.accounts]]` entry. Omit the
@@ -280,8 +280,7 @@ card and click **Poll now**. Only a matching public profile releases the hold.
 If access is still protected or unclear, the recheck uses no TwexAPI credits.
 Manually paused jobs stay paused.
 
-**FxTwitter live · TwexAPI fallback & history** is the adaptive timeline
-option. Live polls try FxTwitter first. A provider error schedules a TwexAPI
+**FxTwitter with TwexAPI fallback** uses the configuration value `adaptive`. Live polls try FxTwitter first. A provider error schedules a TwexAPI
 retry when credits are available. A successful empty page is monitored for
 signs of a persistent gap before spending credits on verification. After
 successive failures the author uses TwexAPI for 15 minutes, 1 hour, 6 hours,
@@ -312,22 +311,25 @@ A profile count includes reposts. No additional profile request is made for this
 **Automatic TwexAPI verification** starts with one paid page after a possible gap persists.
 To keep routine polls and failure retries free, choose **Timeline backend → FxTwitter**.
 In **Connector settings → Backend and polling**, set **Automatic TwexAPI verification**
-to **FxTwitter and Adaptive** and **First check** to **After 24 h**. The default
-is **Adaptive only**, so existing FxTwitter monitors keep their previous billing behavior.
+to **FxTwitter with or without fallback** and **First check** to **After 24 h**. The default
+is **Only FxTwitter with TwexAPI fallback**, so existing FxTwitter monitors keep their previous billing behavior.
 In an author's **Edit** form, choose **Inherit**, **Off** or a delay to override
 the connector setting, including when the connector default is off. TwexAPI live
 timelines already check the paid provider and skip additional automatic checks.
-Historical archival and the Adaptive failure fallback have separate billing.
+Historical archival and immediate TwexAPI fallback have separate billing.
 
 In `[settings]`, set `verification_scope` to `"all"` or `"adaptive"` and
-`verification_hours` to 24–168 hours (0 disables, smaller positive values use 24).
+`verification_hours` to 1–168 hours (default 24, 0 disables).
 Set `verification_hours` on an individual `[[settings.accounts]]` to override,
 or omit it to inherit. On FxTwitter, repeated failures to load the first page
 after a completed live check can also indicate a gap. Verification waits for the
 same delay and never replaces a continuation or a retained intake batch.
-When an Adaptive free retry is due it goes first. If a check
+With TwexAPI fallback enabled, a due FxTwitter retry goes first. If a check
 finds no new activity, the wait doubles up to a week. With the default,
 the next checks are eligible after 48 hours, then 4 days, then every 7 days.
+With **After 1 h**, quiet checks back off to 2, 4 and then 8 hours. This setting
+controls the first check after a suspected gap. For routine paid checks, choose
+**TwexAPI with FxTwitter fallback** and set the author's polling interval.
 Previously suppressed quiet checks count as the first such check. An increase
 in the cached profile count can shorten the wait to the configured interval.
 Newer eligible posts reset the sequence. Checks run on eligible live polls.
@@ -381,7 +383,7 @@ These counts cannot predict the bill or distinguish every edit from a missed pos
 
 In **Connector settings → Backend and polling**, set **Post/thread lookup backend**
 to **FxTwitter first** (`hybrid_threads = true`) and click **Save connector**.
-This works with either TwexAPI or Adaptive during live polling and
+This works with either fallback option during live polling and
 historical archival. The adjacent **Adaptive polling** checkbox adjusts timing.
 **Edit → Post/thread lookup backend** overrides the lookup preference per author.
 Supported thread and status requests try FxTwitter first and can retry on
@@ -748,9 +750,9 @@ The oldest processed date can stay still on
 repost-only pages. Reaching a date does not certify that every post was saved.
 
 Days left use hourly totals for the past seven days, with at least one day
-of exposure for new installations. **Current live polling** includes Adaptive.
-**Adaptive authors only** isolates the paid cost of that subset.
-**Live if Adaptive pages were paid** adds the estimated cost of free Adaptive
+of exposure for new installations. **Current live polling** includes authors using FxTwitter with TwexAPI fallback.
+**FxTwitter with TwexAPI fallback only** isolates the paid cost of that subset.
+**If all timeline polls used TwexAPI** adds the estimated cost of those authors’ free
 timeline results to current live spend. **All activity including archival**
 also covers backfills, recovery and lookups. A dash means there was no
 observed spend for that scenario. Actual charges, other clients and future
