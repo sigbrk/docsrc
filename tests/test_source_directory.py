@@ -105,6 +105,59 @@ class SourceDirectoryTest(unittest.TestCase):
             with self.assertRaises(CoreError):
                 directory.library_authors(db,Actor("reader",frozenset({"reference"})),"reference")
 
+    def test_library_source_includes_all_x_handles_and_unindexed_status_links(self):
+        from datetime import datetime, timezone
+        from docsrc.core.catalog import Catalog
+        from docsrc.core.commands import IntakeRequest
+        from docsrc.core.models import AdmissionPolicy, Artifact, DocumentIdentity, DocumentMetadata, DocumentPacket, Provenance
+
+        with open_installation(self.state) as (i, db):
+            lib = Library(i, db)
+            scheduler = Scheduler(lib)
+            original = scheduler.configure(LOCAL_OWNER, X)
+            definition = original["definition"]
+            binding = definition["settings"]["accounts"][0]["source_identity"]
+            definition["settings"]["accounts"].append({"author_url":"https://x.com/SecondHandle",
+                                                       "source_identity":binding,"initial_archive":{"method":"timeline"}})
+            scheduler.configure(LOCAL_OWNER, ScheduleDefinition.model_validate(definition),
+                                expected_revision=original["revision"])
+
+            def save(key, handle, indexed=True, url_id=None):
+                identity = {"status_id":key, "author_key":handle.lower(), "text":"Post "+key,
+                            "timestamp_minute":None, "timestamp_date":None}
+                assets = (Artifact("tweet_identity","identity.json","application/json",json.dumps(identity).encode()),)
+                packet = DocumentPacket(DocumentIdentity("tweet_status",key),
+                    DocumentMetadata("Post "+key,authors=("Shared name",),
+                                     source_url=f"https://x.com/{handle}/status/{url_id or key}"),
+                    ("Post "+key).encode(),assets if indexed else (), "partial" if indexed else "full_text",
+                    Provenance("native-tweet-fetch" if indexed else "native-x-article", datetime.now(timezone.utc)))
+                lib.save(LOCAL_OWNER,IntakeRequest("save-"+key,"reference",AdmissionPolicy.AUTO_SAVE,packet))
+
+            save("101","MixedCase")
+            save("102","SecondHandle")
+            save("103","SecondHandle",indexed=False)
+            save("104","Other")
+            save("105","SecondHandleExtra",indexed=False)
+            save("106","SecondHandle",indexed=False,url_id="999")
+            catalog = Catalog(lib)
+            result = catalog.search(LOCAL_OWNER,monitored_source=binding["id"],limit=2)
+            self.assertEqual(result["total"],3)
+            self.assertEqual(result["source_endpoint_count"],2)
+            self.assertEqual(result["semantic_coverage"]["sources"],3)
+            more = catalog.search(LOCAL_OWNER,monitored_source=binding["id"],offset=result["next_offset"])
+            self.assertEqual({item["external_id"] for item in result["items"]+more["items"]},{"101","102","103"})
+            self.assertEqual(catalog.search(LOCAL_OWNER,query="source:"+binding["id"])["total"],3)
+
+            # Archived posts can predate a handle change and have no live poll receipt.
+            from dataclasses import replace
+            from test_staging import packet
+            job = db.execute("SELECT job_id FROM connector_archives WHERE instance_id=? AND source_key=?",
+                             (original["id"], "https://x.com/secondhandle")).fetchone()[0]
+            archive = replace(LOCAL_OWNER, id="archive-"+job)
+            lib.save(archive, IntakeRequest("archive-post","reference",AdmissionPolicy.AUTO_SAVE,
+                                            packet("archive-post","Archived document")))
+            self.assertEqual(catalog.search(LOCAL_OWNER,monitored_source=binding["id"])["total"],4)
+
     def test_source_shortcuts_scope_merged_accounts_and_retained_receipts(self):
         from dataclasses import replace
         from datetime import datetime, timezone

@@ -1028,6 +1028,10 @@ target's priority. A newly separated source starts at Standard.
 Search offers existing name, alias, account and category autocomplete. Select a category in the Sources table to open the matching group in Details. This clears the text, priority and platform filters and keeps the selected monitoring status. **All sources** is the default. Removing an account or deleting a connector leaves its source entry and historical endpoint links visible as **No longer monitored**. **Configured** narrows the view to currently configured endpoints. Historical mappings preserve document attribution and let a re-added endpoint reuse its source.
 
 Click a source name in **Table** to open its details in a floating panel.
+Choose **Library** to see documents from all linked endpoints, including
+alternate X handles. The filter follows the source identity even when a
+directory search shows only one endpoint. Additional Library filters narrow
+the combined results.
 In **Edit**, click category chips to assign or remove them. Enter a new label
 above the chips to add it to the selection, then save.
 

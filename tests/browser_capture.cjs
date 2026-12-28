@@ -3752,7 +3752,7 @@ async function assertArchiveHttpInspector(page,publication){
     const librarySearch=page.waitForResponse(r=>r.url().includes("/library/search")&&r.request().postDataJSON()?.monitored_source===sourceId);
     await selectedSource.getByRole("button",{name:"Library",exact:true}).click();
     assert.equal((await librarySearch).status(),200);
-    await page.getByText("Source: Fixture analyst",{exact:true}).waitFor();
+    await page.getByText("Source: Fixture analyst · All 2 endpoints",{exact:true}).waitFor();
     assert.ok(page.url().includes("monitored-source="+sourceId));
     await page.getByRole("button",{name:"Clear source",exact:true}).click();
     await page.locator("#library-source-scope").waitFor({state:"hidden"});

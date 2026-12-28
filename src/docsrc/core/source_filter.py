@@ -13,6 +13,7 @@ from .source_directory import _owner, endpoints
 
 @dataclass(frozen=True)
 class SourceFilter:
+    endpoint_count: int
     handles: tuple[str, ...]
     names: tuple[str, ...]
     library_bylines: tuple[str, ...]
@@ -35,10 +36,12 @@ class SourceFilter:
                 AND ci.request_id={request} AND ci.source_key IN (SELECT value FROM json_each(?))))))"""
         return clause, [json.dumps(x) for x in (self.connector_actors,self.receipt_prefixes,self.watch_locators,(*self.feed_locators,*self.watch_locators))]
 
+    def status_prefixes(self) -> list[str]:
+        return [f"https://{host}/{handle}/status/" for handle in self.handles
+                for host in ("x.com", "twitter.com")]
+
     def urls(self, expression: str) -> tuple[str, list]:
-        prefixes = [f"https://{host}/{handle}/status/" for handle in self.handles
-                    for host in ("x.com","twitter.com")]
-        return f"EXISTS (SELECT 1 FROM json_each(?) k WHERE instr(lower(coalesce({expression},'')),k.value)=1)", [json.dumps(prefixes)]
+        return f"EXISTS (SELECT 1 FROM json_each(?) k WHERE instr(lower(coalesce({expression},'')),k.value)=1)", [json.dumps(self.status_prefixes())]
 
     def document(self, collection: str) -> tuple[str, list]:
         direct, direct_args = self.receipt("r", "coalesce(q.parent_id,r.id)")
@@ -48,8 +51,15 @@ class SourceFilter:
         # endpoint, independent of which archive job originally saved them.
         publication_prefixes=[locator[:-len("/feed")]+"/p/" for locator in self.feed_locators
                               if urlsplit(locator).path=="/feed"]
+        # X articles and some older status captures have a canonical permalink
+        # but no tweet match row. Require the exact handle AND the document ID.
         return f"""(EXISTS (SELECT 1 FROM tweet_match_index t
                   WHERE t.document_id=s.id AND t.author_key IN (SELECT value FROM json_each(?)))
+            OR (s.namespace='tweet_status'
+                AND NOT EXISTS (SELECT 1 FROM tweet_match_index t WHERE t.document_id=s.id AND t.author_key!='')
+                AND EXISTS (SELECT 1 FROM versions current, json_each(?) endpoint
+                    WHERE current.id=s.current_version_id AND current.document_id=s.id
+                    AND rtrim(lower(json_extract(current.metadata,'$.source_url')),'/')=endpoint.value||s.external_id))
             OR (c.kind!='tweet' AND EXISTS (SELECT 1 FROM library_authors u
                   WHERE u.document_id=s.id AND u.author_key IN (SELECT value FROM json_each(?))))
             OR EXISTS (SELECT 1 FROM library_authors u
@@ -65,7 +75,8 @@ class SourceFilter:
                 ({direct} OR EXISTS (SELECT 1 FROM stage_candidates st JOIN stage_requests sr
                   ON (sr.collection,sr.candidate_id)=(st.collection,st.id)
                   WHERE (st.collection,st.promotion_actor,st.promotion_id)=(r.collection,r.actor,q.parent_id)
-                  AND {staged}))))""", [json.dumps(self.handles),json.dumps(self.names),json.dumps(self.library_bylines),
+                  AND {staged}))))""", [json.dumps(self.handles),json.dumps(self.status_prefixes()),
+                                        json.dumps(self.names),json.dumps(self.library_bylines),
                                         json.dumps(publication_prefixes),collection,*direct_args,*staged_args]
 
     def candidate(self) -> tuple[str, list]:
@@ -120,12 +131,16 @@ def load_source_filter(db, actor, collection: str, ident: str) -> SourceFilter:
             bylines.append(link["author_key"])
     if bylines and not linked:
         names.clear()
-    # PubMed is a single-endpoint connector with an immutable discovery
-    # scope per generation. Watch connectors have multiple independently keyed accounts.
-    actors = []
+    # Historical imports use an archive job actor rather than the live poll
+    # actor. Resolve every job through its endpoint's current directory owner.
+    actors = [r[0] for r in db.execute("""SELECT 'archive-'||a.job_id
+        FROM connector_archives a JOIN connector_instances i ON i.id=a.instance_id
+        JOIN source_endpoints e ON e.collection=i.collection AND e.platform=json_extract(i.definition,'$.kind')
+            AND e.locator=a.source_key WHERE e.collection=? AND e.source_id=?""", (collection,ident))]
+    # PubMed has a single immutable discovery scope per generation.
     for r in db.execute("SELECT generation,definition FROM connector_instances WHERE collection=?", (collection,)):
         definition=json.loads(r["definition"])
         if definition["kind"] == "pubmed" and any((e.platform,e.locator) in linked for e in endpoints(definition)):
             actors.append("connector-"+r["generation"])
-    return SourceFilter(tuple(handles),tuple(sorted(names)),tuple(sorted(bylines)),tuple(watches),tuple(feeds),
+    return SourceFilter(len(linked),tuple(handles),tuple(sorted(names)),tuple(sorted(bylines)),tuple(watches),tuple(feeds),
                         tuple("poll-"+locator.rsplit("/",1)[-1]+"-" for platform,locator in linked if platform in {"twitter","youtube"}),tuple(actors))

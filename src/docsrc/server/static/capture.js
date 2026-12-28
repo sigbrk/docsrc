@@ -12526,6 +12526,11 @@ async function library(offset=0,keepSelection=false,refreshTags=true) {
     const panel=field("library-results"),scrollPosition=appendPage?window.scrollY:null;
     preserveViewport(()=>{
     matchCount("library-match-count",data.total);
+    if(filters.monitored_source&&librarySourceScope?.id===filters.monitored_source){
+      const count=data.source_endpoint_count;
+      field("library-source-label").textContent="Source: "+librarySourceScope.name+
+        (count>1?" · All "+formatNumber(count)+" endpoints":"");
+    }
     if(!appendPage)appliedQueueFilters("library",tagMode?[]:[queueSearches.library.text&&"Keyword: "+queueSearches.library.text],
       !!filters.query||!!queueSearches.library.chips.length);
     if(!appendPage){

@@ -731,6 +731,7 @@ class Catalog:
             if dashboard_preview is not None:
                 row["preview"]=dashboard_preview(verified,row["kind"],images.get(row["version_id"],[]))
         return {"items":rows[:limit],"next_offset":offset+limit if len(rows)>limit else None,
+                **({"source_endpoint_count":source_filter.endpoint_count} if source_filter else {}),
                 "total":total,"unindexed":0 if bookmarked else self.missing_count(actor,collection),
                 "semantic_coverage":None if bookmarked else self.semantic_coverage(actor,selection,collection,
                     tag_origin=tag_origin,source_filter=source_filter,website=website)}
