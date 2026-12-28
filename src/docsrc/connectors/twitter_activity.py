@@ -31,7 +31,7 @@ def settle_page(window: dict, sample: dict) -> None:
         window.setdefault("capacity_sample",sample["capacity"])
 
 
-def _profile(model: dict, mean: float) -> list[float]:
+def hourly_rates(model: dict, mean: float) -> list[float]:
     # Two hours of uniform prior per clock hour keep sparse observations
     # close to the author's mean. Smooth neighboring hours across midnight.
     rates=[(n+2*mean)/(h+2) for n,h in zip(model["posts"],model["exposure"],strict=True)]
@@ -74,7 +74,7 @@ def learn(state: dict, window: dict, start: datetime, end: datetime) -> None:
     span=min(duration,1)
     burst=model.get("burst",0)*exp(-duration/2)
     if recent>=2 and not window.get("initial_backfill"):
-        rates=_profile(model,(prior/24) if prior is not None else mean)
+        rates=hourly_rates(model,(prior/24) if prior is not None else mean)
         expected=sum(rates[hour]*length for hour,length in _hours(end-timedelta(hours=span),span))
         excess=max(0,recent-expected)
         burst=max(burst,excess/max(1/12,span)*(1-exp(-span*2)))
@@ -97,7 +97,7 @@ def forecast(definition: ScheduleDefinition,config: TwitterSettings,account: Twi
     model=state.get("posting")
     if not model or not state.get("last_completed_end"):
         return max(lo,min(hi,round(3600*goal/mean))) if mean else hi
-    rates=_profile(model,mean)
+    rates=hourly_rates(model,mean)
     elapsed=0
     for hour,span in _hours(datetime.fromisoformat(state["last_completed_end"]),hi/3600):
         rate=rates[hour]+model["burst"]*exp(-elapsed/2)

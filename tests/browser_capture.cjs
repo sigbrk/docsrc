@@ -1841,7 +1841,7 @@ async function assertArchiveHttpInspector(page,publication){
           const item=data.items[0],source=item.authors[0],reason="TwexAPI HTTP 401";
           source.configured_backend="fxtwitter";
           source.enabled=item.enabled=true;
-          source.freshness={status:"suspected",reason:"empty",can_verify:!!balance,samples:32,catchup_pages:3,
+          source.freshness={status:"suspected",reason:"empty",expected_posts:2.34,can_verify:!!balance,samples:32,catchup_pages:3,
             fx_recovery:"empty",verification_hours:1,check_at:new Date(Date.now()+1800000).toISOString()};
           source.privacy_unknown=true;
           source.live_totals={saved:1068,replayed:31,pending:2};
@@ -1923,6 +1923,7 @@ async function assertArchiveHttpInspector(page,publication){
       assert.ok(await nextCheck.getAttribute("title"));
       assert.match(await sourceDialog.locator(".live-intake-totals").innerText(),/1.068 saved · 31 already known · 2 pending/);
       await sourceDialog.locator(".sheet-rows").getByText("Possible gap",{exact:true}).waitFor({timeout:2000});
+      assert.match(await sourceDialog.locator(".sheet-rows div").filter({hasText:"Expected since latest post"}).innerText(),/2[.,]3 posts/);
       await sourceDialog.getByRole("button",{name:"Verify freshness",exact:true}).click({timeout:2000});
       const verifyDialog=page.getByRole("dialog",{name:/Verify freshness for/});
       assert.ok(await verifyDialog.getByText(/5 credits per returned post/).isVisible());

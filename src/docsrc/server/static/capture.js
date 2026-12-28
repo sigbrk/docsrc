@@ -6047,8 +6047,8 @@ function freshnessInfo(source){
       "Observed "+connectorMinutes(Math.floor((f.span_seconds||0)/60))+" of posting history. Estimates need at least 24 hours."],
     waiting:["Awaiting live data","neutral","Posting intervals are available. Waiting for a dated post from live monitoring."],
     normal:["Typical","good","The gap since the latest eligible post fits this author's recent posting pattern."],
-    quiet:["Unusually quiet","neutral","This gap exceeds 95% of recent posting intervals."],
-    suspected:["Possible gap","warn",({empty:"Repeated empty timeline responses.",silence:"Longer silence than 99% of recent posting intervals.",
+    quiet:["Unusually quiet","neutral",f.expected_posts!=null?"After adjusting for time of day, this gap exceeds 95% of recent posting intervals.":"This gap exceeds 95% of recent posting intervals."],
+    suspected:["Possible gap","warn",({empty:"Repeated empty timeline responses.",silence:f.expected_posts!=null?"After adjusting for time of day, this gap exceeds 99% of recent posting intervals.":"Longer silence than 99% of recent posting intervals.",
       failed_head:"FxTwitter repeatedly failed to load the newest timeline page.",
       catchup_failed:"TwexAPI could not continue from the saved cursor. Live polling and delayed verification remain available.",
       unchanged:"No new activity since the previous TwexAPI check.",
@@ -7377,6 +7377,8 @@ function inspectXAuthor(panel,card,item,source,{poll,pause,remove,tier,status,in
       ["Post freshness",info.label+(f.catchup&&f.catchup_pages>=0?" · "+(f.catchup_pages===0?
         plural(f.catchup.used,"extra page")+" · no limit":f.catchup.used+"/"+f.catchup_pages+" extra pages"):
         f.missed&&["behind","recovered"].includes(f.status)?" · "+plural(f.missed,"late post"):""),info.tone],
+      ["Expected since latest post",f.expected_posts==null?(f.latest_at?"Learning hourly pattern":"—"):
+        f.expected_posts.toLocaleString(undefined,{minimumFractionDigits:1,maximumFractionDigits:1})+" posts"],
       [summary?.catchup?"TwexAPI catch-up":source.window_begin?"Current live window":"Last live window",summary&&!summary.initial_backfill&&!summary.reconcile?
         [plural(summary.pages,"page"),formatNumber(summary.counts?.saved||0)+" saved",
           summary.counts?.replayed&&formatNumber(summary.counts.replayed)+" already known"].filter(Boolean).join(" · "):"—"],
@@ -7502,6 +7504,7 @@ function inspectXAuthor(panel,card,item,source,{poll,pause,remove,tier,status,in
   }
   const freshness=authorFold(content,key+"freshness","Post freshness",info.label);
   quietText(freshness,info.reason);
+  if(f.expected_posts!=null)quietText(freshness,"Expected posts are estimated from this author’s usual activity by hour since the newest discovered post was published. The gaps below show elapsed time.");
   const gap=value=>value==null?"—":connectorMinutes(Math.round(value/60));
   connectorFacts(freshness,[
     ["Newest eligible post",f.latest_at?dateStamp(f.latest_at):"—"],

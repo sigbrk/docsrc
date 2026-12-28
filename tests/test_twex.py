@@ -3206,6 +3206,30 @@ class TwexTest(unittest.TestCase):
         self.poll()
         self.assertFalse(self.calls)
 
+    def test_freshness_weights_sleep_and_active_hours_from_existing_evidence(self):
+        from types import SimpleNamespace
+        midnight=NOW.replace(hour=0)
+        head=int(midnight.timestamp())
+        history=[head-day*86400+hour*3600 for day in range(9,0,-1) for hour in range(9,22)]
+        for posting in (None,{"exposure":[8]*24,"posts":[0]*9+[8]*13+[0]*2}):
+            model={"dates":[head]}
+            twitter_freshness.add_history(model,history)
+            state={"freshness":model,"posting":posting}
+            page=SimpleNamespace(live_page={},listing_backend="fxtwitter",eligible_times=[head],
+                                 items=[],scanned=1,filtered_page=False)
+            for hour,status in ((7,"normal"),(21,"suspected")):
+                now=midnight+timedelta(hours=hour)
+                twitter_freshness.observe(state,{"pages":0},page,None,now,late=0)
+                result=twitter_freshness.describe(state,now)
+                self.assertEqual(result["status"],status)
+                if hour==7:
+                    self.assertLess(result["expected_posts"],1)
+                    self.assertIsNone(twitter_freshness.check_at(state,1))
+                else:
+                    self.assertGreater(result["expected_posts"],9)
+                    self.assertEqual(result["reason"],"silence")
+            self.assertAlmostEqual(twitter_freshness.describe(state,midnight+timedelta(days=2))["expected_posts"],26)
+
     def test_freshness_remembers_a_day_even_if_the_latest_256_posts_are_recent(self):
         now=int(NOW.timestamp())
         model={"dates":[now-i*60 for i in reversed(range(256))]}

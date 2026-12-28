@@ -311,7 +311,21 @@ the gaps between up to 256 recent distinct publication times. On upgrade,
 the scheduler reuses dated intake records for each current author. Live and
 archive pages contribute to the estimate without extra requests. Historical
 pages never advance the live check. Learning needs at least 20 intervals
-and a day of history, even if the newest 256 posts span less time. Repeated
+and a day of history, even if the newest 256 posts span less time.
+
+**Live monitoring → Expected since latest post** estimates how many posts the
+author normally publishes between the newest discovered publication and now.
+It uses the polling model once each UTC hour has at least three hours of
+observation and the model has at least 20 posts. Otherwise, existing live or
+archived publication times can supply the hourly pattern if at least 20 fall
+on at least three distinct days excluding the first and last partial days.
+Until then, freshness uses elapsed time alone.
+
+With an hourly pattern, the connector compares expected activity during the
+current silence with expected activity during past gaps. Quiet hours count
+less. Silence must exceed four hours and four average hours of activity,
+plus exceed the 95th percentile for unusually quiet or the 99th for a possible
+gap. The detailed gap durations still show elapsed time. Repeated
 empty pages or a rising cached profile count can also indicate a problem.
 A profile count includes reposts. No additional profile request is made for this signal.
 

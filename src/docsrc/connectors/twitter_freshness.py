@@ -3,6 +3,7 @@ from datetime import datetime, timedelta, timezone
 from math import ceil
 from collections.abc import Iterable
 
+from .twitter_activity import hourly_rates
 from .watch_schedule import stamp
 
 
@@ -17,19 +18,69 @@ def add_history(model: dict, times: Iterable[int]) -> None:
         model["history"]=history[-MAX_SAMPLE:]
 
 
-def _cadence(model: dict) -> tuple[int,int,int,dict]:
+def _rates(state: dict) -> list[float] | None:
+    """Prefer measured exposure. Older installations may only have publications."""
+    posting=state.get("posting")
+    if posting and min(posting["exposure"])>=3 and sum(posting["posts"])>=20:
+        return hourly_rates(posting,sum(posting["posts"])/sum(posting["exposure"]))
+    # Use only interior UTC days, without counting a hole between archive
+    # and live samples as observed time. Require activity on several days.
+    model=state["freshness"]
+    for sample in (model.get("dates"),model.get("history")):
+        if not sample:
+            continue
+        first,last=sample[0]//86400,sample[-1]//86400
+        days=last-first-1
+        if days<3:
+            continue
+        interior=[t for t in sample if first<t//86400<last]
+        if len(interior)<20 or len({t//86400 for t in interior})<3:
+            continue
+        posts=[0]*24
+        for t in interior:
+            posts[t//3600%24]+=1
+        return hourly_rates({"posts":posts,"exposure":[days]*24},len(interior)/(24*days))
+    return None
+
+
+def _cadence(state: dict, head: int | None, age: int | None) -> tuple[int,int,int,dict]:
+    model=state.get("freshness",{})
     live=model.get("dates",[])
     history=model.get("history",[])
     dates=sorted(set(live).union(history))[-MAX_SAMPLE:]
     # Remember the observed span even if one prolific day fills the entire buffer.
     span=dates[-1]-min(dates[0],model.get("sample_start",dates[0])) if dates else 0
     # Do not treat a hole between an old archive and the live head as silence.
-    gaps=sorted(b-a for a,b in zip(dates,dates[1:])
-                if not (history and live and a==history[-1] and b==live[0]))
+    pairs=[(a,b) for a,b in zip(dates,dates[1:])
+           if not (history and live and a==history[-1] and b==live[0])]
+    gaps=sorted(b-a for a,b in pairs)
     limits={}
     if len(gaps)>=20 and span>=86400:
         limits={f"p{p}_seconds":gaps[ceil(p*len(gaps)/100)-1] for p in (50,95,99)}
+        rates=_rates(state)
+        if rates and head is not None and age is not None:
+            # Integrate partial hours and whole days in constant time per gap.
+            prefix=[0.0]
+            for rate in rates:
+                prefix.append(prefix[-1]+rate)
+            def cumulative(t: int) -> float:
+                day,seconds=divmod(t,86400)
+                hour,part=divmod(seconds,3600)
+                return day*prefix[-1]+prefix[hour]+rates[hour]*part/3600
+            expected=cumulative(head+age)-cumulative(head)
+            adjusted=sorted(cumulative(b)-cumulative(a) for a,b in pairs)
+            limits["expected_posts"]=round(expected,3)
+            # Keep the four-hour guard in both elapsed and average activity time.
+            for p in (95,99):
+                threshold=max(prefix[-1]/6,adjusted[ceil(p*len(adjusted)/100)-1])
+                limits[f"above_p{p}"]=age>4*3600 and expected>threshold
     return len(dates),len(gaps),span,limits
+
+
+def _unusual(limits: dict, age: int | None, percentile: int) -> bool:
+    if not limits or age is None:
+        return False
+    return limits.get(f"above_p{percentile}",age>max(4*3600,limits[f"p{percentile}_seconds"]))
 
 
 def _head(state):
@@ -164,11 +215,11 @@ def observe(state, window, page, profile_count, now, *, late):
     model["empty"]=model.get("empty",0)+1 if empty else 0
     head=_head(state)
     age=max(0,int(now.timestamp())-head) if head is not None else None
-    _,_,_,limits=_cadence(model)
+    _,_,_,limits=_cadence(state,head,age)
     reason=None
     if model["empty"]>=2 and (dates or state.get("discovery",{}).get("latest_published_at")):
         reason="empty"
-    elif age and limits and age>max(4*3600,limits["p99_seconds"]):
+    elif _unusual(limits,age,99):
         reason="silence"
     elif model.get("profile_delta") and model["unchanged"]>=2 and (age is None or age>=4*3600):
         reason="profile"
@@ -318,9 +369,9 @@ def describe(state, now):
     upgrade_recovery(model)
     head=_head(state)
     age=max(0,int(now.timestamp())-head) if head is not None else None
-    count,intervals,span,limits=_cadence(model)
+    count,intervals,span,limits=_cadence(state,head,age)
     status="learning" if not limits else "waiting" if head is None else "normal"
-    if limits and age is not None and age>max(4*3600,limits["p95_seconds"]):
+    if _unusual(limits,age,95):
         status="quiet"
     recent=model.get("verified_at") and now-datetime.fromisoformat(model["verified_at"])<timedelta(days=1)
     if model.get("quiet") and recent:
