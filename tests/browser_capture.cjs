@@ -1828,6 +1828,7 @@ async function assertArchiveHttpInspector(page,publication){
           source.enabled=item.enabled=true;
           source.freshness={status:"suspected",reason:"empty",can_verify:!!balance,samples:32,catchup_pages:3,
             fx_recovery:"empty",verification_hours:1,check_at:new Date(Date.now()+1800000).toISOString()};
+          source.privacy_unknown=true;
           source.live_totals={saved:1068,replayed:31,pending:2};
           source.discovery={latest_published_at:new Date(Date.now()-330*60000).toISOString(),
             latest_observed_at:new Date().toISOString(),latest_origin:"verification"};
@@ -1900,6 +1901,7 @@ async function assertArchiveHttpInspector(page,publication){
       await sourceDialog.waitFor({timeout:4000});
       assert.ok(await sourceDialog.getByRole("heading",{name:"Live monitoring"}).isVisible());
       assert.ok(await sourceDialog.getByText("Recovery mode",{exact:true}).isVisible());
+      assert.ok(await sourceDialog.getByText(/Account privacy unknown/).isVisible());
       assert.ok(await sourceDialog.getByText("Stale · no eligible posts",{exact:true}).isVisible());
       const nextCheck=sourceDialog.locator(".sheet-rows div").filter({hasText:"Next TwexAPI verification"}).locator("time");
       assert.match(await nextCheck.innerText(),/in \d+ min/);

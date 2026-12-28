@@ -268,9 +268,14 @@ polls and Archive history. Standalone URL imports and profile previews remain un
 
 **Protected accounts.** When a timeline returns an empty first page or an
 access error, Docsrc checks the watched handle’s public FxTwitter profile
-when quota permits. This costs one free request. Live polls cache a public
-result for 24 hours and retry inconclusive checks after an hour on the next
-suspicious response. An empty page, filtered reposts or a denied thread
+when quota permits. If that free lookup returns 403 or 404, a second free
+FxTwitter user search can confirm protection only for a unique, exact
+handle match with an explicit protected flag. If access is still unclear,
+the author card shows **Account privacy unknown** and monitoring continues.
+Live polls cache a public result for up to 24 hours and retry inconclusive
+checks after an hour on the next suspicious response. A nonempty eligible
+head clears that cache. The author's **Poll now** rechecks a cached profile
+before requesting another timeline page. An empty page, filtered reposts or a denied thread
 lookup alone cannot establish that an account is protected.
 
 A confirmed protected profile shows a lock in the Sources table and author

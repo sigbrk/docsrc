@@ -156,6 +156,39 @@ class TwexTest(unittest.TestCase):
                 self.assertIn(twex.PAGE,self.calls)
                 self.assertEqual(result["last_completed_end"],source["window_end"])
 
+    def test_protected_after_profile_404_requires_exact_search_match(self):
+        item=self.configure()
+        item=self.s.control(LOCAL_OWNER,item["id"],item["revision"],enabled=True)
+        hits=[{"screen_name":"Other","protected":True},{"screen_name":"fixture","protected":"true"}]
+        calls=[]
+        def profile(url,*args):
+            calls.append(url)
+            if "/2/profile/" in url:
+                raise HTTPError(url,404,"Not found",{},None)
+            self.assertEqual(url,"https://api.fxtwitter.com/2/search/users?q=Fixture&count=5")
+            return json.dumps({"code":200,"results":hits}).encode()
+        def empty(url,*args,**kw):
+            if url==twex.PAGE:
+                return b'{"code":200,"data":[],"has_next_page":false}'
+            return self.read(url,*args,**kw)
+        self.s.get=profile
+        with patch.object(twex.network,"fetch",empty):
+            source=self.poll()["authors"][0]
+            self.assertFalse(source["protected"])
+            self.assertTrue(source["privacy_unknown"])
+            self.assertEqual(len(calls),2)
+            hits[1]["protected"]=True
+            self.s=Scheduler(self.s.library,get=profile,clock=lambda:self.now)
+            self.now+=timedelta(minutes=5)
+            with patch.object(twex.network,"fetch",side_effect=AssertionError("unnecessary paid request")):
+                held=self.s.poll(LOCAL_OWNER,item["id"],author_url=source["author_url"])["authors"][0]
+            self.assertEqual(len(calls),4)
+            self.assertTrue(held["protected"])
+            self.assertFalse(held["privacy_unknown"])
+            self.assertIsNone(held["live_due_at"])
+            self.assertEqual(held["last_completed_end"],source["last_completed_end"])
+            self.assertEqual(held["last_backend"],"twexapi")
+
     def test_protected_archive_checks_before_second_empty_page(self):
         item=self.configure(enabled=False)
         item=self.s.control(LOCAL_OWNER,item["id"],item["revision"],enabled=True)
@@ -168,6 +201,28 @@ class TwexTest(unittest.TestCase):
             self.archive_slice()
             self.assertTrue(self.s.list(LOCAL_OWNER)[0]["authors"][0]["protected"])
             self.archive_slice()
+            paid.assert_called_once()
+
+    def test_protected_archive_reserves_separate_search_after_missing_profile(self):
+        item=self.configure(enabled=False)
+        item=self.s.control(LOCAL_OWNER,item["id"],item["revision"],enabled=True)
+        self.s.archives.control(LOCAL_OWNER,item["id"],"https://x.com/Fixture","archive_start",
+                                item["revision"],item["generation"],None,None,archive_options={"method":"timeline"})
+        calls=[]
+        def get(url,*args):
+            calls.append(url)
+            if "/2/profile/" in url:
+                raise HTTPError(url,404,"missing",{},None)
+            return b'{"code":200,"results":[{"screen_name":"Fixture","protected":true}]}'
+        self.s.get=get
+        self.archive_slice()
+        with patch.object(twex.network,"fetch",return_value=b'{"code":200,"data":[],"has_next_page":false}') as paid:
+            self.archive_slice()
+            self.archive_slice()
+            self.assertEqual(len(calls),1)
+            self.archive_slice()
+            self.assertEqual(len(calls),2)
+            self.assertTrue(self.s.list(LOCAL_OWNER)[0]["authors"][0]["protected"])
             paid.assert_called_once()
 
     def test_protected_free_denial_does_not_fallback(self):

@@ -48,25 +48,51 @@ def author_handle(url: str) -> str:
     return _profile_handle(url).lower()
 
 
-def matching_profile(url: str, get: Fetcher) -> dict | None:
-    """Only a matching public profile can establish account-level facts."""
+def _profile_lookup(url: str, get: Fetcher) -> tuple[dict | None, bool]:
+    """Return an exact match and whether access was denied or the handle missing."""
     handle = _profile_handle(url)
     try:
         raw = get(f"https://{HOST}/2/profile/{handle}", 128 * 1024, HOST)
         response = json.loads(raw)
+    except HTTPError as error:
+        return None, error.code in (403, 404)
+    except (ValueError, OSError, RecursionError):
+        return None, False
+    if not isinstance(response, dict) or response.get("code") != 200:
+        return None, isinstance(response, dict) and response.get("code") in (403, 404)
+    user = response.get("user")
+    if not isinstance(user, dict) or not isinstance(user.get("screen_name"), str):
+        return None, False
+    return (user if user["screen_name"].lower() == handle.lower() else None), False
+
+
+def matching_profile(url: str, get: Fetcher) -> dict | None:
+    return _profile_lookup(url, get)[0]
+
+
+def profile_protected(url: str, get: Fetcher) -> tuple[bool | None, bool]:
+    user, denied = _profile_lookup(url, get)
+    protected = (user or {}).get("protected")
+    return (protected if type(protected) is bool else None), denied
+
+
+def search_protected(url: str, get: Fetcher) -> bool | None:
+    """A search hit can confirm protection, never release an existing hold."""
+    handle = _profile_handle(url)
+    query = urlencode({"q": handle, "count": 5})
+    try:
+        response = json.loads(get(f"https://{HOST}/2/search/users?{query}", 128 * 1024, HOST))
     except (ValueError, OSError, RecursionError):
         return None
     if not isinstance(response, dict) or response.get("code") != 200:
         return None
-    user = response.get("user")
-    if not isinstance(user, dict) or not isinstance(user.get("screen_name"), str):
+    users = response.get("results")
+    if not isinstance(users, list):
         return None
-    return user if user["screen_name"].lower() == handle.lower() else None
-
-
-def profile_protected(url: str, get: Fetcher) -> bool | None:
-    protected = (matching_profile(url, get) or {}).get("protected")
-    return protected if type(protected) is bool else None
+    matches = [user for user in users if isinstance(user, dict)
+               and isinstance(user.get("screen_name"), str)
+               and user["screen_name"].lower() == handle.lower()]
+    return True if len(matches) == 1 and matches[0].get("protected") is True else None
 
 
 def account_statuses(user: dict) -> int | None:

@@ -7362,15 +7362,16 @@ function inspectXAuthor(panel,card,item,source,{poll,pause,remove,tier,status,in
   const recovering=fx&&item.enabled&&source.enabled&&!source.protected&&f.verification_hours;
   const fxState=({failed:"Request failed",empty:"Stale · no eligible posts",stale:"Stale · latest post missing",
     unconfirmed:"Recovery unconfirmed"})[fx];
-  const live=authorSnapshot(pair,"Live monitoring",recovering?"Recovery mode":status==="Monitoring"&&source.live_checked_at?"On schedule":status,
-    recovering?"warn":identity.querySelector(".state-pill")?.dataset.tone,inProgress?"Checking timeline…":checked,next,[
+  const live=authorSnapshot(pair,"Live monitoring",recovering?"Recovery mode":status==="Monitoring"&&source.privacy_unknown?"Access uncertain":
+    status==="Monitoring"&&source.live_checked_at?"On schedule":status,
+    recovering||source.privacy_unknown?"warn":identity.querySelector(".state-pill")?.dataset.tone,inProgress?"Checking timeline…":checked,next,[
       ["Post freshness",info.label+(f.catchup&&f.catchup_pages>=0?" · "+(f.catchup_pages===0?
         plural(f.catchup.used,"extra page")+" · no limit":f.catchup.used+"/"+f.catchup_pages+" extra pages"):
         f.missed&&["behind","recovered"].includes(f.status)?" · "+plural(f.missed,"late post"):""),info.tone],
       [summary?.catchup?"TwexAPI catch-up":source.window_begin?"Current live window":"Last live window",summary&&!summary.initial_backfill&&!summary.reconcile?
         [plural(summary.pages,"page"),formatNumber(summary.counts?.saved||0)+" saved",
           summary.counts?.replayed&&formatNumber(summary.counts.replayed)+" already known"].filter(Boolean).join(" · "):"—"],
-      ["FxTwitter timeline",fxState||(source.configured_backend==="twexapi"?"Fallback only":"No issue detected"),fx?"warn":null],
+      ["FxTwitter timeline",source.protected?"Protected":fxState||(source.privacy_unknown?"Access uncertain":null)||(source.configured_backend==="twexapi"?"Fallback only":"No issue detected"),fx||source.privacy_unknown||source.protected?"warn":null],
       ["Next TwexAPI verification",nextTwexVerification(item,source)],
       ["Recent activity",source.rate_per_day==null?"—":formatNumber(Math.round(source.rate_per_day*10)/10)+" posts / day"],
       ["Timeline / threads",[timelineProvider(source.effective_backend)||"—",threadPreference(source.thread_policy)].filter(Boolean).join(" / ")]]);
@@ -8239,6 +8240,8 @@ function renderConnectorsContent(items,force=false){
         if(author.protected){
           protectedLock(heading);
           quietText(a,"Polling and archival are on hold. Use Poll now to recheck the profile on FxTwitter. Work resumes once the account is public.").classList.add("warning-text");
+        }else if(author.privacy_unknown){
+          quietText(a,"Account privacy unknown. FxTwitter could not confirm access. The account may be private, renamed or unavailable. Use Poll now to check again.").classList.add("warning-text");
         }
         badge(heading,status,tone);
         filtered.sourceBadges(heading,author,status);

@@ -61,7 +61,7 @@ from .twitter import PollTier, TwitterPage, TwitterSettings
 from .substack import SubstackCookieDiagnostics, subscriber_revision
 from . import archive
 from .substack_archive import SubstackArchiveCheckpointError, reconcile_live, reconcile_article_update
-from docsrc.acquisition.tweet_timeline import canonical_author, profile_protected, TimelinePaginationStalled, TimelineReplay, remember_page, enrich_article_observation, enrich_reply_observation
+from docsrc.acquisition.tweet_timeline import canonical_author, profile_protected, search_protected, TimelinePaginationStalled, TimelineReplay, remember_page, enrich_article_observation, enrich_reply_observation
 from docsrc.acquisition.tweet_fetch import check_api_retryable_status
 
 MAX_CONFIG_BYTES=512*1024
@@ -902,6 +902,7 @@ class Scheduler:
                         twitter_freshness.available(member,source["pending_batch"],retry_head=True))
                     source["account_joined"]=member.get("account_joined")
                     source["protected"]=member.get("protected",False)
+                    source["privacy_unknown"]=member.get("privacy_unknown",False)
                     source["thread_policy"]=config.lookup_policy(account)
                     if config.adaptive(account):
                         source["routing"]=member.get("routing",{})
@@ -2251,6 +2252,9 @@ class Scheduler:
                     cached=self.twitter_counts(lease.definition.collection) if self.twitter_counts else {}
                     if lease.author_key in cached:
                         target["statuses_count"]=cached[lease.author_key]
+                    if lease.page==1 and result.eligible_times:
+                        target.pop("privacy_unknown",None)
+                        target.pop("profile_check_after",None)
                     twitter_freshness.observe(target,accounting["window"],result,cached.get(lease.author_key),
                         self.clock(),late=late)
                 else:
@@ -2931,7 +2935,8 @@ class Scheduler:
                         error.response_id=response["id"]
                         diagnostic["response_id"]=response["id"]
                     path=urlsplit(url).path
-                    profile=host==twex.FX and path.startswith("/2/profile/") and not path.endswith("/statuses")
+                    profile=host==twex.FX and (path=="/2/search/users" or
+                        path.startswith("/2/profile/") and not path.endswith("/statuses"))
                     if lease.author_key and host in getattr(adapter,"backend_hosts",{}) and not profile:
                         root["author_schedule"][lease.author_key]["last_backend"]=provider
                     if lease.definition.kind=="twitter" and (url in (twex.PAGE,twex.SEARCH) or path.endswith("/statuses")):
@@ -2977,6 +2982,9 @@ class Scheduler:
         state=root["author_schedule"][key]
         if protected is not None:
             state["protected"]=protected
+            state.pop("privacy_unknown",None)
+        elif not state.get("protected"):
+            state["privacy_unknown"]=True
         # Retry inconclusive checks sooner, without probing every failed poll.
         delay=timedelta(hours=1 if protected is None else 24)
         state["profile_check_after"]=_stamp(self.clock()+delay)
@@ -2987,15 +2995,17 @@ class Scheduler:
             due=ws.schedule_due(config,root["author_schedule"],self.clock(),pending=self._pending_sources(instance_id))
             self.db.execute("UPDATE connector_runtime SET due_at=? WHERE instance_id=?",(due,instance_id))
 
-    def _check_protection(self,lease,account,state,get):
+    def _check_protection(self,lease,account,state,get,*,force=False):
         # A post-level denial (including PRIVATE_TWEET) says nothing about
         # its author. Only probe on suspicious timeline responses or explicit
         # rechecks. Cache public results to bound overhead for quiet authors.
         held=state.get("protected",False)
-        if not held and state.get("profile_check_after","")>_stamp(self.clock()):
+        if not held and not force and state.get("profile_check_after","")>_stamp(self.clock()):
             return
         try:
-            protected=yield self._discovery_io(lease,lambda:profile_protected(account.author_url,get))
+            protected,denied=yield self._discovery_io(lease,lambda:profile_protected(account.author_url,get))
+            if denied and not held:
+                protected=yield self._discovery_io(lease,lambda:search_protected(account.author_url,get))
         except rate_limits.Deferred:
             if held:
                 raise
@@ -3304,7 +3314,10 @@ class Scheduler:
         try:
             self.library.require_promotion_fence(lease.definition.collection)
             resumed=self._batch(lease) is not None
-            recheck=lease.definition.kind=="twitter" and accounts[author_key].get("protected")
+            # Poll now can resolve a previous inconclusive profile (including
+            # pre-upgrade checks) before buying another timeline page.
+            recheck=lease.definition.kind=="twitter" and (accounts[author_key].get("protected") or
+                live_only and accounts[author_key].get("profile_check_after"))
             if not resumed or recheck:
                 _,adapter,config=validate(lease.definition,self.registry)
                 limits=PollLimits(**lease.definition.budget.model_dump())
@@ -3320,7 +3333,7 @@ class Scheduler:
                     hosts=hosts|{twex.HOST}
                 get=scoped_fetch(hosts,transport,limits,time.monotonic()+limits.seconds)
                 if recheck:
-                    held=yield from self._check_protection(lease,config.accounts[0],accounts[author_key],get)
+                    held=yield from self._check_protection(lease,config.accounts[0],accounts[author_key],get,force=True)
                     if held:
                         return held
                     accounts[author_key]=self._watch_state(self._row(instance_id))[2][author_key]
@@ -3382,7 +3395,8 @@ class Scheduler:
                     if (lease.definition.kind=="twitter" and not lease.reconcile
                             and isinstance(error,HTTPError) and error.code in (401,403,404)
                             and urlsplit(error.url).path.endswith(("/statuses","/tweets-replies/page"))):
-                        held=yield from self._check_protection(lease,account,accounts[author_key],get)
+                        held=yield from self._check_protection(lease,account,accounts[author_key],get,
+                            force=verify)
                         if held:
                             return held
                     # Missing timelines and rejected cursors stay local. HTTP
@@ -3394,7 +3408,8 @@ class Scheduler:
                 if lease.definition.kind=="twitter":
                     if (queried and not lease.reconcile and isinstance(result,TwitterPage)
                             and not result.scanned and not result.filtered_page and not (lease.cursor or {}).get("cursor")):
-                        held=yield from self._check_protection(lease,account,accounts[author_key],get)
+                        held=yield from self._check_protection(lease,account,accounts[author_key],get,
+                            force=verify)
                         if held:
                             return held
                     if queried:

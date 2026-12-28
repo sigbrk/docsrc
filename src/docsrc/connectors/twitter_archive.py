@@ -21,7 +21,7 @@ from docsrc.acquisition import twex
 from docsrc.acquisition.tweet_fetch import TweetRequestNeeded, check_api_retryable_status, live_check_http_url, live_http
 from docsrc.acquisition.tweet_identity import twitter_key_from_url, repost_text
 from docsrc.acquisition.x_article import ArticleBodyUnavailable
-from docsrc.acquisition.tweet_timeline import TimelinePaginationStalled, TimelineReplay, remember_page, HOST, MAX_PAGE_BYTES, fetch_page, canonical_author, cursor_value, profile_protected, matching_profile
+from docsrc.acquisition.tweet_timeline import TimelinePaginationStalled, TimelineReplay, remember_page, HOST, MAX_PAGE_BYTES, fetch_page, canonical_author, cursor_value, profile_protected, search_protected, matching_profile
 from docsrc.acquisition.tweet_timeline import account_created, MAX_RECORD_BYTES, status_time
 from docsrc.core.commands import IntakeRequest, IntegrityError
 from docsrc.core.filesystem import artifact_limit, verify
@@ -569,7 +569,10 @@ class TwitterHistory:
         if state.get("check_profile"):
             # A separate reserved step keeps one request per history slice.
             def check():
-                return ("profile",profile_protected(self.account.author_url,self._get))
+                if state["check_profile"]=="search":
+                    return ("profile",search_protected(self.account.author_url,self._get))
+                protected,denied=profile_protected(self.account.author_url,self._get)
+                return ("profile_denied" if denied else "profile",protected)
             return HistoricalStep(check,quota_provider="twitter")
         if not state["pending"] and state.get("prefetched"):
             page=state["prefetched"].pop(0)
@@ -815,6 +818,9 @@ class TwitterHistory:
                 raise TwitterArchiveError("Account creation date unavailable. In Edit archive, set Archive scope to Back to a date, save and resume. Your progress is safe.")
             state["join_estimated"]=phase=="estimated_join"
             state["account_joined"]=datetime.fromisoformat(value).astimezone(timezone.utc).isoformat(timespec="microseconds")
+            return
+        if phase=="profile_denied":
+            state["check_profile"]="search"
             return
         if phase=="profile":
             state.pop("check_profile",None)

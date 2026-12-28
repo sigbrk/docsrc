@@ -259,7 +259,7 @@ class LivePoll:
         phase = "request"
         if self.kind == "twitter":
             phase = ("timeline" if path.endswith("/statuses") or path in ("/twitter/tweets-replies/page","/twitter/advanced_search/page") else
-                     "profile" if path.startswith("/2/profile/") else
+                     "profile" if path.startswith("/2/profile/") or path=="/2/search/users" else
                      "request" if path=="/balance" else
                      "media" if host.endswith(".twimg.com") else "thread")
         elif self.kind == "substack":
@@ -342,7 +342,7 @@ class LivePoll:
             if self.id not in self.owner.active:
                 return
             path = urlsplit(error.url).path
-            phase = "timeline" if path.endswith("/statuses") else "profile" if path.startswith("/2/profile/") else "thread"
+            phase = "timeline" if path.endswith("/statuses") else "profile" if path.startswith("/2/profile/") or path=="/2/search/users" else "thread"
             slot = (phase,self.services.get(urlsplit(error.url).hostname))
             if step := self.steps.get(slot):
                 self.steps[slot] = dict(step, api_status=error.code, response_id=response["id"])
