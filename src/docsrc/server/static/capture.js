@@ -6157,44 +6157,47 @@ function bulkFreshnessButton(tools,item,open){
     check.title=!item.enabled?"Resume the connector first.":!n?"No eligible warnings. Check TwexAPI access, open windows and paused sources.":label;
   };
   if(!active)launch(tools,"start","Check freshness & catch up");
-  if(!job)return;
+  if(!job&&!actions.apply)return;
   const panel=document.createElement("section");tools.after(panel);
-  panel.className="freshness-progress";panel.setAttribute("aria-label","Bulk freshness progress");
-  const entries=Object.values(job.sources),done=entries.filter(r=>!sweepPending(r));
-  const title=append(panel,"div","");title.className="toolbar";
-  append(title,"strong",active?"Bulk freshness · "+(item.enabled?humanLabel(job.status):"Connector paused"):
-    "Last freshness run · "+humanLabel(job.status));
-  title.append(dateStamp(job.started_at,"Started "));
-  if(job.finished_at)title.append(dateStamp(job.finished_at,"Finished "));
-  if(active){
-    meter(panel,"TwexAPI · Sources settled",done.length,entries.length);
-    const current=entries.find(r=>r.status==="checking")||entries.find(r=>r.status==="continuing");
-    const waiting=job.wait+(job.next_at?" · "+absoluteDate(job.next_at):"");
-    const status=quietText(panel,job.wait?waiting:current?sweepLabels[current.status]+" "+connectorHandle({author_url:current.url})+
-      " · "+plural(current.pages,"page")+" settled":"Waiting for next source");
-    status.setAttribute("role","status");
-    const recent=append(panel,"div","");recent.className="freshness-recent";
-    for(const r of done.sort((a,b)=>b.at.localeCompare(a.at)).slice(0,3))
-      append(recent,"span",connectorHandle({author_url:r.url})+" · "+sweepLabels[r.status]);
-    const buttons=panelActions(panel);
-    for(const action of [job.status==="running"?"pause":"resume","cancel"]){
-      const label=humanLabel(action)+" checks";
-      const control=button(buttons,label,async()=>{
-        if(action==="cancel"&&!await confirmDashboardAction("Cancel remaining checks?",
-          "A request already in progress can finish. Completed results and saved cursors are kept.","Cancel checks"))return;
-        await send(action,actions.control);
-      },"quiet");
-      control.disabled=pendingFreshness.has(id)||!item.enabled&&action==="resume";
-    }
-  }else if(actions.retry)launch(title,"retry","Retry unresolved sources");
+  panel.className="freshness-progress";panel.setAttribute("aria-label",job?"Bulk freshness progress":"Freshness recommendations");
+  if(job){
+    const entries=Object.values(job.sources),done=entries.filter(r=>!sweepPending(r));
+    const title=append(panel,"div","");title.className="toolbar";
+    append(title,"strong",active?"Bulk freshness · "+(item.enabled?humanLabel(job.status):"Connector paused"):
+      "Last freshness run · "+humanLabel(job.status));
+    title.append(dateStamp(job.started_at,"Started "));
+    if(job.finished_at)title.append(dateStamp(job.finished_at,"Finished "));
+    if(active){
+      meter(panel,"TwexAPI · Sources settled",done.length,entries.length);
+      const current=entries.find(r=>r.status==="checking")||entries.find(r=>r.status==="continuing");
+      const waiting=job.wait+(job.next_at?" · "+absoluteDate(job.next_at):"");
+      const status=quietText(panel,job.wait?waiting:current?sweepLabels[current.status]+" "+connectorHandle({author_url:current.url})+
+        " · "+plural(current.pages,"page")+" settled":"Waiting for next source");
+      status.setAttribute("role","status");
+      const recent=append(panel,"div","");recent.className="freshness-recent";
+      for(const r of done.sort((a,b)=>b.at.localeCompare(a.at)).slice(0,3))
+        append(recent,"span",connectorHandle({author_url:r.url})+" · "+sweepLabels[r.status]);
+      const buttons=panelActions(panel);
+      for(const action of [job.status==="running"?"pause":"resume","cancel"]){
+        const label=humanLabel(action)+" checks";
+        const control=button(buttons,label,async()=>{
+          if(action==="cancel"&&!await confirmDashboardAction("Cancel remaining checks?",
+            "A request already in progress can finish. Completed results and saved cursors are kept.","Cancel checks"))return;
+          await send(action,actions.control);
+        },"quiet");
+        control.disabled=pendingFreshness.has(id)||!item.enabled&&action==="resume";
+      }
+    }else if(actions.retry)launch(title,"retry","Retry unresolved sources");
+  }
   if(actions.apply){
     const advice=actions.apply.sources;
     const cost=advice.every(a=>a.daily!=null)?"≈ "+formatNumber(advice.reduce((n,a)=>n+a.daily,0))+" credits/day":"Daily estimate unavailable";
     const detail=collapsible(panel,"Recommended timeline switches · "+advice.length+" · "+cost);
-    detail.dataset.scrollKey="switch:"+job.id;detail.open=open.has(detail.dataset.scrollKey);
-    quietText(detail,"TwexAPI recovered late posts on at least two separate FxTwitter checks. Estimate assumes one timeline page per poll at current intervals and average page sizes, before subtracting existing checks. Extra pages and lookups cost more.");
-    for(const a of advice)quietText(detail,connectorHandle({author_url:a.url})+" · "+plural(a.runs,"recovery run")+" · "+
-      plural(a.missed,"late post")+(a.daily==null?"":" · ≈ "+formatNumber(a.daily)+" credits/day"));
+    detail.dataset.scrollKey="switch:"+id;detail.open=open.has(detail.dataset.scrollKey);
+    quietText(detail,"Automatic, individual and bulk TwexAPI checks count. A switch is suggested after two checks found misses, one found at least 10 missed posts, or suspected staleness lasted 48 hours with confirmed misses. Estimate assumes one timeline page per poll at current intervals and average page sizes, before subtracting existing checks. Extra pages and lookups cost more.");
+    for(const a of advice)quietText(detail,connectorHandle({author_url:a.url})+" · "+plural(a.incidents,"check")+" with misses"+" · "+
+      plural(a.missed,"late post")+(a.hours>=48?" · Suspected stale for "+a.hours+" h":"")+
+      (a.peak>=10?" · "+a.peak+" missed in one check":"")+(a.daily==null?"":" · ≈ "+formatNumber(a.daily)+" credits/day"));
     button(detail,"Apply recommendations",async()=>{
       if(await confirmDashboardAction("Switch "+plural(advice.length,"source")+" to TwexAPI?",
         "Change only the timeline backend for "+advice.map(a=>connectorHandle({author_url:a.url})).join(", ")+
@@ -6202,6 +6205,7 @@ function bulkFreshnessButton(tools,item,open){
         await send("apply",actions.apply.digest);
     }).disabled=pendingFreshness.has(id)||!!item.pending_configuration;
   }
+  if(!job)return;
   const report=(parent,run,latest)=>{
     const detail=collapsible(parent,(latest?"Run report":absoluteDate(run.started_at)+" · "+humanLabel(run.status))+
       " · "+plural(Object.keys(run.sources).length,"source"));

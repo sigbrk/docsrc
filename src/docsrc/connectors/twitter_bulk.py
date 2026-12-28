@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections import Counter
 import json
+from datetime import datetime
 from math import ceil
 from uuid import uuid4
 
@@ -112,7 +113,63 @@ def _targets(view: dict,retry: bool) -> dict:
     return targets
 
 
-def project(view: dict,root: dict) -> None:
+def _hours(start,end):
+    if not start:
+        return 0
+    return max(0,int((datetime.fromisoformat(end)-datetime.fromisoformat(start)).total_seconds()//3600))
+
+
+def _history(root,key):
+    """Import retained observations once, before the next head replaces them."""
+    state=root["author_schedule"][key]
+    if "verification_incidents" in state:
+        return state["verification_incidents"]
+    model=state.get("freshness",{})
+    verified=model.get("verified_at")
+    since=model.get("suspect_since")
+    incidents=[]
+    for job in reversed(root.get("freshness_runs",[])):
+        r=job["sources"].get(key)
+        if not r or r["membership"]!=state["created_at"] or r["backend"]!="twitter" or not r["pages"]:
+            continue
+        if r["continued"] and incidents:
+            incidents[-1]["missed"]+=r["missed"]
+        else:
+            incidents.append(dict(at=r["at"],missed=r["missed"],hours=_hours(since,r["at"])))
+        # A head verification is recorded before intake finishes. Its cumulative
+        # count includes any later continuation pages, including manual retries.
+        if verified and job["started_at"]<=verified<=r["at"] and not r["continued"]:
+            incidents[-1]["at"]=verified
+    if verified and model.get("missed") and verified>=state["created_at"]:
+        if incidents and incidents[-1]["at"]==verified:
+            incidents[-1]["missed"]=max(incidents[-1]["missed"],model["missed"])
+        elif not incidents or verified>incidents[-1]["at"]:
+            incidents.append(dict(at=verified,missed=model["missed"],hours=_hours(since,verified)))
+    return [r for r in incidents if r["missed"]][-50:]
+
+
+def preserve_history(root,key):
+    state=root["author_schedule"][key]
+    if "verification_incidents" not in state:
+        state["verification_incidents"]=_history(root,key)
+
+
+def record_check(root,key,now):
+    state=root["author_schedule"][key]
+    model=state.get("freshness",{})
+    at=model.get("verified_at")
+    if not at or not model.get("missed"):
+        return
+    records=state.setdefault("verification_incidents",[])
+    if not records or records[-1]["at"]!=at:
+        records.append(dict(at=at,hours=0))
+        del records[:-50]
+    record=records[-1]
+    record["missed"]=model["missed"]
+    record["hours"]=max(record["hours"],_hours(model.get("suspect_since"),now))
+
+
+def project(view: dict,root: dict,now) -> None:
     jobs=root.get("freshness_runs",[])
     view["freshness_runs"]=jobs
     # Confirmation tokens bind the exact source set and settings to this generation.
@@ -132,14 +189,24 @@ def project(view: dict,root: dict) -> None:
         if source["configured_backend"]!="twitter" or not source["enabled"] or source["protected"]:
             continue
         key=ws.watch_key(source["author_url"],"twitter")
-        hits=[r for job in jobs if (r:=job["sources"].get(key)) and r["membership"]==source["monitoring_started_at"]
-              and r["backend"]=="twitter" and r["status"]=="recovered" and r["missed"] and not r["continued"]]
-        if len(hits)<2:
+        state=root.get("author_schedule",{}).get(key)
+        if not state:
+            continue
+        hits=_history(root,key)
+        if not hits:
+            continue
+        peak=max(r["missed"] for r in hits)
+        longest=max(r["hours"] for r in hits)
+        model=state.get("freshness",{})
+        if model.get("fx_recovery") and model.get("suspect_since"):
+            if any(r["at"]>=model["suspect_since"] for r in hits):
+                longest=max(longest,_hours(model["suspect_since"],ws.stamp(now)))
+        if len(hits)<2 and peak<10 and longest<48:
             continue
         sample=source.get("timeline_sample") or {}
         size=sample.get("returned",0)/sample["pages"] if sample.get("pages") else view["definition"]["settings"].get("page_size",20)
         interval=source.get("interval_seconds")
-        advice.append(dict(url=source["author_url"],runs=len(hits),missed=sum(r["missed"] for r in hits),
+        advice.append(dict(url=source["author_url"],incidents=len(hits),peak=peak,hours=longest,missed=sum(r["missed"] for r in hits),
             daily=ceil(86400/interval*twex_credits.estimate("page",round(size))) if interval else None))
     if advice:
         options["apply"]=dict(sources=advice,digest=fingerprint([token,"apply",advice]))
@@ -195,6 +262,9 @@ def control(scheduler,actor,instance_id,command):
         job=dict(id=uuid4().hex,started_at=now,updated_at=now,status="running",sources=sources)
         if action=="retry":
             job["retry_of"]=jobs[0]["id"]
+        # Preserve pre-upgrade evidence before older reports rotate out.
+        for key in root.get("author_schedule",{}):
+            preserve_history(root,key)
         jobs.insert(0,job)
         del jobs[ws.settings(definition).recovery_history_limit:]
     _save(scheduler,instance_id,root)

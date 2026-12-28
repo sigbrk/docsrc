@@ -1846,10 +1846,11 @@ async function assertArchiveHttpInspector(page,publication){
             fx_recovery:"empty",verification_hours:1,check_at:new Date(Date.now()+1800000).toISOString()};
           if(sweepFixture){
             const digest="b".repeat(64);
-            item.freshness_actions={start:{count:2,unlimited:0,digest}};
+            item.freshness_actions={start:{count:2,unlimited:0,digest},
+              apply:{digest,sources:[{url:source.author_url,daily:500,incidents:1,missed:3,hours:72,peak:3}]}};
             if(sweepFixture!==true){
               const done=sweepFixture==="completed";
-              item.freshness_actions=done?{retry:{count:1,digest},apply:{digest,sources:[{url:source.author_url,daily:500,runs:2,missed:3}]}}:{control:digest};
+              item.freshness_actions=done?{retry:{count:1,digest},apply:{digest,sources:[{url:source.author_url,daily:500,incidents:2,missed:3,hours:0,peak:2}]}}:{control:digest};
               item.freshness_runs=[{id:"run",started_at:failure.at,status:sweepFixture,sources:{
                 a:{url:source.author_url,status:"recovered",pages:1,credits:50,missed:3,counts:{saved:3},at:failure.at},
                 b:{url:"https://x.com/Late",status:done?"inconclusive":"checking",pages:0,credits:0,missed:0,counts:{},at:failure.at}
@@ -2512,6 +2513,10 @@ async function assertArchiveHttpInspector(page,publication){
       await providerView(card,"sources");
       sweepFixture=true;
       await page.evaluate(()=>refreshConnectors());
+      const switches=card.getByText(/Recommended timeline switches/);
+      await switches.click();
+      assert.match(await card.innerText(),/Suspected stale for 72 h/);
+      await switches.click();
       const sweepButton=card.getByRole("button",{name:"Check freshness & catch up (2)"});
       await sweepButton.click({timeout:3000});
       const sweepDialog=page.getByRole("dialog",{name:"Check freshness for 2 sources?"});

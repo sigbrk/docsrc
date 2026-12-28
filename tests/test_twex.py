@@ -3390,6 +3390,61 @@ class TwexTest(unittest.TestCase):
         self.assertNotIn("empty_since",source["freshness"])
         self.assertFalse(self.calls)
 
+    def test_freshness_recommendation_automatic_outage_and_legacy(self):
+        item=self.s.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="from_now",
+            settings={"backend":"fxtwitter","verification_scope":"all","accounts":[
+                {"author_url":"https://x.com/Fixture","media":"none","include_thread":False}]}))
+        self.s.control(LOCAL_OWNER,item["id"],item["revision"],enabled=True)
+        self.s.get=lambda *_:page(node(81,date=NOW+timedelta(minutes=2)))
+        self.poll()
+        for hours in (1,20):
+            self.now+=timedelta(hours=hours)
+            with patch.object(self.s,"get",side_effect=HTTPError(twex.FX,500,"unavailable",{},None)):
+                self.s.poll(LOCAL_OWNER,item["id"])
+        self.now+=timedelta(hours=30)
+        self.assertNotIn("apply",self.s.list(LOCAL_OWNER)[0]["freshness_actions"])
+        def sample(url,*args,**kw):
+            if url!=twex.PAGE:
+                return self.read(url,*args,**kw)
+            return json.dumps({"data":[dict(tweet(str(i)),created_at=(NOW+timedelta(hours=h)).isoformat())
+                for i,h in [(82,50),(83,12)]],"has_next_page":False}).encode()
+        with patch.object(twex.network,"fetch",side_effect=sample):
+            self.s.run_due(LOCAL_OWNER)
+        def advice():
+            view=self.s.list(LOCAL_OWNER)[0]
+            self.assertFalse(view["freshness_runs"])
+            return view["freshness_actions"]["apply"]["sources"][0]
+        self.assertEqual(advice()["missed"],1)
+        self.assertGreaterEqual(advice()["hours"],48)
+        root=json.loads(self.db.execute("SELECT counts FROM connector_runtime").fetchone()[0])
+        member=root["author_schedule"]["https://x.com/fixture"]
+        self.assertEqual(len(member.pop("verification_incidents")),1)
+        with self.db:
+            self.db.execute("UPDATE connector_runtime SET counts=?",(json.dumps(root),))
+        self.s=Scheduler(self.s.library,get=self.s.get,clock=lambda:self.now)
+        self.assertEqual(advice()["incidents"],1)
+        member["freshness"].update(suspect_since=archive.stamp(self.now),missed=10)
+        with self.db:
+            self.db.execute("UPDATE connector_runtime SET counts=?",(json.dumps(root),))
+        self.assertEqual(advice()["peak"],10)
+        self.assertEqual(advice()["hours"],0)
+        member["freshness"]["missed"]=1
+        with self.db:
+            self.db.execute("UPDATE connector_runtime SET counts=?",(json.dumps(root),))
+        self.assertNotIn("apply",self.s.list(LOCAL_OWNER)[0]["freshness_actions"])
+        self.now+=timedelta(minutes=10)
+        from docsrc.core.io_steps import run_inline
+        def manual(url,*args,**kw):
+            if url!=twex.PAGE:
+                return self.read(url,*args,**kw)
+            return json.dumps({"data":[dict(tweet("84"),created_at=(NOW+timedelta(hours=49)).isoformat())],
+                               "has_next_page":False}).encode()
+        with patch.object(twex.network,"fetch",side_effect=manual):
+            run_inline(self.s.poll_steps(LOCAL_OWNER,item["id"],author_url="https://x.com/Fixture",
+                       verify=True),provider_reads=True)
+        self.assertEqual(advice()["incidents"],2)
+        self.assertEqual(advice()["missed"],2)
+
     def test_freshness_bulk_cursor_after_restart(self):
         from types import SimpleNamespace
         from docsrc.connectors import twitter_bulk

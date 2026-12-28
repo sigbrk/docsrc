@@ -1016,7 +1016,7 @@ class Scheduler:
                         rate.update(effective_per_hour=0,reason=rate["reason"] or "provider_backoff")
                 view["backend_telemetry"].append(data)
         if definition["kind"]=="twitter":
-            twitter_bulk.project(view,accounting)
+            twitter_bulk.project(view,accounting,now)
         return view
 
     def list(self,actor: Actor) -> list[dict]:
@@ -2133,7 +2133,7 @@ class Scheduler:
         revision,classification_config=classification or classifier.settings(self.db,lease.definition.collection)
         policies={}
         activity=0
-        activity_start=None
+        activity_start=late_before=None
         fresh=set()
         late=0
         account=None
@@ -2142,7 +2142,11 @@ class Scheduler:
         if lease.author_key is not None:
             state=_poll_counts(self._row(lease.instance_id)["counts"])["author_schedule"][lease.author_key]
             account=ws.settings(lease.definition).accounts[0]
-            activity_start=ws.activity_start(lease.definition,account,state)
+            activity_start=late_before=ws.activity_start(lease.definition,account,state)
+            # A failed FxTwitter head leaves the successful watermark frozen.
+            # Only count posts that predate an actual missed polling opportunity.
+            if lease.spot_check and (failed:=state.get("freshness",{}).get("last_failed_head")):
+                late_before=max(activity_start,_parse(failed))
         for item in result.items:
             key=fingerprint([item.provider_item_id,item.revision_key])
             if lease.definition.kind in ws.FEED_KINDS:
@@ -2177,7 +2181,7 @@ class Scheduler:
             if activity_start is not None and item.metadata.published_at:
                 date=(rss_publication_date(item.metadata.published_at) if lease.definition.kind in ws.FEED_KINDS
                       else datetime.fromisoformat(item.metadata.published_at))
-                if (first_seen and date and date.utcoffset() is not None and date<activity_start
+                if (first_seen and date and date.utcoffset() is not None and date<late_before
                         and item.provider_item_id not in state.get("freshness",{}).get("recent_ids",())):
                     late+=1
                 if date is not None and date.utcoffset() is not None and activity_start<=date<lease.end:
@@ -2280,6 +2284,8 @@ class Scheduler:
                             (lease.definition.collection, lease.author_key)).fetchone():
                         directory.save_endpoint_profile(self.db, lease.definition.collection, "twitter",
                                                         lease.author_key, {"display_name": result.display_name}, from_feed=True)
+                if lease.spot_check:
+                    twitter_bulk.preserve_history(accounting,lease.author_key)
                 if lease.catchup:
                     twitter_freshness.observe_catchup(target,result,late)
                 elif lease.usage_lane!="history":
@@ -2697,6 +2703,8 @@ class Scheduler:
                     totals["replayed"]=totals.get("replayed",0)+plan["replayed"]
                 if lease.spot_check:
                     twitter_freshness.settle_verification(state,window,plan,now,selected.catchup_limit(selected.accounts[0]))
+                    if not selected.uses_twex(selected.accounts[0]):
+                        twitter_bulk.record_check(accounting,lease.author_key,_stamp(now))
                     twitter_bulk.settle(accounting,lease.author_key,_stamp(now),plan,counts)
                     plan["cursor"]=ts.reset_cursor(plan["cursor"])
                 elif window.get("freshness_catchup") and not continuation:
@@ -3188,6 +3196,7 @@ class Scheduler:
                             model.setdefault("suspect_since",window["failed_head"])
                             model.setdefault("reason","failed_head")
                             model["fx_recovery"]="failed"
+                        member.setdefault("freshness",{})["last_failed_head"]=member["last_attempt"]
                         window.setdefault("failed_head",_stamp(now))
                         author=selected.accounts[0]
                         if selected.verification_capped(author) and not member.get("verification_tail"):

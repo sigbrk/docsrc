@@ -356,8 +356,14 @@ within the connector's recovery history limit (20 runs by default).
 **Retry unresolved sources** uses only eligible unfinished or unresolved
 sources from the latest run. Starting a new run can recheck old warnings.
 
-**Recommended timeline switches** lists enabled FxTwitter sources where two
-or more separate bulk checks found late posts and completed recovery. The
+**Recommended timeline switches** appears above Sources even without a bulk
+run. Automatic, individual and bulk TwexAPI verifications count equally for
+enabled public FxTwitter sources. Two checks finding missed posts, ten missed
+posts in one check, or 48 hours of suspected staleness with confirmed misses
+qualify. Continuation pages count toward their original check. The connector
+retains the last 50 checks with misses per author independently of bulk reports.
+Existing authors use retained bulk results and the latest verification where
+available. Overwritten individual results cannot be reconstructed. The
 daily estimate uses current polling intervals and one average timeline page
 per poll (configured page size if unknown). It excludes extra pages, lookups
 and savings from replacing existing verifications. **Apply recommendations**
