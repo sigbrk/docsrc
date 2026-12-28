@@ -888,6 +888,7 @@ function compactTime(value,now=Date.now(),slot=false){
   const delta=new Date(value).getTime()-now;
   if(!Number.isFinite(delta))return "—";
   if(slot&&delta<=0)return "Now";
+  if(!slot&&delta<=-86400000)return absoluteDate(value);
   const seconds=Math.abs(delta)/1000;
   if(seconds<1)return "Now";
   const [scale,unit]=seconds<60?[1,"sec"]:seconds<3600?[60,"min"]:seconds<86400?[3600,"h"]:[86400,"d"];
@@ -901,6 +902,8 @@ function slotStamp(value,before=""){
   return dateStamp(value,before,"","slot");
 }
 function dateStamp(value,before="",after="",mode=""){
+  // A calendar date without a clock has no reliable age in hours.
+  if(typeof value==="string"&&!/\d{1,2}:\d{2}/.test(value))return before+(value||"—")+after;
   const date=new Date(value);
   if(!value||!Number.isFinite(date.getTime()))return before+absoluteDate(value)+after;
   const node=document.createElement("time");
@@ -914,7 +917,7 @@ setInterval(()=>{
   const now=Date.now();
   for(const node of document.querySelectorAll("time[data-relative]")){
     const mode=node.dataset.relative;
-    const text=mode?compactTime(node.dateTime,now,mode==="slot"):shortDate(node.dateTime,now);
+    const text=mode?compactTime(node.dateTime,now,mode==="slot"):(node.dataset.prefix||"")+shortDate(node.dateTime,now);
     if(node.textContent!==text)node.textContent=text;
   }
 },1000);
@@ -961,9 +964,9 @@ function documentFacet(parent,view,facet,value,label=value){
   else{route.set("library-since",value);route.set("library-until",value);}
   facetLink.href="#"+route;
 }
-function documentMetaLine(parent,view,authors,date){
+function documentMetaLine(parent,view,authors,date,filterDate=date){
   const line=quietText(parent,"");
-  if(date)documentFacet(line,view,"date",view==="review"?null:documentDate(date),date);
+  if(date)documentFacet(line,view,"date",view==="review"?null:documentDate(filterDate),dateStamp(date));
   for(const author of authors){
     if(line.hasChildNodes())line.append(" · ");
     documentFacet(line,view,"author",author);
@@ -1063,7 +1066,10 @@ const progressNotices=new Map();
 function noticeTime(node,at,label){
   const date=new Date(at);
   node.dateTime=date.toISOString();
-  node.textContent=label+" "+exactDateFormat.format(date);
+  node.title=exactDateFormat.format(date);
+  node.dataset.relative="";
+  node.dataset.prefix=label+" ";
+  node.textContent=node.dataset.prefix+shortDate(date);
   node.className="notice-time";
 }
 // Stamp the notification, not every refresh of the surrounding dashboard.
@@ -1270,7 +1276,7 @@ function watchToolCheck(){
 function showToolRemedy(issue,checked){
   const body=desk.dialog(issue.tool+" · "+issue.feature,"tool-health"),scope=undoScope();
   append(body,"strong",issue.problem);
-  if(checked)quietText(body,"Checked "+new Date(checked).toLocaleString());
+  if(checked)quietText(body,dateStamp(checked,"Checked "));
   const list=append(body,"ol","");
   append(list,"li","Use the account and environment that run the Docsrc server.");
   append(list,"li",issue.remedy);
@@ -1702,7 +1708,7 @@ function renderOverview(data){
     if(data.tool_health){
       const tools=data.tool_health;
       quietText(technical,tools.checking?"Checking server tools…":
-        "Server tools · "+tools.issues.length+" issues · Checked "+new Date(tools.checked_at).toLocaleString());
+        dateStamp(tools.checked_at,"Server tools · "+tools.issues.length+" issues · Checked "));
     }
     quietText(technical,"Open operations can be normal in-flight work. Activity reflects retained receipts; deleted connector history and purged evidence are not reconstructed.");
     overviewAction(technical,"Inspect operations","operations-page");
@@ -1967,7 +1973,7 @@ async function operations(data) {
     const title=append(row,"div","");title.className="status-title";
     badge(title,record.outcome,record.outcome==="Warning"?"warn":"danger");
     append(title,"strong",record.action==="retain"?"Save":humanLabel(record.action));
-    if(record.at)quietText(title,new Date(record.at).toLocaleString());
+    if(record.at)quietText(title,dateStamp(record.at));
     append(row,"p",record.detail);
     if(record.capture_id)quietText(row,"Capture "+record.capture_id);
   }
@@ -2269,7 +2275,7 @@ field("staging-limits").onsubmit=report(async()=>{
   await settings();announce("Staging limits saved.");
 });
 function balanceControls(parent,info={},credentials=false){
-  if(info.checked_at)quietText(parent,"Last balance check · "+absoluteDate(info.checked_at));
+  if(info.checked_at)quietText(parent,dateStamp(info.checked_at,"Last balance check · "));
   if(info.next_check)quietText(parent,slotStamp(info.next_check,"Paid requests suspended · Next balance check "));
   if(info.check_error)quietText(parent,info.check_error).classList.add("warning-text");
   const check=button(panelActions(parent),"Check balance now",async()=>{
@@ -5404,9 +5410,9 @@ function timelineActivity(parent,item,source,data){
     }else if(!archive){
       if(source.window_begin&&source.window_end)
         append(lane,"small","Open window · "+connectorDateRange(source.window_begin,source.window_end));
-      append(lane,"small",source.live_checked_at?"Last head check "+absoluteDate(source.live_checked_at):"No completed live check");
+      append(lane,"small",source.live_checked_at?dateStamp(source.live_checked_at,"Last head check "):"No completed live check");
       if(!runs.length&&!paused&&!source.protected&&source.live_due_at)
-        append(lane,"small","Next poll "+absoluteDate(source.live_due_at));
+        append(lane,"small",dateStamp(source.live_due_at,"Next poll "));
     }
     if(!data)continue;
     const positions=data.cursors.filter(c=>archive!==["Live","Gap check","TwexAPI catch-up"].includes(c.role));
@@ -6823,9 +6829,9 @@ function connectorPollStatus(parent,item,running,focusedStamp=null,before=null){
   if(authors&&awaiting.length)problems.push(awaiting.length+" awaiting first live check");
   if(problems.length)quietText(section,problems.join(" · "));
   if(item.provider_pause_until)
-    quietText(section,"Provider cooldown until "+shortDate(item.provider_pause_until)).classList.add("warning-text");
+    quietText(section,dateStamp(item.provider_pause_until,"Provider cooldown until ")).classList.add("warning-text");
   else if(item.provider_backoff_until)
-    quietText(section,"Retrying after "+shortDate(item.provider_backoff_until)).classList.add(health?"muted":"warning-text");
+    quietText(section,dateStamp(item.provider_backoff_until,"Retrying after ")).classList.add(health?"muted":"warning-text");
   if(item.scheduler_error)quietText(section,connectorError(item.scheduler_error.code)+
     (item.enabled?" Retrying "+shortDate(item.scheduler_error.retry_at)+".":"")).classList.add("warning-text");
   const unresolved=errors.slice().sort((a,b)=>(b.last_attempt||"").localeCompare(a.last_attempt||""))[0];
@@ -10423,10 +10429,10 @@ function auditCard(item){
   deliveryBadges(titleRow,item.delivery,approved||item.action==="saved"&&item.delivery_allowed);
   if(item.action==="forwarded_review")archivalReviewBadge(titleRow,
     item.archival_review_resolved||item.correction?.action==="save"||item.correction?.discarded_review);
-  const detail=["Processed "+shortDate(item.acted_at)];
+  const detail=[];
   if(item.same_post_decisions>1)detail.push(item.same_post_decisions+" decisions for this post");
   if(item.reused_from)detail.push("Assessment reused");
-  quietText(main,detail.join(" · "));
+  quietText(main,dateStamp(item.acted_at,"Processed ",detail.length?" · "+detail.join(" · "):""));
   addSourcePreferences(head,item);
   const body=append(row,"div","");body.className="stage-card-body";
   if(tweet){
@@ -12715,7 +12721,7 @@ function renderLibraryCard(row,origin,historical=false){
     showLibraryForwardStatus(append(title,"span",""),row.forwarding_state);
     libraryBookmarkControl(controls,row);
   }
-  if(row.kind!=="book")documentMetaLine(section,"library",row.metadata.authors,row.date_key||row.metadata.published_at);
+  if(row.kind!=="book")documentMetaLine(section,"library",row.metadata.authors,row.metadata.published_at||row.date_key,row.date_key||row.metadata.published_at);
   for(const note of row.notes||[]){
     if(historical&&note.version_id!==row.version_id)continue;
     const label=note.kind==="forward"?"User context for forwarding":"Capture note";
@@ -14323,7 +14329,7 @@ async function researchSearch(offset=0) {
     const heading=sourceTitle(row,item.metadata.title);
     researchPriorityBadge(heading,item.research_priority);
     if(item.coverage)badge(heading,humanLabel(item.coverage),"neutral");
-    documentMetaLine(row,"research",item.metadata.authors,item.date_key);
+    documentMetaLine(row,"research",item.metadata.authors,item.metadata.published_at||item.date_key,item.date_key);
     if(item.semantic_summary)append(row,"p",item.semantic_summary).className="source-summary";
     if(item.semantic_tags.length)tagList(row,item.semantic_tags);
     const actions=append(row,"footer","");actions.className="toolbar source-card-footer";

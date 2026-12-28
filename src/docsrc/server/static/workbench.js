@@ -370,8 +370,10 @@ const desk=(()=>{
     const content=dialog("Document details");
     const item=row.documentItem||row.auditItem,meta=item?.metadata||item?.outputs?.[0]?.metadata||{};
     const url=originalLink(row)||item?.input?.locator;
-    const fields=[["Title",meta.title],["Author",meta.authors?.join(", ")],["Published",meta.published_at],
-      ["Received",item?.received_at||item?.accepted_at],["Type",item?.kind||item?.input?.kind],
+    const published=meta.published_at||item?.tweet_preview?.published_at||item?.published_at||item?.date_key;
+    const received=item?.received_at||item?.accepted_at||item?.created_at;
+    const fields=[["Title",meta.title],["Author",meta.authors?.join(", ")],["Published",published&&dateStamp(published)],
+      ["Received",received&&dateStamp(received)],["Type",item?.kind||item?.input?.kind],
       ["Coverage",item?.coverage],["Versions",item?.version_count],["Source",url],["State",item?.state]].filter(([,value])=>value);
     if(fields.length)detailList(content,fields);
     const evidence=row.querySelector(".stage-details");
@@ -447,13 +449,13 @@ const desk=(()=>{
       documentFacet(authorLine,q.prefix,"author",author);
     }else authorLine.textContent=byline.join(" · ")||humanLabel(item.state||item.action||"Document");
     const captured=field(q.prefix+"-sort").value.startsWith("captured-");
-    const publishedDate=!captured&&(item.date_key||meta.published_at||tweet?.published_at||item.published_at);
+    const publishedDate=!captured&&(meta.published_at||tweet?.published_at||item.published_at||item.date_key);
     const date=publishedDate||item.received_at||item.accepted_at||item.created_at||item.acted_at||meta.published_at;
     if(date){
       const dateLabel=append(metaRow,"small","");
       dateLabel.title=publishedDate?"Published":item.acted_at?"Action date":"Captured";
-      documentFacet(dateLabel,q.prefix,"date",q.stage||captured?"":documentDate(publishedDate||null),
-        publishedDate||dateStamp(date));
+      const filterDate=!q.stage&&publishedDate?documentDate(item.date_key||publishedDate):"";
+      documentFacet(dateLabel,q.prefix,"date",filterDate,dateStamp(date));
     }
     const heading=card.querySelector(".stage-card-heading");
     if(heading&&byline.length){

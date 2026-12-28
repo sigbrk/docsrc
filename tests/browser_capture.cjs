@@ -483,6 +483,11 @@ async function assertRapidActivityPeriods(page){
 }
 
 async function assertForwardReader(page){
+  assert.deepEqual(await page.evaluate(()=>{
+    const now=Date.parse("2026-01-02T00:00:00Z"),day=now-86400000;
+    return [shortDate(day+1,now),shortDate(day,now)===absoluteDate(day),compactTime(day,now)===absoluteDate(day),
+      dateStamp("2026-01-01"),dateStamp("2025-12"),dateStamp("2025")];
+  }),["23 h 59 min ago",true,true,"2026-01-01","2025-12","2025"]);
   const ids=["a","b","c","d"].map(char=>char.repeat(32));
   const [first,second,third,forwarded]=ids;
   const staging="**/collections/reference/staging";
@@ -491,10 +496,11 @@ async function assertForwardReader(page){
   const gate=()=>{let release;const promise=new Promise(resolve=>{release=resolve;});hooks.push(release);return {promise,release};};
   const nextPage=gate(),firstForward=gate(),secondForward=gate(),thirdForward=gate();
   const approved=new Set();
+  const published=new Date(Date.now()-5400000).toISOString();
   const item=id=>({candidate_id:id,revision:1,state:"inbox",retrieval:"unacquired",output_count:0,
     forwarding_approved:id===forwarded,
     input:{locator:"https://x.com/fixture/status/"+(ids.indexOf(id)+1),profile:"tweet"},
-    tweet_preview:{author:"Fixture "+(ids.indexOf(id)+1),handle:"fixture",text:"A retained post for the reader.",
+    tweet_preview:{author:"Fixture "+(ids.indexOf(id)+1),handle:"fixture",text:"A retained post for the reader.",published_at:published,
       url:"https://x.com/fixture/status/"+(ids.indexOf(id)+1),media_mode:"none"}});
   const routes=[staging+"?*",...ids.map(id=>staging+"/"+id),...ids.slice(0,3).map(id=>staging+"/"+id+"/actions")];
   const nav=page.getByRole("navigation",{name:"Dashboard sections"});
@@ -528,6 +534,10 @@ async function assertForwardReader(page){
     const forward=row(first).getByRole("button",{name:"Forward",exact:true});
     await forward.waitFor();
     assert.equal(await forward.textContent(),"Forward");
+    const stageTime=stage.locator(".desk-row .item-meta time").first();
+    assert.equal(await stageTime.textContent(),"1 h 30 min ago");
+    assert.equal(await stageTime.getAttribute("datetime"),published);
+    assert.ok(await stageTime.getAttribute("title"));
     assert.equal(await forward.locator("kbd").getAttribute("data-key"),"Shift+f");
     await stage.locator(".reader-heading h2").focus();
     await page.keyboard.press("Space");
@@ -579,7 +589,8 @@ async function assertForwardReader(page){
 
     await page.route(librarySearch,route=>route.fulfill({json:{items:[{
       source_id:first,version_id:second,kind:"document",version_count:1,
-      metadata:{title:"Fullscreen Library fixture",authors:["Fixture"],tags:[]},
+      date_key:published.slice(0,10),
+      metadata:{title:"Fullscreen Library fixture",authors:["Fixture"],tags:[],published_at:published},
       preview:{nodes:[["p",["Retained document"]]],truncated:false}
     }],total:1,next_offset:null,unindexed:0}}));
     await nav.getByRole("button",{name:"Library",exact:true}).click();
@@ -587,6 +598,10 @@ async function assertForwardReader(page){
     await library.getByLabel("Reading layout").selectOption("split");
     await page.setViewportSize({width:390,height:790});
     await waitUntil(async()=>await library.getAttribute("data-reading")==="list","mobile Library starts with its list");
+    const libraryTime=library.locator(".desk-row .item-meta a time").first();
+    assert.equal(await libraryTime.textContent(),"1 h 30 min ago");
+    assert.equal(await libraryTime.getAttribute("datetime"),published);
+    assert.equal(await libraryTime.evaluate(t=>t.parentElement.getAttribute("aria-label")),"Filter by date "+published.slice(0,10));
     await library.locator(".reader-heading h2").focus();
     await page.keyboard.press("Space");
     assert.equal(await library.getAttribute("data-reading"),"focus");
