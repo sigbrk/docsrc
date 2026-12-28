@@ -4206,6 +4206,8 @@ function replayWarning(signature,kind){
     return "TwexAPI returned no posts and could not confirm more history. The saved cursor was kept. Retrying may cost credits.";
   return "Repeated page #"+signature+". Resume "+kind+" to retry the saved cursor. The retry may cost credits.";
 }
+// A saved pause belongs on the author card. Alert only on a new transition.
+const observedPauseKeys=new Map();
 function syncConnectorProgressNotices(items){
   const seenArchives=new Set();
   if(visibleConnectors(items).some(item=>item.twexapi?.exhausted)){
@@ -4221,6 +4223,8 @@ function syncConnectorProgressNotices(items){
       const detail=phase.total==null?"Retrieving provider page…":formatNumber(phase.completed)+" / "+formatNumber(phase.total)+" items processed";
       progressNotice(id,manual.heading.textContent,{detail,value:manual.targets==null?phase.completed:manual.attempted,total:manual.targets??phase.total});
     }else if(showScheduled&&polling&&!connectorBusy.has(item.generation)&&!scheduled)scheduled=item;
+    const previousPauses=observedPauseKeys.get(item.generation),pauses=new Set();
+    observedPauseKeys.set(item.generation,pauses);
     for(const source of item.authors||[]){
       const job=source.archive;
       for(const [kind,signature] of [["backfill",source.history_retry?.replay_pause],
@@ -4228,10 +4232,12 @@ function syncConnectorProgressNotices(items){
         if(!signature)continue;
         const at=kind==="archive"?job.paused_at:source.history_retry.paused_at;
         const key=["archive:replay",kind,item.generation,source.source_ref,signature,at].join(":");
+        pauses.add(key);
         seenArchives.add(key);
-        const restored=kind==="archive"&&job.last_control?.action==="archive_restore";
+        if(!previousPauses||previousPauses.has(key)||Date.parse(at)<performance.timeOrigin||
+            kind==="archive"&&job.last_control?.action==="archive_restore")continue;
         progressNotice(key,connectorHandle(source)+" "+kind+" paused",{state:"blocked",detail:replayWarning(signature,kind),
-          at,timeLabel:restored?"Previous pause":"Paused"});
+          at,timeLabel:"Paused"});
       }
       if(!job||archiveLoopStopped(job))continue;
       const key="archive:"+item.generation+":"+source.author_url;
@@ -6046,7 +6052,7 @@ function freshnessInfo(source){
     learning:["Learning","neutral",f.intervals<20?"Observed "+plural(f.intervals,"posting interval")+". Estimates need 20 intervals and at least a day of history.":
       "Observed "+connectorMinutes(Math.floor((f.span_seconds||0)/60))+" of posting history. Estimates need at least 24 hours."],
     waiting:["Awaiting live data","neutral","Posting intervals are available. Waiting for a dated post from live monitoring."],
-    normal:["Typical","good","The gap since the latest eligible post fits this author's recent posting pattern."],
+    normal:[f.quiet_hours?"Typical · Quiet hours":"Typical","good",f.quiet_hours?"This author usually posts less at this hour.":"The gap since the latest eligible post fits this author's recent posting pattern."],
     quiet:["Unusually quiet","neutral",f.expected_posts!=null?"After adjusting for time of day, this gap exceeds 95% of recent posting intervals.":"This gap exceeds 95% of recent posting intervals."],
     suspected:["Possible gap","warn",({empty:"Repeated empty timeline responses.",silence:f.expected_posts!=null?"After adjusting for time of day, this gap exceeds 99% of recent posting intervals.":"Longer silence than 99% of recent posting intervals.",
       failed_head:"FxTwitter repeatedly failed to load the newest timeline page.",
@@ -6068,6 +6074,33 @@ function freshnessInfo(source){
       " checked in total. "+next+". The next cursor is saved."};
   }
   return {label,tone,reason};
+}
+function freshnessWarning(source){
+  return source.freshness&&freshnessInfo(source).tone==="warn";
+}
+function canCheckGap(source){
+  return source.enabled&&!source.protected&&!source.pending_batch&&source.freshness?.can_verify&&freshnessWarning(source);
+}
+function bulkFreshnessButton(tools,item,busy,run){
+  const flagged=item.authors.filter(freshnessWarning),targets=flagged.filter(canCheckGap);
+  const operation=progressNotices.get("poll:"+item.generation);
+  const label=busy&&operation?.freshnessSweep?"Checking freshness · "+operation.attempted+"/"+operation.targets:
+    "Check freshness & catch up ("+targets.length+")";
+  const check=button(tools,label,async()=>{
+    const unlimited=targets.filter(a=>a.freshness.catchup_pages===0).length;
+    const message="Check all eligible sources with freshness warnings across all filters. "+
+      "This includes possible gaps, late posts, inconclusive checks and pending catch-ups. "+
+      "TwexAPI costs about "+(item.twex_result_costs?.page??5)+" credits per returned post, including reposts. Lookups can cost extra. "+
+      "Saved cursors and each source’s catch-up settings apply."+
+      (unlimited?" "+plural(unlimited,"source")+" with no page limit. This may spend substantial credits.":"")+
+      (flagged.length>targets.length?" Skipping "+(flagged.length-targets.length)+" unavailable or paused.":"");
+    if(await confirmDashboardAction("Check freshness for "+plural(targets.length,"source")+"?",message,"Verify and catch up"))
+      await run();
+  },"quiet");
+  check.disabled=busy||!item.enabled||!targets.length;
+  check.title=busy?"Wait for the current poll to finish.":!item.enabled?"Resume the connector first.":
+    !flagged.length?"No freshness warnings.":!targets.length?"No eligible warnings. Check TwexAPI access, active windows and paused sources.":
+    "Check all eligible freshness warnings, including filtered sources. Review credit costs before starting.";
 }
 function nextTwexVerification(item,source){
   const f=source.freshness||{};
@@ -7504,6 +7537,9 @@ function inspectXAuthor(panel,card,item,source,{poll,pause,remove,tier,status,in
   }
   const freshness=authorFold(content,key+"freshness","Post freshness",info.label);
   quietText(freshness,info.reason);
+  quietText(freshness,f.pattern_source==="polling"?"Hourly pattern · Live polling · At least "+plural(f.pattern_days,"day")+" of exposure per hour":
+    f.pattern_source==="history"?"Hourly pattern · Publication history · "+plural(f.pattern_days,"day"):
+    "Elapsed time only · Learning hourly pattern");
   if(f.expected_posts!=null)quietText(freshness,"Expected posts are estimated from this author’s usual activity by hour since the newest discovered post was published. The gaps below show elapsed time.");
   const gap=value=>value==null?"—":connectorMinutes(Math.round(value/60));
   connectorFacts(freshness,[
@@ -7995,7 +8031,7 @@ function renderConnectorsContent(items,force=false){
         connectorItems.some(current=>current.generation===item.generation);
       const stillHere=()=>sameWorkspace()&&connectorLoad===load&&activePage==="connectors-page";
       const order=a=>twitter?xPollTiers.findIndex(([tier])=>tier===xPollTier(a)):Number(!a.priority);
-      const targets=sweep?[...batches,...item.authors.filter(a=>a.enabled&&!a.pending_batch).sort((a,b)=>order(a)-order(b))].filter(a=>!a.protected):
+      const targets=sweep&&verify?item.authors.filter(canCheckGap).sort((a,b)=>order(a)-order(b)):sweep?[...batches,...item.authors.filter(a=>a.enabled&&!a.pending_batch).sort((a,b)=>order(a)-order(b))].filter(a=>!a.protected):
         [item.authors?.find(a=>a.author_url===authorUrl)||{author_url:authorUrl,enabled:true}];
       if(!targets.length)return;
       const queues=new Map(),outcomes=new Map();
@@ -8005,12 +8041,14 @@ function renderConnectorsContent(items,force=false){
         queues.get(service).push(target);
       }
       const operationId="poll:"+item.generation;
-      const operationTitle="Polling "+(twitter&&authorUrl?connectorHandle({author_url:authorUrl}):connectorProviderName(definition.kind));
+      const operationTitle=(verify?"Checking freshness for ":"Polling ")+(twitter&&authorUrl?connectorHandle({author_url:authorUrl}):connectorProviderName(definition.kind));
       const summary=()=>{
         const values=[...outcomes.values()];
-        return "Watch-list poll: "+outcomes.size+"/"+targets.length+" "+watchMemberNoun(definition.kind)+"s attempted · "+
+        return (verify?"Freshness check: ":"Watch-list poll: ")+(outcomes.size-values.filter(x=>x==="skipped").length)+"/"+targets.length+" "+watchMemberNoun(definition.kind)+"s attempted · "+
           values.filter(x=>x==="complete").length+" completed · "+
           values.filter(x=>x==="failed").length+" failed · "+
+          (values.includes("inconclusive")?values.filter(x=>x==="inconclusive").length+" inconclusive · ":"")+
+          (values.includes("skipped")?values.filter(x=>x==="skipped").length+" skipped · ":"")+
           (values.includes("protected")?values.filter(x=>x==="protected").length+" protected · ":"")+
           values.filter(x=>x==="continuation").length+" with more pages";
       };
@@ -8019,21 +8057,24 @@ function renderConnectorsContent(items,force=false){
         removeProgressNotice(operationId);
         progressNotice(operationId,operationTitle,{total:sweep?targets.length:null,detail:"Starting poll…"});
         const operation=progressNotices.get(operationId);
-        if(operation&&sweep){operation.targets=targets.length;operation.attempted=0;}
+        if(operation&&sweep){operation.targets=targets.length;operation.attempted=0;operation.freshnessSweep=verify;}
       }
       async function runQueue(queue,service){
-        let result,stop=null,revision=item.revision,latest=item;
+        let result,stop=null,revision=item.revision,latest=sweep&&verify?
+          connectorItems.find(c=>c.generation===item.generation):item;
         const schedule=()=>result.backend_telemetry?.find(b=>b.id===(result.deferred_backend||service));
         while(queue.length&&sameWorkspace()){
           const target=queue.shift(),url=target.author_url;
           if(action==="poll"&&url&&latest!==item){
             const currentAuthor=latest.authors?.find(a=>a.author_url===url||twitter&&a.author_url.toLowerCase()===url.toLowerCase());
+            if(sweep&&verify&&(!currentAuthor||!canCheckGap(currentAuthor)||
+                currentAuthor.freshness.catchup_pages!==target.freshness.catchup_pages)){outcomes.set(url,"skipped");continue;}
             if(!currentAuthor||sweep&&!currentAuthor.enabled&&!currentAuthor.pending_batch)continue;
           }
           if(url)connectorPollAuthor.set(item.generation,url);
           if(stillHere())renderConnectors(connectorItems);
           if(sweep){
-            const detail="Polling "+connectorHandle({author_url:url});
+            const detail=(verify?"Checking freshness for ":"Polling ")+connectorHandle({author_url:url});
             progressNotice(operationId,operationTitle,{value:outcomes.size,total:targets.length,detail});
           }
           let pacingRetries=0;
@@ -8043,7 +8084,9 @@ function renderConnectorsContent(items,force=false){
             if(!sameWorkspace())return;
             if(action==="poll"&&!result.deferred_reason){
               if(sweep){
-                outcomes.set(url,result.error_code?"failed":result.coverage==="continuation"?"continuation":"complete");
+                const fresh=verify&&result.authors?.find(a=>a.author_url===url)?.freshness;
+                outcomes.set(url,result.error_code?"failed":fresh?.catchup||result.coverage==="continuation"?"continuation":
+                  fresh?.inconclusive?"inconclusive":"complete");
                 const operation=progressNotices.get(operationId);
                 if(operation)operation.attempted=outcomes.size;
               }
@@ -8088,7 +8131,7 @@ function renderConnectorsContent(items,force=false){
             // Only a provider-wide cooldown stops the remaining sources.
             const timing=schedule();
             const until=timing?timing.rate?.blocked_until||timing.pause_until||timing.backoff_until:result.provider_pause_until||result.provider_backoff_until;
-            if(until&&queue.length){
+            if(until&&queue.length&&Date.parse(until)>connectorNow(result)){
               stop=(timing?.label||"Provider")+" cooldown until "+shortDate(until)+".";break;
             }
             // On paused connectors continue open windows in rounds, so a
@@ -8412,6 +8455,12 @@ function renderConnectorsContent(items,force=false){
     if(members&&openDisclosures.size)for(const details of members.querySelectorAll(dashboardDisclosures))
       details.open=openDisclosures.has(details.dataset.scrollKey);
     desk.provider(row,item,members,filtered?.visible);
+    const sourceTools=twitter&&members.querySelector(".monitor-table > .desk-tools");
+    if(sourceTools)bulkFreshnessButton(sourceTools,item,running||localBusy||connectorControlsBusy.has(item.generation),()=>{
+      const current=connectorItems.find(c=>c.generation===item.generation);
+      if(!current||current.revision!==item.revision||!current.enabled)throw Error("Connector changed. Review freshness warnings again.");
+      return act("poll",null,null,true);
+    });
   }
   if(!items.length)emptyState(panel,"No connectors configured.");
   updateConnectorCreate();syncAuthorDraftControls();syncUndoRows();

@@ -3206,6 +3206,29 @@ class TwexTest(unittest.TestCase):
         self.poll()
         self.assertFalse(self.calls)
 
+    def test_freshness_prolific_author_overnight_across_utc_midnight(self):
+        from types import SimpleNamespace
+        # UTC+10 author posts between 07:00 and 21:00 local time.
+        midnight=int(NOW.replace(hour=0).timestamp())
+        model={"dates":[midnight+6*3600]}
+        for day in range(10,0,-1):
+            twitter_freshness.add_history(model,[midnight-day*86400+hour*3600+minute*60
+                for hour in (*range(11),21,22,23) for minute in range(0,60,2)])
+        self.assertLess(model["history"][-1]-model["history"][0],86400)
+        state={"freshness":json.loads(json.dumps(model))}
+        night=NOW.replace(hour=17)
+        info=twitter_freshness.describe(state,night)
+        self.assertEqual(info["pattern_source"],"history")
+        self.assertEqual(info["pattern_days"],8)
+        self.assertTrue(info["quiet_hours"])
+        self.assertEqual(info["status"],"normal")
+        self.assertEqual(twitter_freshness.describe(state,night+timedelta(hours=7))["status"],"quiet")
+        page=SimpleNamespace(live_page={},listing_backend="fxtwitter",eligible_times=[],
+                             items=[],scanned=0,filtered_page=False)
+        for _ in range(2):
+            twitter_freshness.observe(state,{"pages":0},page,None,night,late=0)
+        self.assertEqual(twitter_freshness.describe(state,night)["reason"],"empty")
+
     def test_freshness_weights_sleep_and_active_hours_from_existing_evidence(self):
         from types import SimpleNamespace
         midnight=NOW.replace(hour=0)

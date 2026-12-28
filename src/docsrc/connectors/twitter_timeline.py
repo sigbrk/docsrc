@@ -244,11 +244,17 @@ def seed_freshness(db: sqlite3.Connection) -> None:
                 changed=True
         seed_totals={key for key,s in states.items() if "live_totals" not in s}
         members={key:s["created_at"] for key,s in states.items()
-                 if key in seed_totals or not s.get("freshness",{}).get("history_seeded")}
+                 if key in seed_totals or s.get("freshness",{}).get("history_seeded")!=2}
         if not members and not changed:
             continue
         skip_replies={watch_schedule.watch_key(a["author_url"],"twitter") for a in accounts
                       if a.get("include_replies") is False}
+        # Rebuild the hourly sample once from the ledger, including records
+        # older than the 256 most recent publication times.
+        for key in members:
+            model=states[key].setdefault("freshness",{})
+            model["hourly_days"]={}
+            twitter_freshness._record_hours(model,set(model.get("history",()))|set(model.get("dates",())))
         batches={key:set() for key in members}
         for key in seed_totals:
             # Older versions kept replay counts only for the latest window.
@@ -277,7 +283,7 @@ def seed_freshness(db: sqlite3.Connection) -> None:
         for key,batch in batches.items():
             model=states[key].setdefault("freshness",{})
             twitter_freshness.add_history(model,batch)
-            model["history_seeded"]=True
+            model["history_seeded"]=2
         db.execute("UPDATE connector_runtime SET counts=? WHERE instance_id=?",
                    (json.dumps(root,separators=(",",":")),row["id"]))
 

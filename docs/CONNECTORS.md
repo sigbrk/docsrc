@@ -319,15 +319,30 @@ It uses the polling model once each UTC hour has at least three hours of
 observation and the model has at least 20 posts. Otherwise, existing live or
 archived publication times can supply the hourly pattern if at least 20 fall
 on at least three distinct days excluding the first and last partial days.
-Until then, freshness uses elapsed time alone.
+The hourly profile keeps counts for up to 30 posting days independently
+of the 256 timestamps used for gap percentiles. On upgrade the connector
+rebuilds these counts from local records once. Open the author card’s
+**Post freshness** details to see the evidence and sample duration.
+Until enough data is available, freshness uses elapsed time alone.
 
 With an hourly pattern, the connector compares expected activity during the
 current silence with expected activity during past gaps. Quiet hours count
 less. Silence must exceed four hours and four average hours of activity,
 plus exceed the 95th percentile for unusually quiet or the 99th for a possible
-gap. The detailed gap durations still show elapsed time. Repeated
+gap. If both the current and previous hours have less than half the
+author’s average hourly activity, silence under 24 hours alone does not
+trigger a new warning. The detailed gap durations still show elapsed time. Repeated
 empty pages or a rising cached profile count can also indicate a problem.
 A profile count includes reposts. No additional profile request is made for this signal.
+
+**Connectors → X / Twitter → Sources → Check freshness & catch up** checks
+all eligible freshness warnings across source filters after confirmation.
+It includes possible gaps, late posts, inconclusive results and outstanding
+catch-ups. It skips paused and protected sources and unavailable checks.
+Each source uses its own saved cursor and page budget. Keep the dashboard open
+while the pass runs. Individual checks use TwexAPI credits. Unusually quiet
+alone does not qualify. Archived pause warnings remain on the author card
+across reloads. Only new pause events generate a notification.
 
 **Automatic TwexAPI verification** starts with one paid page after a possible gap persists.
 To keep routine polls and failure retries free, choose **Timeline backend → FxTwitter**.

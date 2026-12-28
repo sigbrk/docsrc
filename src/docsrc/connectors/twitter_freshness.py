@@ -8,24 +8,48 @@ from .watch_schedule import stamp
 
 
 MAX_SAMPLE=256
+# Keep hourly counts independently of the recent inter-post gap sample.
+MAX_PATTERN_DAYS=30
+
+
+def _record_hours(model: dict, times: Iterable[int]) -> None:
+    days=model.setdefault("hourly_days",{})
+    for t in times:
+        day=str(t//86400)
+        if day not in days:
+            days[day]=[0]*24
+        days[day][t//3600%24]+=1
+    for day in sorted(days,key=int)[:-MAX_PATTERN_DAYS]:
+        del days[day]
 
 
 def add_history(model: dict, times: Iterable[int]) -> None:
     """Historical publications inform the gap distribution, never the live head."""
-    history=sorted(set(model.get("history",())).union(times))
+    known=set(model.get("history",()))
+    new=set(times)-known
+    _record_hours(model,new.difference(model.get("dates",())))
+    history=sorted(known|new)
     if history:
         model["sample_start"]=min(model.get("sample_start",history[0]),history[0])
         model["history"]=history[-MAX_SAMPLE:]
 
 
-def _rates(state: dict) -> list[float] | None:
+def _rates(state: dict) -> tuple[list[float],str,int] | None:
     """Prefer measured exposure. Older installations may only have publications."""
     posting=state.get("posting")
     if posting and min(posting["exposure"])>=3 and sum(posting["posts"])>=20:
-        return hourly_rates(posting,sum(posting["posts"])/sum(posting["exposure"]))
+        return (hourly_rates(posting,sum(posting["posts"])/sum(posting["exposure"])),
+                "polling",int(min(posting["exposure"])))
     # Use only interior UTC days, without counting a hole between archive
     # and live samples as observed time. Require activity on several days.
     model=state["freshness"]
+    buckets=model.get("hourly_days",{})
+    interior_days=sorted(buckets,key=int)[1:-1]
+    if len(interior_days)>=3:
+        posts=[sum(buckets[d][hour] for d in interior_days) for hour in range(24)]
+        days=len(interior_days)
+        if sum(posts)>=20:
+            return hourly_rates({"posts":posts,"exposure":[days]*24},sum(posts)/(24*days)),"history",days
     for sample in (model.get("dates"),model.get("history")):
         if not sample:
             continue
@@ -39,7 +63,7 @@ def _rates(state: dict) -> list[float] | None:
         posts=[0]*24
         for t in interior:
             posts[t//3600%24]+=1
-        return hourly_rates({"posts":posts,"exposure":[days]*24},len(interior)/(24*days))
+        return hourly_rates({"posts":posts,"exposure":[days]*24},len(interior)/(24*days)),"history",days
     return None
 
 
@@ -57,8 +81,9 @@ def _cadence(state: dict, head: int | None, age: int | None) -> tuple[int,int,in
     limits={}
     if len(gaps)>=20 and span>=86400:
         limits={f"p{p}_seconds":gaps[ceil(p*len(gaps)/100)-1] for p in (50,95,99)}
-        rates=_rates(state)
-        if rates and head is not None and age is not None:
+        profile=_rates(state)
+        if profile and head is not None and age is not None:
+            rates,limits["pattern_source"],limits["pattern_days"]=profile
             # Integrate partial hours and whole days in constant time per gap.
             prefix=[0.0]
             for rate in rates:
@@ -70,10 +95,16 @@ def _cadence(state: dict, head: int | None, age: int | None) -> tuple[int,int,in
             expected=cumulative(head+age)-cumulative(head)
             adjusted=sorted(cumulative(b)-cumulative(a) for a,b in pairs)
             limits["expected_posts"]=round(expected,3)
+            # A burst ending before bedtime can already have accumulated
+            # enough expected posts to trip a warning halfway through sleep.
+            # Defer silence alone while both adjacent hours are usually quiet.
+            hour=(head+age)//3600%24
+            sleeping=age<86400 and max(rates[hour],rates[(hour-1)%24])<prefix[-1]/48
+            limits["quiet_hours"]=sleeping
             # Keep the four-hour guard in both elapsed and average activity time.
             for p in (95,99):
                 threshold=max(prefix[-1]/6,adjusted[ceil(p*len(adjusted)/100)-1])
-                limits[f"above_p{p}"]=age>4*3600 and expected>threshold
+                limits[f"above_p{p}"]=not sleeping and age>4*3600 and expected>threshold
     return len(dates),len(gaps),span,limits
 
 
@@ -166,6 +197,7 @@ def observe(state, window, page, profile_count, now, *, late):
     upgrade_recovery(model)
     dates=model.get("dates",[])
     previous=_head(state)
+    _record_hours(model,set(page.eligible_times).difference(dates,model.get("history",())))
     dates=sorted(set(dates).union(page.eligible_times))
     if dates:
         model["sample_start"]=min(model.get("sample_start",dates[0]),dates[0])

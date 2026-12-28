@@ -1821,7 +1821,7 @@ async function assertArchiveHttpInspector(page,publication){
       assert.ok(ladder.some(r=>r.detail.startsWith("FxTwitter · GET api.fxtwitter.com")));
       assert.ok(ladder.some(r=>r.label==="HTTP 200"));
       assert.equal(new Set(ladder.map(r=>r.key)).size,ladder.length);
-      let balance=0,showFallback=true,throttled=false,stagingFull=false,emptyPause=false,searchReplay=false;
+      let sweepFixture=false,balance=0,showFallback=true,throttled=false,stagingFull=false,emptyPause=false,searchReplay=false;
       const failure={at:new Date().toISOString(),response_id:"a".repeat(32)};
       const throttle={...failure,response_id:"b".repeat(32),phase:"request",code:"rate_limited"};
       const recoveries=[{begin:"2026-01-01T00:00:00Z",end:"2026-01-02T00:00:00Z",finished_at:failure.at,
@@ -1841,8 +1841,15 @@ async function assertArchiveHttpInspector(page,publication){
           const item=data.items[0],source=item.authors[0],reason="TwexAPI HTTP 401";
           source.configured_backend="fxtwitter";
           source.enabled=item.enabled=true;
-          source.freshness={status:"suspected",reason:"empty",expected_posts:2.34,can_verify:!!balance,samples:32,catchup_pages:3,
+          source.freshness={status:"suspected",reason:"empty",expected_posts:2.34,pattern_source:"history",pattern_days:19,can_verify:!!balance,samples:32,catchup_pages:3,
             fx_recovery:"empty",verification_hours:1,check_at:new Date(Date.now()+1800000).toISOString()};
+          if(sweepFixture){
+            for(const [handle,status,enabled] of [["Late","recovered",true],["Quiet","quiet",true],["Paused","suspected",false]]){
+              const author_url="https://x.com/"+handle;
+              item.authors.push({...source,author_url,enabled,source_ref:handle,freshness:{...source.freshness,status}});
+              item.definition.settings.accounts.push({...item.definition.settings.accounts[0],author_url,enabled});
+            }
+          }
           source.privacy_unknown=true;
           source.live_totals={saved:1068,replayed:31,pending:2};
           source.discovery={latest_published_at:new Date(Date.now()-330*60000).toISOString(),
@@ -1873,7 +1880,7 @@ async function assertArchiveHttpInspector(page,publication){
               wait_reason:"staging_capacity",steps:[item.live_polls[0].steps[0]]}];
           }else if(searchReplay){
             item.enabled=true;
-            source.archive={...source.archive,status:"paused",fallback_reason:null,pages:149,pending:17,
+            source.archive={...source.archive,status:"paused",paused_at:new Date(Date.now()-14*3600000).toISOString(),fallback_reason:null,pages:149,pending:17,
               options:{method:"search"},search:{begin:timeline.oldest,end:failure.at,window_begin:timeline.oldest,
                 window_end:timeline.newest,estimated_credits:255,scanned:17},replay_pause:timeline.signature,
               replay_page:{number:150,lookahead:true,matches_previous:true,request_cursor_id:"ab123",
@@ -2482,6 +2489,25 @@ async function assertArchiveHttpInspector(page,publication){
       await card.locator(".poll-history").getByText(/2 pages ahead · Saved for archive processing/).waitFor({timeout:4000});
       await card.locator(".poll-history").getByText(expectedPage).waitFor({timeout:4000});
       await checkFailure(card.locator(".poll-history").getByRole("button",{name:/TwexAPI HTTP 401/}));
+      await providerView(card,"sources");
+      sweepFixture=true;
+      await page.evaluate(()=>refreshConnectors());
+      const sweepButton=card.getByRole("button",{name:"Check freshness & catch up (2)"});
+      await sweepButton.click({timeout:3000});
+      const sweepDialog=page.getByRole("dialog",{name:"Check freshness for 2 sources?"});
+      await sweepDialog.getByRole("button",{name:"Cancel"}).click({timeout:3000});
+      await sweepButton.click({timeout:3000});
+      const bulkRequests=[],bulkResult=await page.evaluate(()=>connectorItems[0]);
+      await page.route(samplePath,async route=>{
+        bulkRequests.push(route.request().postDataJSON());
+        await route.fulfill({json:bulkResult});
+      },{times:2});
+      await sweepDialog.getByRole("button",{name:"Verify and catch up"}).click({timeout:3000});
+      await waitUntil(()=>bulkRequests.length===2,"two paid verifications");
+      assert.ok(bulkRequests.every(r=>r.verify_freshness));
+      assert.deepEqual(bulkRequests.map(r=>r.author_url).sort(),[sampleResult.authors[0].author_url,"https://x.com/Late"].sort());
+      sweepFixture=false;
+      await page.evaluate(()=>refreshConnectors());
       await providerView(card,"details");
       await checkFailure(card.getByRole("button",{name:"TwexAPI HTTP 401",exact:true}));
       stagingFull=true;
@@ -2495,6 +2521,7 @@ async function assertArchiveHttpInspector(page,publication){
       searchReplay=true;
       await page.evaluate(()=>refreshConnectors());
       await waitingAuthor.getByText(/Dated search lookahead.*page 150.*continuation.*previous page.*17 pending items retained/).waitFor({timeout:4000});
+      assert.equal(await page.locator("#operation-notices").getByText(/archive paused/i).count(),0);
       searchReplay=false;
       emptyPause=true;
       await page.evaluate(()=>refreshConnectors());
