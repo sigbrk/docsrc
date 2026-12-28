@@ -12673,6 +12673,9 @@ function renderLibraryCard(row,origin,historical=false){
   if(historical)heading.classList.add("no-selection");
   const title=sourceTitle(heading,row.metadata.title,[...(row.kind==="book"?["Book"]:[]),...(historical?["Historical capture"]:[])]);
   researchPriorityBadge(title,row.research_priority);
+  if(!historical&&row.reindex_recommended){
+    badge(title,"Reindex recommended","neutral").title="This document changed after indexing. Previous tags remain searchable. Use Reindex to review an updated classification.";
+  }
   const base="/api/v2/library/"+row.source_id,version=base+"/versions/"+row.version_id;
   const controls=append(heading,"div","");controls.className="document-quick-actions";
   documentCopyControl(controls,row.metadata.title,()=>savedDocumentText(version));

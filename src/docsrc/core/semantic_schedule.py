@@ -565,8 +565,7 @@ class Scheduler:
         # source version stays in the finite plan until final classification.
         if indexed:
             committed={r[0] for r in self.db.execute(
-                """SELECT version_id FROM semantic_job_items WHERE collection=? AND job_id=?"""
-                if run.refresh else """SELECT version_id FROM semantic_classifications WHERE collection=? AND job_id=?""",
+                """SELECT version_id FROM semantic_job_items WHERE collection=? AND job_id=?""",
                 (flight.collection,flight.job_id))}
             run.versions.difference_update(committed)
         if publication_failed:

@@ -384,7 +384,7 @@ class Catalog:
             if tag_origin in {"all", "semantic"}:
                 semantic="""EXISTS (SELECT 1 FROM semantic_topic_assignments a
                     JOIN semantic_topics t ON (t.collection,t.id)=(a.collection,a.topic_id)
-                    WHERE a.collection=s.collection AND a.document_id=s.id AND sc.version_id=v.id"""
+                    WHERE a.collection=s.collection AND a.document_id=s.id"""
                 if tag is not None:
                     semantic+=" AND (t.path=? OR substr(t.path,1,?)=?)"
                     args.extend((tag,len(tag)+1,tag+"/"))
@@ -560,7 +560,7 @@ class Catalog:
             if len(ids)!=1:
                 raise CoreError("unknown or ambiguous topic filter: "+value)
             conditions.append("""EXISTS (SELECT 1 FROM semantic_topic_assignments a
-                WHERE a.collection=s.collection AND a.document_id=s.id AND sc.version_id=v.id
+                WHERE a.collection=s.collection AND a.document_id=s.id
                 AND a.topic_id IN (SELECT value FROM json_each(?)))""")
             args.append(json.dumps(taxonomy.descendants(ids[0])))
         prefix=""
@@ -604,7 +604,7 @@ class Catalog:
             ), topics AS MATERIALIZED (
                 SELECT DISTINCT a.document_id FROM semantic_topic_assignments a
                 JOIN semantic_classifications sc ON (sc.collection,sc.document_id)=(a.collection,a.document_id)
-                JOIN documents s ON (s.collection,s.id,s.current_version_id)=(sc.collection,sc.document_id,sc.version_id)
+                JOIN documents s ON (s.collection,s.id)=(sc.collection,sc.document_id)
                 WHERE a.collection=? AND s.visibility='active' AND a.topic_id IN (SELECT value FROM json_each(?))
             ) """
             leading=[match,collection,match,collection,collection,json.dumps(ids)]
@@ -639,10 +639,12 @@ class Catalog:
                   v.coverage,v.metadata,v.accepted_at,c.kind,c.date_key,c.year,a.path AS markdown_path,
                   a.sha256 AS markdown_sha256,coalesce(p.path,a.path) AS visible_markdown_path,
                   sc.summary AS semantic_summary,
+                  (sc.document_id IS NULL AND EXISTS (SELECT 1 FROM semantic_classifications prior
+                     WHERE prior.collection=s.collection AND prior.document_id=s.id)) AS reindex_recommended,
                   (SELECT json_group_array(path) FROM (SELECT st.path AS path
                     FROM semantic_topic_assignments sta JOIN semantic_topics st
                     ON (st.collection,st.id)=(sta.collection,sta.topic_id)
-                    WHERE sta.collection=s.collection AND sta.document_id=s.id AND sc.version_id=v.id
+                    WHERE sta.collection=s.collection AND sta.document_id=s.id
                     ORDER BY st.path)) AS semantic_tags,"""+signals+"""
         """
         source=""" FROM documents s JOIN versions v ON v.id=s.current_version_id
@@ -663,7 +665,8 @@ class Catalog:
         return self._page_rows(sql,args)
 
     def _page_rows(self,sql,args) -> list[dict]:
-        return [{**dict(r),"metadata":json.loads(r["metadata"]),"semantic_tags":json.loads(r["semantic_tags"])}
+        return [{**dict(r),"reindex_recommended":bool(r["reindex_recommended"]),
+                 "metadata":json.loads(r["metadata"]),"semantic_tags":json.loads(r["semantic_tags"])}
                 for r in self.db.execute(sql,args)]
 
     def search(self, actor: Actor, selection: Selection = Selection(), collection: str = "reference",
@@ -765,8 +768,9 @@ class Catalog:
         with self.db:
             self.db.execute("DELETE FROM semantic_summary_keywords WHERE collection=?",(collection,))
             self.db.execute("""INSERT INTO semantic_summary_keywords(rowid,summary,collection,document_id,version_id)
-                SELECT rowid,summary,collection,document_id,version_id FROM semantic_classifications
-                WHERE collection=?""",(collection,))
+                SELECT sc.rowid,sc.summary,sc.collection,sc.document_id,sc.version_id FROM semantic_classifications sc
+                JOIN documents d ON (d.collection,d.id,d.current_version_id)=(sc.collection,sc.document_id,sc.version_id)
+                WHERE sc.collection=?""",(collection,))
         refresh_enabled(self.library,collection)
         return result
 
@@ -850,7 +854,7 @@ class Catalog:
             UNION SELECT a.document_id,t.path FROM semantic_topic_assignments a
                 JOIN semantic_topics t ON (t.collection,t.id)=(a.collection,a.topic_id)
                 JOIN semantic_classifications sc ON (sc.collection,sc.document_id)=(a.collection,a.document_id)
-                JOIN documents s ON (s.collection,s.id,s.current_version_id)=(sc.collection,sc.document_id,sc.version_id)
+                JOIN documents s ON (s.collection,s.id)=(sc.collection,sc.document_id)
                 JOIN library_catalog c ON c.document_id=s.id AND c.version_id=s.current_version_id
                 WHERE s.collection=? AND s.visibility='active' AND ? IN ('all','semantic')
         )"""

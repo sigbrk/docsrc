@@ -559,12 +559,12 @@ def publish_pending(library, actor: Actor, collection: str, *, limit: int = 128)
     library.recover()
     library.require_promotion_fence(collection)
     from .semantic_notes import publish
-    rows = library.db.execute("""SELECT c.document_id,c.version_id
+    rows = library.db.execute("""SELECT c.document_id,s.current_version_id AS version_id
         FROM semantic_classifications c JOIN documents s ON (s.collection,s.id)=(c.collection,c.document_id)
         JOIN semantic_taxonomies t ON t.collection=c.collection
         LEFT JOIN semantic_note_projections p ON (p.collection,p.document_id)=(c.collection,c.document_id)
-        WHERE c.collection=? AND s.visibility='active' AND s.current_version_id=c.version_id
-        AND (p.document_id IS NULL OR p.version_id<>c.version_id OR p.job_id IS NOT c.job_id OR p.taxonomy_revision IS NOT t.revision)
+        WHERE c.collection=? AND s.visibility='active'
+        AND (p.document_id IS NULL OR p.version_id<>s.current_version_id OR p.job_id IS NOT c.job_id OR p.taxonomy_revision IS NOT t.revision)
         ORDER BY c.document_id LIMIT ?""", (collection, limit)).fetchall()
     count = 0
     failures = []

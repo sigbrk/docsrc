@@ -165,7 +165,7 @@ def correct_metadata(library: Library, actor: Actor, edit: MetadataEdit,
         _carry_tag_link_acknowledgements(library,actor,collection,edit,receipt)
     if tag_only and not defer_views:
         row=library.db.execute("""SELECT v.kind,c.document_id FROM documents s JOIN versions v ON v.id=s.current_version_id
-            LEFT JOIN semantic_classifications c ON (c.collection,c.document_id,c.version_id)=(s.collection,s.id,v.id)
+            LEFT JOIN semantic_classifications c ON (c.collection,c.document_id)=(s.collection,s.id)
             WHERE s.collection=? AND s.id=? AND s.current_version_id=?""",
             (collection,receipt.document_id,receipt.version_id)).fetchone()
         if row and (row["kind"]=="tweet" or row["document_id"] is not None):

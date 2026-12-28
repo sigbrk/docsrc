@@ -197,7 +197,8 @@ def _tags(raw: str, continuation: list[str]) -> list[str]:
     return value
 
 
-def render_enrichment(accepted: bytes, classification: Classification, taxonomy: Taxonomy) -> bytes:
+def render_enrichment(accepted: bytes, classification: Classification, taxonomy: Taxonomy, *,
+                      include_summary: bool = True) -> bytes:
     """Render from immutable accepted bytes, never from an already enriched note.
 
     Preserve the body and unrelated frontmatter verbatim. Support Docsrc's
@@ -247,5 +248,6 @@ def render_enrichment(accepted: bytes, classification: Classification, taxonomy:
             merged.append(tag)
             seen.add(tag)
     header[start:stop] = ["tags: " + json.dumps(merged, ensure_ascii=False) + newline]
-    header.append(SUMMARY_FIELD + ": " + json.dumps(classification.summary, ensure_ascii=False) + newline)
+    if include_summary:
+        header.append(SUMMARY_FIELD + ": " + json.dumps(classification.summary, ensure_ascii=False) + newline)
     return (bom + "---" + newline + "".join(header) + close + body).encode("utf-8")

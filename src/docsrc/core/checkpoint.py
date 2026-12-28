@@ -272,7 +272,8 @@ def _sqlite_copy(db: sqlite3.Connection, path: Path) -> None:
             # Rebuild their disposable FTS projection after rowid renumbering.
             target.execute("DELETE FROM semantic_summary_keywords")
             target.execute("""INSERT INTO semantic_summary_keywords(rowid,summary,collection,document_id,version_id)
-                SELECT rowid,summary,collection,document_id,version_id FROM semantic_classifications""")
+                SELECT sc.rowid,sc.summary,sc.collection,sc.document_id,sc.version_id FROM semantic_classifications sc
+                JOIN documents d ON (d.collection,d.id,d.current_version_id)=(sc.collection,sc.document_id,sc.version_id)""")
         target.execute("DROP TABLE checkpoint_keywords")
         _check_registry(target)
     for suffix in ("-wal","-shm","-journal"):

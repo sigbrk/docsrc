@@ -94,7 +94,7 @@ def _render(library: Library, collection: str, document_id: str, version_id: str
         rendered = render_note(library, version_id, accepted, matched=matched)
     actor = local_collection_actor(library.db, collection)
     reg = SemanticRegistry(library.db)
-    result = reg.classification(actor, collection, document_id)
+    result = reg.classification(actor, collection, document_id, include_previous=True)
     if result is None:
         kind = library.db.execute("SELECT kind FROM versions WHERE id=?", (version_id,)).fetchone()
         if kind is None or kind[0] != "tweet":
@@ -102,13 +102,11 @@ def _render(library: Library, collection: str, document_id: str, version_id: str
         if len(rendered) > len(accepted) + MAX_ENRICHMENT_GROWTH:
             raise CoreError("note presentation exceeds growth budget")
         return rendered, None, None
-    if result.version_id != version_id:
-        raise Conflict("current source version has no semantic classification")
     revision, taxonomy = reg.taxonomy(actor, collection)
     job = library.db.execute("""SELECT job_id FROM semantic_classifications
         WHERE collection=? AND document_id=? AND version_id=?""",
-        (collection, document_id, version_id)).fetchone()[0]
-    data = render_enrichment(rendered, result, taxonomy)
+        (collection, document_id, result.version_id)).fetchone()[0]
+    data = render_enrichment(rendered, result, taxonomy, include_summary=result.version_id==version_id)
     if len(data) > len(accepted) + MAX_ENRICHMENT_GROWTH:
         raise CoreError("semantic frontmatter exceeds enrichment budget")
     return data, revision, job
@@ -274,6 +272,17 @@ def publish(library: Library, actor: Actor, collection: str, document_id: str,
         raise CoreError("semantic note publication is not authorized")
     library.recover()
     return _publish_settled(library, actor, collection, document_id, expected_version)
+
+
+def republish_revision(library: Library, collection: str, document_id: str, version_id: str) -> None:
+    """Best effort after Save. The regular publication queue owns retries."""
+    import logging
+    try:
+        _publish_settled(library,local_collection_actor(library.db,collection),collection,document_id,version_id)
+    except (CoreError,OSError,ValueError) as exc:
+        logging.getLogger(__name__).warning(
+            "Document %s saved with tags retained in Library. Note publication failed (%s). "
+            "Retry pending publication in Indexing.", document_id, exc)
 
 
 def _publish_settled(library: Library, actor: Actor, collection: str, document_id: str,

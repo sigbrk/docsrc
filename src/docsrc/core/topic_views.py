@@ -74,10 +74,11 @@ def render(library, collection: str, folders: dict[str,str] | None = None) -> di
     # One row per active classified source; no repeated source body in the
     # projection. Incomplete section-only results are not document summaries.
     rows = library.db.execute("""SELECT s.id AS document_id,v.id AS version_id,
-        v.metadata,c.date_key,sc.summary,a.path AS accepted_path,a.sha256 AS markdown_sha256
+        v.metadata,c.date_key,CASE WHEN sc.version_id=v.id THEN sc.summary
+            ELSE 'Document changed. Reindex recommended.' END AS summary,a.path AS accepted_path,a.sha256 AS markdown_sha256
         FROM semantic_classifications sc JOIN documents s
-        ON (s.collection,s.id,s.current_version_id)=(sc.collection,sc.document_id,sc.version_id)
-        JOIN versions v ON v.id=sc.version_id
+        ON (s.collection,s.id)=(sc.collection,sc.document_id)
+        JOIN versions v ON v.id=s.current_version_id
         JOIN library_catalog c ON c.document_id=s.id AND c.version_id=v.id
         JOIN artifacts a ON a.version_id=v.id AND a.role='markdown'
         WHERE sc.collection=? AND s.visibility='active'
@@ -91,7 +92,7 @@ def render(library, collection: str, folders: dict[str,str] | None = None) -> di
     assignment_count=0
     for r in library.db.execute("""SELECT a.document_id,a.topic_id FROM semantic_topic_assignments a
         JOIN semantic_classifications sc ON (sc.collection,sc.document_id)=(a.collection,a.document_id)
-        JOIN documents s ON (s.collection,s.id,s.current_version_id)=(sc.collection,sc.document_id,sc.version_id)
+        JOIN documents s ON (s.collection,s.id)=(sc.collection,sc.document_id)
         WHERE a.collection=? AND s.visibility='active' ORDER BY a.document_id,a.topic_id LIMIT ?""",
         (collection,MAX_MEMBERSHIPS+1)):
         assignment_count+=1
@@ -110,7 +111,7 @@ def render(library, collection: str, folders: dict[str,str] | None = None) -> di
     authors: dict[str,dict[str,str]] = defaultdict(dict)
     for row in library.db.execute("""SELECT u.document_id,u.author_key,u.display
         FROM library_authors u JOIN semantic_classifications sc ON sc.document_id=u.document_id
-        JOIN documents s ON (s.collection,s.id,s.current_version_id)=(sc.collection,sc.document_id,sc.version_id)
+        JOIN documents s ON (s.collection,s.id)=(sc.collection,sc.document_id)
         WHERE sc.collection=? AND s.visibility='active' ORDER BY u.document_id,u.author_key""",(collection,)):
         if row["document_id"] in by_source:
             authors[row["document_id"]][row["author_key"]]=row["display"]

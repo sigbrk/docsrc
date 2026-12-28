@@ -398,7 +398,8 @@ class Library:
     def save(self, actor: Actor, request: IntakeRequest, *, acquisition_binding: str | None = None,
              adoption: AdoptedPaths | None = None, tag_only: bool = False,
              defer_views: bool = False, delivery_enabled: bool = True, capture_at: str | None = None,
-             archive_forward: tuple[str,str | None] | None=None) -> Receipt:
+             archive_forward: tuple[str,str | None] | None=None,
+             notice_cleanup_from: str | None = None) -> Receipt:
         actor.require(request.collection, save=True)
         if request.resave_of is not None and not actor.can_delete:
             raise CoreError("explicit re-save is not authorized")
@@ -476,6 +477,14 @@ class Library:
         previous = None
         duplicate = False
         markdown_path = None
+        # Only the offline tool opts into this after checking the native
+        # observation, footer boundaries and exact body change. An incoming
+        # packet's producer string alone must never confer this privilege.
+        if notice_cleanup_from is not None and (
+                not actor.can_manage_identity or delivery_enabled or tag_only or source is None
+                or source["current_version_id"]!=notice_cleanup_from
+                or packet.identity.namespace!="tweet_status" or packet.provenance.producer!="x-notice-cleanup"):
+            raise Conflict("X notice cleanup requires the verified current post and delivery disabled")
         if tag_only:
             if source is None or tweet_match is not None:
                 raise Conflict("tag correction requires an existing exact source identity")
@@ -531,14 +540,14 @@ class Library:
             else:
                 current = source["current_version_id"]
                 from .semantic_notes import restore_current
-                restore_current(self,request.collection,document_id,current)
+                projected=restore_current(self,request.collection,document_id,current)
                 self._verify_version(current)
                 old = self.db.execute(
                     "SELECT * FROM artifacts WHERE version_id=? AND role='markdown'", (current,)
                 ).fetchone()
                 base = str(PurePosixPath(old["path"]).parent)
                 markdown_path = old["path"]
-                previous = {"version_id": current, "path": old["path"], "sha256": old["sha256"],
+                previous = {"version_id": current, "projected": projected, "path": old["path"], "sha256": old["sha256"],
                             "size": old["size"], "history": f"{base}/.version-{current}.md",
                             "displaced": f"{base}/.replace-{op}.md"}
                 for name in ("history", "displaced"):
@@ -627,6 +636,7 @@ class Library:
             "manifest": manifest, "observation_manifest": observation_manifest, "duplicate": duplicate,
             "tweet_match": tweet_match, "promote_from": promote_from,
             "alias_to_add": alias_to_add, "match_reason": match_reason, "resave_of": resave_of,
+            "notice_cleanup": notice_cleanup_from is not None,
             "tag_only": tag_only, "defer_views": defer_views, "delivery_enabled": delivery_enabled,
             "archive_forward": archive_forward,
             "bookmark_on_save": BOOKMARK_ON_SAVE in packet.observation_assets,
@@ -762,10 +772,11 @@ class Library:
                     self.db.execute("INSERT INTO artifacts VALUES (?, ?, ?, ?, ?, ?, ?)",
                                     (plan["version_id"], entry["role"], entry["name"], entry["media_type"],
                                      entry["path"], entry["sha256"], entry["size"]))
-                if plan.get("tag_only") and previous:
-                    from .semantic_registry import advance_tag_revision
-                    changed=advance_tag_revision(self.db,plan["collection"],plan["document_id"],
-                                                 previous["version_id"],plan["version_id"])
+                if previous:
+                    from .semantic_registry import advance_revision
+                    changed=advance_revision(self.db,plan["collection"],plan["document_id"],
+                        previous["version_id"],plan["version_id"],tag_only=plan.get("tag_only",False),
+                        notice_cleanup=plan.get("notice_cleanup",False))
                 else:
                     changed = self.db.execute(
                         """UPDATE documents SET current_version_id=? WHERE id=? AND current_version_id IS ?""",
@@ -829,6 +840,14 @@ class Library:
                 mark_bookmark(self.db, plan["collection"], document["document_id"])
             self.db.execute("DELETE FROM save_intents WHERE id=?", (op,))
         self._cleanup(op)
+        if (previous and previous.get("projected") and not plan.get("tag_only")
+                and not plan.get("notice_cleanup") and self.db.execute(
+                    "SELECT 1 FROM semantic_classifications WHERE collection=? AND document_id=?",
+                    (plan["collection"],plan["document_id"])).fetchone()):
+            # The accepted revision is durable. Restore only the presentation
+            # that the owner had already published, without calling a model.
+            from .semantic_notes import republish_revision
+            republish_revision(self,plan["collection"],plan["document_id"],plan["version_id"])
         if not plan["duplicate"] and not plan.get("defer_views"):
             refresh_enabled(self,plan["collection"])
 

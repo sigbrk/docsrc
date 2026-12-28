@@ -46,7 +46,7 @@ def topics(library, actor: Actor, collection: str) -> dict:
     provisional=provisional_ids(library.db,collection)
     direct={r[0]:r[1] for r in library.db.execute("""SELECT a.topic_id,count(*) FROM semantic_topic_assignments a
         JOIN semantic_classifications c ON (c.collection,c.document_id)=(a.collection,a.document_id)
-        JOIN documents s ON (s.collection,s.id,s.current_version_id)=(c.collection,c.document_id,c.version_id)
+        JOIN documents s ON (s.collection,s.id)=(c.collection,c.document_id)
         WHERE a.collection=? AND s.visibility='active' GROUP BY a.topic_id""",(collection,))}
     pending={r[0]:r[1] for r in library.db.execute("""SELECT topic_id,count(DISTINCT document_id)
         FROM (SELECT topic_id,document_id FROM semantic_pending_assignments WHERE collection=?
@@ -555,7 +555,7 @@ def reset_indexing(library, actor: Actor, collection: str, selection, *,
     rows=db.execute("""SELECT s.id AS document_id, v.id AS version_id, sc.job_id
         FROM documents s JOIN versions v ON v.id=s.current_version_id
         JOIN library_catalog c ON c.document_id=s.id AND c.version_id=v.id
-        LEFT JOIN semantic_classifications sc ON (sc.collection,sc.document_id,sc.version_id)=(s.collection,s.id,v.id)
+        LEFT JOIN semantic_classifications sc ON (sc.collection,sc.document_id)=(s.collection,s.id)
         WHERE (sc.document_id IS NOT NULL OR EXISTS (
             SELECT 1 FROM semantic_reindex_results rp WHERE rp.collection=s.collection AND rp.document_id=s.id AND rp.state='pending')
             OR EXISTS (

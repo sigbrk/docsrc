@@ -181,17 +181,17 @@ def authors(library,actor,collection: str,*,limit: int=50,offset: int=0) -> dict
     if not 1<=limit<=100 or not 0<=offset<=1000000:
         raise ValueError("invalid author coverage page")
     rows=[dict(r) for r in library.db.execute("""SELECT u.author_key,min(u.display) AS display,
-        count(*) AS sources,count(c.document_id) AS indexed,
-        coalesce(sum(c.document_id IS NULL AND EXISTS (
+        count(*) AS sources,count(*) FILTER (WHERE c.version_id=s.current_version_id) AS indexed,
+        coalesce(sum(c.version_id IS NOT s.current_version_id AND EXISTS (
             SELECT 1 FROM semantic_job_items ji JOIN semantic_jobs j
                 ON (j.collection,j.id)=(ji.collection,ji.job_id)
             WHERE ji.collection=s.collection AND ji.document_id=s.id AND ji.version_id=s.current_version_id
                 AND j.kind='classify' AND j.state='failed')),0) AS failed_unindexed,
-        coalesce(sum(p.job_id IS NOT NULL AND (p.version_id IS NOT c.version_id OR
+        coalesce(sum(p.job_id IS NOT NULL AND (p.version_id IS NOT s.current_version_id OR
              p.job_id IS NOT c.job_id OR p.taxonomy_revision IS NOT t.revision OR c.document_id IS NULL)),0) AS stale_projections
         FROM library_authors u JOIN documents s ON s.id=u.document_id
         JOIN library_catalog lc ON lc.document_id=s.id AND lc.version_id=s.current_version_id
-        LEFT JOIN semantic_classifications c ON (c.collection,c.document_id,c.version_id)=(s.collection,s.id,s.current_version_id)
+        LEFT JOIN semantic_classifications c ON (c.collection,c.document_id)=(s.collection,s.id)
         LEFT JOIN semantic_note_projections p ON (p.collection,p.document_id)=(s.collection,s.id)
         LEFT JOIN semantic_taxonomies t ON t.collection=s.collection
         WHERE s.collection=? AND s.visibility='active'

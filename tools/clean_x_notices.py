@@ -5,8 +5,8 @@ the checkout with uv run --locked python tools/clean_x_notices.py --all-collecti
 and add --apply after reviewing the preview. Each change is a recoverable
 Library revision, never an in-place edit or a new consumer offer. Previous
 versions, pending deliveries, staged captures and withdrawn posts stay intact.
-Captured sorting reflects the new revision date. Semantic classifications
-belong to the old text and may need reindexing. No providers are contacted.
+Captured sorting reflects the new revision date. Approved tags and current
+summaries are preserved. No providers are contacted.
 """
 from __future__ import annotations
 
@@ -25,7 +25,7 @@ from docsrc.core.installation import default_state, open_installation
 from docsrc.core.library import Library, packet_fingerprint
 from docsrc.core.models import AdmissionPolicy, DocumentPacket, Provenance
 from docsrc.core.representation import read_packet, read_representation
-from docsrc.core.semantic_notes import visible_path
+from docsrc.core.semantic_notes import publish, visible_path
 from docsrc.core.semantic_registry import require_unclaimed_sources
 from docsrc.core.transient import find as find_transient
 
@@ -93,7 +93,28 @@ def correction(lib: Library, collection: str, doc: str, version: str, status: st
                       (doc, packet_fingerprint(updated))).fetchone() or find_transient(lib.db, collection, updated):
         raise CoreError("cleaned content already has a historical or forwarded revision; review before proceeding")
     require_unclaimed_sources(lib.db, collection, {doc})
+    if lib.db.execute("""SELECT 1 FROM semantic_reindex_results
+            WHERE collection=? AND document_id=? AND state='pending'""",(collection,doc)).fetchone():
+        raise CoreError("approve or discard the pending reindex proposal before cleanup")
+    if lib.db.execute("""SELECT 1 FROM semantic_sections p JOIN semantic_jobs j
+            ON (j.collection,j.id)=(p.collection,p.job_id)
+            WHERE p.collection=? AND p.document_id=? AND p.version_id=? AND j.state='succeeded'
+            AND NOT EXISTS (SELECT 1 FROM semantic_classifications c
+                WHERE (c.collection,c.document_id,c.version_id)=(p.collection,p.document_id,p.version_id))""",
+            (collection,doc,version)).fetchone():
+        raise CoreError("finish partial section indexing before cleanup")
     return updated
+
+
+def semantic_state(db: sqlite3.Connection, collection: str, doc: str, version: str) -> tuple:
+    """Compare classification provenance, freshness and exact approved memberships."""
+    row = db.execute("""SELECT job_id,summary,version_id FROM semantic_classifications
+        WHERE collection=? AND document_id=?""",(collection,doc)).fetchone()
+    if not row:
+        return ()
+    topics = tuple(r[0] for r in db.execute("""SELECT topic_id FROM semantic_topic_assignments
+        WHERE collection=? AND document_id=? ORDER BY topic_id""",(collection,doc)))
+    return row["job_id"],row["summary"],None if row["version_id"]==version else row["version_id"],topics
 
 
 def run(state: Path, apply: bool) -> None:
@@ -140,9 +161,16 @@ def run(state: Path, apply: bool) -> None:
                 if packet is None:
                     raise CoreError("notice no longer matches")
                 request = IntakeRequest(f"clean-x-{version}", collection, AdmissionPolicy.AUTO_SAVE, packet)
-                receipt = lib.save(actor, request, delivery_enabled=False)
+                before = semantic_state(db, collection, doc, version)
+                projected = db.execute("""SELECT 1 FROM semantic_note_projections
+                    WHERE collection=? AND document_id=? AND version_id=?""",(collection,doc,version)).fetchone()
+                receipt = lib.save(actor, request, delivery_enabled=False, notice_cleanup_from=version)
                 if receipt.status != "saved" or receipt.document_id != doc:
                     raise CoreError("unexpected revision receipt")
+                if before != semantic_state(db, collection, doc, receipt.version_id):
+                    raise CoreError("saved revision failed semantic tag or summary verification")
+                if projected:
+                    publish(lib, actor, collection, doc, receipt.version_id)
                 expected = packet_fingerprint(packet)
                 del packet, request
                 if packet_fingerprint(read_packet(lib, doc, receipt.version_id)) != expected:

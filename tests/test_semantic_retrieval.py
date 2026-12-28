@@ -154,6 +154,42 @@ class SemanticRetrievalTest(unittest.TestCase):
             self.assertIn(semantic.version_id,topic_result.markdown)
             self.assertIn("3/4 scoped sources indexed",topic_result.markdown)
 
+    def test_approved_topics_follow_edits_until_successful_replacement(self):
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            old,*_=self.seed(lib)
+            cat=Catalog(lib)
+            reg=SemanticRegistry(db)
+            for n in range(2):
+                revised=self.save(lib,"semantic",f"Revision {n}.",request=f"edit-{n}",tags=("manual",))
+                for selection in (Selection(tags=("monetary",)),Selection(topics=("monetary",))):
+                    row,=cat.rows(LOCAL_OWNER,selection,tag_origin="semantic")
+                    self.assertEqual(row["version_id"],revised.version_id)
+                    self.assertTrue(row["reindex_recommended"])
+                    self.assertEqual(row["semantic_tags"],["monetary/liquidity"])
+                    self.assertIsNone(row["semantic_summary"])
+                    self.assertEqual(row["metadata"]["tags"],["manual"])
+                self.assertIn(old.document_id,{r["document_id"] for r in cat.search(
+                    LOCAL_OWNER,query="USD funding stress")["items"]})
+                self.assertFalse(cat.search(LOCAL_OWNER,query="contraction")["items"])
+                self.assertEqual(reg.members(LOCAL_OWNER,"reference","a"*32),[
+                    {"document_id":old.document_id,"version_id":revised.version_id,"summary":None}])
+            cat.rebuild(LOCAL_OWNER)
+            self.assertFalse(cat.search(LOCAL_OWNER,query="contraction")["items"])
+            revision,_=reg.taxonomy(LOCAL_OWNER,"reference")
+            job=reg.claim(LOCAL_OWNER,"reference",revision,(revised.version_id,),"mock",refresh=True)
+            reg.fail(LOCAL_OWNER,"reference",job.id,"provider_error")
+            self.assertEqual(cat.search(LOCAL_OWNER,query="tag:monetary")["total"],1)
+            self.assertEqual(cat.tags(LOCAL_OWNER,tag_origin="semantic")["document_count"],3)
+            job=reg.claim(LOCAL_OWNER,"reference",revision,(revised.version_id,),"mock")
+            reg.complete(LOCAL_OWNER,"reference",job.id,{"documents":[
+                {"version_id":revised.version_id,"topic_ids":["c"*32],"summary":"Replacement."}]})
+            self.assertEqual(cat.search(LOCAL_OWNER,query="tag:monetary")["total"],0)
+            row=next(r for r in cat.rows(LOCAL_OWNER,Selection(tags=("trade",))) if r["document_id"]==old.document_id)
+            self.assertFalse(row["reindex_recommended"])
+            self.assertEqual(row["semantic_summary"],"Replacement.")
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(),[])
+
     def test_summary_projection_fences_reconcile_and_checkpoint(self):
         with open_installation(self.state) as (i,db):
             lib=Library(i,db)

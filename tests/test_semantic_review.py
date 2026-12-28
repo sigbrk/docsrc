@@ -502,6 +502,26 @@ class SemanticReviewTest(unittest.TestCase):
                 self.assertEqual(Catalog(rlib).rows(LOCAL_OWNER,Selection(tags=("funding",)),C),[])
                 self.assertEqual(rdb.execute("PRAGMA foreign_key_check").fetchall(),[])
 
+    def test_revised_document_keeps_approved_tags_during_review(self):
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            self.mode(lib,"automatic")
+            first=self.save(lib,"a")
+            self.classify(lib,["funding"],["funding"])
+            self.mode(lib,"review-all")
+            revised=self.save(lib,"a","Changed.",request="revision")
+            self.save(lib,"b")
+            self.classify(lib,["rates"],["rates"],limit=2)
+            items=review.documents(lib,LOCAL_OWNER,C)["items"]
+            self.assertEqual(len(items),2)
+            item=next(r for r in items if r["document_id"]==first.document_id)
+            self.assertEqual(item["approved"],["funding"])
+            self.assertEqual(item["pending"],["rates"])
+            self.assertEqual(Catalog(lib).search(LOCAL_OWNER,query="tag:funding")["total"],1)
+            self.edit(lib,item,["rates"])
+            self.assertEqual(Catalog(lib).search(LOCAL_OWNER,query="tag:funding")["total"],0)
+            self.assertEqual(Catalog(lib).search(LOCAL_OWNER,query="tag:rates")["items"][0]["version_id"],revised.version_id)
+
     def test_revision_withdrawal_and_collection_scope(self):
         with open_installation(self.state) as (i,db):
             lib=Library(i,db)

@@ -49,49 +49,52 @@ def require_unclaimed_sources(db: sqlite3.Connection, collection: str, document_
         raise Conflict("a running semantic job uses a selected document")
 
 
-def advance_tag_revision(db: sqlite3.Connection, collection: str, document_id: str,
-                         previous: str, current: str) -> int:
-    """Carry semantic derivatives across a verified tag-only Save transaction.
+def advance_revision(db: sqlite3.Connection, collection: str, document_id: str,
+                     previous: str, current: str, *, tag_only: bool, notice_cleanup: bool) -> int:
+    """Retain approved memberships in the Save transaction.
 
-    The ordinary source-change trigger still handles all other revisions.
-    Historical model claims retain their exact original input version; only
-    current derivative rows move. Section bodies are checked before Save.
+    A changed document keeps the last classification at its original version.
+    Only verified cosmetic edits may advance a current summary. Never promote
+    a previously stale summary or move section offsets across a body edit.
     """
     if not db.in_transaction:
-        raise IntegrityError("tag revision requires the Save transaction")
+        raise IntegrityError("revision requires the Save transaction")
     args=(collection,document_id)
+    tables=["semantic_classifications","semantic_topic_assignments"]
+    if tag_only:
+        tables.insert(0,"semantic_sections")
+    if (tag_only or notice_cleanup) and not db.execute("""SELECT 1 FROM semantic_reindex_results
+            WHERE collection=? AND document_id=? AND state='pending'""",args).fetchone():
+        tables.extend(("semantic_review_documents","semantic_pending_assignments"))
     saved=[]
-    # A reindex proposal is bound to the exact input version. A tag-only
-    # accepted revision preserves the active classification but discards that
-    # proposal, rather than changing the historical model claim.
-    reindex_pending=db.execute("""SELECT 1 FROM semantic_reindex_results
-        WHERE collection=? AND document_id=? AND state='pending'""",args).fetchone()
-    for table in ("semantic_sections","semantic_classifications","semantic_topic_assignments",
-                  "semantic_review_documents","semantic_pending_assignments"):
-        if reindex_pending and table in {"semantic_review_documents","semantic_pending_assignments"}:
-            continue
+    for table in tables:
         rows=[dict(r) for r in db.execute(f"SELECT * FROM {table} WHERE collection=? AND document_id=?",args)]
         for row in rows:
-            if "version_id" in row:
-                if row["version_id"]!=previous:
-                    raise IntegrityError("semantic derivative belongs to a different source revision")
+            if table=="semantic_sections" and row["version_id"]!=previous:
+                raise IntegrityError("semantic section belongs to a different source revision")
+            if (tag_only or notice_cleanup) and row.get("version_id")==previous:
                 row["version_id"]=current
         saved.append((table,rows))
-    section_topics=[dict(r) for r in db.execute("""SELECT t.* FROM semantic_section_topics t
-        JOIN semantic_sections p ON (p.collection,p.job_id)=(t.collection,t.job_id)
-        WHERE p.collection=? AND p.document_id=?""",args)]
-    saved.insert(1,("semantic_section_topics",section_topics))
+    if tag_only:
+        section_topics=[dict(r) for r in db.execute("""SELECT t.* FROM semantic_section_topics t
+            JOIN semantic_sections p ON (p.collection,p.job_id)=(t.collection,t.job_id)
+            WHERE p.collection=? AND p.document_id=?""",args)]
+        saved.insert(1,("semantic_section_topics",section_topics))
     changed=db.execute("UPDATE documents SET current_version_id=? WHERE id=? AND current_version_id=?",
                        (current,document_id,previous)).rowcount
     if changed!=1:
         return changed
-    # The trigger cleared these rows. Restore in dependency order, retaining
-    # summaries, pending reviews, section membership and original job IDs.
+    # The source-change trigger cancels jobs and clears derivatives first.
     for table,rows in saved:
         if rows:
             keys=tuple(rows[0])
             sql=f"INSERT INTO {table} ("+",".join(keys)+") VALUES ("+",".join("?" for _ in keys)+")"
             db.executemany(sql,(tuple(row[key] for key in keys) for row in rows))
+    # The classification insert trigger also projects its summary. Keep the
+    # historical comparison private to review and out of full-text ranking.
+    db.execute("""DELETE FROM semantic_summary_keywords WHERE rowid IN (
+        SELECT rowid FROM semantic_classifications WHERE collection=? AND document_id=? AND version_id<>?)""",
+        (*args,current))
     return changed
 
 
@@ -241,24 +244,27 @@ class SemanticRegistry:
             self.db.executemany("INSERT INTO semantic_job_items VALUES (?,?,?,?,?)",
                                 ((collection, batch.id, *item) for item in items))
             if refresh:
-                for document_id, version_id, _ in items:
-                    previous=self.db.execute("""SELECT c.summary,j.model FROM semantic_classifications c
-                        JOIN semantic_jobs j ON (j.collection,j.id)=(c.collection,c.job_id)
-                        WHERE c.collection=? AND c.document_id=? AND c.version_id=?""",
-                        (collection,document_id,version_id)).fetchone()
-                    tags=[r[0] for r in self.db.execute("""SELECT t.path FROM semantic_topic_assignments a
-                        JOIN semantic_topics t ON (t.collection,t.id)=(a.collection,a.topic_id)
-                        WHERE a.collection=? AND a.document_id=? ORDER BY t.path""",(collection,document_id))]
-                    self.db.execute("""INSERT INTO semantic_reindex_results
-                        (collection,job_id,document_id,before_model,before_summary,before_tags,state)
-                        VALUES (?,?,?,?,?,?,'running')""",(collection,batch.id,document_id,
-                        previous["model"] if previous else None,previous["summary"] if previous else None,_json(tags)))
+                for document_id, _, _ in items:
+                    self._start_comparison(collection,document_id,batch.id)
             if section is not None:
                 self.db.execute("""INSERT INTO semantic_sections(collection,job_id,document_id,version_id,
                     mode,body_sha256,total_chars,start_char,end_char) VALUES (?,?,?,?,?,?,?,?,?)""",
                     (collection,batch.id,items[0][0],version_ids[0],section.mode,section.body_sha256,
                      section.total_chars,section.start,section.end))
         return batch
+
+    def _start_comparison(self, collection: str, document_id: str, job_id: str) -> None:
+        previous=self.db.execute("""SELECT c.summary,j.model FROM semantic_classifications c
+            JOIN semantic_jobs j ON (j.collection,j.id)=(c.collection,c.job_id)
+            WHERE c.collection=? AND c.document_id=?""",
+            (collection,document_id)).fetchone()
+        tags=[r[0] for r in self.db.execute("""SELECT t.path FROM semantic_topic_assignments a
+            JOIN semantic_topics t ON (t.collection,t.id)=(a.collection,a.topic_id)
+            WHERE a.collection=? AND a.document_id=? ORDER BY t.path""",(collection,document_id))]
+        self.db.execute("""INSERT INTO semantic_reindex_results
+            (collection,job_id,document_id,before_model,before_summary,before_tags,state)
+            VALUES (?,?,?,?,?,?,'running')""",(collection,job_id,document_id,
+            previous["model"] if previous else None,previous["summary"] if previous else None,_json(tags)))
 
     def _running(self, collection: str, job_id: str):
         job = self.db.execute("SELECT * FROM semantic_jobs WHERE collection=? AND id=?",
@@ -336,6 +342,17 @@ class SemanticRegistry:
                                     (collection, topic.id, topic.path, topic.label, topic.description, _json(topic.aliases)))
                 self.db.executemany("INSERT INTO semantic_provisional_topics VALUES (?,?)",
                                     ((collection,tid) for tid in sorted(new_pending)))
+            # A scheduled or batch indexing run can encounter a revised
+            # document too. Keep approved tags until its replacement passes
+            # the configured review, even in a mixed batch of new documents.
+            if not refresh_ids and (section_row is None or section_row["mode"]=="final"):
+                for item,result in zip(items,results,strict=True):
+                    if mode!="review-all" and not provisional.intersection(result.topic_ids):
+                        continue
+                    if self.db.execute("""SELECT 1 FROM semantic_topic_assignments
+                            WHERE collection=? AND document_id=?""",(collection,item["document_id"])).fetchone():
+                        self._start_comparison(collection,item["document_id"],job_id)
+                        refresh_ids.add(item["document_id"])
             if additions or refresh_ids:
                 self.db.execute("UPDATE semantic_taxonomies SET revision=? WHERE collection=?",
                                 (revision + 1, collection))
@@ -358,7 +375,7 @@ class SemanticRegistry:
                 # existing trigger; a failed retry never reaches this point.
                 self.db.execute("DELETE FROM semantic_review_documents WHERE collection=? AND document_id=?",
                                 (collection,document_id))
-                if refresh_ids:
+                if document_id in refresh_ids:
                     paths=sorted(combined.by_id[tid].path for tid in result.topic_ids)
                     updated=self.db.execute("""UPDATE semantic_reindex_results
                         SET proposed_summary=?,proposed_tags=?,state='pending'
@@ -411,12 +428,13 @@ class SemanticRegistry:
             self.db.execute("""UPDATE semantic_jobs SET state='cancelled',finished_at=?,error_code='operator_cancelled'
                 WHERE collection=? AND id=? AND state='running'""", (_now(), collection, job_id))
 
-    def classification(self, actor: Actor, collection: str, document_id: str) -> Classification | None:
+    def classification(self, actor: Actor, collection: str, document_id: str, *,
+                       include_previous: bool = False) -> Classification | None:
         actor.require(collection)
         result = self.db.execute("""SELECT c.version_id,c.summary FROM semantic_classifications c
             JOIN documents s ON (s.collection,s.id)=(c.collection,c.document_id)
-            WHERE c.collection=? AND c.document_id=? AND s.visibility='active' AND s.current_version_id=c.version_id""",
-            (collection, document_id)).fetchone()
+            WHERE c.collection=? AND c.document_id=? AND s.visibility='active' AND (s.current_version_id=c.version_id OR ?)""",
+            (collection, document_id, include_previous)).fetchone()
         if result is None:
             return None
         topics = tuple(r[0] for r in self.db.execute("""SELECT topic_id FROM semantic_topic_assignments
@@ -436,9 +454,10 @@ class SemanticRegistry:
             raise CoreError("unknown topic")
         # EXISTS avoids duplicate sources when several descendants are assigned.
         path = topic["path"]
-        rows = self.db.execute("""SELECT c.document_id,c.version_id,c.summary
+        rows = self.db.execute("""SELECT c.document_id,s.current_version_id AS version_id,
+            CASE WHEN s.current_version_id=c.version_id THEN c.summary END AS summary
             FROM semantic_classifications c JOIN documents s ON (s.collection,s.id)=(c.collection,c.document_id)
-            WHERE c.collection=? AND s.visibility='active' AND s.current_version_id=c.version_id
+            WHERE c.collection=? AND s.visibility='active'
             AND EXISTS (SELECT 1 FROM semantic_topic_assignments a JOIN semantic_topics t
                 ON (a.collection,a.topic_id)=(t.collection,t.id)
                 WHERE a.collection=c.collection AND a.document_id=c.document_id
@@ -450,9 +469,10 @@ class SemanticRegistry:
     def status(self, actor: Actor, collection: str) -> dict:
         actor.require(collection)
         revision, taxonomy = self.taxonomy(actor, collection)
-        total, indexed = self.db.execute("""SELECT count(*),count(c.document_id)
+        total, indexed, classified = self.db.execute("""SELECT count(*),count(*) FILTER (
+            WHERE c.version_id=s.current_version_id),count(c.document_id)
             FROM documents s LEFT JOIN semantic_classifications c
-            ON (c.collection,c.document_id,c.version_id)=(s.collection,s.id,s.current_version_id)
+            ON (c.collection,c.document_id)=(s.collection,s.id)
             WHERE s.collection=? AND s.visibility='active' AND s.current_version_id IS NOT NULL""",
             (collection,)).fetchone()
         running = self.db.execute("""SELECT id,model,kind,taxonomy_revision,created_at FROM semantic_jobs
@@ -460,7 +480,7 @@ class SemanticRegistry:
         counts = {r["state"]: r["n"] for r in self.db.execute(
             "SELECT state,count(*) AS n FROM semantic_jobs WHERE collection=? GROUP BY state", (collection,))}
         published, current = self.db.execute("""SELECT count(p.document_id),
-            coalesce(sum(p.version_id=c.version_id AND p.job_id=c.job_id AND p.taxonomy_revision=?),0)
+            coalesce(sum(p.version_id=s.current_version_id AND p.job_id=c.job_id AND p.taxonomy_revision=?),0)
             FROM semantic_note_projections p JOIN documents s ON (s.collection,s.id)=(p.collection,p.document_id)
             LEFT JOIN semantic_classifications c ON (c.collection,c.document_id)=(p.collection,p.document_id)
             WHERE p.collection=? AND s.visibility='active' AND p.job_id IS NOT NULL""",(revision,collection)).fetchone()
@@ -482,6 +502,6 @@ class SemanticRegistry:
                 "schedule":schedule_status(self.db,actor,collection),
                 "active_sources": total, "indexed": indexed, "unindexed": total - indexed,
                 "published": published, "current_projections": current, "stale_projections": published-current,
-                "pending_publication": indexed-current, "publication_intents": intents,
+                "pending_publication": classified-current, "publication_intents": intents,
                 "running_job": dict(running) if running else None, "jobs": counts, "usage": usage,
                 "pending_taxonomy_proposals":pending_proposals}

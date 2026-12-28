@@ -88,6 +88,78 @@ class CleanupTest(unittest.TestCase):
                 self.assertTrue(health["ok"], health["findings"])
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
 
+    def test_cleanup_keeps_reviewed_tags_and_published_summary(self):
+        from docsrc.core.semantic import Topic, Taxonomy
+        from docsrc.core.semantic_registry import SemanticRegistry
+        from docsrc.core.semantic_notes import publish
+        topic=Topic("a"*32,"markets","Markets","Market conditions")
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            for collection,(receipt,_,_) in self.saved.items():
+                actor=local_collection_actor(db,collection)
+                reg=SemanticRegistry(db)
+                revision=reg.replace_taxonomy(actor,collection,0,Taxonomy((topic,)))
+                job=reg.claim(actor,collection,revision,(receipt.version_id,),"mock")
+                reg.complete(actor,collection,job.id,{"documents":[{"version_id":receipt.version_id,
+                    "topic_ids":[topic.id],"summary":"Kept summary."}]})
+                publish(lib,actor,collection,receipt.document_id,receipt.version_id)
+        self.assertIn("Total: 2 matching",self.command("--dry-run"))
+        self.assertIn("[2/2] Verified",self.command("--apply"))
+        self.assertIn("Total: 0 matching",self.command("--apply"))
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            for collection,(receipt,sub,lease) in self.saved.items():
+                actor=local_collection_actor(db,collection)
+                row,=Catalog(lib).search(actor,collection=collection,query="tag:markets")["items"]
+                self.assertNotEqual(row["version_id"],receipt.version_id)
+                self.assertEqual(row["semantic_summary"],"Kept summary.")
+                self.assertFalse(row["reindex_recommended"])
+                self.assertIn(b"Kept summary.",(i.library/receipt.markdown_path).read_bytes())
+                self.assertEqual(delivery.pull(lib,sub),lease)
+                self.assertEqual(db.execute("SELECT version_id FROM semantic_job_items WHERE collection=?",
+                                            (collection,)).fetchone()[0],receipt.version_id)
+                self.assertTrue(doctor(lib,actor,collection,deep=True)["ok"])
+
+    def test_cleanup_cannot_make_an_older_summary_current(self):
+        from docsrc.core.semantic import Topic, Taxonomy
+        from docsrc.core.semantic_registry import SemanticRegistry
+        collection="reference"
+        receipt=self.saved[collection][0]
+        with open_installation(self.state) as (i,db):
+            actor=local_collection_actor(db,collection)
+            reg=SemanticRegistry(db)
+            topic=Topic("a"*32,"markets","Markets","Market conditions")
+            revision=reg.replace_taxonomy(actor,collection,0,Taxonomy((topic,)))
+            job=reg.claim(actor,collection,revision,(receipt.version_id,),"mock")
+            reg.complete(actor,collection,job.id,{"documents":[{"version_id":receipt.version_id,
+                "topic_ids":[topic.id],"summary":"Outdated summary."}]})
+            edited=replace(self.original,markdown=self.original.markdown.replace(b"Keep this",b"Updated"))
+            Library(i,db).save(actor,IntakeRequest("edit",collection,AdmissionPolicy.AUTO_SAVE,edited))
+        self.assertIn("[2/2] Verified",self.command("--apply"))
+        with open_installation(self.state) as (i,db):
+            actor=local_collection_actor(db,collection)
+            row,=Catalog(Library(i,db)).search(actor,collection=collection,query="tag:markets")["items"]
+            self.assertTrue(row["reindex_recommended"])
+            self.assertIsNone(row["semantic_summary"])
+
+    def test_pending_reindex_blocks_all_cleanup_before_first_write(self):
+        from docsrc.core.semantic_registry import SemanticRegistry
+        with open_installation(self.state) as (i,db):
+            collection="reference"
+            actor=local_collection_actor(db,collection)
+            receipt=self.saved[collection][0]
+            reg=SemanticRegistry(db)
+            from docsrc.core.semantic import Taxonomy
+            revision=reg.replace_taxonomy(actor,collection,0,Taxonomy(()))
+            job=reg.claim(actor,collection,revision,(receipt.version_id,),"mock",refresh=True)
+            reg.complete(actor,collection,job.id,{"documents":[{"version_id":receipt.version_id,
+                "topic_ids":[],"summary":"Awaiting review."}]})
+        for mode in ("--dry-run","--apply"):
+            self.assertIn("pending reindex proposal",self.command(mode,success=False))
+        with open_installation(self.state) as (_,db):
+            self.assertEqual(db.execute("SELECT count(*) FROM versions").fetchone()[0],2)
+            self.assertEqual(db.execute("SELECT state FROM semantic_reindex_results").fetchone()[0],"pending")
+
     def test_preflight_blocks_all_changes_on_modified_note(self):
         with open_installation(self.state) as (i, db):
             (i.library / self.saved["reference"][0].markdown_path).write_text("edited externally")
