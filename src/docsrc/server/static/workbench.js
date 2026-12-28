@@ -323,6 +323,9 @@ const desk=(()=>{
     list.addEventListener("scroll",()=>{
       if(list.scrollHeight-list.clientHeight-list.scrollTop<180)more(q);
     },{passive:true});
+    DardaUI.bindReaderSwipe(panel,
+      ()=>mobileReader()&&currentQueue()===q&&q.page.dataset.reading==="focus"?active(q)?.card:null,
+      step=>move(q,step));
     panel.addEventListener("scroll",()=>rememberPosition(q),{passive:true});
     panel.addEventListener("focusin",event=>focusFeed(q,event));
     panel.addEventListener("pointerdown",event=>focusFeed(q,event));

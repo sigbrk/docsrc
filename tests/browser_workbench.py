@@ -431,10 +431,12 @@ def check(page):
         first.click()
         expect(panel).to_be_visible()
         expect(group.locator(".watched-author:visible")).to_have_count(1)
-        site=panel.locator("a.watch-site")
-        expect(site).to_have_attribute("href",first.get_attribute("title"))
-        expect(site).to_have_attribute("target","_blank")
-        expect(site).to_have_attribute("rel","noopener noreferrer")
+        sites=panel.locator("a.watch-site")
+        expect(sites.first).to_be_visible()
+        for site in sites.all():
+            expect(site).to_have_attribute("href",first.get_attribute("title"))
+            expect(site).to_have_attribute("target","_blank")
+            expect(site).to_have_attribute("rel","noopener noreferrer")
         assert page.url == url
         if close == "keyboard":
             page.set_viewport_size({"width":390,"height":620})
@@ -577,6 +579,29 @@ def check(page):
     expect(row.nth(3).locator("strong")).to_have_css("font-weight", "400")
     assert page.evaluate("document.documentElement.scrollWidth<=innerWidth")
     assert not errors, errors
+
+
+def check_reader_swipes(page, origin):
+    session = page.context.new_cdp_session(page)
+    for name, selector, tab in (("staging", "#results", "stage=inbox"), ("library", "#library-results", "library=sources")):
+        page.goto(f"{origin}/#collection=reference&page={name}-page&{tab}")
+        root = page.locator(f"#{name}-page")
+        root.locator(".desk-row .open-item").first.click()
+        panel = root.locator(selector)
+        expect(root).to_have_attribute("data-reading", "focus")
+        count = root.locator(".reader-count")
+        expect(count).to_have_text(re.compile(r"^1 / "))
+        for step, index in ((1, 2), (-1, 1)):
+            panel.evaluate("(el, step) => el.scrollTop = step > 0 ? el.scrollHeight : 0", step)
+            box = panel.bounding_box()
+            for n in range(7):
+                point = {"x": box["x"] + 6, "y": box["y"] + box["height"]/2 + step*(3-n)*20}
+                session.send("Input.dispatchTouchEvent", {
+                    "type": "touchStart" if n == 0 else "touchMove", "touchPoints": [point]})
+            session.send("Input.dispatchTouchEvent", {"type": "touchEnd", "touchPoints": []})
+            expect(count).to_have_text(re.compile(f"^{index} / "))
+            expect(panel).to_have_js_property("scrollTop", 0)
+        page.keyboard.press("Escape")
 
 
 def check_library_selection(page, origin):
@@ -1434,6 +1459,10 @@ with tempfile.TemporaryDirectory() as tmp:
             tool_page = browser.new_page(viewport={"width":390,"height":680})
             check_tool_health(tool_page,origin)
             tool_page.close()
+            if browser.browser_type.name == "chromium":
+                phone = browser.new_page(viewport={"width":390,"height":844}, has_touch=True)
+                check_reader_swipes(phone, origin)
+                phone.close()
             selection_page = browser.new_page(viewport={"width":1280,"height":850})
             check_library_selection(selection_page,origin)
             selection_page.close()
