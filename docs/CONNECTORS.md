@@ -1095,8 +1095,19 @@ Use **Delete source** from a source’s details to remove an inactive directory 
 
 Sources and Connectors receive the last known platform names with their initial
 response. SQLite stores these names by collection, platform and endpoint, separately
-from the shared source name, aliases and monitoring reason. Platform updates leave
-the connector identity and source revision unchanged.
+from the shared source name, aliases and monitoring reason. The service fills in
+generated source labels from existing profiles at startup and as names arrive.
+For linked endpoints the earliest inserted endpoint with a known name wins.
+An earlier endpoint can take precedence once its name becomes available. The
+registry uses surviving insertion order because it has no creation timestamps
+for these links. Distinct custom names remain in place. A changed source name
+advances its edit revision without changing account identity or poll checkpoints.
+
+Sources, the connector finder, global navigation and the Library and Staging
+`source:` filters recognize the source name, aliases, linked handles and platform
+names. For example, `source:@example` and `source:"Example Writer"` select the
+same source when the match is unique. Choose the specific source from the
+suggestions if multiple sources share the same name.
 
 YouTube URL resolution saves the verified channel title and handle when available.
 The service backfills existing channels and raw UC IDs in the background, including
@@ -1105,8 +1116,13 @@ lookups after 15 minutes while running. A failed lookup keeps the last good name
 Until a title is available, the dashboard uses the verified handle or, as a last
 resort, the configured ID. Verified YouTube feeds can also supply the channel title.
 
-X names are saved when the dashboard retrieves verified FxTwitter profiles. RSS,
-Atom and Substack publication titles come from normal feed polling, including
+X backfill runs without a dashboard visit. For each missing name it checks
+the collection's active saved tweets, retained classification previews and
+staged timeline records for the exact account. Only unresolved public accounts
+are queued for an FxTwitter profile lookup. Failed requests retry after 15
+minutes and log a safe reason. Regular timeline polls refresh names using the
+newest matching original post or reply. Older pages can fill gaps only.
+RSS, Atom and Substack publication titles come from normal feed polling, including
 empty feeds. Until then the configured handle or feed label remains visible.
 Descriptions, counts and same-site raster favicons use a bounded in-memory cache.
 These optional lookups run separately from connector polling.

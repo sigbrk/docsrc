@@ -307,7 +307,10 @@ def _copy_rows(source: sqlite3.Connection, target: sqlite3.Connection, collectio
     with target:
         target.execute("PRAGMA defer_foreign_keys=ON")
         for table in SCOPE:
-            for row in _rows(source, table, collection):
+            # Preserve relative endpoint creation order for automatic source naming.
+            rows = (source.execute("SELECT * FROM source_endpoints WHERE collection=? ORDER BY rowid", (collection,))
+                    if table == "source_endpoints" else _rows(source, table, collection))
+            for row in rows:
                 target.execute(f"INSERT INTO {table} VALUES (" + ",".join("?" for _ in row) + ")",
                                tuple(row))
         if target.execute("PRAGMA foreign_key_check").fetchone():

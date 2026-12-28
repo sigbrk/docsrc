@@ -1,8 +1,7 @@
 """Best-effort endpoint presentation metadata, independent of durable identity.
 
-Only configured public endpoints reach this cache. No database or library I/O
-is performed on its small presentation worker pool, so it cannot occupy the
-connector/admission lane or change a checkpoint, alias or monitoring reason.
+The bounded pool reads retained attribution before trying a public lookup.
+Only the service writer commits names. No network work holds a transaction.
 """
 from __future__ import annotations
 
@@ -12,6 +11,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from html.parser import HTMLParser
 import json
+import logging
 import sqlite3
 from threading import Lock
 import time
@@ -22,10 +22,16 @@ from docsrc.acquisition import network
 from docsrc.acquisition.author_urls import YOUTUBE_CHANNEL_ID, youtube_channel_locator
 from docsrc.acquisition.media_native import youtube_channel_profile
 from docsrc.core.commands import CoreError
+from docsrc.core.installation import Installation, open_read_snapshot
+from docsrc.core.author_aliases import verified_display
+from docsrc.acquisition.tweet_identity import live_status_id, twitter_key_from_url
+from docsrc.acquisition.tweet_timeline import twitter_display_name, validate_status
 from docsrc.core.collections import require_collection_writable
 from docsrc.core.source_directory import endpoints, save_endpoint_profile
 from docsrc.acquisition.tweet_fetch import live_media_extension
 from docsrc.acquisition.tweet_timeline import HOST, account_created, account_statuses, author_handle, provider_author_url
+
+logger = logging.getLogger(__name__)
 
 PROFILE_BYTES = 128 * 1024
 ICON_BYTES = 64 * 1024
@@ -170,9 +176,74 @@ def _lookup(platform: str, locator: str) -> dict:
             return website_profile(locator)
         if platform == "youtube":
             return youtube_channel_profile(locator)
-    except (CoreError, OSError, ValueError, TypeError, UnicodeError):
-        pass
+    except (CoreError, OSError, ValueError, TypeError, UnicodeError) as exc:
+        if platform == "twitter":
+            logger.warning("X display name unavailable (reason=%s, status=%s). Keeping the current label. "
+                           "Retry in %d minutes.", type(exc).__name__,
+                           getattr(exc, "code", None) if isinstance(getattr(exc, "code", None), int) else None,
+                           FAILURE_TTL // 60)
     return {}
+
+
+def _retained_names(installation: Installation, collection: str, locators: set[str]) -> dict[str, str]:
+    """One read-only pass for missing accounts. Never infer authors from text, quotes or replies."""
+    from docsrc.core.staging import _timeline_record
+    from docsrc.core.filesystem import checked_dir
+    names = {}
+    with open_read_snapshot(installation.state) as (current, db):
+        if current.id != installation.id:
+            raise CoreError("installation changed during name recovery")
+        require_collection_writable(db, collection)
+        missing = {author_handle(url): url for url in locators}
+        for handle, url in list(missing.items()):
+            # The author/date index allows a newest-first seek per handle.
+            for (metadata,) in db.execute("""SELECT v.metadata FROM tweet_match_index t
+                    JOIN documents d ON d.id=t.document_id JOIN versions v ON v.id=d.current_version_id
+                    WHERE t.author_key=? AND t.status_id IS NOT NULL AND d.collection=?
+                    AND d.visibility='active' AND v.kind='tweet'
+                    ORDER BY t.timestamp_date DESC,t.rowid DESC""", (handle, collection)):
+                label = verified_display(json.loads(metadata), handle)
+                suffix = " (@" + handle + ")"
+                if label.casefold().endswith(suffix) and (name := twitter_display_name(label[:-len(suffix)], handle)):
+                    names[url] = name
+                    del missing[handle]
+                    break
+        if missing:
+            for (raw,) in db.execute("""SELECT json_extract(evidence,'$.tweet_preview') FROM admission_audit
+                    WHERE collection=? AND json_extract(evidence,'$.tweet_preview.handle') IS NOT NULL
+                    ORDER BY assessed_at DESC""", (collection,)):
+                preview = json.loads(raw)
+                handle = preview["handle"]
+                if handle in missing and twitter_key_from_url(preview.get("url")) == handle:
+                    if name := twitter_display_name(preview.get("author"), handle):
+                        names[missing.pop(handle)] = name
+                        if not missing:
+                            break
+        if missing:
+            # Staged requests retain a digest-checked focal status even before acquisition.
+            for payload, raw in db.execute("""SELECT p.id,p.plan FROM stage_candidates c
+                    JOIN stage_payloads p ON p.id=c.input_payload AND p.candidate_id=c.id AND p.collection=c.collection
+                    WHERE c.collection=? AND c.state IN ('inbox','filtered') AND p.status='owned'
+                    AND json_extract(p.plan,'$.request.profile')='tweet' ORDER BY c.created_at DESC""", (collection,)):
+                request = json.loads(raw)["request"]
+                handle = twitter_key_from_url(request["locator"])
+                if handle not in missing:
+                    continue
+                try:
+                    directory = installation.staging / payload
+                    checked_dir(directory)
+                    record = _timeline_record(directory, request)
+                    if not record:
+                        continue
+                    node = validate_status(json.loads(record), expected_id=live_status_id(request["locator"]))
+                    author = node["author"]
+                    if author["screen_name"].casefold() == handle and (name := twitter_display_name(author.get("name"), handle)):
+                        names[missing.pop(handle)] = name
+                        if not missing:
+                            break
+                except (CoreError, OSError, ValueError, TypeError) as exc:
+                    logger.debug("Skipped unavailable staged X attribution (reason=%s)", type(exc).__name__)
+    return names
 
 
 @dataclass
@@ -184,7 +255,9 @@ class _Entry:
 
 class SourceProfileCache:
     """Service-local, bounded and lazy. No network fetch on ordinary polls."""
-    def __init__(self):
+    def __init__(self, installation: Installation | None = None):
+        self._installation = installation
+        self._recoveries: dict[str, tuple[set[str], Future]] = {}
         self._lock = Lock()
         self._entries: OrderedDict[tuple, _Entry] = OrderedDict()
         self._executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="docsrc-source-profile")
@@ -198,7 +271,9 @@ class SourceProfileCache:
                 continue
             try:
                 result = entry.pending.result()
-            except Exception:
+            except Exception as exc:
+                logger.warning("Source profile worker failed (platform=%s, reason=%s). Retrying after cooldown.",
+                               key[1], type(exc).__name__)
                 result = {}
             if result:
                 for field in ("joined_at", "statuses_count"):
@@ -221,27 +296,83 @@ class SourceProfileCache:
         try:
             with db:
                 for key, profile in updates.items():
+                    # A live poll may have supplied a newer name while this lookup was in flight.
+                    if key[1] == "twitter" and db.execute("""SELECT 1 FROM endpoint_profiles
+                            WHERE collection=? AND platform=? AND locator=?""", key).fetchone():
+                        continue
                     save_endpoint_profile(db, *key, profile)
         except Exception:
             with self._lock:
                 self._updates = {**updates, **self._updates}
             raise
 
+    def _backfill_twitter(self, db: sqlite3.Connection, collection: str, definition: dict, schedule: dict) -> bool:
+        require_collection_writable(db, collection)
+        saved = {r[0] for r in db.execute("""SELECT locator FROM endpoint_profiles
+            WHERE collection=? AND platform='twitter'""", (collection,))}
+        missing = {ep.locator: ep for ep in endpoints(definition) if ep.locator not in saved}
+        work = self._recoveries.get(collection)
+        if work is None:
+            now = time.monotonic()
+            with self._lock:
+                due = {url for url in missing if not (entry := self._entries.get((collection, "twitter", url)))
+                       or (entry.pending is None and entry.ready_at <= now)}
+            if not due:
+                return False
+            if len(self._recoveries) < PENDING_LIMIT:
+                self._recoveries[collection] = due, self._executor.submit(_retained_names, self._installation, collection, due)
+            return True
+        due, future = work
+        if not future.done():
+            return True
+        del self._recoveries[collection]
+        recovered = future.result()
+        with db:
+            for url, name in recovered.items():
+                if url in missing and url in due:
+                    save_endpoint_profile(db, collection, "twitter", url, {"display_name": name})
+        unresolved = [{"platform": "twitter", "locator": url, "label": ep.label, "status": "monitoring"}
+                      for url, ep in missing.items() if url in due and url not in recovered
+                      and not schedule.get(url, {}).get("protected")]
+        if unresolved:
+            self.profiles(collection, {"items": [{"endpoints": unresolved}]})
+            # A full network queue must not start another library scan for the same batch.
+            with self._lock:
+                waiting = {ep["locator"] for ep in unresolved
+                           if not (entry := self._entries.get((collection, "twitter", ep["locator"])))
+                           or (entry.pending is None and entry.ready_at <= time.monotonic())}
+            if waiting:
+                self._recoveries[collection] = waiting, future
+        return bool(unresolved or missing.keys() - due)
+
     def maintain(self, db: sqlite3.Connection) -> None:
-        """Backfill tracked channels even when no browser is open, using the shared bounded pool."""
+        """Backfill tracked accounts without waiting for a dashboard visit."""
         self.flush(db)
         now = time.monotonic()
         if now < self._next_scan:
             return
         self._next_scan = now + 60
-        for collection, definition in db.execute("""SELECT collection,definition FROM connector_instances
-                WHERE json_extract(definition,'$.kind')='youtube'
-                AND collection NOT IN (SELECT collection FROM collection_transfers)"""):
+        active = set()
+        for collection, raw, schedule in db.execute("""SELECT i.collection,i.definition,
+                CASE WHEN json_extract(i.definition,'$.kind')='twitter'
+                THEN json_extract(r.counts,'$.author_schedule') END
+                FROM connector_instances i JOIN connector_runtime r ON r.instance_id=i.id
+                WHERE json_extract(i.definition,'$.kind') IN ('youtube','twitter')
+                AND i.collection NOT IN (SELECT collection FROM collection_transfers)"""):
+            definition = json.loads(raw)
+            if definition["kind"] == "twitter":
+                active.add(collection)
+                if self._installation and self._backfill_twitter(db, collection, definition, json.loads(schedule or "{}")):
+                    self._next_scan = now + 1
+                continue
             channels = [{"platform": ep.platform, "locator": ep.locator, "status": "monitoring"}
-                        for ep in endpoints(json.loads(definition))]
+                        for ep in endpoints(definition)]
             result = self.profiles(collection, {"items": [{"endpoints": channels}]}, db=db)
             if result["pending"]:
                 self._next_scan = now + 1
+
+        for collection in self._recoveries.keys() - active:
+            self._recoveries.pop(collection)[1].cancel()
 
     def twitter_counts(self, collection: str) -> dict[str, int]:
         """Read cached public counts only. Never enqueue a profile request here."""
@@ -263,6 +394,7 @@ class SourceProfileCache:
                  db: sqlite3.Connection | None = None) -> dict:
         """Read immediately, scheduling bounded work for tracked endpoints."""
         selected_platform = platform
+        saved_x = {p["locator"] for p in directory.get("profiles", []) if p["platform"] == "twitter"}
         fresh = set()
         if db is not None:
             require_collection_writable(db, collection)
@@ -312,6 +444,13 @@ class SourceProfileCache:
                             request = locator
                     entry = self._entries.get(key)
                     tracked = endpoint["status"] != "removed" and not endpoint.get("protected")
+                    if platform == "twitter" and db is not None and self._installation:
+                        # The service owns local recovery and fallback ordering, including on cold GETs.
+                        if (tracked and endpoint["status"] != "pending" and locator not in saved_x
+                                and (not entry or entry.value or entry.ready_at <= now)):
+                            pending = True
+                            self._next_scan = 0
+                        tracked = False
                     if entry is None and tracked and not self._closed:
                         while len(self._entries) >= CACHE_LIMIT:
                             oldest = next((k for k,e in self._entries.items() if e.pending is None), None)
@@ -332,14 +471,11 @@ class SourceProfileCache:
                     pending |= tracked and entry.pending is not None
                     if entry.value:
                         items.append({"platform": platform, "locator": locator, **entry.value})
-        # Feed titles and verified channel titles take precedence over stale memory
-        # or a handle-only lookup. Preserve transient icons and X profile details.
+        # A committed name takes precedence over transient icons and X profile details.
         by_key = {(item["platform"], item["locator"]): item for item in items}
         for saved in directory.get("profiles", []):
             key = saved["platform"], saved["locator"]
             if selected_platform and key[0] != selected_platform:
-                continue
-            if key[0] == "twitter" and key in by_key:
                 continue
             by_key[key] = {**by_key.get(key, {}), **saved}
         return {"items": list(by_key.values()), "pending": pending}

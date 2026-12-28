@@ -14436,7 +14436,7 @@ function sourceProfile(endpoint){
   const saved=savedSourceProfiles.get(cache)?.get(key),live=cache?.get(key)?.profile;
   if(!saved)return live||{};
   if(!live)return saved;
-  return endpoint.platform==="twitter"?{...saved,...live}:{...live,...saved};
+  return {...live,...saved};
 }
 function sourceProfileCache(scope){
   const cache=sourceProfileCaches.get(scope)||new Map();
@@ -14585,7 +14585,8 @@ function connectorFinderEntries({items=connectorItems,choices=connectorSourceCho
         const profileUrl=local?sourceEndpointUrl(endpoint):locator;
         const secondary=[provider,...(source?.name&&source.name!==name?[source.name]:[]),profileUrl].filter((x,i,a)=>x&&x!==name&&a.indexOf(x)===i).join(" · ");
         entries.push({key:identity,name,secondary,kind,generation:item.generation,author_key:watch?locator:null,
-          terms:[name,provider,locator,profileUrl,endpoint.label,source?.name,...(source?.aliases||[])].filter(Boolean)});
+          handle:kind==="twitter"?endpoint.label:kind==="youtube"?profileUrl.split("/").pop():null,
+          terms:[name,provider,locator,profileUrl,endpoint.label,source?.name,...(source?.aliases||[]),...(source?.search_terms||[])].filter(Boolean)});
       }
     }
   }
@@ -14611,7 +14612,8 @@ function rankedConnectorSources(query){
     const member=entry.author_key?item.authors?.find(a=>a.author_url===entry.author_key):item;
     return member&&({failed:member.error_code,paused:!item.enabled||!member.enabled,pending:member.pending_batch})[status];
   }).map(entry=>{
-    const rank=Math.min(...entry.terms.map(term=>{
+    // A sibling's handle can find this source, but the exact endpoint should open first.
+    const rank=entry.handle&&normalize(entry.handle)===q?-1:Math.min(...entry.terms.map(term=>{
       const value=normalize(term);
       return value===q?0:value.startsWith(q)?1:value.includes(q)?2:Infinity;
     }));
@@ -14743,7 +14745,7 @@ function updateSourceFinderOptions(){
   for(const item of sourceDirectoryItems){
     const endpoints=visibleSourceEndpoints(item);
     if(!sourceVisible(item,endpoints,field("source-directory-platform").value,field("source-directory-status").value))continue;
-    for(const label of [sourceDisplayName(item),item.name,sourcePriorities[item.research_priority],...item.aliases,...item.categories,
+    for(const label of [sourceDisplayName(item),item.name,sourcePriorities[item.research_priority],...item.aliases,...item.categories,...(item.search_terms||[]),
       ...endpoints.flatMap(ep=>[sourceEndpointName(ep),ep.label,ep.locator,sourceEndpointUrl(ep)])]){
       if(label&&label.length<=256&&!options.has(sourceLabelKey(label)))options.set(sourceLabelKey(label),label);
     }
@@ -14774,6 +14776,11 @@ async function refreshSourceProfiles(epoch,collection,{force=false,renderPending
     const data=await call("/api/v2/sources/profiles");
     if(!current())return;
     const changed=cacheSourceProfiles(cache,keys,data),defer=changed&&editing();
+    // A committed name changes the source's edit revision and search terms.
+    if(!data.pending&&data.items.some(p=>p.display_name&&!savedSourceProfiles.get(cache)?.has(sourceProfileKey(p)))){
+      await loadSourceDirectory();
+      return;
+    }
     if(changed&&!defer)render();
     if(data.pending||defer)schedule({force:!!data.pending,renderPending:!!defer});
   }catch{/* Cosmetic provider data must not block source management. */}
@@ -14974,7 +14981,7 @@ function renderSourceDirectory(){
     if(priority&&(item.research_priority||"standard")!==priority)return false;
     if(category==="uncategorized"&&item.categories.length)return false;
     if(category.startsWith("tag:")&&!item.category_keys.some(key=>"tag:"+key===category))return false;
-    return !query||sourceLabelKey([item.name,item.monitoring_reason,sourcePriorities[item.research_priority],...item.aliases,...item.categories,
+    return !query||sourceLabelKey([item.name,item.monitoring_reason,sourcePriorities[item.research_priority],...item.aliases,...item.categories,...(item.search_terms||[]),
       ...visibleEndpoints(item).flatMap(ep=>[sourcePlatforms[ep.platform],sourceEndpointName(ep),sourceProfile(ep).description,ep.label,ep.locator,sourceEndpointUrl(ep)])].join("\n")).includes(query);
   });
   for(const item of items){

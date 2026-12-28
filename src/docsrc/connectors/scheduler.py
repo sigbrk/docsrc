@@ -2269,6 +2269,14 @@ class Scheduler:
                      lease.page==1 and getattr(self.registry[lease.definition.kind],"newest_first",False))):
                 target["live_checked_at"]=_stamp(lease.end)
             if isinstance(result,TwitterPage):
+                if lease.author_key and result.display_name:
+                    # Historical pages can fill a gap, never roll back the current public name.
+                    head = lease.page == 1 and not lease.catchup and not lease.reconcile and lease.usage_lane != "history"
+                    if head or not self.db.execute("""SELECT 1 FROM endpoint_profiles
+                            WHERE collection=? AND platform='twitter' AND locator=?""",
+                            (lease.definition.collection, lease.author_key)).fetchone():
+                        directory.save_endpoint_profile(self.db, lease.definition.collection, "twitter",
+                                                        lease.author_key, {"display_name": result.display_name}, from_feed=True)
                 if lease.catchup:
                     twitter_freshness.observe_catchup(target,result,late)
                 elif lease.usage_lane!="history":

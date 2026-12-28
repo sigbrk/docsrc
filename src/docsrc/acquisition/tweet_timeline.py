@@ -95,6 +95,16 @@ def search_protected(url: str, get: Fetcher) -> bool | None:
     return True if len(matches) == 1 and matches[0].get("protected") is True else None
 
 
+def twitter_display_name(value: object, handle: str) -> str:
+    """Reject placeholder bylines that would prevent a real name from being found."""
+    if not isinstance(value, str):
+        return ""
+    name = " ".join(value.split())[:256]
+    if name.casefold().lstrip("@") in {handle.casefold(), "unknown", "unknown author", "anonymous"}:
+        return ""
+    return name
+
+
 def account_statuses(user: dict) -> int | None:
     """Public lifetime post count, including reposts. Zero is valid on a profile."""
     for key in ("statuses","statuses_count"):
@@ -434,6 +444,7 @@ class TimelinePage:
     metrics: dict | None = None
     eligible_times: tuple[int,...] = ()
     eligible_head_ids: tuple[str,...] = ()
+    display_name: str = ""
     # Provider order is not guaranteed (e.g. pinned posts), so do not claim
     # complete history or stop solely because an old date appeared.
 
@@ -586,6 +597,8 @@ def _decode_page(raw: bytes, response: dict, metrics: dict, *, handle: str, begi
     eligible_times=set()
     eligible_head_ids=set()
     newest_eligible=None
+    newest_named=None
+    display_name=""
     # TwexAPI normalization already removed disabled reposts and null rows.
     # FxTwitter rows pass through these filters in the loop below.
     filtered=metrics["filtered_reposts"] if isinstance(raw,TweetResponse) else 0
@@ -647,6 +660,9 @@ def _decode_page(raw: bytes, response: dict, metrics: dict, *, handle: str, begi
         if normalize_twitter_author_key(author["screen_name"])!=handle:
             other+=1
             continue
+        if not repost and (newest_named is None or published > newest_named):
+            if candidate := twitter_display_name(author.get("name"), handle):
+                newest_named, display_name = published, candidate
         if "account_joined" not in metrics and (joined:=account_created(author,before=published)):
             metrics["account_joined"]=joined
         if include_replies or not any(LiveTweetFetcher.parent(node)):
@@ -719,7 +735,7 @@ def _decode_page(raw: bytes, response: dict, metrics: dict, *, handle: str, begi
     page=TimelinePage(tuple(entries),bottom,len(results),other,outside,page_digest,
                       all_before,len(usable),has_older,
                       signature=signature, newest=metrics.get("newest"), metrics=metrics,
-                      eligible_times=tuple(sorted(eligible_times)),eligible_head_ids=tuple(sorted(eligible_head_ids)),
+                      display_name=display_name, eligible_times=tuple(sorted(eligible_times)),eligible_head_ids=tuple(sorted(eligible_head_ids)),
                       filtered_page=provider=="twexapi" and response.get("filtered_page") is True,
                       billable_rows=response.get("billable_rows",0) if provider=="twexapi" else 0)
     if bottom is not None and bottom==cursor:

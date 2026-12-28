@@ -882,6 +882,60 @@ class TimelineTest(unittest.TestCase):
                 self.assertEqual(scheduler.poll(owner,"reference-twitter")["counts"]["replayed"],1)
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(),[])
 
+    def test_backfill_prefers_retained_tweets_then_falls_back_only_for_missing_accounts(self):
+        from docsrc.server import source_profiles
+        from docsrc.core.source_directory import endpoint_profiles, endpoint_source
+        with open_installation(self.state) as (i, db):
+            lib = Library(i, db)
+            owner = local_installation_actor(db)
+            with patch("docsrc.acquisition.tweet_timeline.live_http", return_value=page(node(90, author="saved"))):
+                save_authors(lib, owner, "reference", ("https://x.com/Saved",),
+                    since=BEGIN.isoformat(), until=NOW.isoformat(), page_size=5, include_thread=False, media="none")
+            focal = node(42, author="staged", quote=node(41, author="other"))
+            focal["author"]["name"] = "Staged Writer"
+            scheduler = Scheduler(lib, get=lambda *_: page(focal), clock=lambda: NOW)
+            scheduler.configure(owner, ScheduleDefinition(kind="twitter",initial_mode="backfill",backfill_days=1,
+                settings={"accounts":[{"author_url":"https://x.com/"+user,"media":"none"}
+                                      for user in ("Saved","Staged","Other","Locked")]}))
+            self.assertIsNone(scheduler.poll(owner,"reference-twitter",author_url="https://x.com/staged")["error_code"])
+            with db:
+                db.execute("DELETE FROM endpoint_profiles")
+                db.execute("DELETE FROM admission_audit")
+                db.execute("""UPDATE connector_runtime SET counts=json_set(counts,
+                    '$.author_schedule."https://x.com/locked".protected',1) WHERE instance_id='reference-twitter'""")
+            cache = source_profiles.SourceProfileCache(i)
+            self.addCleanup(cache.close)
+            with patch.object(source_profiles,"_lookup",return_value={"display_name":"Other Writer"}) as lookup:
+                cache.maintain(db)
+                cache._recoveries["reference"][1].result(timeout=3)
+                lookup.assert_not_called()
+                cache._next_scan=0
+                cache.maintain(db)
+                for entry in cache._entries.values():
+                    if entry.pending:
+                        entry.pending.result(timeout=3)
+                cache.flush(db)
+                lookup.assert_called_once_with("twitter", "https://x.com/Other")
+            self.assertEqual({p["locator"]:p["display_name"] for p in endpoint_profiles(db,"reference")},
+                {"https://x.com/saved":"Fixture Writer","https://x.com/staged":"Staged Writer",
+                 "https://x.com/other":"Other Writer"})
+            self.assertEqual(endpoint_source(db,"reference","twitter","https://x.com/saved")["name"],"Fixture Writer")
+
+    def test_live_poll_refreshes_name_from_newest_matching_author(self):
+        with open_installation(self.state) as (i,db):
+            from docsrc.core.source_directory import endpoint_source
+            older = node(41,date=NOW-timedelta(hours=2))
+            older["author"]["name"]="Old name"
+            unrelated = node(43,author="other")
+            unrelated["author"]["name"]="Unrelated"
+            fresh = node(42)
+            scheduler=Scheduler(Library(i,db),get=lambda *_:page(older, unrelated, fresh),clock=lambda:NOW)
+            scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="from_now",
+                settings={"accounts":[{"author_url":"https://x.com/fixture","media":"none"}]}))
+            scheduler.clock=lambda:NOW+timedelta(minutes=10)
+            self.assertIsNone(scheduler.poll(LOCAL_OWNER,"reference-twitter")["error_code"])
+            self.assertEqual(endpoint_source(db,"reference","twitter","https://x.com/fixture")["name"], "Fixture Writer")
+
     def test_staging_search_matches_focal_text_and_exact_handle(self):
         with open_installation(self.state) as (i,db):
             lib=Library(i,db);owner=local_installation_actor(db)

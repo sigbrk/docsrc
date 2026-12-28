@@ -48,6 +48,49 @@ class SourceDirectoryTest(unittest.TestCase):
         self.state, self.notes = self.root / "state", self.root / "notes"
         initialize(self.state, self.notes)
 
+    def test_source_names_follow_oldest_endpoint_and_search_all_handles(self):
+        from docsrc.core.search_query import source_id, sources
+        with open_installation(self.state) as (i, db):
+            scheduler = Scheduler(Library(i, db))
+            scheduler.configure(LOCAL_OWNER, YT)
+            scheduler.configure(LOCAL_OWNER, X)
+            scheduler.configure(LOCAL_OWNER, RSS)
+            channel = "https://www.youtube.com/channel/UC" + "a" * 22
+            account = "https://x.com/mixedcase"
+            feed = "https://example.substack.com/feed"
+            def owner(kind, locator):
+                return directory.endpoint_source(db, "reference", kind, locator)
+            def combine(kind, locator):
+                target, other = owner("twitter", account), owner(kind, locator)
+                directory.merge(db, LOCAL_OWNER, "reference", directory.MergeInput(
+                    target_id=target["id"], target_revision=target["revision"],
+                    other_id=other["id"], other_revision=other["revision"]))
+            combine("youtube", channel)
+            combine("rss", feed)
+            combine("twitter", "https://x.com/other")
+            with db:
+                directory.save_endpoint_profile(db, "reference", "twitter", account, {"display_name":"X Writer"})
+                self.assertEqual(owner("twitter", account)["name"], "X Writer")
+                directory.save_endpoint_profile(db, "reference", "youtube", channel,
+                    {"display_name":"First Channel","profile_url":"https://www.youtube.com/@video"})
+                directory.save_endpoint_profile(db, "reference", "rss", feed, {"display_name":"Newsletter"})
+            first = owner("twitter", account)
+            self.assertEqual(first["name"], "First Channel")
+            for term in ("First Channel", "X Writer", "@mixedcase", "OTHER", "@video", "video", "@example", "Newsletter"):
+                self.assertEqual(source_id(db, "reference", term), first["id"])
+            self.assertIn("@video", sources(db, LOCAL_OWNER, "reference")[0]["aliases"])
+            self.assertIn("@other", directory.source_choices(db, "reference")[0]["search_terms"])
+            with db:
+                db.execute("UPDATE sources SET name='@MixedCase' WHERE id=?", (first["id"],))
+            directory.backfill_source_names(db)
+            directory.backfill_source_names(db)
+            self.assertEqual(owner("twitter", account)["name"], "First Channel")
+            self.assertEqual(owner("twitter", account)["revision"], first["revision"]+1)
+            with db:
+                db.execute("UPDATE sources SET name='Custom' WHERE id=?", (first["id"],))
+                directory.save_endpoint_profile(db, "reference", "youtube", channel, {"display_name":"Changed"})
+            self.assertEqual(owner("twitter", account)["name"], "Custom")
+
     def test_library_bylines_keep_same_named_accounts_separate(self):
         from dataclasses import replace
         from datetime import datetime, timezone

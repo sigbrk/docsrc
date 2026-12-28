@@ -43,6 +43,7 @@ class TwitterPage(PollResult):
     eligible_times: tuple[int,...] = ()
     listing_backend: str | None = None
     eligible_head_ids: tuple[str,...] = ()
+    display_name: str = ""
 
 
 class TwitterAccount(SourceMetadata):
@@ -311,4 +312,5 @@ class TwitterConnector:
                     more=False
         return TwitterPage(discoveries,next_cursor if more else reset,"continuation" if more else "provider_window",
                            page.usable,sample,page.has_older,page.scanned,page.signature,page.filtered_page,summary,
-                           page.eligible_times,(page.metrics or {}).get("listing_backend"),page.eligible_head_ids)
+                           page.eligible_times,(page.metrics or {}).get("listing_backend"),page.eligible_head_ids,
+                           display_name=page.display_name)

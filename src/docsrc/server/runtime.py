@@ -378,10 +378,13 @@ def serve(state: Path,port: int=8765, *, lan: str | None=None, authentication: s
         from docsrc.core.semantic_schedule import Scheduler as SemanticScheduler,recover_interrupted
         recover_interrupted(db)
         semantic_scheduler=SemanticScheduler(lib)
+        from docsrc.core.source_directory import backfill_source_names
+        backfill_source_names(db)
         credentials=Credentials(db)
         inbox_classifications=InboxClassifications(lib)
         app=Application(lib,credentials,Sessions(credentials,trusted=authentication=="trusted"),
                         uuid4().hex,secrets.token_urlsafe(32),authentication,semantic_scheduler,
+                        source_profiles=SourceProfileCache(installation),
                         live_polls=scheduler.live_polls,inbox_classifications=inbox_classifications,connector_scheduler=scheduler)
         scheduler.twitter_counts=app.source_profiles.twitter_counts
         descriptor=installation.state/DESCRIPTOR

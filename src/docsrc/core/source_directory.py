@@ -11,7 +11,7 @@ import sqlite3
 import time
 from typing import Literal
 import unicodedata
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -90,8 +90,7 @@ def endpoint_records(definition: dict) -> tuple[tuple[Endpoint, dict], ...]:
         result = []
         for feed in settings["feeds"]:
             locator = feed["endpoint"]
-            url = urlsplit(locator)
-            label = url.netloc + (url.path if url.path not in ("", "/", "/feed", "/feed/") else "")
+            label = _feed_label(locator)
             result.append((Endpoint(kind, locator, label, "publication", feed.get("enabled", True)), feed))
         return tuple(result)
     if kind == "pubmed":
@@ -377,12 +376,60 @@ def _endpoint_policies(db, definition: dict, defaults):
         yield ep, {"effective_policy":policy.model_dump(exclude={"classifier"}), "routing_mixed":mixed}
 
 
+def _feed_label(locator: str) -> str:
+    url = urlsplit(locator)
+    return url.netloc + (url.path if url.path not in ("", "/", "/feed", "/feed/") else "")
+
+
+def _sync_source_name(db: sqlite3.Connection, collection: str, ident: str, previous: str | None = None) -> None:
+    # Linking and merging update ownership in place. The oldest surviving row
+    # is the best available creation order, independent of lookup completion.
+    rows = db.execute("""SELECT e.platform,e.locator,p.display_name FROM source_endpoints e
+        LEFT JOIN endpoint_profiles p USING(collection,platform,locator)
+        WHERE e.collection=? AND e.source_id=? ORDER BY e.rowid""", (collection, ident)).fetchall()
+    name = next((title for _, _, title in rows if title), None)
+    if not name:
+        return
+    current, aliases = db.execute("SELECT name,aliases FROM sources WHERE collection=? AND id=?",
+                                  (collection, ident)).fetchone()
+    if current == name:
+        return
+    defaults = {previous}
+    for platform, locator, title in rows:
+        defaults.update((locator, title))
+        if platform in {"rss", "substack"}:
+            defaults.add(_feed_label(locator))
+        elif platform in {"twitter", "youtube", "reddit"}:
+            prefix = {"twitter": "@", "youtube": "", "reddit": "u/"}[platform]
+            defaults.add(prefix + locator.rsplit("/", 1)[-1])
+    if label_key(current) not in {label_key(v) for v in defaults if v}:
+        return
+    remaining = [v for v in json.loads(aliases) if label_key(v) != label_key(name)]
+    db.execute("""UPDATE sources SET name=?, aliases=?, revision=revision+1
+                  WHERE collection=? AND id=?""", (name, _encode(remaining), collection, ident))
+
+
+def backfill_source_names(db: sqlite3.Connection) -> None:
+    """Apply profiles already saved before source-name backfill was introduced."""
+    with db:
+        for collection, ident in db.execute("""SELECT DISTINCT e.collection,e.source_id
+                FROM source_endpoints e JOIN endpoint_profiles p USING(collection,platform,locator)
+                WHERE e.collection NOT IN (SELECT collection FROM collection_transfers)"""):
+            require_collection_writable(db, collection)
+            _sync_source_name(db, collection, ident)
+
+
 def save_endpoint_profile(db: sqlite3.Connection, collection: str, platform: str, locator: str,
                           profile: dict, *, from_feed: bool = False) -> None:
     """Write on the existing writer, inside the caller's transaction. Never recreate a deleted endpoint."""
     require_collection_writable(db, collection)
     name = "".join(c for c in profile.get("display_name", "") if unicodedata.category(c) != "Cc").strip()[:MAX_LABEL]
     if not name:
+        return
+    binding = db.execute("""SELECT e.source_id,p.display_name FROM source_endpoints e
+        LEFT JOIN endpoint_profiles p USING(collection,platform,locator)
+        WHERE e.collection=? AND e.platform=? AND e.locator=?""", (collection, platform, locator)).fetchone()
+    if not binding or (from_feed and binding[1] == name):
         return
     url = profile.get("profile_url") if platform == "youtube" else None
     # A handle alone is useful on first lookup but must never displace a title.
@@ -396,6 +443,8 @@ def save_endpoint_profile(db: sqlite3.Connection, collection: str, platform: str
             checked_at=coalesce(nullif(excluded.checked_at,0),checked_at)
         WHERE display_name!=excluded.display_name OR excluded.checked_at!=0""",
         (name, url, 0 if from_feed else int(time.time()), collection, platform, locator, bool(fallback)))
+    if binding[1] != name:
+        _sync_source_name(db, collection, binding[0], binding[1])
 
 
 def endpoint_profiles(db: sqlite3.Connection, collection: str) -> list[dict]:
@@ -404,6 +453,36 @@ def endpoint_profiles(db: sqlite3.Connection, collection: str) -> list[dict]:
             for platform, locator, name, url in db.execute(
                 "SELECT platform,locator,display_name,profile_url FROM endpoint_profiles WHERE collection=?",
                 (collection,))]
+
+
+def endpoint_search_terms(db: sqlite3.Connection, collection: str) -> dict[str, list[str]]:
+    """Derive search terms from every linked endpoint without filling the editable alias list."""
+    terms: dict[str, list[str]] = {}
+    for ident, platform, locator, name, url in db.execute("""SELECT e.source_id,e.platform,e.locator,
+            p.display_name,p.profile_url FROM source_endpoints e LEFT JOIN endpoint_profiles p
+            USING(collection,platform,locator) WHERE e.collection=? ORDER BY e.rowid""", (collection,)):
+        values = terms.setdefault(ident, [])
+        values.append(locator)
+        if name:
+            values.append(name)
+        if platform == "twitter":
+            handle = locator.rsplit("/", 1)[-1]
+            values.extend((handle, "@" + handle))
+        elif platform == "youtube":
+            values.append(locator.rsplit("/", 1)[-1])
+            if url:
+                handle = unquote(url.rsplit("/", 1)[-1])
+                values.extend((url, handle, handle.lstrip("@")))
+        elif platform in {"substack", "rss"}:
+            values.append(_feed_label(locator))
+            host = urlsplit(locator).hostname or ""
+            if host.endswith(".substack.com"):
+                slug = host.removesuffix(".substack.com")
+                values.extend((slug, "@" + slug))
+        elif platform == "reddit":
+            handle = locator.rstrip("/").rsplit("/", 1)[-1]
+            values.extend((handle, "u/" + handle))
+    return {key: list(dict.fromkeys(values)) for key, values in terms.items()}
 
 
 def list_sources(db: sqlite3.Connection, actor: Actor, collection: str) -> dict:
@@ -444,6 +523,8 @@ def list_sources(db: sqlite3.Connection, actor: Actor, collection: str) -> dict:
                       "effective_policy": None, "routing_mixed": False})})
     if current:
         raise IntegrityError("committed connector endpoint missing from the source directory")
+    for ident, terms in endpoint_search_terms(db, collection).items():
+        items[ident]["search_terms"] = terms
     ordered = sorted(items.values(), key=lambda s: (label_key(s["name"]), s["id"]))
     groups: dict[str,list[tuple[str,int]]] = {}
     for item in ordered:
@@ -459,6 +540,8 @@ def source_choices(db: sqlite3.Connection, collection: str) -> list[dict]:
         for r in db.execute("SELECT * FROM sources WHERE collection=? ORDER BY name COLLATE NOCASE,id",(collection,))}
     for row in db.execute("SELECT source_id,locator FROM source_endpoints WHERE collection=? ORDER BY platform,locator",(collection,)):
         choices[row["source_id"]]["endpoints"].append(row["locator"])
+    for ident, terms in endpoint_search_terms(db, collection).items():
+        choices[ident]["search_terms"] = terms
     return list(choices.values())
 
 
@@ -670,6 +753,7 @@ def merge(db: sqlite3.Connection, actor: Actor, collection: str, model: MergeInp
         db.execute("UPDATE sources SET kind=?,aliases=?,categories=?,monitoring_reason=?,revision=revision+1 WHERE collection=? AND id=?",
                    (kind, _encode(aliases), _encode(categories), reason, collection, model.target_id))
         db.execute("DELETE FROM sources WHERE collection=? AND id=?", (collection, model.other_id))
+        _sync_source_name(db, collection, model.target_id)
     return list_sources(db, actor, collection)
 
 
@@ -693,6 +777,10 @@ def separate(db: sqlite3.Connection, actor: Actor, collection: str, model: Separ
         db.execute("""UPDATE source_endpoints SET source_id=? WHERE collection=? AND platform=? AND locator=?""",
                    (ident, collection, model.platform, model.locator))
         db.execute("UPDATE sources SET revision=revision+1 WHERE collection=? AND id=?", (collection, model.id))
+        _sync_source_name(db, collection, ident)
+        prior = db.execute("""SELECT display_name FROM endpoint_profiles
+            WHERE collection=? AND platform=? AND locator=?""", (collection, model.platform, model.locator)).fetchone()
+        _sync_source_name(db, collection, model.id, prior[0] if prior else None)
     return list_sources(db, actor, collection)
 
 

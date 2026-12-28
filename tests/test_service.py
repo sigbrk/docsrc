@@ -1754,11 +1754,13 @@ runtime.serve(root,0,authentication="required")""")
             scheduler = Scheduler(Library(installation, db))
             scheduler.configure(LOCAL_OWNER, ScheduleDefinition(kind="youtube", settings={
                 "channels": [{"channel_id": "UC" + str(i).zfill(22)} for i in range(40)]}))
+            scheduler.configure(LOCAL_OWNER, ScheduleDefinition(kind="twitter", settings={
+                "accounts": [{"author_url": f"https://x.com/Writer{i:02}"} for i in range(40)]}))
         self.start(launcher="""import sys
 from pathlib import Path
 from docsrc.server import source_profiles
 from docsrc.server.runtime import serve
-source_profiles._lookup=lambda kind, locator: {"display_name":"Channel " + locator[-2:]}
+source_profiles._lookup=lambda kind, locator: {"display_name":kind + " " + locator[-2:]}
 serve(Path(sys.argv[1]), port=0, authentication="required")
 """)
         self.login()
@@ -1766,10 +1768,12 @@ serve(Path(sys.argv[1]), port=0, authentication="required")
         # worker queue can accept at once must finish without a profile GET.
         for _ in range(100):
             records = self.owner_call("GET", "/api/v2/connectors/status")["profiles"]
-            if len(records) == 40:
+            if len(records) == 80:
                 break
             time.sleep(.1)
-        self.assertEqual(sorted(p["display_name"] for p in records), [f"Channel {i:02}" for i in range(40)])
+        expected = [f"{kind} {i:02}" for kind in ("twitter", "youtube") for i in range(40)]
+        self.assertEqual(sorted(p["display_name"] for p in records), expected)
+        self.assertEqual(sorted(s["name"] for s in self.owner_call("GET", "/api/v2/sources")["items"]), expected)
 
     def test_connector_channel_url_resolution_runs_on_io_worker(self):
         launcher="""import sys, threading
@@ -2166,30 +2170,33 @@ serve(Path(sys.argv[1]),port=0,authentication="required")
         self.assertEqual(result,json.loads(self.cli("sources","list").stdout))
         self.assertEqual(self.http("GET",path+"/profiles",headers=self.bearer())[0],403)
         self.assertEqual(self.http("GET","/api/v2/collections/other/sources/profiles",headers={"Cookie":self.cookie})[0],403)
+        # Local recovery, public fallback and the writer commit run on separate service ticks.
         for _ in range(100):
             profiles=self.owner_call("GET",path+"/profiles")
             if not profiles["pending"]:
                 break
-            time.sleep(.02)
+            time.sleep(.1)
         self.assertEqual(profiles,{"items":[{"platform":"twitter","locator":"https://x.com/fixture",
             "display_name":"Fixture profile","description":"Public bio"}],"pending":False})
         self.assertEqual(self.owner_call("GET",path+"/profiles?platform=youtube"),{"items":[],"pending":False})
         self.assertEqual(self.owner_call("GET",path+"/profiles?platform=twitter"),profiles)
         self.assertEqual(self.http("GET",path+"/profiles?platform=invalid",headers={"Cookie":self.cookie})[0],400)
-        self.assertEqual(self.owner_call("GET",path)["items"],result["items"])
         self.stop()
         self.start()
         self.login()
         self.assertEqual(self.owner_call("GET",path)["profiles"], [
             {"platform":"twitter","locator":"https://x.com/fixture","display_name":"Fixture profile"}])
-        x,rss=sorted(result["items"],key=lambda s:s["name"])
+        result=self.owner_call("GET",path)
+        self.assertEqual(result,json.loads(self.cli("sources","list").stdout))
+        x,rss=sorted(result["items"],key=lambda s:s["endpoints"][0]["platform"],reverse=True)
+        self.assertEqual(x["name"], "Fixture profile")
         body={"id":x["id"],"revision":x["revision"],"name":"Fixture analyst","kind":"person",
               "aliases":["Alternate name"],"categories":["Macro"],"monitoring_reason":"Shared rates"}
         self.assertEqual(self.http("POST",path+"/edit",body,headers=self.bearer())[0],403)
         self.owner_call("POST",path+"/edit",body)
         self.assertEqual(self.http("POST",path+"/edit",body,
             {"Cookie":self.cookie,"Origin":self.origin,"X-CSRF-Token":self.csrf})[0],409)
-        merged=self.cli("sources","merge",x["id"],rss["id"],"--target-revision","2","--other-revision","1")
+        merged=self.cli("sources","merge",x["id"],rss["id"],"--target-revision",str(x["revision"]+1),"--other-revision","1")
         self.assertEqual(merged.returncode,0,merged.stderr)
         items=self.owner_call("GET",path)["items"]
         self.assertEqual(len(items),1)

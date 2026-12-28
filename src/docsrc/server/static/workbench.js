@@ -958,7 +958,7 @@ const desk=(()=>{
           const {items}=await read("/sources");
           return items.filter(item=>!local||!undoPending("directory:"+item.id))
             .map(item=>({...target(local?sourceDisplayName(item):item.name,sources,{"source-view":"table","source-record":item.id}),
-              keywords:[item.name,...item.aliases,...item.endpoints.map(ep=>ep.label)],
+              keywords:[item.name,...item.aliases,...(item.search_terms||[]),...item.endpoints.map(ep=>ep.label)],
               detail:[...new Set(item.endpoints.map(ep=>sourcePlatforms[ep.platform]))].filter(Boolean).join(" · ")}))
             .sort((a,b)=>a.label.localeCompare(b.label));
         }},

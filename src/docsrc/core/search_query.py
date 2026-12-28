@@ -81,19 +81,28 @@ def parse(query: str, *, stage: bool = False) -> dict[str, list[str]]:
     return fields
 
 
+def _sources(db: sqlite3.Connection, collection: str) -> list[dict]:
+    from .source_directory import endpoint_search_terms
+    terms = endpoint_search_terms(db, collection)
+    return [{"value": ident, "label": name, "aliases": list(dict.fromkeys([*json.loads(aliases), *terms.get(ident, [])]))}
+            for ident, name, aliases in db.execute("SELECT id,name,aliases FROM sources WHERE collection=? ORDER BY name",
+                                                   (collection,))]
+
+
 def source_id(db: sqlite3.Connection, collection: str, value: str) -> str:
-    rows = db.execute("""SELECT id FROM sources WHERE collection=? AND
-        (id=? OR name=? COLLATE NOCASE OR EXISTS (
-            SELECT 1 FROM json_each(sources.aliases) WHERE value=? COLLATE NOCASE)) LIMIT 2""",
-        (collection,value,value,value)).fetchall()
-    if len(rows) != 1:
+    from .source_directory import label_key
+    if db.execute("SELECT 1 FROM sources WHERE collection=? AND id=?", (collection, value)).fetchone():
+        return value
+    key = label_key(value)
+    matches = [item["value"] for item in _sources(db, collection)
+               if any(label_key(term) == key for term in (item["label"], *item["aliases"]))]
+    if len(matches) != 1:
         raise ValueError("Choose one matching monitored source")
-    return rows[0][0]
+    return matches[0]
 
 
 def sources(db: sqlite3.Connection, actor: Actor, collection: str) -> list[dict]:
     actor.require(collection)
     if not actor.can_manage_identity or not actor.can_review:
         return []
-    return [{"value":r[0],"label":r[1],"aliases":json.loads(r[2])}
-            for r in db.execute("SELECT id,name,aliases FROM sources WHERE collection=? ORDER BY name",(collection,))]
+    return _sources(db, collection)
