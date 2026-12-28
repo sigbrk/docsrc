@@ -1551,9 +1551,9 @@ async function assertArchiveHttpInspector(page,publication){
       assert.equal(await page.evaluate(()=>connectorItems.find(c=>c.definition.kind==="twitter").definition.settings.verification_hours),48);
       assert.equal(await page.evaluate(()=>connectorItems.find(c=>c.definition.kind==="twitter").definition.settings.catchup_pages),37);
       await providerView(card,"details");
-      await card.locator(".watched-author").filter({hasText:"@Fixture"}).getByText(/123.456 total posts/).waitFor();
-      await card.locator(".watched-author").filter({hasText:"@Other"}).getByText(/0 total posts/).waitFor();
-      const emptyEstimate=card.locator(".watched-author").filter({hasText:"@Fixture"}).locator(".archive-estimate");
+      await card.locator('.watched-author[data-author$="/Fixture" i]').getByText(/123.456 total posts/).waitFor();
+      await card.locator('.watched-author[data-author$="/Other" i]').getByText(/0 total posts/).waitFor();
+      const emptyEstimate=card.locator('.watched-author[data-author$="/Fixture" i]').locator(".archive-estimate");
       assert.match(await emptyEstimate.innerText(),/0 posts · 0 pages/);
       assert.match(await emptyEstimate.innerText(),/617.280 credits/);
       assert.match(await emptyEstimate.locator("dd").last().innerText(),/^—/);
@@ -2362,6 +2362,7 @@ async function assertArchiveHttpInspector(page,publication){
           backend.rate.reason="hourly_cutoff";
           backend.next_at="2099-01-01T12:00:00Z";
           item.authors[1].protected=true;
+          item.authors[1].privacy_due_at=new Date(Date.now()+4*3600000).toISOString();
           item.authors[0].effective_backend="twitter";
           item.authors[0].provider_next_at=backend.next_at;
           item.authors[0].due_at="2000-01-01T00:00:00Z";
@@ -2380,6 +2381,8 @@ async function assertArchiveHttpInspector(page,publication){
           const lock=updated.querySelector('.source-open [aria-label="Protected account"]');
           if(!lock||!lock.closest("tr").textContent.includes("Protected")||
              !group.querySelector(".watched-author .protected-lock"))throw Error("Missing protected source state");
+          if(!group.querySelector('.watched-author .warning-text time[datetime="'+item.authors[1].privacy_due_at+'"]'))
+            throw Error("Missing next FxTwitter privacy check");
           if(!before||before!==Array.from(updated.rows[0].cells,c=>c.offsetWidth).join())
             throw Error("Changing source status moved columns");
           for(const at of [checked,post]){
@@ -2481,7 +2484,7 @@ async function assertArchiveHttpInspector(page,publication){
       await page.evaluate(()=>refreshConnectors());
       await waitingAuthor.getByText(/TwexAPI returned no posts.*saved cursor was kept/).waitFor({timeout:4000});
       await waitingAuthor.getByText(/Page 304.*0 posts returned.*More pages advertised.*5 est. credits/).waitFor({timeout:4000});
-      await checkRecoveryRefresh(waitingAuthor.filter({hasText:"@Fixture"}));
+      await checkRecoveryRefresh(card.locator('.watched-author:visible[data-author$="/Fixture" i]'));
       const searchButton=waitingAuthor.getByRole("button",{name:"Search a limited range…"});
       const searchActions=[];
       const searchPath="**/connectors/reference-twitter/actions";

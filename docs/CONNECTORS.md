@@ -280,10 +280,12 @@ lookup alone cannot establish that an account is protected.
 
 A confirmed protected profile shows a lock in the Sources table and author
 card. Docsrc holds polling, backfill and archival across restarts without
-advancing the checkpoint. When the account becomes public, open the author
-card and click **Poll now**. Only a matching public profile releases the hold.
-If access is still protected or unclear, the recheck uses no TwexAPI credits.
-Manually paused jobs stay paused.
+advancing the checkpoint. While monitoring or archival is enabled, Docsrc
+rechecks the profile through FxTwitter every four hours, subject to provider
+availability. This uses no TwexAPI credits. The author card shows **Next
+FxTwitter privacy check**. Use **Poll now** for an earlier check. A matching
+public profile automatically releases the hold. Normal provider charges then
+apply again. Manually paused jobs stay paused.
 
 **FxTwitter with TwexAPI fallback** uses the configuration value `adaptive`. Live polls try FxTwitter first. A provider error schedules a TwexAPI
 retry when credits are available. A successful empty page is monitored for

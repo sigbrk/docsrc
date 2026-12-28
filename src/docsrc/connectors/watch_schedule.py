@@ -152,6 +152,9 @@ def states(row,config: WatchSettings) -> tuple[dict,str|None]:
 def schedule_due(config: WatchSettings,accounts: dict,now: datetime,*,pending: set[str]|frozenset[str]=frozenset()) -> str:
     keys=pending.union(member_key(a) for a in config.accounts if a.enabled)
     due=[accounts[key]["due_at"] for key in keys if not accounts[key].get("protected")]
+    # Archive-only authors can also be held. Dispatch checks eligibility
+    # against the current archive status before issuing a profile request.
+    due.extend(s["privacy_due_at"] for s in accounts.values() if s.get("protected") and s.get("privacy_due_at"))
     return min(due,default=stamp(now+timedelta(days=365)))
 
 

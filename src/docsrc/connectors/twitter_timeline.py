@@ -212,6 +212,12 @@ def seed_freshness(db: sqlite3.Connection) -> None:
         by_key={watch_schedule.watch_key(a["author_url"],"twitter"):a for a in accounts}
         recovery_config=None
         for key,state in states.items():
+            if state.get("protected") and not state.get("privacy_due_at"):
+                # Previously held indefinitely. Queue one free profile check.
+                state["privacy_due_at"]=state["created_at"]
+                db.execute("UPDATE connector_runtime SET due_at=min(due_at,?) WHERE instance_id=?",
+                           (state["privacy_due_at"],row["id"]))
+                changed=True
             model=state.get("freshness",{})
             if model and not model.get("fx_recovery"):
                 twitter_freshness.upgrade_recovery(model)

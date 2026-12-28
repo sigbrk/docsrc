@@ -6211,7 +6211,7 @@ function livePollView(item,run,history=false){
     pollDelay(Math.max(0,now-Date.parse(run.started_at)))+" elapsed";
   const route=find(archive?"archive_prepare":"discovery");
   const task=route?.lookahead?(archive?"Archive lookahead":"Backfill lookahead"):({backfill:"Backfill",live:"Live poll",gap:"Gap check",
-    verification:"Freshness check",catchup:"TwexAPI catch-up",recovery:"Date recovery",archive:"Archive step"})[route?.workload];
+    verification:"Freshness check",privacy:"Privacy check",catchup:"TwexAPI catch-up",recovery:"Date recovery",archive:"Archive step"})[route?.workload];
   const preference=threadPreference(route?.thread_policy);
   const buffer=!run.outcome&&route?.workload==="backfill"&&watched?.backfill_queued_pages!=null&&
     route.thread_policy==="free_first"&&item.definition.settings?.archive_buffer_pages;
@@ -6301,7 +6301,10 @@ function livePollView(item,run,history=false){
     }
   }
   const ended=run.finished_at;
-  if(run.code==="protected_account"){
+  if(run.privacy_check){
+    state="Privacy checked";
+    row("end",ended,state,run.detail);
+  }else if(run.code==="protected_account"){
     tone="warn";state="Protected";
     row("end",ended,state,run.detail,tone);
   }else if(run.narrowed_search){
@@ -8239,7 +8242,12 @@ function renderConnectorsContent(items,force=false){
           author.window_begin?["Continuing","neutral"]:!author.last_attempt?["Awaiting first poll","neutral"]:["Monitoring","good"];
         if(author.protected){
           protectedLock(heading);
-          quietText(a,"Polling and archival are on hold. Use Poll now to recheck the profile on FxTwitter. Work resumes once the account is public.").classList.add("warning-text");
+          const hold=quietText(a,"Protected account. Polling and archival are on hold. ");
+          hold.classList.add("warning-text");
+          if(author.privacy_due_at){
+            hold.append(slotStamp(author.privacy_due_at,"Next FxTwitter privacy check "),
+              ". Checked every 4 hours for free. Active work resumes automatically when the profile is public.");
+          }else hold.append("Use Poll now to recheck the profile on FxTwitter.");
         }else if(author.privacy_unknown){
           quietText(a,"Account privacy unknown. FxTwitter could not confirm access. The account may be private, renamed or unavailable. Use Poll now to check again.").classList.add("warning-text");
         }

@@ -397,13 +397,13 @@ def set_quota(db, provider, now, requests_per_hour, share_percent, *, concurrenc
     return quota_view(db, provider, now)
 
 
-def live_attempt(db, provider, now, instance_id=None, endpoint=None, *, lookup=False):
+def live_attempt(db, provider, now, instance_id=None, endpoint=None, *, lookup=False, track_window=True):
     data = quota(db, provider, now)
     data["live_attempts"] += 1
     with db:
         store_quota(db, data)
         rate_limits.note_start(db,provider,instance_id,now,endpoint,share=data["share_percent"])
-        if provider in ("twitter","twexapi") and instance_id is not None:
+        if track_window and provider in ("twitter","twexapi") and instance_id is not None:
             ts.note_request(db,instance_id,now,live=True,provider=provider,lookup=lookup)
 
 

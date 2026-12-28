@@ -138,10 +138,60 @@ class TwexTest(unittest.TestCase):
         self.assertEqual(self.calls,[twex.BALANCE,twex.PAGE,"https://api.fxtwitter.com/2/profile/Fixture"])
         self.s=Scheduler(self.s.library,get=profile,clock=lambda:self.now)
         self.calls.clear()
-        self.now+=timedelta(days=3)
+        self.now+=timedelta(hours=3,minutes=59)
         self.assertFalse(self.s.due())
-        self.s.poll(LOCAL_OWNER,item["id"])
         self.assertEqual(self.calls,[])
+        for value in (True,None,False):
+            user["protected"]=value
+            self.now=datetime.fromisoformat(source["privacy_due_at"])
+            self.assertFalse(self.s.due(backend="twexapi"))
+            self.assertEqual(self.s.due(backend="twitter"),[item["id"]])
+            self.calls.clear()
+            from docsrc.core.io_steps import run_inline
+            result=run_inline(self.s.run_due_steps(LOCAL_OWNER,backend="twitter"),provider_reads=True)[0]["authors"][0]
+            self.assertEqual(self.calls,["https://api.fxtwitter.com/2/profile/Fixture"])
+            self.assertEqual(result["protected"],value is not False)
+            self.assertEqual(result["window_end"],source["window_end"])
+            self.assertEqual(result["last_attempt"],source["last_attempt"])
+            if value is not False:
+                self.assertEqual(result["privacy_due_at"],archive.stamp(self.now+timedelta(hours=4)))
+                self.assertFalse(self.s.due())
+            source=result
+        self.assertEqual(self.s.due(backend="twexapi"),[item["id"]])
+        self.assertFalse(self.s.due(backend="twitter"))
+        resumed=self.s.run_due(LOCAL_OWNER)[0]["authors"][0]
+        self.assertIn(twex.PAGE,self.calls)
+        self.assertGreaterEqual(resumed["last_completed_end"],source["window_end"])
+
+    def test_protected_upgrade_queues_existing_holds_once(self):
+        item=self.configure()
+        item=self.s.control(LOCAL_OWNER,item["id"],item["revision"],enabled=True)
+        root=json.loads(self.s._row(item["id"])["counts"])
+        member=next(iter(root["author_schedule"].values()))
+        member.update(protected=True,profile_check_after=archive.stamp(self.now+timedelta(days=1)))
+        with self.db:
+            self.db.execute("UPDATE connector_runtime SET counts=?,due_at=? WHERE instance_id=?",
+                (json.dumps(root),archive.stamp(self.now+timedelta(days=365)),item["id"]))
+        recover_interrupted_polls(self.db)
+        self.s.get=lambda *_:b'{"code":200,"user":{"screen_name":"Wrong","protected":false}}'
+        held=self.s.run_due(LOCAL_OWNER)[0]["authors"][0]
+        self.assertTrue(held["protected"])
+        self.assertEqual(held["privacy_due_at"],archive.stamp(self.now+timedelta(hours=4)))
+        recover_interrupted_polls(self.db)
+        self.assertFalse(self.s.due())
+        self.assertEqual(self.calls,[])
+
+    def test_protected_manual_recheck(self):
+        item=self.configure()
+        item=self.s.control(LOCAL_OWNER,item["id"],item["revision"],enabled=True)
+        user={"screen_name":"fixture","protected":True}
+        def profile(url,*args):
+            self.calls.append(url)
+            return json.dumps({"code":200,"user":user}).encode()
+        self.s.get=profile
+        with patch.object(twex.network,"fetch",return_value=b'{"code":200,"data":[],"has_next_page":false}'):
+            source=self.poll()["authors"][0]
+        self.assertTrue(source["protected"])
         for value in (True,"false",False):
             user["protected"]=value
             self.now+=timedelta(minutes=5)
@@ -202,6 +252,17 @@ class TwexTest(unittest.TestCase):
             self.assertTrue(self.s.list(LOCAL_OWNER)[0]["authors"][0]["protected"])
             self.archive_slice()
             paid.assert_called_once()
+        source=self.s.list(LOCAL_OWNER)[0]["authors"][0]
+        self.now=datetime.fromisoformat(source["privacy_due_at"])
+        self.s=Scheduler(self.s.library,get=lambda *_:b'{"code":200,"user":{"screen_name":"Fixture","protected":false}}',
+                         clock=lambda:self.now)
+        resumed=self.s.run_due(LOCAL_OWNER)[0]["authors"][0]
+        self.assertFalse(resumed["protected"])
+        self.assertIsNone(resumed["live_due_at"])
+        self.assertEqual(resumed["archive"]["status"],"running")
+        self.calls.clear()
+        self.archive_slice()
+        self.assertIn(twex.PAGE,self.calls)
 
     def test_protected_archive_reserves_separate_search_after_missing_profile(self):
         item=self.configure(enabled=False)

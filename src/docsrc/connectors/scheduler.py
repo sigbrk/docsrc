@@ -902,6 +902,9 @@ class Scheduler:
                         twitter_freshness.available(member,source["pending_batch"],retry_head=True))
                     source["account_joined"]=member.get("account_joined")
                     source["protected"]=member.get("protected",False)
+                    if source["protected"] and row["enabled"] and (account.enabled or
+                            (source.get("archive") or {}).get("status")=="running"):
+                        source["privacy_due_at"]=member.get("privacy_due_at")
                     source["privacy_unknown"]=member.get("privacy_unknown",False)
                     source["thread_policy"]=config.lookup_policy(account)
                     if config.adaptive(account):
@@ -1550,7 +1553,7 @@ class Scheduler:
                 pending=self._pending_sources(row["id"])
                 if backend is not None:
                     config,pending=self._for_backend(row["generation"],kind,backend,config,accounts,pending,active)
-                key,_=self._backend_choice(kind,config,accounts,instant,pending,timings=backend_timing)
+                key,_=self._backend_choice(kind,config,accounts,instant,pending,instance_id=row["id"],timings=backend_timing)
                 if key is None:
                     continue
                 if kind=="twitter":
@@ -1579,11 +1582,11 @@ class Scheduler:
                 if len(backends(adapter))>1 else lambda account,state:backend)
         selected=[a for a in config.accounts if (key:=ws.member_key(a)) not in active
                   and not self.live_polls.busy(generation,key)
-                  and choose(a,accounts[key])==backend]
+                  and ("twitter" if accounts[key].get("protected") else choose(a,accounts[key]))==backend]
         return (ws.select_accounts(config,selected),
                 pending.intersection(ws.member_key(a) for a in selected))
 
-    def _backend_choice(self,kind,config,accounts,instant,pending,*,manual=False,requested=None,timings=None):
+    def _backend_choice(self,kind,config,accounts,instant,pending,*,instance_id,manual=False,requested=None,timings=None):
         timings={} if timings is None else timings
         current=_stamp(instant)
         eligible=[]
@@ -1598,11 +1601,17 @@ class Scheduler:
             key=requested or ws.choose(config,accounts,instant,manual=manual,pending=pending,paced=gate>current)
             return key,current if key in pending else gate
         choose=adapter.backend_selector(config,self.library.installation.state)
+        checks=[]
         for account in config.accounts:
             key=ws.member_key(account)
             if requested and key!=requested:
                 continue
             if accounts[key].get("protected") and not requested:
+                due=accounts[key].get("privacy_due_at",current)
+                if not manual and due<=current and (account.enabled or self.db.execute(
+                        "SELECT 1 FROM connector_archives WHERE instance_id=? AND source_key=? AND status='running'",
+                        (instance_id,key)).fetchone()):
+                    checks.append((due,key))
                 continue
             provider=choose(account,accounts[key])
             if provider not in timings:
@@ -1613,6 +1622,8 @@ class Scheduler:
                 eligible.append(account)
             elif requested or account.enabled or key in pending:
                 waits.append(gate)
+        if checks and ts.provider_timing(self.db,instant,"twitter")[0]<=current:
+            return min(checks)[1],current
         if requested:
             return requested, min(waits,default=current)
         selection=ws.select_accounts(config,eligible)
@@ -1621,7 +1632,7 @@ class Scheduler:
         return key,current if key else min(waits,default=current)
 
     def _claim(self,actor: Actor,instance_id: str,expected_revision: int | None,expected_generation: str | None=None,
-               *,author_key: str | None=None,verify=False,live_only=False) -> Lease:
+               *,author_key: str | None=None,verify=False,live_only=False,privacy_only=False) -> Lease:
         row=self._row(instance_id)
         self._owner(actor,row["collection"])
         if (expected_revision is not None and expected_revision!=row["config_revision"]
@@ -1650,7 +1661,9 @@ class Scheduler:
             member=next(a for a in config.accounts if ws.member_key(a)==author_key)
             service=(adapter.backend_selector(config,self.library.installation.state)(member,accounts[author_key])
                      if len(services)>1 else next(iter(services)))
-            if verify:
+            if privacy_only:
+                service="twitter"
+            elif verify:
                 service="twexapi"
             width=rate_limits.configuration(self.db,service)["concurrency"]
             if len(services)>1 or width>1 or active:
@@ -1658,6 +1671,16 @@ class Scheduler:
                     raise Conflict("connector lease is still active")
                 active[author_key]={"backend":service,"epoch":row["lease_epoch"]+1,"until":_stamp(now+timedelta(seconds=definition.budget.seconds))}
                 accounting["backend_leases"]=active
+            if privacy_only:
+                # Lease the author without creating a poll window or moving a
+                # checkpoint. The normal backend gets its own turn after release.
+                slot=active[author_key]
+                with self.db:
+                    self.db.execute("UPDATE connector_runtime SET lease_epoch=?,lease_until=?,counts=? WHERE instance_id=?",
+                        (slot["epoch"],max(l["until"] for l in active.values()),_json(accounting),instance_id))
+                selected=definition.model_copy(update={"settings":ws.selected_settings(config,member)})
+                return Lease(instance_id,row["generation"],row["config_revision"],slot["epoch"],
+                             _parse(slot["until"]),now,now,None,selected,author_key,usage_lane="privacy")
             is_twex=False
             if definition.kind=="twitter" and author_key not in self._pending_sources(instance_id):
                 # Reserve before yielding so a concurrent manual poll in
@@ -2819,6 +2842,11 @@ class Scheduler:
             if (state.get("freshness_catchup") or state.get("history_retry",{}).get("live_due") or
                     state.get("verify_due") and not self.archives.recovering(lease.instance_id,lease.author_key)):
                 state["due_at"]=_stamp(self.clock()+timedelta(seconds=gap))
+        self._release_author(lease,root,config)
+        return state["due_at"]
+
+    def _release_author(self,lease,root,config):
+        accounts=root["author_schedule"]
         pending=self._pending_sources(lease.instance_id)
         remaining=root.pop("backend_leases",{})
         remaining.pop(lease.author_key,None)
@@ -2827,7 +2855,6 @@ class Scheduler:
         until=max((l["until"] for l in remaining.values()),default=None)
         self.db.execute("UPDATE connector_runtime SET lease_until=?,counts=?,due_at=? WHERE instance_id=?",
                         (until,_json(root),ws.schedule_due(config,accounts,self.clock(),pending=pending),lease.instance_id))
-        return state["due_at"]
 
     def _record_timeline_outcome(self,lease: Lease,*,success: bool) -> None:
         with self.db:
@@ -2864,6 +2891,7 @@ class Scheduler:
                 raise rate_limits.Deferred(rate["next_at"],provider)
             if reserve:
                 archive.live_attempt(self.db,provider,now,lease.instance_id,endpoint,
+                                     track_window=lease.usage_lane!="privacy",
                                      lookup=provider=="twitter" and not urlsplit(url).path.endswith("/statuses"))
                 if lease.catchup and url==twex.PAGE:
                     # A shutdown after dispatch may still cost a page. Reserve
@@ -2986,14 +3014,36 @@ class Scheduler:
         elif not state.get("protected"):
             state["privacy_unknown"]=True
         # Retry inconclusive checks sooner, without probing every failed poll.
-        delay=timedelta(hours=1 if protected is None else 24)
-        state["profile_check_after"]=_stamp(self.clock()+delay)
+        if state.get("protected"):
+            state["privacy_due_at"]=_stamp(self.clock()+timedelta(hours=4))
+            state.pop("profile_check_after",None)
+        else:
+            if state.pop("privacy_due_at",None):
+                state["due_at"]=_stamp(self.clock())
+            state["profile_check_after"]=_stamp(self.clock()+timedelta(hours=1 if protected is None else 24))
         self.db.execute("UPDATE connector_runtime SET counts=? WHERE instance_id=?",(_json(root),instance_id))
         if protected and not self._leases(row,_stamp(self.clock())):
             # Archive detection has no live checkpoint to recompute the next due source.
             config=ws.settings(ScheduleDefinition.model_validate_json(row["definition"]))
             due=ws.schedule_due(config,root["author_schedule"],self.clock(),pending=self._pending_sources(instance_id))
             self.db.execute("UPDATE connector_runtime SET due_at=? WHERE instance_id=?",(due,instance_id))
+
+    def _privacy_probe(self,lease,account,get):
+        try:
+            protected,_=yield self._discovery_io(lease,lambda:profile_protected(account.author_url,get))
+        except rate_limits.Deferred:
+            protected=None
+        with self.db:
+            self._fence(lease,deadline=False)
+            self.record_protection(lease.instance_id,lease.author_key,protected)
+            row=self._row(lease.instance_id)
+            config=ws.settings(ScheduleDefinition.model_validate_json(row["definition"]))
+            self._release_author(lease,_poll_counts(row["counts"]),config)
+        detail=("Public profile confirmed. Protection hold released." if protected is False else
+                "Account still protected." if protected else "Privacy unknown. Protection hold retained.")
+        lease.live.finish("complete",privacy_check=True,detail=detail)
+        self._apply_pending_configuration(lease.instance_id)
+        return self._view(self._row(lease.instance_id))
 
     def _check_protection(self,lease,account,state,get,*,force=False):
         # A post-level denial (including PRIVATE_TWEET) says nothing about
@@ -3287,7 +3337,8 @@ class Scheduler:
                 author_key=requested
                 gate,_=ts.provider_timing(self.db,instant,"twexapi")
             else:
-                author_key,gate=self._backend_choice(kind,config,accounts,instant,pending,manual=manual,requested=requested)
+                author_key,gate=self._backend_choice(kind,config,accounts,instant,pending,instance_id=instance_id,
+                                                       manual=manual,requested=requested)
             paced=gate>_stamp(instant)
             if paced or author_key is None:
                 reason="provider_pacing" if paced else "no_author_due"
@@ -3306,8 +3357,9 @@ class Scheduler:
             gate=rate_limits.live_gate(self.db,kind,instant)
             if gate>_stamp(instant):
                 return self._deferred_poll(row,None,gate,kind)
+        privacy_only=not manual and json.loads(row["definition"])["kind"]=="twitter" and accounts[author_key].get("protected")
         lease=self._claim(actor,instance_id,expected_revision,expected_generation,author_key=author_key,
-                          verify=verify,live_only=live_only)
+                          verify=verify,live_only=live_only,privacy_only=privacy_only)
         live=self.live_polls.start(lease.definition.collection,lease.generation,lease.definition.kind,
             author_key,"manual" if manual else "scheduled",lease.page,mutate=mutate)
         lease=replace(lease,live=live)
@@ -3332,6 +3384,9 @@ class Scheduler:
                 if lease.spot_check:
                     hosts=hosts|{twex.HOST}
                 get=scoped_fetch(hosts,transport,limits,time.monotonic()+limits.seconds)
+                if privacy_only:
+                    live.step("discovery",workload="privacy")
+                    return (yield from self._privacy_probe(lease,config.accounts[0],get))
                 if recheck:
                     held=yield from self._check_protection(lease,config.accounts[0],accounts[author_key],get,force=True)
                     if held:
