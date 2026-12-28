@@ -201,7 +201,7 @@ def author_debug(scheduler,actor,collection,*,generation,source_ref,started_at):
             initial_mode backfill_days poll_tier reply_mode backend_override configured_backend effective_backend
             thread_policy last_backend backend_active"""),
         "settings":{k:v for k,v in settings.items() if k!="accounts" and isinstance(v,(int,bool,str))},
-        "overrides":_pick(account,"""research_priority backend hybrid_threads verification_hours catchup_pages media image_max_bytes video_max_bytes include_thread
+        "overrides":_pick(account,"""research_priority backend hybrid_threads verification_hours verification_max_hours catchup_pages media image_max_bytes video_max_bytes include_thread
             include_replies include_reposts reply_criteria poll_interval_seconds"""),
         "policy":_pick(source["effective_policy"],"admission archive delivery_enabled"),
         "live":{**_pick(source,"""live_checked_at live_due_at live_status coverage_target_seconds coverage_anchor

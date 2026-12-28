@@ -249,7 +249,7 @@ def project_route(definition,config,account,state,now,*,live_only=False):
             head_due=tail.get("live_due_at")
             if not live_only and due<=stamp(now) and (not head_due or head_due>stamp(now) or state.get("error_code")):
                 state["catchup_due"]=True
-    elif (due:=twitter_freshness.check_at(state,delay)) and twitter_freshness.available(state,False,retry_head=not adaptive):
+    elif (due:=twitter_freshness.check_at(state,delay,config.verification_limit(account))) and twitter_freshness.available(state,False,retry_head=not adaptive):
         routing["check_at"]=due
         # A free retry after Adaptive's author cooldown goes first. A stale
         # cooldown from a former route cannot suppress FxTwitter-only checks.

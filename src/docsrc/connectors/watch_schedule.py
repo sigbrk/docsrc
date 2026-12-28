@@ -253,8 +253,30 @@ def update_configuration(old_definition: ScheduleDefinition,old_config: WatchSet
                 if not state.get("error_code"):
                     live=tail.get("live_due_at") or state["due_at"]
                     state["due_at"]=min(live,max(ready,stamp(now))) if ready else live
+        if isinstance(config,TwitterSettings):
+            schedule_verification(config,account,state,now)
         result[key]=state
     return result
+
+
+def schedule_verification(config,account,state,now):
+    """A long routine poll interval must not postpone a capped recheck."""
+    from .twitter_freshness import available, check_at
+    maximum=config.verification_limit(account)
+    if (not config.verification_capped(account) or state.get("verification_tail") or state.get("error_code")
+            or not available(state,False)):
+        return
+    ready=check_at(state,config.verification_delay(account),maximum)
+    if not ready:
+        return
+    model=state.get("freshness",{})
+    # If paid checks would occupy every poll, leave a free retry between
+    # checks so FxTwitter can demonstrate recovery and end the episode.
+    if (model.get("reason")=="failed_head" and model.get("verified_at")
+            and state.get("last_timeline_backend")=="twexapi" and state["due_at"]>=ready):
+        last=datetime.fromisoformat(model["verified_at"])
+        ready=stamp(last+(datetime.fromisoformat(ready)-last)/2)
+    state["due_at"]=min(state["due_at"],max(ready,stamp(now)))
 
 
 def resume_schedule(state: dict, now: datetime) -> None:

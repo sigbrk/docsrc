@@ -1504,7 +1504,11 @@ async function assertArchiveHttpInspector(page,publication){
       await verification.selectOption("all");
       await checkDelay.selectOption("1");
       assert.equal(await checkDelay.locator("option:checked").textContent(),"After 1 h");
+      const maximum=defaults.getByLabel("Maximum verification interval",{exact:true});
+      await maximum.selectOption("1");
       await checkDelay.selectOption("48");
+      assert.equal(await maximum.inputValue(),"48");
+      await maximum.selectOption("72");
       const catchup=defaults.getByRole("slider",{name:"TwexAPI catch-up pages"});
       assert.equal(await catchup.getAttribute("aria-valuetext"),"2 extra pages");
       await catchup.press("End");
@@ -2558,7 +2562,12 @@ async function assertArchiveHttpInspector(page,publication){
       await authorCatchup.press("ArrowRight");
       assert.equal(await authorCatchup.getAttribute("aria-valuetext"),"Entire gap (0)");
       assert.equal(await authorVerification.locator("option:checked").textContent(),"Inherit · After 48 h");
+      const authorMaximum=authorFields.getByLabel("Maximum verification interval",{exact:true});
+      assert.equal(await authorMaximum.locator("option:checked").textContent(),"Inherit · 72 h");
+      await authorVerification.selectOption("0");
+      assert.ok(await authorMaximum.isDisabled());
       await authorVerification.selectOption("1");
+      await authorMaximum.selectOption("1");
       await card.getByRole("button",{name:"Save changes",exact:true}).click();
       await authorBackend.waitFor({state:"detached"});
       const saved=cli("connectors","list").items[0].definition.settings;
@@ -2568,6 +2577,9 @@ async function assertArchiveHttpInspector(page,publication){
       assert.equal(saved.backend,"twexapi");
       assert.equal(saved.accounts[0].backend,"fxtwitter");
       assert.equal(saved.accounts[0].verification_hours,1);
+      assert.equal(saved.accounts[0].verification_max_hours,1);
+      assert.equal(saved.accounts[1].verification_max_hours,null);
+      assert.equal(saved.verification_max_hours,72);
       assert.equal(saved.accounts[0].catchup_pages,0);
       assert.equal(saved.accounts[1].catchup_pages,null);
       assert.equal(saved.accounts[1].verification_hours,null);

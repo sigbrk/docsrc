@@ -9087,12 +9087,27 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
     const hybrid=control(route,"Post/thread lookup backend",String(values.hybrid_threads??false),{choices:lookupChoices});
     const wait=twitterSetting(values,"verification_hours");
     const delays=hours=>[...new Set([1,2,3,4,6,8,12,24,48,72,168,hours||24])].sort((a,b)=>a-b).map(h=>[h,"After "+h+" h"]);
-    const paidChecks=fields(routing);
+    const maximumLabel="Maximum verification interval";
+    const verificationLimits=hours=>delays(hours).map(([h])=>[h,h+" h"]);
+    const limitHelp="Quiet checks double the wait up to this limit. Set both delays to 1 h for hourly checks while a gap persists. Each check costs credits. The first check sets the minimum.";
+    function updateLimit(input,first){
+      input.disabled=!first;
+      for(const option of input.options)option.disabled=!!option.value&&Number(option.value)<first;
+      if(input.value&&Number(input.value)<first){
+        if(![...input.options].some(o=>o.value===String(first)))input.add(new Option(first+" h",String(first)));
+        input.value=String(first);
+      }
+    }
+    const paidChecks=fields(routing,3);
     const scope=control(paidChecks,"Automatic TwexAPI verification",wait?values.verification_scope||"adaptive":"off",
       {choices:[["off","Off"],["adaptive","Only FxTwitter with TwexAPI fallback"],["all","FxTwitter with or without fallback"]]});
     const delay=control(paidChecks,"First check",wait||24,{choices:delays(wait)});
+    const maxWait=twitterSetting(values,"verification_max_hours");
+    const maximum=control(paidChecks,maximumLabel,maxWait,{choices:verificationLimits(maxWait)});
+    help(maximum,limitHelp);
     delay.disabled=scope.value==="off";
-    const verificationHelp="After a suspected gap persists for this long, the next eligible poll checks one paid TwexAPI page. Quiet checks increase the delay. Requires a TwexAPI key and credits.";
+    updateLimit(maximum,wait);
+    const verificationHelp="FxTwitter can retry for free while TwexAPI checks persistent gaps after this delay. TwexAPI fallback can also pay on the first failure. Requires a TwexAPI key and credits.";
     help(scope,verificationHelp);help(delay,verificationHelp);
     const catchupLabel="TwexAPI catch-up pages";
     const catchupHelp="Extra paid pages after a check finds missed posts. Entire gap (0) has no page limit and may use substantial credits. Off keeps checks to one page. At a limit, the cursor is saved for the next batch. Live polling continues independently.";
@@ -9230,6 +9245,9 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
       const verify=control(row,"Automatic TwexAPI verification",value.verification_hours??"",
         {choices:[["","Inherit"],["0","Off"],...delays(value.verification_hours)]});
       help(verify,verificationHelp+" This overrides the connector default for this author.");
+      const verifyMax=control(row,maximumLabel,value.verification_max_hours??"",
+        {choices:[["","Inherit"],...verificationLimits(value.verification_max_hours)]});
+      help(verifyMax,limitHelp);
       const extraPages=catchupControl(row,value.catchup_pages??null,
         ()=>focused?twitterSetting(settingsParent(),"catchup_pages"):catchup.current());
       const authorBackend=control(row,"Timeline backend",value.backend??"",{choices:[["","Inherit default"],...backends]});
@@ -9256,7 +9274,11 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
         const inherits=hours&&(all||timeline==="adaptive");
         verify.options[0].textContent="Inherit · "+(inherits?"After "+hours+" h":"Off");
         verify.disabled=timeline==="twexapi";
-        verify.parentElement.hidden=verify.disabled;
+        verify.parentElement.hidden=verifyMax.parentElement.hidden=verify.disabled;
+        const first=verify.disabled?0:verify.value===""?(inherits?hours:0):Number(verify.value);
+        const ceiling=shared?twitterSetting(shared,"verification_max_hours"):Number(maximum.value);
+        verifyMax.options[0].textContent="Inherit · "+Math.max(first,ceiling)+" h";
+        updateLimit(verifyMax,first);
         extraPages.input.dispatchEvent(new Event("input"));
         const follows={fxtwitter:"FxTwitter",twexapi:"TwexAPI first",adaptive:"FxTwitter with TwexAPI fallback"};
         threadRoute.options[0].textContent="Inherit · "+(inheritedHybrid?"FxTwitter first":follows[timeline]+" (follow timeline)");
@@ -9270,7 +9292,7 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
           slider.input.parentElement.hidden=!visible;
         }
       }
-      authorBackend.onchange=media.onchange=updateMedia;updateMedia();
+      verify.onchange=authorBackend.onchange=media.onchange=updateMedia;updateMedia();
       const checks=append(row,"div","");checks.className="provider-checks provider-wide";
       const tier=control(checks,"Polling tier",xPollTier(value),{choices:xPollTiers});
       help(tier,"High polls more often and goes first when due. Low polls less often. An explicit interval overrides the automatic cadence.");
@@ -9294,7 +9316,7 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
       const archive=existing?null:historyFields(row,{optional:true,route:()=>({
         backend:authorBackend.value||(focused?settingsParent().backend:backend.value)||"fxtwitter",
         hybrid:threadRoute.value?threadRoute.value==="true":focused?settingsParent().hybrid_threads:hybrid.value==="true"})});
-      const entry={row,address:url,authorBackend,threadRoute,verify,extraPages,media,captionLanguage,image,video,thread,reposts,replies,readCriteria,policy,source,readOrigin,archive,interval,tier,updateMedia,existing,value};entries.push(entry);
+      const entry={row,address:url,authorBackend,threadRoute,verify,verifyMax,extraPages,media,captionLanguage,image,video,thread,reposts,replies,readCriteria,policy,source,readOrigin,archive,interval,tier,updateMedia,existing,value};entries.push(entry);
       if(existing){
         // FxTwitter lookup can be case-sensitive. Permit spelling-case
         // corrections inline, without a separate unlock button or identity change.
@@ -9312,8 +9334,9 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
     }else if(values.accounts?.length)for(const account of values.accounts)addAccount(account,editing);
     else addAccount();
     hybrid.onchange=backend.onchange=defaultMedia.onchange=()=>entries.forEach(e=>{e.updateMedia();e.archive?.refresh();});
-    scope.onchange=delay.onchange=catchup.input.oninput=()=>{
+    scope.onchange=delay.onchange=maximum.onchange=catchup.input.oninput=()=>{
       delay.disabled=scope.value==="off";
+      updateLimit(maximum,delay.disabled?0:Number(delay.value));
       entries.forEach(e=>e.updateMedia());
     };
     panel.addEventListener("change",()=>entries.forEach(e=>e.archive?.refresh()));
@@ -9332,6 +9355,7 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
         initial_mode:e.existing?(e.value.initial_mode??null):"from_now",
         backfill_days:e.existing?(e.value.backfill_days??null):null,...e.archive?.initial(),
         poll_interval_seconds:e.interval.value?Math.round(Number(e.interval.value)*60):null,
+        verification_max_hours:e.verifyMax.value===""?null:Number(e.verifyMax.value),
         verification_hours:e.verify.value===""?null:Number(e.verify.value),
         catchup_pages:e.extraPages.read(),
         backend:e.authorBackend.value||null,hybrid_threads:e.threadRoute.value===""?null:e.threadRoute.value==="true",media:e.media.value||null,caption_language:e.captionLanguage.value.trim()||null,image_max_bytes:e.image.read(),video_max_bytes:e.video.read(),
@@ -9342,6 +9366,7 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
         values.accounts.map(a=>a.author_url===authorMode?accounts[0]:a)};
       if(accounts.filter(a=>xPollTier(a)==="high").length>readLimit())throw Error("Move authors out of the High tier before saving a lower limit.");
       return {adaptive_polling:adaptive.checked,...Object.fromEntries(numericFields.map(x=>[x.key,x.read()])),
+        verification_max_hours:Number(maximum.value),
         verification_scope:scope.value==="all"?"all":"adaptive",verification_hours:scope.value==="off"?0:Number(delay.value),
         catchup_pages:catchup.read(),
         backend:backend.value,hybrid_threads:hybrid.value==="true",default_media:defaultMedia.value,accounts};

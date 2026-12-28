@@ -55,7 +55,7 @@ def _upgrade(model):
         model["verified_count"]=profile_total(model)
 
 
-def observe(state, window, page, profile_count, now, *, late):
+def observe(state, window, page, profile_count, now, *, late, capped=False):
     """Commit a validated live page with its ready batch. Never sample archive work."""
     model=state.setdefault("freshness",{})
     _upgrade(model)
@@ -67,6 +67,9 @@ def observe(state, window, page, profile_count, now, *, late):
     model["dates"]=dates[-MAX_SAMPLE:]
     advanced=bool(dates and (previous is None or dates[-1]>previous))
     checking=window.get("spot_check")
+    # A productive paid check closes the content gap, but it cannot establish
+    # that a failing FxTwitter endpoint is working again.
+    failed_head=model.get("reason")=="failed_head"
     if advanced or (checking and late):
         for key in ("suspect_since","reason","quiet_checks","verified_count","profile_rise","profile_delta","quiet","empty","unchanged"):
             model.pop(key,None)
@@ -95,6 +98,8 @@ def observe(state, window, page, profile_count, now, *, late):
     if checking:
         model.update(verified_at=stamp(now),missed=late,quiet=not late and not advanced,
                      inconclusive=not page.eligible_times)
+        if capped and failed_head and not model.get("suspect_since"):
+            model.update(suspect_since=stamp(now),reason="failed_head")
         if model["quiet"] and model.get("suspect_since"):
             model["quiet_checks"]=min(3,model.get("quiet_checks",0)+1)
             model["verified_count"]=profile_total(model)
@@ -102,6 +107,8 @@ def observe(state, window, page, profile_count, now, *, late):
         return
     if advanced:
         return
+    if failed_head and state.get("last_timeline_backend")=="twitter":
+        model.pop("quiet_checks",None)
     model["unchanged"]=model.get("unchanged",0)+1
     model["empty"]=model.get("empty",0)+1 if empty else 0
     head=_head(state)
@@ -242,7 +249,7 @@ def catchup_info(state,config,account):
     return info
 
 
-def check_at(state, delay: int):
+def check_at(state, delay: int, maximum: int = 168):
     model=state.get("freshness",{})
     _upgrade(model)
     since=model.get("suspect_since")
@@ -250,7 +257,7 @@ def check_at(state, delay: int):
         return None
     # Profile growth is a hint, not permission to bypass the configured minimum.
     step=0 if model.get("profile_rise") else model.get("quiet_checks",0)
-    hours=min(168,delay*2**step)
+    hours=min(maximum,delay*2**step)
     start=max(since,model.get("attempted_at",""),model.get("verified_at",""),state.get("routing",{}).get("check_start",""))
     return stamp(datetime.fromisoformat(start)+timedelta(hours=hours))
 

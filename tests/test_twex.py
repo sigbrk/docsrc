@@ -2621,6 +2621,17 @@ class TwexTest(unittest.TestCase):
         self.assertEqual(delays(verification_scope="all"),[24,24,0,48,0])
         self.assertEqual(delays(verification_scope="all",verification_hours=0),[0,0,0,48,0])
 
+    def test_freshness_maximum_inheritance_and_first_check_floor(self):
+        from docsrc.connectors.twitter import TwitterSettings
+        config=TwitterSettings(verification_scope="all",verification_hours=1,verification_max_hours=3,
+            accounts=[{"author_url":"https://x.com/Free"},
+                      {"author_url":"https://x.com/Hourly","verification_max_hours":1},
+                      {"author_url":"https://x.com/Slow","verification_hours":12}])
+        state={"freshness":{"suspect_since":archive.stamp(NOW),"quiet_checks":3}}
+        for account,hours in zip(config.accounts,[3,1,12]):
+            check=twitter_freshness.check_at(state,config.verification_delay(account),config.verification_limit(account))
+            self.assertEqual(check,archive.stamp(NOW+timedelta(hours=hours)))
+
     def test_freshness_fx_one_hour_override_after_errors(self):
         item=self.s.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="from_now",
             settings={"backend":"fxtwitter","accounts":[{"author_url":"https://x.com/Fixture",
@@ -2640,6 +2651,33 @@ class TwexTest(unittest.TestCase):
         checked=self.s.run_due(LOCAL_OWNER)[0]["authors"][0]
         self.assertEqual(self.calls,[twex.BALANCE,twex.PAGE])
         self.assertEqual(checked["freshness"]["check_at"],archive.stamp(due+timedelta(hours=2)))
+
+        # Tighten an existing quiet episode while routine polling is slower.
+        item=self.s.list(LOCAL_OWNER)[0]
+        definition=item["definition"]
+        definition["settings"]["accounts"][0].update(verification_max_hours=1,poll_interval_seconds=14400)
+        self.s.configure(LOCAL_OWNER,ScheduleDefinition.model_validate(definition),expected_revision=item["revision"])
+        self.s=Scheduler(self.s.library,get=self.fx,clock=lambda:self.now)
+        for hour in (1,2,3):
+            self.now=due+timedelta(hours=hour,minutes=-30)
+            self.assertEqual(self.s.due(backend="twitter"),[item["id"]])
+            with patch.object(self.s,"get",side_effect=HTTPError(twex.FX,500,"unavailable",{},None)):
+                self.s.run_due(LOCAL_OWNER)
+            self.now=due+timedelta(hours=hour)
+            self.assertEqual(self.s.due(backend="twexapi"),[item["id"]])
+            def check(url,*args,**kwargs):
+                if hour==2 and url==twex.PAGE:
+                    self.calls.append(url)
+                    post=dict(tweet("500"),created_at=(self.now-timedelta(minutes=1)).isoformat())
+                    return json.dumps({"data":[post],"has_next_page":False}).encode()
+                return self.read(url,*args,**kwargs)
+            with patch.object(twex.network,"fetch",check):
+                source=self.s.run_due(LOCAL_OWNER)[0]["authors"][0]
+            self.assertEqual(source["freshness"]["check_at"],archive.stamp(self.now+timedelta(hours=1)))
+            self.assertEqual(self.calls.count(twex.PAGE),hour+1)
+        self.now+=timedelta(minutes=30)
+        recovered=self.s.run_due(LOCAL_OWNER)[0]["authors"][0]
+        self.assertIsNone(recovered["freshness"]["check_at"])
 
     def test_freshness_fx_automatic_verification_survives_repeated_errors(self):
         item=self.s.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="from_now",

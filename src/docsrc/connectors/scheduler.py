@@ -894,6 +894,7 @@ class Scheduler:
                         "pending":source["intake_progress"]["pending"] if live_batch else 0}
                     source["freshness"]=twitter_freshness.describe(member,now)
                     source["freshness"].update(verification_hours=config.verification_delay(account),
+                                               verification_max_hours=config.verification_limit(account),
                                                **twitter_freshness.catchup_info(member,config,account),
                                                check_at=member.get("routing",{}).get("check_at"))
                     source["freshness"]["can_verify"]=bool(paid_available and
@@ -2244,8 +2245,9 @@ class Scheduler:
                     cached=self.twitter_counts(lease.definition.collection) if self.twitter_counts else {}
                     if lease.author_key in cached:
                         target["statuses_count"]=cached[lease.author_key]
+                    selected=ws.settings(lease.definition) if lease.spot_check else None
                     twitter_freshness.observe(target,accounting["window"],result,cached.get(lease.author_key),
-                                              self.clock(),late=late)
+                        self.clock(),late=late,capped=selected is not None and selected.verification_capped(selected.accounts[0]))
                 else:
                     twitter_freshness.add_history(target.setdefault("freshness",{}),result.eligible_times)
                 twitter_health.record_efficiency(accounting,self.clock(),pages=1,new_posts=len(fresh),
@@ -2803,6 +2805,8 @@ class Scheduler:
                 ready=twitter_freshness.catchup_at(tail,config.verification_delay(account),config.catchup_limit(account))
                 if ready:
                     state["due_at"]=min(state["due_at"],max(ready,_stamp(self.clock()+timedelta(seconds=gap))))
+            if definition.kind=="twitter":
+                ws.schedule_verification(config,account,state,self.clock())
             if (state.get("freshness_catchup") or state.get("history_retry",{}).get("live_due") or
                     state.get("verify_due") and not self.archives.recovering(lease.instance_id,lease.author_key)):
                 state["due_at"]=_stamp(self.clock()+timedelta(seconds=gap))
@@ -3105,6 +3109,12 @@ class Scheduler:
                             model.setdefault("suspect_since",window["failed_head"])
                             model.setdefault("reason","failed_head")
                         window.setdefault("failed_head",_stamp(now))
+                        author=selected.accounts[0]
+                        if selected.verification_capped(author) and not member.get("verification_tail"):
+                            check=twitter_freshness.check_at(member,selected.verification_delay(author),
+                                                             selected.verification_limit(author))
+                            if check and _stamp(now)<check<retry_at:
+                                retry_at=check
                     if (selected.adaptive(selected.accounts[0]) and not member.get("adaptive_paid")
                             and twex.configured(self.library.installation.state)
                             and not twex.status(self.library.installation.state).get("exhausted")

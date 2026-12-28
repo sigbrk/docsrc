@@ -25,6 +25,7 @@ DEFAULT_PRIORITY_INTERVAL_SECONDS = 600
 DEFAULT_PAGE_GAP_SECONDS = 15
 DEFAULT_BACKOFF_INITIAL_SECONDS = 30
 DEFAULT_BACKOFF_MAX_SECONDS = 300
+DEFAULT_VERIFICATION_MAX_HOURS = 168
 Backend = Literal["fxtwitter", "twexapi", "adaptive"]
 PollTier = Literal["high", "standard", "low"]
 POLL_TIERS = ("high", "standard", "low")
@@ -47,6 +48,7 @@ class TwitterAccount(SourceMetadata):
     initial_archive: ArchiveOptions | None = Field(default=None, exclude_if=lambda value: value is None)
     backend: Backend | None = None
     hybrid_threads: bool | None = None
+    verification_max_hours: int | None = Field(default=None,ge=1,le=168,strict=True)
     verification_hours: int | None = Field(default=None,ge=0,le=168,strict=True)
     catchup_pages: int | None = Field(default=None,ge=-1,strict=True)
     author_url: str = Field(max_length=2048)
@@ -93,6 +95,7 @@ class TwitterAccount(SourceMetadata):
 class TwitterSettings(Config):
     backend: Backend = "fxtwitter"
     hybrid_threads: bool = False
+    verification_max_hours: int = Field(default=DEFAULT_VERIFICATION_MAX_HOURS,ge=1,le=168,strict=True)
     verification_hours: int = Field(default=24,ge=0,le=168,strict=True)
     # Old persisted settings used zero for Off. Version newly saved settings
     # so startup can safely distinguish those from an explicit full gap.
@@ -139,6 +142,13 @@ class TwitterSettings(Config):
                 return 0
             hours=self.verification_hours
         return hours
+
+    def verification_limit(self,account: TwitterAccount) -> int:
+        # An inherited ceiling must never make an author's first check earlier.
+        return max(self.verification_delay(account),account.verification_max_hours or self.verification_max_hours)
+
+    def verification_capped(self,account: TwitterAccount) -> bool:
+        return bool(self.verification_delay(account) and self.verification_limit(account)<DEFAULT_VERIFICATION_MAX_HOURS)
 
     def lookup_policy(self,account: TwitterAccount,*,free_timeline=False) -> str:
         if not account.include_thread:

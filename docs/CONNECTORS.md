@@ -320,14 +320,26 @@ Historical archival and immediate TwexAPI fallback have separate billing.
 
 In `[settings]`, set `verification_scope` to `"all"` or `"adaptive"` and
 `verification_hours` to 1–168 hours (default 24, 0 disables).
-Set `verification_hours` on an individual `[[settings.accounts]]` to override,
-or omit it to inherit. On FxTwitter, repeated failures to load the first page
+**Maximum verification interval** (`verification_max_hours`, 1–168 hours,
+default 168) caps the wait after quiet checks. Both settings can be overridden
+independently in `[[settings.accounts]]`. The first delay is the minimum even
+when a shorter maximum is inherited.
+
+For an account that deletes posts daily, open **Sources → author → Edit**.
+Choose **FxTwitter**, **Automatic TwexAPI verification → After 1 h** and
+**Maximum verification interval → 1 h**. This keeps paid checks hourly during
+persistent failures, subject to provider pacing, available credits and pending
+work. A shorter cap can bring a check forward on a slow polling schedule.
+If necessary the scheduler tries FxTwitter halfway between paid checks to
+detect recovery. Each paid check uses credits even on an empty result.
+
+On FxTwitter, repeated failures to load the first page
 after a completed live check can also indicate a gap. Verification waits for the
 same delay and never replaces a continuation or a retained intake batch.
 With TwexAPI fallback enabled, a due FxTwitter retry goes first. If a check
 finds no new activity, the wait doubles up to a week. With the default,
 the next checks are eligible after 48 hours, then 4 days, then every 7 days.
-With **After 1 h**, quiet checks back off to 2, 4 and then 8 hours. This setting
+With **After 1 h** and the default maximum, quiet checks back off to 2, 4 and then 8 hours. This setting
 controls the first check after a suspected gap. For routine paid checks, choose
 **TwexAPI with FxTwitter fallback** and set the author's polling interval.
 Previously suppressed quiet checks count as the first such check. An increase
