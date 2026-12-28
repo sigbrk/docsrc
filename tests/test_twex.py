@@ -3221,6 +3221,10 @@ class TwexTest(unittest.TestCase):
         self.assertEqual(info["pattern_source"],"history")
         self.assertEqual(info["pattern_days"],8)
         self.assertTrue(info["quiet_hours"])
+        self.assertEqual(len(info["hourly_rates"]),24)
+        self.assertIn(17,info["quiet_hours_utc"])
+        self.assertNotIn(1,info["quiet_hours_utc"])
+        self.assertGreater(info["hourly_rates"][1],info["hourly_rates"][17])
         self.assertEqual(info["status"],"normal")
         self.assertEqual(twitter_freshness.describe(state,night+timedelta(hours=7))["status"],"quiet")
         page=SimpleNamespace(live_page={},listing_backend="fxtwitter",eligible_times=[],

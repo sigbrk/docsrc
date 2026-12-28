@@ -1062,7 +1062,7 @@ function metricCard(parent,label,value,caption,tone,action) {
   return card;
 }
 const {createMeter:meter,updateMeter}=DardaUI;
-const progressNotices=new Map();
+const progressNotices=new Map(),freshnessPanels=new Map();
 function noticeTime(node,at,label){
   const date=new Date(at);
   node.dateTime=date.toISOString();
@@ -1115,6 +1115,7 @@ function removeProgressNotice(id){
   if(notice){removeNotice(notice.card);progressNotices.delete(id);desk.activity();}
 }
 function clearProgressNotices(){
+  freshnessPanels.clear();
   for(const id of progressNotices.keys())removeProgressNotice(id);
 }
 function progressIsActive(prefix){
@@ -6081,7 +6082,34 @@ function freshnessWarning(source){
 function canCheckGap(source){
   return source.enabled&&!source.protected&&!source.pending_batch&&source.freshness?.can_verify&&freshnessWarning(source);
 }
+function startFreshnessPanel(item,total,outcomes){
+  const panel=document.createElement("section");
+  panel.className="freshness-progress";
+  panel.setAttribute("aria-label","Bulk freshness progress");
+  freshnessPanels.set(item.generation,panel);
+  const bar=meter(panel,"TwexAPI · Freshness checks",0,total);
+  const status=append(panel,"strong","");status.setAttribute("role","status");
+  const recent=append(panel,"div","");recent.className="freshness-recent";
+  const close=button(panel,"Dismiss results",()=>{
+    freshnessPanels.delete(item.generation);panel.remove();
+  },"quiet");
+  close.hidden=true;
+  const labels={complete:"Checked",protected:"Protected",skipped:"Skipped",continuation:"Catch-up pending",
+    failed:"Failed",inconclusive:"Inconclusive"};
+  return (message,finished=false)=>{
+    updateMeter(bar,outcomes.size,total);
+    status.textContent=message;
+    close.hidden=!finished;
+    recent.replaceChildren();
+    for(const [url,result] of [...outcomes].slice(-3).reverse()){
+      const line=append(recent,"span",connectorHandle({author_url:url})+" · "+labels[result]);
+      line.className=result==="complete"?"good-text":"warning-text";
+    }
+  };
+}
 function bulkFreshnessButton(tools,item,busy,run){
+  const panel=freshnessPanels.get(item.generation);
+  if(panel)tools.after(panel);
   const flagged=item.authors.filter(freshnessWarning),targets=flagged.filter(canCheckGap);
   const operation=progressNotices.get("poll:"+item.generation);
   const label=busy&&operation?.freshnessSweep?"Checking freshness · "+operation.attempted+"/"+operation.targets:
@@ -7321,6 +7349,43 @@ function authorFold(parent,key,title,summary){
   if(summary)append(fold.firstElementChild,"small",summary);
   return fold;
 }
+function postingPattern(parent,key,f,now){
+  const rates=f.hourly_rates,quiet=f.quiet_hours_utc||[];
+  const current=new Date(now).getUTCHours();
+  const fold=authorFold(parent,key+"pattern","Hourly posting pattern",rates?
+    (quiet.includes(current)?"Quiet hour":"Active hour")+" · "+rates[current].toFixed(2)+" posts/h":"Learning");
+  if(!rates){
+    quietText(fold,"Waiting for enough posting history to estimate activity by hour.");
+    return;
+  }
+  const zone=Intl.DateTimeFormat().resolvedOptions().timeZone;
+  const offset=-new Date(now).getTimezoneOffset(),peak=Math.max(...rates);
+  const hours=rates.map((rate,utc)=>({rate,utc,minutes:(utc*60+offset+1440)%1440})).sort((a,b)=>a.minutes-b.minutes);
+  const clock=m=>String(Math.floor(m/60)%24).padStart(2,"0")+":"+String(m%60).padStart(2,"0");
+  const chart=append(fold,"div","");chart.className="posting-pattern";
+  chart.setAttribute("role","group");chart.setAttribute("aria-label","Expected posts per hour · "+zone);
+  const readout=append(fold,"small","");readout.className="pattern-readout";
+  let currentText;
+  for(const {rate,utc,minutes} of hours){
+    const cell=append(chart,"div","");
+    const muted=quiet.includes(utc),active=utc===current;
+    const text=clock(minutes)+"–"+clock(minutes+60)+" · "+rate.toFixed(2)+" posts/h"+
+      (muted?" · Quiet":"")+(active?" · Now":"");
+    cell.classList.toggle("quiet-hour",muted);
+    if(active){cell.setAttribute("aria-current","time");currentText=text;}
+    cell.tabIndex=0;cell.setAttribute("role","img");cell.setAttribute("aria-label",text);
+    cell.onpointerenter=cell.onfocus=()=>{readout.textContent=text;};
+    const bar=append(cell,"i","");
+    bar.style.height=Math.max(1,rate/(peak||1)*96)+"%";
+    append(cell,"span",clock(minutes).slice(0,2));
+  }
+  chart.onpointerleave=chart.onfocusout=()=>{readout.textContent=currentText;};
+  readout.textContent=currentText;
+  quietText(fold,zone+" · Outlined hour = now · Stripes = quiet · Peak "+peak.toFixed(2)+" posts/h");
+  quietText(fold,"Quiet hours are those where this hour and the previous one each average less than half the usual hourly rate. "+
+    (f.pattern_source==="polling"?"Live polling · At least "+plural(f.pattern_days,"day")+" of exposure per hour.":
+      "Publication history · "+plural(f.pattern_days,"day")+"."));
+}
 function authorSnapshot(parent,title,status,tone,value,note,metrics){
   const column=append(parent,"section","");
   column.className="sheet-block";
@@ -7553,6 +7618,7 @@ function inspectXAuthor(panel,card,item,source,{poll,pause,remove,tier,status,in
     ...(f.catchup?[["Remaining gap",connectorDateRange(f.catchup.gap_begin,f.catchup.gap_end)],
       ["Next catch-up",f.catchup_pages<0?"Off":f.catchup.next_at?slotStamp(f.catchup.next_at):"Manual"]]:[])]);
   quietText(freshness,"Posting intervals use live polls and dated local and archived posts. Only live checks advance monitoring. Profile totals include reposts. A quiet period alone cannot prove a gap.");
+  postingPattern(content,key,f,connectorNow(item));
   const results=authorFold(content,key+"outcomes","Collection outcomes",accepted?[ratio+" accepted",percent].filter(Boolean).join(" · "):"");
   results.append(metrics);
   // A live batch can also contain counts and pending-item links that aren't ladder steps.
@@ -8040,6 +8106,7 @@ function renderConnectorsContent(items,force=false){
         if(!queues.has(service))queues.set(service,[]);
         queues.get(service).push(target);
       }
+      const showSweep=sweep&&verify?startFreshnessPanel(item,targets.length,outcomes):null;
       const operationId="poll:"+item.generation;
       const operationTitle=(verify?"Checking freshness for ":"Polling ")+(twitter&&authorUrl?connectorHandle({author_url:authorUrl}):connectorProviderName(definition.kind));
       const summary=()=>{
@@ -8071,6 +8138,8 @@ function renderConnectorsContent(items,force=false){
                 currentAuthor.freshness.catchup_pages!==target.freshness.catchup_pages)){outcomes.set(url,"skipped");continue;}
             if(!currentAuthor||sweep&&!currentAuthor.enabled&&!currentAuthor.pending_batch)continue;
           }
+          const checking=showSweep?"Checking "+connectorHandle(target)+(target.freshness.catchup?" · Continuing from saved cursor":" · Latest page"):"";
+          showSweep?.(checking);
           if(url)connectorPollAuthor.set(item.generation,url);
           if(stillHere())renderConnectors(connectorItems);
           if(sweep){
@@ -8104,7 +8173,9 @@ function renderConnectorsContent(items,force=false){
             const waitLimit=(timing?.rate?.page_gap_seconds??result.provider_schedule?.page_gap_seconds??15)*1000+1000;
             if(!(timing?timing.rate?.blocked_until||timing.pause_until||timing.backoff_until:result.provider_pause_until||result.provider_backoff_until)&&Number.isFinite(delay)&&delay<=waitLimit&&pacingRetries++<4){
               progressNotice(operationId,operationTitle,{state:"waiting",value:outcomes.size,total:sweep?targets.length:null,detail:"Waiting for provider pacing"});
+              showSweep?.("Waiting for TwexAPI · "+connectorHandle(target)+" · Retry at "+pollTime(result.deferred_until));
               await new Promise(resolve=>setTimeout(resolve,Math.max(150,delay)));
+              showSweep?.(checking);
               if(sameWorkspace())progressNotice(operationId,operationTitle,{value:outcomes.size,total:sweep?targets.length:null,detail:"Retrieving provider page…"});
               continue;
             }
@@ -8167,6 +8238,7 @@ function renderConnectorsContent(items,force=false){
           stop|| (result?.error_code?(result.error_detail||connectorError(result.error_code)):
           pollStatus?pollStatus+(captionStatus?" "+captionStatus+".":""):
             "Connector "+action+" completed.");
+        showSweep?.((stop?"Stopped · ":"Finished · ")+message,true);
         if(stillHere()){
           if(action==="poll")field("status").textContent=message;
           else announce(message);
@@ -8175,6 +8247,7 @@ function renderConnectorsContent(items,force=false){
           value:outcomes.size,total:sweep?targets.length:null,detail:message});
         return message;
       }catch(error){
+        showSweep?.("Stopped · "+connectorHandle({author_url:connectorPollAuthor.get(item.generation)})+" · "+error.message,true);
         if(stillHere())throw Error(sweep?summary()+" · Stopped: "+error.message:error.message);
         if(action==="poll"&&sameWorkspace())progressNotice(operationId,operationTitle,{state:"failed",detail:error.message});
       }finally{

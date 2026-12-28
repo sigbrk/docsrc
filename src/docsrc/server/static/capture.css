@@ -1283,6 +1283,22 @@ time:is([data-relative="compact"],[data-relative="slot"]){white-space:nowrap;fon
 #connector-list .monitor-alert{color:var(--warn);border-left:2px solid;padding:4px 12px}
 .monitor-table,.monitor-table .desk-grid{min-width:0;max-width:100%;font-variant-numeric:tabular-nums}
 .monitor-table .desk-tools{margin-bottom:10px}
+.freshness-progress{margin-bottom:12px;padding:12px 14px;background:var(--surface-2);border:1px solid var(--border);border-inline-start:3px solid var(--accent);border-radius:8px;overflow-wrap:anywhere}
+.freshness-progress .meter{margin:0 0 8px}
+.freshness-progress strong,.freshness-recent{font-size:12px;line-height:1.6}
+.freshness-recent{display:flex;flex-wrap:wrap;gap:2px 16px;min-height:1.6em}
+.freshness-progress button{margin-top:6px}
+.posting-pattern{display:grid;grid-template-columns:repeat(24,minmax(0,1fr));gap:2px;margin:8px 2px 26px}
+.posting-pattern>div{position:relative;display:flex;align-items:end;justify-content:center;height:88px;background:var(--surface-2);border-radius:3px}
+.posting-pattern i{width:80%;background:var(--accent);border-radius:2px 2px 0 0}
+.posting-pattern .quiet-hour{background:repeating-linear-gradient(125deg,transparent 0 4px,color-mix(in srgb,var(--muted) 22%,transparent) 4px 6px)}
+.posting-pattern .quiet-hour i{background:var(--muted)}
+.posting-pattern [aria-current]{outline:2px solid var(--good);color:var(--good)}
+.posting-pattern [aria-current] i{background:var(--good)}
+.posting-pattern>div:is(:hover,:focus-visible){outline:2px solid var(--text)}
+.posting-pattern span{position:absolute;top:100%;padding-top:4px;font-size:11px;font-variant-numeric:tabular-nums}
+.pattern-readout{display:block;font-variant-numeric:tabular-nums}
+@media(max-width:650px){.posting-pattern>div:not(:nth-child(3n+1)) span{display:none}}
 #dashboard .desk-grid td{font-size:12px;overflow:hidden;text-overflow:ellipsis;max-width:30ch}
 #dashboard .desk-grid td button{max-width:100%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--info)}
 #dashboard .desk-grid td:is(:first-child,:nth-child(2)){width:1%}

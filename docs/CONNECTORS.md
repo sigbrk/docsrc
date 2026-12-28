@@ -323,6 +323,9 @@ The hourly profile keeps counts for up to 30 posting days independently
 of the 256 timestamps used for gap percentiles. On upgrade the connector
 rebuilds these counts from local records once. Open the author card’s
 **Post freshness** details to see the evidence and sample duration.
+Expand **Hourly posting pattern** on the author card to inspect the 24 hourly
+rates in the browser’s time zone. The outline marks the current hour and
+stripes mark quiet hours. Hover over or focus a bar to see its rate.
 Until enough data is available, freshness uses elapsed time alone.
 
 With an hourly pattern, the connector compares expected activity during the
@@ -340,7 +343,11 @@ all eligible freshness warnings across source filters after confirmation.
 It includes possible gaps, late posts, inconclusive results and outstanding
 catch-ups. It skips paused and protected sources and unavailable checks.
 Each source uses its own saved cursor and page budget. Keep the dashboard open
-while the pass runs. Individual checks use TwexAPI credits. Unusually quiet
+while the pass runs. The progress bar above the table shows settled outcomes,
+the current source, pacing waits and the three latest results. The browser
+holds the remaining list. Restarting preserves committed progress and
+catch-up cursors but requires starting a new pass for remaining warnings.
+Individual checks use TwexAPI credits. Unusually quiet
 alone does not qualify. Archived pause warnings remain on the author card
 across reloads. Only new pause events generate a notification.
 

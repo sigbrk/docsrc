@@ -1841,7 +1841,8 @@ async function assertArchiveHttpInspector(page,publication){
           const item=data.items[0],source=item.authors[0],reason="TwexAPI HTTP 401";
           source.configured_backend="fxtwitter";
           source.enabled=item.enabled=true;
-          source.freshness={status:"suspected",reason:"empty",expected_posts:2.34,pattern_source:"history",pattern_days:19,can_verify:!!balance,samples:32,catchup_pages:3,
+          source.freshness={status:"suspected",reason:"empty",expected_posts:2.34,pattern_source:"history",pattern_days:19,
+            hourly_rates:Array.from({length:24},(_,i)=>i<6?0.1:2),quiet_hours_utc:[1,2,3,4,5],can_verify:!!balance,samples:32,catchup_pages:3,
             fx_recovery:"empty",verification_hours:1,check_at:new Date(Date.now()+1800000).toISOString()};
           if(sweepFixture){
             for(const [handle,status,enabled] of [["Late","recovered",true],["Quiet","quiet",true],["Paused","suspected",false]]){
@@ -1925,6 +1926,15 @@ async function assertArchiveHttpInspector(page,publication){
       assert.ok(await sourceDialog.getByText("Recovery mode",{exact:true}).isVisible());
       assert.ok(await sourceDialog.getByText(/Account privacy unknown/).isVisible());
       assert.ok(await sourceDialog.getByText("Stale · no eligible posts",{exact:true}).isVisible());
+      const pattern=sourceDialog.locator(".posting-pattern");
+      const patternToggle=sourceDialog.locator("summary").filter({hasText:"Hourly posting pattern"});
+      await patternToggle.click({timeout:3000});
+      assert.equal(await pattern.locator('[role="img"]').count(),24);
+      assert.equal(await pattern.locator(".quiet-hour").count(),5);
+      assert.equal(await pattern.locator('[aria-current="time"]').count(),1);
+      await pattern.locator(".quiet-hour").first().hover({timeout:3000});
+      assert.match(await sourceDialog.locator(".pattern-readout").innerText(),/0.10 posts\/h · Quiet/);
+      await patternToggle.click({timeout:3000});
       const nextCheck=sourceDialog.locator(".sheet-rows div").filter({hasText:"Next TwexAPI verification"}).locator("time");
       assert.match(await nextCheck.innerText(),/in \d+ min/);
       assert.ok(await nextCheck.getAttribute("title"));
@@ -2497,13 +2507,25 @@ async function assertArchiveHttpInspector(page,publication){
       const sweepDialog=page.getByRole("dialog",{name:"Check freshness for 2 sources?"});
       await sweepDialog.getByRole("button",{name:"Cancel"}).click({timeout:3000});
       await sweepButton.click({timeout:3000});
+      let releaseCheck;
+      const holdCheck=new Promise(resolve=>{releaseCheck=resolve;});
       const bulkRequests=[],bulkResult=await page.evaluate(()=>connectorItems[0]);
       await page.route(samplePath,async route=>{
         bulkRequests.push(route.request().postDataJSON());
+        if(bulkRequests.length===2)await holdCheck;
         await route.fulfill({json:bulkResult});
       },{times:2});
       await sweepDialog.getByRole("button",{name:"Verify and catch up"}).click({timeout:3000});
       await waitUntil(()=>bulkRequests.length===2,"two paid verifications");
+      const progressPanel=card.locator(".freshness-progress");
+      try{
+        assert.ok(await progressPanel.isVisible());
+        assert.equal(await progressPanel.locator("progress").getAttribute("value"),"1");
+        assert.match(await progressPanel.innerText(),/Checking @/);
+      }finally{releaseCheck();}
+      await progressPanel.getByText(/Finished · Freshness check/).waitFor({timeout:4000});
+      assert.equal(await progressPanel.locator("progress").getAttribute("value"),"2");
+      await progressPanel.getByRole("button",{name:"Dismiss results"}).click();
       assert.ok(bulkRequests.every(r=>r.verify_freshness));
       assert.deepEqual(bulkRequests.map(r=>r.author_url).sort(),[sampleResult.authors[0].author_url,"https://x.com/Late"].sort());
       sweepFixture=false;

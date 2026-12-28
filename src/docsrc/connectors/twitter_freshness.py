@@ -82,8 +82,12 @@ def _cadence(state: dict, head: int | None, age: int | None) -> tuple[int,int,in
     if len(gaps)>=20 and span>=86400:
         limits={f"p{p}_seconds":gaps[ceil(p*len(gaps)/100)-1] for p in (50,95,99)}
         profile=_rates(state)
-        if profile and head is not None and age is not None:
+        if profile:
             rates,limits["pattern_source"],limits["pattern_days"]=profile
+            limits["hourly_rates"]=[round(rate,5) for rate in rates]
+            cutoff=sum(rates)/48
+            limits["quiet_hours_utc"]=[i for i in range(24) if max(rates[i],rates[i-1])<cutoff]
+        if profile and head is not None and age is not None:
             # Integrate partial hours and whole days in constant time per gap.
             prefix=[0.0]
             for rate in rates:
@@ -99,7 +103,7 @@ def _cadence(state: dict, head: int | None, age: int | None) -> tuple[int,int,in
             # enough expected posts to trip a warning halfway through sleep.
             # Defer silence alone while both adjacent hours are usually quiet.
             hour=(head+age)//3600%24
-            sleeping=age<86400 and max(rates[hour],rates[(hour-1)%24])<prefix[-1]/48
+            sleeping=age<86400 and hour in limits["quiet_hours_utc"]
             limits["quiet_hours"]=sleeping
             # Keep the four-hour guard in both elapsed and average activity time.
             for p in (95,99):
