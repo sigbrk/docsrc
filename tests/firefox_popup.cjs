@@ -132,6 +132,8 @@ def fixture_produce(request, **options):
     if request.locator == "https://x.com/example/status/44":
         assert request.tweet_thread
         identity, title, text = DocumentIdentity("tweet_status","44"), "Fixture thread", b"A later author reply from the server."
+    elif request.locator == "https://x.com/example/status/48":
+        identity, title, text = DocumentIdentity("tweet_status","48"), "Fixture post", b"Focal observation."
     elif request.locator == "https://youtu.be/abcdefghijk":
         assert request.youtube_audio_fallback
         identity, title, text = DocumentIdentity("youtube_video","abcdefghijk"), "Fixture transcript", b"Synthetic YouTube transcript."
@@ -580,7 +582,7 @@ serve(state, 0)
   assert.match(copied,/Last visible article paragraph/);
   assert.doesNotMatch(copied,/!\[|\/media\/|raw\//);
   await libraryPage.close();
-  async function captureAutomatic(url,html,{select=false,notice="Capture submitted.",overrideMedia=false}={}){
+  async function captureAutomatic(url,html,{select=false,notice="Capture submitted.",overrideMedia=false,stage=false}={}){
    tabUrl=url;
    fixture=html;
    await article.goto(url);
@@ -593,7 +595,7 @@ serve(state, 0)
     await page.locator("#largeMediaHint").filter({hasText:"YouTube audio up to 248 MiB"}).waitFor();
    }
    const count=biologyCaptures.length;
-   await page.locator("#submit").click();
+   await page.locator(stage?"#stageSubmit":"#submit").click();
    await page.locator("#notice").filter({hasText:notice}).waitFor()
     .catch(async error=>{throw Error(await page.locator("#notice").innerText(),{cause:error});});
    assert.equal(biologyCaptures.length,count+1);
@@ -627,6 +629,16 @@ serve(state, 0)
   assert.equal(thread.metadata.status_id,"44");
   assert.equal(thread.snapshot.scope,"visible_post");
   assert.equal(thread.snapshot.content,"Only the focal post is visible.");
+  const staged=await captureAutomatic("https://x.com/example/status/48",`<article data-testid="tweet">
+   <a href="/example/status/48"><time>Today</time></a><div data-testid="tweetText">Focal observation.</div>
+   <div role="link"><a href="/other/status/77"><time>Yesterday</time></a>
+    <div data-testid="article-cover-image">Quoted article preview</div></div></article>`,{stage:true});
+  assert.equal(staged.handling_intent,"stage");
+  assert.equal(staged.metadata.status_id,"48");
+  assert.equal(staged.snapshot.scope,"visible_post");
+  assert.equal(staged.snapshot.content,"Focal observation.");
+  await page.reload();
+  await page.locator("#captureLookup").filter({hasText:"In staging"}).waitFor();
   const failedTrack=await captureAutomatic("https://x.com/example/status/47",`<article data-testid="tweet">
    <a href="/example/status/47"><time>Dec 1</time></a><div data-testid="tweetText">Video fixture</div></article>`,{notice:"Nothing saved or forwarded."});
   assert.equal(failedTrack.tweet_caption_language,"en");

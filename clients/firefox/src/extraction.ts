@@ -58,9 +58,11 @@ export function readPage(expectedUrl: string, mode: 'metadata' | 'selection' | '
         // Other nested articles can be quotes and keep their own boundaries.
         return nearest?.matches(readerSelector) ? nearest.parentElement?.closest('article') || null : nearest;
     }
-    function ownVisible(region: Element, selector: string, excluded = embedded, owner = focal): Element[] {
+    // Quoted posts can be role="link" containers without a quoteTweet ID.
+    // Their article cards and reader content belong to the quoted status.
+    function ownVisible(region: Element, selector: string): Element[] {
         return Array.from(region.querySelectorAll(selector)).filter(node =>
-            (!node.closest(tweet) || node.closest(tweet) === owner) && !node.closest(excluded) && visible(node));
+            (!node.closest(tweet) || node.closest(tweet) === focal) && !node.closest(embedded) && visible(node));
     }
     const primary = document.querySelector('[data-testid="primaryColumn"]') || document.querySelector('main, [role="main"]');
     function onlyBody(nodes: Element[]): Element | undefined {
@@ -108,7 +110,7 @@ export function readPage(expectedUrl: string, mode: 'metadata' | 'selection' | '
     const articleTitle = xBody && articleRegion ? (primaryReader?.heading ||
         ownVisible(articleRegion,articleTitleSelector+', h1')[0])?.textContent?.trim() : undefined;
     const xArticle = xBody ? 'ready' as const : (directArticle || readers.length || focalReaders.length || focalBodies.length ||
-        focalRegion && ownVisible(focalRegion,articleCard,'[data-testid="quoteTweet"]').length) ? 'open_required' as const : undefined;
+        focalRegion && ownVisible(focalRegion,articleCard).length) ? 'open_required' as const : undefined;
     const postLink = focal && focalLink(focal);
     const byline = (postLink?.pathname || location.pathname).match(/^\/([A-Za-z0-9_]{1,15})\/(?:status|article)\//)?.[1];
     const published = postLink?.querySelector('time')?.dateTime;
@@ -164,7 +166,7 @@ export function readPage(expectedUrl: string, mode: 'metadata' | 'selection' | '
     const warnings = ['partial_extract', 'images_figures_supplements_not_archived', 'formatting_links_equations_may_be_lost'];
     if (profile === 'tweet' || directArticle) {
         if (xArticle === 'open_required')
-            return { ...meta, error: 'The X Article body is unavailable. Once the full article text is visible, choose Save to library again.' };
+            return { ...meta, error: 'The X Article body is unavailable. Open the full article and retry when the text is visible.' };
         if (!focal && !xBody)
             return { ...meta, error: 'Focal post could not be uniquely matched. Select the exact post text or use URL-only.' };
         if (xBody) {

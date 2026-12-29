@@ -43,6 +43,19 @@ with sync_playwright() as pw:
     count += 1
     page.goto('https://x.com/example/status/42');r=run('page','tweet','42');assert r['scope']=='visible_post' and r['text']=='Correct focal post 42.';assert 'quoted_posts_replies_thread_media_omitted' in r['warnings'];count+=1
     result=run('auto','tweet','42');assert result['scope']=='visible_post' and result['text']=='Correct focal post 42.';count+=1
+    # X can wrap a quoted status in a clickable div without a quoteTweet test ID.
+    page.evaluate("""() => {
+        const quote = document.querySelector('[role="link"]');
+        quote.innerHTML = '<a href="/quoted/status/99"><time>Earlier</time></a>' +
+            '<div data-testid="twitterArticlePreview"><div data-testid="article-cover-image">Cover</div>' +
+            '<div data-testid="twitter-article-title">Quoted article</div></div>';
+    }""")
+    assert not run('metadata','tweet','42').get('xArticle')
+    for mode in ('auto','page'):
+        result=run(mode,'tweet','42')
+        assert result['scope']=='visible_post' and result['text']=='Correct focal post 42.', result
+        assert result['author']=='@example' and not result.get('xArticle')
+        count+=1
     assert 'error' in run('page','tweet','100');count+=1
     page.set_content('''<article data-testid="tweet"><a href="/example/status/42"><time>Now</time></a>
       <div data-testid="User-Name">Example <svg data-testid="icon-lock"></svg></div>
