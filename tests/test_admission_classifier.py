@@ -1455,6 +1455,161 @@ class AdmissionIntegrationTest(unittest.TestCase):
             self.assertEqual(len(lib.list(LOCAL_OWNER)),0)
             self.assertNotIn("/2/thread/43",calls)
 
+    def test_photo_only_posts_are_filtered_locally_with_correctable_receipts(self):
+        from test_twitter_timeline import NOW,PHOTO,node,page
+        self.now=NOW
+        media={"photos":[{"url":PHOTO}]}
+        posts=[node(41,text="",media=media),node(42,text="https://t.co/abc",media=media),
+               node(43,text="https://example.org/article",media=media),node(44,text="https://t.co/abc"),
+               node(45,text="",media={"videos":[{"url":"https://video.twimg.com/v.mp4"}]})]
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            self.configured(lib)
+            scheduler=Scheduler(lib,get=lambda *_:page(*posts),clock=self.clock)
+            scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="backfill",backfill_days=1,
+                settings={"accounts":[{"author_url":"https://x.com/fixture","media":"none","include_thread":False}]}))
+            with patch.object(classifier,"infer") as infer:
+                poll=scheduler.poll(LOCAL_OWNER,"reference-twitter")
+                self.assertIsNone(poll["error_code"],poll)
+                infer.assert_not_called()
+            stage=Staging(lib)
+            self.assertEqual({r["tweet_preview"]["url"].split("/")[-1] for r in
+                              stage.list(LOCAL_OWNER,state="filtered")["items"]},{"41","42"})
+            self.assertEqual(stage.list(LOCAL_OWNER)["total"],3)
+            audit=classifier.audit(lib,LOCAL_OWNER,"reference",now=self.now)["items"]
+            self.assertEqual(len(audit),2)
+            for entry in audit:
+                self.assertEqual(entry["reason"],"photo_only")
+                self.assertFalse(entry["classified"])
+                self.assertIn("save",{o["action"] for o in entry["correction_options"]})
+            self.assertEqual(db.execute("SELECT count(*) FROM admission_runs").fetchone()[0],0)
+            self.assertEqual(db.execute("SELECT count(*) FROM delivery_events").fetchone()[0],0)
+
+    def test_retry_filters_old_photo_but_keeps_unavailable_article_identifiable(self):
+        from test_twitter_timeline import NOW,PHOTO,node,page,ARTICLE_URL
+        from docsrc.core.io_steps import run_inline
+        from docsrc.acquisition import twex
+        from docsrc.core.admission_corrections import correct_steps
+        from test_twex import tweet
+        self.now=NOW
+        photo=twex.post({**tweet("41"),"full_text":"","media":[{"type":"photo","media_url":PHOTO}]})
+        wrapper=node(42,text=ARTICLE_URL,media=photo["media"])
+        def read(url,*_):
+            if url.endswith("/i/status/42"):
+                return json.dumps({"code":200,"tweet":wrapper}).encode()
+            return page(photo,wrapper)
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            self.configured(lib)
+            scheduler=Scheduler(lib,get=read,clock=self.clock)
+            scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="backfill",backfill_days=1,
+                settings={"accounts":[{"author_url":"https://x.com/fixture","media":"none","include_thread":False}]}))
+            # Simulate the previous classifier, which skipped both records.
+            with patch.object(classifier,"_source_text",return_value=None):
+                poll=scheduler.poll(LOCAL_OWNER,"reference-twitter")
+                self.assertIsNone(poll["error_code"],poll)
+            stage=Staging(lib)
+            items=[(i["candidate_id"],i["revision"]) for i in stage.list(LOCAL_OWNER)["items"]]
+            self.assertEqual(len(items),2)
+            with patch.object(classifier,"infer") as infer:
+                batch=run_inline(classifier.classify_staged_steps(lib,LOCAL_OWNER,"reference",items))
+                infer.assert_not_called()
+            self.assertEqual(batch["dispositions"],{"filtered":1})
+            self.assertEqual(batch["reasons"],{"photo_only":1,"article_body_unavailable":1})
+            results={item["reason"]:item for item in classifier.inbox_results(lib,LOCAL_OWNER,"reference",batch["results"])}
+            self.assertEqual(stage.list(LOCAL_OWNER)["total"],1)
+            self.assertEqual(results["photo_only"]["audit"]["action"],"filtered")
+            self.assertIsNone(results["photo_only"]["current"]["proposed"])
+            self.assertTrue(results["photo_only"]["tweet_preview"]["has_media"])
+            self.assertEqual(results["article_body_unavailable"]["tweet_preview"]["url"],wrapper["url"])
+            self.assertFalse(results["article_body_unavailable"]["tweet_preview"]["article"]["available"])
+            receipt=results["photo_only"]["audit"]
+            option=next(o for o in receipt["correction_options"] if o["action"]=="save")
+            run_inline(correct_steps(lib,LOCAL_OWNER,"reference",receipt["actor"],receipt["request_id"],
+                                     "save",option["binding"]))
+            self.assertEqual(stage.list(LOCAL_OWNER,state="filtered")["total"],0)
+            self.assertEqual(db.execute("SELECT count(*) FROM documents WHERE visibility='active'").fetchone()[0],1)
+
+    def test_retry_classifies_acquired_native_status_without_thread_or_new_fetch(self):
+        from test_twitter_timeline import node
+        from docsrc.core.io_steps import run_inline
+        from docsrc.core.models import AcquisitionRequest
+        focal=node(42)
+        def transport(url,**kwargs):
+            return json.dumps({"code":200,"tweet":focal,"status":focal,"thread":[node(41)]}).encode()
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            self.configured(lib)
+            stage=Staging(lib)
+            request=AcquisitionRequest(focal["url"],"tweet",tweet_thread=False,tweet_media="none")
+            item=stage.stage(LOCAL_OWNER,IntakeRequest("manual-native","reference",AdmissionPolicy.STAGE,request))
+            ready=run_inline(stage.review_steps(LOCAL_OWNER,ReviewCommand("fetch-native",item.candidate_id,
+                item.revision,"acquire"),tweet_transport=transport))
+            self.assertEqual(ready.retrieval,"ready")
+            with patch.object(classifier,"infer",return_value=result(assessment())) as infer:
+                batch=run_inline(classifier.classify_staged_steps(lib,LOCAL_OWNER,"reference",
+                    [(item.candidate_id,ready.revision)]))
+            self.assertEqual(batch["dispositions"],{"staged":1},batch)
+            source=infer.call_args.args[2]["items"][0]["source"]
+            self.assertEqual(source["text"],focal["text"])
+            self.assertNotIn(node(41)["text"],str(source))
+
+    def test_retry_uses_native_article_acquired_directly_from_a_status_url(self):
+        from test_twitter_timeline import node,ARTICLE,ARTICLE_URL
+        from docsrc.core.io_steps import run_inline
+        from docsrc.core.models import AcquisitionRequest
+        focal=node(42,text=ARTICLE_URL,article=ARTICLE)
+        def transport(url,**kwargs):
+            return json.dumps({"code":200,"tweet":focal,"status":focal}).encode()
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            self.configured(lib)
+            stage=Staging(lib)
+            request=AcquisitionRequest(focal["url"],"tweet",tweet_thread=False,tweet_media="none")
+            item=stage.stage(LOCAL_OWNER,IntakeRequest("article-link","reference",AdmissionPolicy.STAGE,request))
+            ready=run_inline(stage.review_steps(LOCAL_OWNER,ReviewCommand("fetch-article",item.candidate_id,
+                item.revision,"acquire"),tweet_transport=transport))
+            self.assertEqual(ready.retrieval,"ready")
+            self.assertEqual(stage.show(LOCAL_OWNER,item.candidate_id)["outputs"][0]["provenance"]["producer"],
+                             "native-x-article")
+            with patch.object(classifier,"infer",return_value=result(assessment())) as infer:
+                batch=run_inline(classifier.classify_staged_steps(lib,LOCAL_OWNER,"reference",
+                    [(item.candidate_id,ready.revision)]))
+            self.assertEqual(batch["dispositions"],{"staged":1},batch)
+            self.assertIn("infrastructure spending",infer.call_args.args[2]["items"][0]["source"]["text"])
+
+    def test_retry_classifies_verified_tweet_text_not_raw_record_size(self):
+        from test_twitter_timeline import NOW,PHOTO,node,page
+        from docsrc.core.io_steps import run_inline
+        self.now=NOW
+        large=node(40,text="Falling weekly demand.",media={"photos":[{"url":PHOTO,"metadata":"x"*70000}]})
+        long_quote=node(41,text="Agreed.",quote=node(52,author="quoted",text="字"*3000))
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            config=self.configured(lib,daily_tokens=1024)
+            scheduler=Scheduler(lib,get=lambda *_:page(large,long_quote),clock=self.clock)
+            scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="backfill",backfill_days=1,
+                settings={"accounts":[{"author_url":"https://x.com/fixture","media":"none"}]}))
+            self.assertIsNone(scheduler.poll(LOCAL_OWNER,"reference-twitter")["error_code"])
+            stage=Staging(lib)
+            def retry():
+                items=[(i["candidate_id"],i["revision"]) for i in stage.list(LOCAL_OWNER)["items"]]
+                with patch.object(classifier,"infer",return_value=result(assessment(relevance="irrelevant"))) as infer:
+                    batch=run_inline(classifier.classify_staged_steps(lib,LOCAL_OWNER,"reference",items))
+                    infer.assert_called_once()
+                    return batch,infer.call_args.args[2]["items"][0]["source"]
+            config=config.model_copy(update={"daily_tokens":100000000})
+            classifier.configure(lib,LOCAL_OWNER,"reference",1,config)
+            batch,source=retry()
+            self.assertEqual(source["text"],large["text"])
+            self.assertEqual(batch["reasons"],{"classifier_text_limit":1})
+            skipped=next(r for r in classifier.inbox_results(lib,LOCAL_OWNER,"reference",batch["results"]) if r["action"]=="skipped")
+            self.assertEqual(skipped["tweet_preview"]["text"],long_quote["text"])
+            classifier.configure(lib,LOCAL_OWNER,"reference",2,config.model_copy(update={"max_item_bytes":16384}))
+            batch,source=retry()
+            self.assertEqual(source["quoted_post"],long_quote["quote"]["text"])
+            self.assertEqual(batch["dispositions"],{"filtered":1})
+
     def test_unclassified_short_reply_retry_applies_the_same_relevance_rules(self):
         from urllib.parse import urlsplit
         from docsrc.core.io_steps import run_inline
@@ -2648,6 +2803,22 @@ class AdmissionIntegrationTest(unittest.TestCase):
             self.assertNotIn("audit",removed)
             self.assertNotIn("excerpt",removed)
             self.assertNotIn("Synthetic source judgment",json.dumps(removed))
+
+    def test_identical_settings_save_preserves_in_flight_assessment(self):
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            config=self.configured(lib,archive="all_relevant")
+            scheduler=self.scheduler(lib,self.adapter(("one",)))
+            scheduler.configure(LOCAL_OWNER,self.fixture())
+            def unchanged(*args,**kwargs):
+                classifier.configure(lib,LOCAL_OWNER,"reference",1,config)
+                return result(assessment())
+            with patch.object(classifier,"infer",side_effect=unchanged) as infer:
+                poll=scheduler.poll(LOCAL_OWNER,"reference-fixture")
+                infer.assert_called_once()
+            self.assertIsNone(poll["error_code"],poll)
+            self.assertEqual(classifier.settings(db,"reference")[0],1)
+            self.assertEqual(db.execute("SELECT outcome FROM admission_decisions").fetchone()[0],"archive")
 
     def test_revision_fence_during_inference(self):
         with open_installation(self.state) as (i,db):

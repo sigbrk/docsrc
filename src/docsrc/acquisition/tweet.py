@@ -164,7 +164,7 @@ def tweet(locator: str, *, record: Artifact | None = None, include_thread: bool 
         escape_text=markdown_text, remote_embed=remote_embed, paced_replay=paced_replay,
         preferred_media_urls={url:attempt for url,(attempt,_) in (media_cache or {}).items()},
     )
-    from .x_article import (ArticleBodyUnavailable, focal_article,
+    from .x_article import (ARTICLE_RETRIEVED, ArticleBodyUnavailable, focal_article,
                             focal_article_id, native_article_packet, observed_article, retrieve_article_status)
 
     def acquire_article(node: dict) -> DocumentPacket:
@@ -179,7 +179,7 @@ def tweet(locator: str, *, record: Artifact | None = None, include_thread: bool 
             article = focal_article(node, focal_article_id(original))
             if article is None:
                 raise ArticleBodyUnavailable()
-            fetched = (Artifact("provider_record", "x-article-retrieved.json", "application/json",
+            fetched = (Artifact("provider_record", ARTICLE_RETRIEVED, "application/json",
                                 json.dumps(node, ensure_ascii=False, sort_keys=True).encode()),)
         return native_article_packet(node, article, transport=transport,
             archive_images=not preview and "image" in kinds, image_max_bytes=image_max_bytes, evidence=fetched,

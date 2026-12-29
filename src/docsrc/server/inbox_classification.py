@@ -33,6 +33,7 @@ class InboxRun:
     started_at: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
     selected: bool = False
     phase: str = "running"
+    phase_at: str | None = None
     processed: int = 0
     classified: int = 0
     skipped: int = 0
@@ -43,14 +44,19 @@ class InboxRun:
 
     def view(self) -> dict:
         return {
-            "id": self.id, "started_at": self.started_at, "phase": self.phase, "total": self.total, "processed": self.processed,
+            "id": self.id, "started_at": self.started_at, "phase": self.phase, "phase_at": self.phase_at or self.started_at,
+            "total": self.total, "processed": self.processed,
             "classified": self.classified, "skipped": self.skipped, "active": list(self.active),
             "reclassify": self.reclassify, "selected": self.selected, "filters": dict(self.filters), "reasons": dict(self.reasons),
             "dispositions": dict(self.dispositions), "error": self.error,
         }
 
-    def finish(self, phase: str) -> None:
+    def transition(self, phase: str) -> None:
         self.phase = phase
+        self.phase_at = datetime.now(timezone.utc).isoformat()
+
+    def finish(self, phase: str) -> None:
+        self.transition(phase)
         self.items = ()
 
 
@@ -80,7 +86,7 @@ class InboxClassifications:
         # No search terms, source text, credentials, errors or executable work
         # survive in history. Only the existing receipts can supply evidence.
         view = run.view()
-        summary = {key: view[key] for key in ("phase", "total", "processed", "classified", "skipped",
+        summary = {key: view[key] for key in ("phase", "phase_at", "total", "processed", "classified", "skipped",
                                               "reclassify", "selected", "reasons", "dispositions")}
         summary["criteria"] = run.criteria
         start = run.processed - len(batch)
@@ -107,7 +113,10 @@ class InboxClassifications:
             run = dict(json.loads(row["summary"]), id=row["id"], started_at=row["started_at"])
             # A restart retains settled batches, never resumes paid work.
             if run["phase"] in {"running", "pausing", "paused"}:
-                run["phase"] = live.phase if live and live.id == run["id"] else "interrupted"
+                if live and live.id == run["id"]:
+                    run.update(phase=live.phase, phase_at=live.phase_at or live.started_at)
+                else:
+                    run.update(phase="interrupted", phase_at=None)
             runs.append(run)
         return runs
 
@@ -183,9 +192,9 @@ class InboxClassifications:
         if not run or run.id != run_id:
             raise ActionConflict("The Inbox classification run changed. Refresh Staging to see its current status.")
         if action == "pause" and run.phase == "running":
-            run.phase = "pausing" if run.active else "paused"
+            run.transition("pausing" if run.active else "paused")
         elif action == "resume" and run.phase == "paused":
-            run.phase = "running"
+            run.transition("running")
         elif action == "end" and run.phase == "paused":
             run.finish("ended")
             self._publish(run, [])
@@ -214,7 +223,7 @@ class InboxClassifications:
             if run.processed == run.total:
                 run.finish("completed")
             elif run.phase == "pausing":
-                run.phase = "paused"
+                run.transition("paused")
         except ActionConflict as exc:
             run.error = str(exc)
             run.finish("failed")

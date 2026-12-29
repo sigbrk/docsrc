@@ -158,6 +158,18 @@ class TimelineTest(unittest.TestCase):
             item=stage.show(LOCAL_OWNER,item["candidate_id"])
             self.assertIn("The article body contains details",item["outputs"][0]["preview"])
 
+    def test_retry_of_auto_detected_tweet_uses_the_same_timeline_evidence(self):
+        from docsrc.core.admission_classifier import _source_text
+        focal=node(42)
+        discovery,=fetch_page("https://x.com/fixture",begin=BEGIN,end=NOW,include_thread=False,
+                             media="none",get=lambda *_:page(focal)).items
+        with open_installation(self.state) as (i,db):
+            stage=Staging(Library(i,db))
+            item=stage.stage(LOCAL_OWNER,IntakeRequest("auto-profile","reference",AdmissionPolicy.STAGE,
+                             replace(discovery.request,profile="auto")))
+            value,metadata,_,_=stage._classification_input(stage._row("reference",item.candidate_id))
+            self.assertEqual(_source_text(value,metadata,8192)["text"],focal["text"])
+
     def test_existing_prepared_teaser_can_be_upgraded_in_place(self):
         from docsrc.core import transient
         from docsrc.core.commands import ReviewCommand
@@ -187,6 +199,19 @@ class TimelineTest(unittest.TestCase):
             current=stage.show(LOCAL_OWNER,result.candidate_id)
             self.assertEqual(current["outputs"][0]["metadata"]["title"],ARTICLE["title"])
             self.assertFalse(stage.needs_article(stage._row("reference",item.candidate_id)))
+            self.assertTrue(current["tweet_preview"]["article"]["available"])
+            self.assertIn("infrastructure spending",current["tweet_preview"]["text"])
+            from docsrc.core import admission_classifier as classifier
+            from docsrc.core.admission_policy import ClassifierSettings,SourcePolicy,Rubric
+            from test_admission_classifier import assessment,result as judged
+            classifier.configure(stage.library,LOCAL_OWNER,"reference",0,ClassifierSettings(
+                enabled=True,allow_hosted=True,defaults=SourcePolicy(archive="relevant_and_durable",
+                    classifier=Rubric(research_interests="Infrastructure"))))
+            with patch.object(classifier,"infer",return_value=judged(assessment())) as infer:
+                batch=run_inline(classifier.classify_staged_steps(stage.library,LOCAL_OWNER,"reference",
+                    [(item.candidate_id,result.revision)]))
+            self.assertEqual(batch["classified"],1)
+            self.assertIn("infrastructure spending",infer.call_args.args[2]["items"][0]["source"]["text"])
 
     def test_review_uses_retained_x_article_without_fetching_status_again(self):
         from docsrc.acquisition.tweet_timeline import enrich_article_observation
@@ -213,6 +238,9 @@ class TimelineTest(unittest.TestCase):
                     shown=stage.show(LOCAL_OWNER,staged.candidate_id)
                     self.assertTrue(shown["tweet_preview"]["article"]["available"])
                     self.assertIn("infrastructure spending",shown["tweet_preview"]["text"])
+                    from docsrc.core.admission_classifier import _source_text
+                    value,metadata,_,_=stage._classification_input(stage._row("reference",staged.candidate_id))
+                    self.assertIn("infrastructure spending",_source_text(value,metadata,8192)["text"])
 
                     args=(lib,LOCAL_OWNER,"reference",staged.candidate_id,staged.revision,f"review-article-{sid}")
                     with patch("docsrc.acquisition.x_article.retrieve_article_status",

@@ -20,6 +20,7 @@ from .tweet_fetch import MAX_QUOTE_DEPTH, TweetRequestNeeded
 EXTRACTOR = "x_article_dom"
 NATIVE_ARTICLE = "native-x-article"
 ARTICLE_OBSERVATION = "x-article-status.json"
+ARTICLE_RETRIEVED = "x-article-retrieved.json"
 MAX_BROWSER_IMAGES = 62  # Leave room for the original snapshot and observation.
 IMAGE = re.compile(r"!\[Article image\]\(<(https://[^<>\s]{1,512})>\)")
 IMAGE_OPTIONS = {"format": r"jpe?g|png|webp|gif|avif", "name": r"orig|large|medium|small|thumb|\d{2,4}x\d{2,4}"}

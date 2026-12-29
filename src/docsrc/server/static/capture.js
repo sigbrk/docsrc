@@ -1074,10 +1074,12 @@ function noticeTime(node,at,label){
   node.textContent=node.dataset.prefix+shortDate(date);
   node.className="notice-time";
 }
-// Stamp the notification, not every refresh of the surrounding dashboard.
+// Keep the timestamp on the notice content so replacing it cannot accidentally
+// carry a previous task's timestamp over to an unrelated message.
 const statusTime=append(field("status").parentElement,"time","");
 new MutationObserver(()=>{
-  if(field("status").textContent)noticeTime(statusTime,Date.now(),"Shown");
+  const status=field("status"),event=status.firstElementChild?.dataset;
+  if(status.textContent)noticeTime(statusTime,event?.noticeAt||Date.now(),event?.noticeLabel||"Shown");
 }).observe(field("status"),{childList:true,characterData:true,subtree:true});
 function progressNotice(id,title,{value=0,total=null,detail="",state="running",scope=undoScope(),stageForward=false,at=null,timeLabel="Updated"}={}){
   if(scope!==undoScope()||sessionSuspended)return;
@@ -4278,6 +4280,7 @@ function syncConnectorProgressNotices(items){
   if(scheduled){
     const phase=scheduled.progress;
     progressNotice("scheduled-poll",connectorProviderName(scheduled.definition.kind)+" polling",{
+      at:scheduled.live_polls?.find(run=>!run.outcome&&run.origin!=="archive")?.started_at,timeLabel:"Started",
       value:phase.completed,total:phase.total,detail:phase.total==null?"Retrieving provider page…":"Processing discovered items"});
   }else removeProgressNotice("scheduled-poll");
 }
@@ -4896,6 +4899,10 @@ function admissionReason(code){
     review_action_pending:"Another Staging action is pending for the item",
     source_policy_unavailable:"The monitored source’s current policy is unavailable",
     insufficient_evidence:"No verified text available for classification",
+    classifier_text_limit:"Verified text, including any reply or quote, exceeds the classifier’s Document text limit",
+    article_body_unavailable:"X Article body unavailable. Retry acquisition in Staging.",
+    classifier_configuration_changed:"Classifier settings changed during processing. Retry with the current settings.",
+    photo_only:"Picture-only X post · No model call",
     staged_input_unavailable:"Staged content could not be used for classification",
     explicit_staging:"Submitted directly to Staging for review",
     manual_approval:"Source policy requires manual approval",
@@ -11829,7 +11836,7 @@ function classificationResultCard(parent,item){
   assessmentSource(row,item,title);
   if(item.previous)renderAdmissionAssessment(row,item.previous,"Previous assessment");
   if(item.current?.proposed)renderAdmissionAssessment(row,item.current,item.reused?"Reused assessment":"New assessment");
-  else if(item.action!=="skipped")quietText(row,"Assessment no longer available.");
+  else if(item.action!=="skipped"&&!item.current?.reason)quietText(row,"Assessment no longer available.");
   if(item.audit){
     row.dataset.resultAudit=auditKey(item.audit);
     const badges=append(group,"span","");badges.className="result-delivery";
@@ -11973,7 +11980,9 @@ async function receiveStageClassification(run){
   const changed=previous?.id!==run.id||previous.phase!==run.phase;
   const summary=settled?stageClassificationSummary(run):run.phase==="pausing"?"Pausing after this batch":
     formatNumber(run.classified)+" classified"+(run.skipped?" · "+formatNumber(run.skipped)+" skipped":"");
-  progressNotice("reclassification","Reclassification",{value:run.processed,total:run.total,scope,
+  const at=settled&&run.phase_at||run.started_at;
+  const timeLabel=run.phase_at&&settled?humanLabel(run.phase):"Started";
+  progressNotice("reclassification","Reclassification",{value:run.processed,total:run.total,scope,at,timeLabel,
     state:run.phase==="pausing"?"running":run.phase,detail:summary});
   let notice;
   if(settled&&changed&&activePage==="staging-page"){
@@ -11985,6 +11994,7 @@ async function receiveStageClassification(run){
       },"notice-link");
       notice.title="Open reclassification results";
     }else notice=append(status,"span",summary);
+    if(at){notice.dataset.noticeAt=at;notice.dataset.noticeLabel=timeLabel;}
   }
   if(previous?.id!==run.id||previous.processed!==run.processed||settled&&changed){
     const counts=await refreshNavigationCounts(true);
@@ -13716,7 +13726,8 @@ function syncIndexProgressNotices(s){
     const state=active?"running":run.state==="completed"?"completed":run.state==="stopped"?"paused":"failed";
     const detail=run.state==="stopping"?"Finishing the current batch":active?run.job_id?"Processing current batch":"Preparing next batch":
       humanLabel(run.state)+(run.reason?" · "+runReason(run.reason):"");
-    progressNotice("index:run",label,{state,detail,value:run.indexed,total:run.selected});
+    progressNotice("index:run",label,{state,detail,value:run.indexed,total:run.selected,
+      at:run.finished_at||run.started_at,timeLabel:run.finished_at?"Finished":"Started"});
     const notice=progressNotices.get("index:run");if(notice)notice.runId=run.run_id;
   }
   const job=s.running_job,tracked=progressNotices.get("index:job");
@@ -13724,12 +13735,13 @@ function syncIndexProgressNotices(s){
   if(job){
     if(tracked&&tracked.jobId!==job.id)removeProgressNotice("index:job");
     const label=job.kind==="dossier"?"Generating dossier":job.kind==="consolidate"?"Preparing taxonomy review":"Indexing documents";
-    progressNotice("index:job",label,{detail:"Processing current job"});
+    progressNotice("index:job",label,{detail:"Processing current job",at:job.started_at||job.created_at,timeLabel:job.started_at?"Started":"Queued"});
     const notice=progressNotices.get("index:job");if(notice)notice.jobId=job.id;
   }else if(tracked?.state==="running"&&s.recent_jobs){
     const finished=s.recent_jobs.find(j=>j.id===tracked.jobId);
     if(finished)progressNotice("index:job",tracked.heading.textContent,{
-      state:finished.state==="succeeded"?"completed":"failed",detail:humanLabel(finished.state)});
+      state:finished.state==="succeeded"?"completed":"failed",detail:humanLabel(finished.state),
+      at:finished.finished_at,timeLabel:"Finished"});
     else removeProgressNotice("index:job");
   }
 }

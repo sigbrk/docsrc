@@ -1004,7 +1004,7 @@ with sync_playwright() as pw:
               }
               run.active=[];
               run.processed+=batch.length;
-              if(run.processed===run.total)run.phase="completed";
+              if(run.processed===run.total){run.phase="completed";run.phase_at="2026-12-15T10:10:00.000Z";}
               else if(run.phase==="pausing")run.phase="paused";
               else advanceClassification();
             }
@@ -1229,6 +1229,24 @@ with sync_playwright() as pw:
     assert staging.evaluate("new Set(classificationCalls.flatMap(b=>b.items.map(i=>i.candidate_id))).size")==3
     staging.wait_for_function("field('status').textContent.includes('Inbox remaining (unfiltered): 3')")
     assert "Saved: 3" in staging.locator("#status").inner_text()
+    assert staging.evaluate("statusTime.dateTime")=="2026-12-15T10:10:00.000Z"
+    assert staging.evaluate("statusTime.textContent.startsWith('Completed ')")
+    staging.evaluate("async()=>{await receiveStageClassification(null);await refreshStageClassification();}")
+    assert staging.evaluate("statusTime.dateTime")=="2026-12-15T10:10:00.000Z"
+    assert staging.evaluate("progressNotices.get('reclassification').time.dateTime===statusTime.dateTime")
+    cards=staging.evaluate("""()=>["photo_only","article_body_unavailable","classifier_text_limit",
+        "classifier_configuration_changed"].map((reason,index)=>{
+      const root=document.createElement("div");
+      classificationResultCard(root,{reason,action:index?"skipped":"filtered",current:{reason,proposed:null},
+        tweet_preview:{author:"Fixture",handle:"fixture",url:"https://x.com/fixture/status/42",
+          text:index?"Retained post":"",has_media:true}});
+      return root.textContent;
+    })""")
+    assert all("@fixture" in text and "Assessment no longer available" not in text for text in cards)
+    assert "Set aside" in cards[0] and "Picture-only" in cards[0]
+    assert "X Article body unavailable" in cards[1]
+    assert "Document text limit" in cards[2]
+    assert "Retry with the current settings" in cards[3]
     assert staging.locator("#stage-classification-progress").is_hidden()
     assert staging.locator("#stage-classify").is_hidden()
     staging.get_by_role("button",name="Reclassify Inbox",exact=True).click()

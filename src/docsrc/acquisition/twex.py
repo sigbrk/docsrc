@@ -239,7 +239,8 @@ def post(item: dict, *, quoted: bool = False) -> dict:
         raise ValueError
     node = {"id": sid, "url": f"https://x.com/{handle}/status/{sid}",
             "author": {k: user[k] for k in ("id", "screen_name", "name") if user.get(k)},
-            "text": item.get("full_text") or item.get("text"),
+            # An explicitly empty caption is valid. Missing text still fails validation.
+            "text": item.get("full_text") or item.get("text",item.get("full_text")),
             "created_at": item.get("created_at") or item.get("created_at_datetime")}
     if joined:=account_created(user):
         node["author"]["joined_at"]=joined

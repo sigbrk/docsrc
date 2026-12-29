@@ -156,10 +156,12 @@ def configure(library,actor: Actor,collection: str,revision: int,value: Classifi
     if not actor.can_manage_identity or not actor.can_review:
         raise CoreError("classifier configuration requires owner access")
     require_collection_writable(library.db,collection)
-    current,_=settings(library.db,collection)
+    current,previous=settings(library.db,collection)
     if type(revision) is not int or current!=revision:
         raise Conflict("classifier configuration changed; refresh before saving")
     value=ClassifierSettings.model_validate(value.model_dump())
+    if current and value==previous:
+        return status(library,actor,collection)
     encoded=_json(value.model_dump(mode="json"))
     if len(encoded.encode())>MAX_SETTINGS_BYTES:
         raise ValueError("classifier configuration exceeds byte budget")
@@ -436,9 +438,8 @@ def _audit_snapshot(entry,evidence,rationale,body_format):
 
 def _capture_audit(db,collection,principal,entry,policy,judgment,evidence,outcome,now,identity_info,
                    *,assessment_key=None,reused_from=None):
-    # Store only judgments eligible for an automatic action, not manual review,
-    # bypassed classifiers, failed inference or uncertain-only decisions.
-    if judgment is None or evidence is None or (
+    # Local photo-only rejections need the same correction receipt as model actions.
+    if evidence is None or (judgment is None and not (evidence.get("photo_only") and outcome=="filter")) or (
             policy.admission!="automatic" and not (outcome=="filter" and entry.get("selected_filter"))):
         return
     if outcome not in {"archive","filter","delivery_pending"}:
@@ -450,7 +451,7 @@ def _capture_audit(db,collection,principal,entry,policy,judgment,evidence,outcom
     if any(db.execute("SELECT 1 FROM suppressed_identities WHERE collection=? AND digest=?",
                       (collection,digest)).fetchone() for digest in digests):
         return
-    snapshot=_audit_snapshot(entry,evidence,judgment.rationale,body_format)
+    snapshot=_audit_snapshot(entry,evidence,judgment.rationale if judgment else None,body_format)
     if evidence.get("tweet_preview",{}).get("is_reply"):
         snapshot["reply_criteria"]=entry.get("reply_criteria","selective")
     if assessment_key:snapshot["assessment_key"]=assessment_key
@@ -744,11 +745,33 @@ def _historical_tweet_preview(item: dict) -> dict|None:
     return preview
 
 
+class _EvidenceUnavailable(ValueError):
+    """A specific, actionable reason the verified input cannot be sent."""
+
+
+def _photo_only(node: dict,preview: dict) -> bool:
+    from docsrc.acquisition.tweet import staged_tweet_image_url
+    if preview["is_reply"] or node.get("quote") or node.get("article"):
+        return False
+    # X may leave a single attachment shortlink in an otherwise empty post.
+    text=preview["text"].strip()
+    if text and not re.fullmatch(r"https?://t\.co/\w+",text):
+        return False
+    media=node.get("media")
+    if not isinstance(media,dict) or media.get("videos"):
+        return False
+    items=media.get("all") or media.get("photos")
+    return bool(items) and isinstance(items,list) and all(
+        isinstance(item,dict) and item.get("type","photo")=="photo" and staged_tweet_image_url(item.get("url"))
+        for item in items)
+
+
 def _source_text(value,metadata: dict,limit: int,*,for_example: bool=False) -> dict|None:
     """Use the frozen verified record, not a fresh retrieval or an arbitrary URL."""
     text=None
     coverage=None
     preview=None
+    photo_only=False
     if isinstance(value,DocumentPacket):
         coverage=value.coverage
         if coverage in {"bookmark","metadata_only","image"}:
@@ -765,7 +788,8 @@ def _source_text(value,metadata: dict,limit: int,*,for_example: bool=False) -> d
                 article_id, article = request_article(value)
                 if article_id:
                     if article is None:
-                        return None
+                        if for_example:return None
+                        raise _EvidenceUnavailable("article_body_unavailable")
                     metadata = {**metadata, "title": article["title"]}
                     text = article_text(article)
                     coverage = "full article body"
@@ -774,13 +798,16 @@ def _source_text(value,metadata: dict,limit: int,*,for_example: bool=False) -> d
                 from docsrc.acquisition.tweet_identity import live_status_id
                 observations={a.name:a.data for a in value.observation_assets if a.role=="provider_record"}
                 try:
-                    preview=timeline_post_preview(json.loads(asset.data),observations,
+                    node=json.loads(asset.data)
+                    preview=timeline_post_preview(node,observations,
                         expected_id=live_status_id(value.locator),focal_limit=limit,context_limit=limit)
                 except (ValueError,TypeError,AttributeError,OverflowError):
                     return None
                 parent,quote=_tweet_context(preview)
                 if any(p.get("truncated") for p in (preview,parent,quote) if p):
-                    return None
+                    if for_example:return None
+                    raise _EvidenceUnavailable("classifier_text_limit")
+                photo_only=not for_example and _photo_only(node,preview)
                 if preview["is_reply"]:
                     coverage="retained focal reply and exact immediate parent" if parent else "retained focal reply"
                 else:
@@ -823,13 +850,17 @@ def _source_text(value,metadata: dict,limit: int,*,for_example: bool=False) -> d
         evidence_text=" ".join(p["text"] for p in (preview,parent,quote) if p)
     meaningful=re.sub(r"https?://\S+","",evidence_text).strip()
     sufficient=bool(text.strip()) if for_example else bool(meaningful) if preview else len(meaningful)>=12
-    if not sufficient or len(text.encode("utf-8"))>limit:
+    if not sufficient and not photo_only:
+        return None
+    if len(text.encode("utf-8"))>limit:
+        if not for_example:raise _EvidenceUnavailable("classifier_text_limit")
         return None
     return {"title":str(metadata.get("title",""))[:2048],
             "authors":[str(a)[:256] for a in metadata.get("authors",[])[:16]] or
                 ([preview["author"] or preview["handle"]] if preview else []),
             "published_at":metadata.get("published_at") or (preview["published_at"] if preview else None),"coverage":coverage,"text":text,
-            **({"tweet_preview":preview} if preview else {})}
+            **({"tweet_preview":preview} if preview else {}),
+            **({"photo_only":True} if photo_only else {})}
 
 
 def _schema(profiles: tuple[tuple[str,...],...]=(DIMENSIONS,)) -> dict:
@@ -926,6 +957,8 @@ def _finish(db,collection,principal,entry,policy,config,now,judgment=None,reason
     # Explicit selection only releases the prior-review hold for a confident
     # rejection. Never grant automatic archival or forwarding permission.
     if entry.get("selected_filter") and not stale and not reason and effective["relevance"]["label"]=="irrelevant":
+        outcome="filter"
+    if reason=="photo_only" and not stale and (policy.admission=="automatic" or entry.get("selected_filter")):
         outcome="filter"
     changed=db.execute("""UPDATE admission_decisions SET finished_at=?,proposed=?,effective=?,rationale=?,outcome=?,reason=?
         WHERE collection=? AND actor=? AND request_id=? AND outcome IS NULL""",
@@ -1074,7 +1107,7 @@ def assess_steps(library,collection: str,principal: str,plan: dict,entries: list
     audit_identities={}
     feedback_by_author={}
 
-    def settle(entry,policy,reason,code,*,stale=False,prior=None):
+    def settle(entry,policy,reason,code,*,stale=False,prior=None,evidence=None):
         fence()
         now=clock()
         with db:
@@ -1084,7 +1117,10 @@ def assess_steps(library,collection: str,principal: str,plan: dict,entries: list
                 db.execute("""UPDATE admission_runs SET state='uncertain',finished_at=?,error_code=?
                     WHERE collection=? AND id=? AND state='running'""",
                     (_stamp(now),code,collection,prior["run_id"]))
-            _finish(db,collection,principal,entry,policy,config,now,reason=code,stale=stale)
+            outcome=_finish(db,collection,principal,entry,policy,config,now,reason=code,stale=stale)
+            if evidence is not None:
+                _capture_audit(db,collection,principal,entry,policy,None,evidence,outcome,now,
+                               audit_identities[entry["request_id"]])
 
     for entry in entries:
         if still_current is not None and not still_current(entry):
@@ -1114,6 +1150,9 @@ def assess_steps(library,collection: str,principal: str,plan: dict,entries: list
         try:
             value=load(entry)
             evidence=_source_text(value,entry["metadata"],config.max_item_bytes)
+        except _EvidenceUnavailable as exc:
+            settle(entry,policy,reason,str(exc))
+            continue
         except (ValueError,TypeError,ET.ParseError,UnicodeError):
             evidence=None
         if evidence is None:
@@ -1127,6 +1166,9 @@ def assess_steps(library,collection: str,principal: str,plan: dict,entries: list
                 identities.append(hint)
         audit_identities[entry["request_id"]]=(sorted({identity_digest(identity) for identity in identities}),
             "markdown" if isinstance(value,DocumentPacket) else "text")
+        if evidence.get("photo_only"):
+            settle(entry,policy,reason,"photo_only",evidence=evidence)
+            continue
         pending.append((entry,policy,reason,evidence))
 
     # A revision is an exact custody input, not necessarily a new model input.
@@ -1596,17 +1638,24 @@ def classify_staged_steps(library,actor: Actor,collection: str,items: list[tuple
                     if policy.archive=="all":
                         result.reason="archive_all_bypasses_classifier"
                         continue
-                    loaded=staging._classification_input(row)
+                    loaded=yield from staging._classification_input_steps(row)
+                    latest_row=staging._row(collection,candidate)
+                    if latest_row["revision"]!=version or latest_row["state"]!="inbox":
+                        result.reason="candidate_changed"
+                        continue
                     if loaded is None:
                         result.reason="insufficient_evidence"
                         continue
                     value,metadata,identity,format=loaded
-                    # Native prepared tweet Markdown can include an ancestor
-                    # chain. Classify only the verified retained timeline record.
-                    if identity is None or (format=="markdown" and identity.namespace=="tweet_status"):
+                    # Only the native article renderer produces a standalone
+                    # body. Ordinary tweet Markdown can contain a whole thread.
+                    from docsrc.acquisition.x_article import NATIVE_ARTICLE
+                    if identity is None or (format=="markdown" and identity.namespace=="tweet_status"
+                            and value.provenance.producer!=NATIVE_ARTICLE):
                         result.reason="insufficient_evidence"
                         continue
-                    evidence=_source_text(value,metadata,config.max_item_bytes) if identity.namespace=="tweet_status" else None
+                    evidence=(_source_text(value,metadata,config.max_item_bytes,for_example=True)
+                              if identity.namespace=="tweet_status" and format=="text" else None)
                     reply=reply_criteria if evidence and evidence.get("tweet_preview",{}).get("is_reply") else None
                     selected_filter=selected and reclassify and hold=="prior_review"
                     if reclassify:
@@ -1623,7 +1672,7 @@ def classify_staged_steps(library,actor: Actor,collection: str,items: list[tuple
                     document_kind=(classify_packet(value,identity.namespace) if isinstance(value,DocumentPacket)
                         else staging._request_kind({"profile":value.profile,"locator":value.locator,
                             "file":{"name":value.file.name} if value.file else None}))
-                    entries.append({"document_kind":document_kind,"binding":fingerprint([candidate,version,row["input_payload"]]),
+                    entries.append({"document_kind":document_kind,"binding":fingerprint([candidate,version,row["input_payload"],row["prepared_payload"]]),
                         "kind":"staged","staged":{"candidate_id":candidate,"revision":version},
                         "candidate_id":candidate,"request_id":request_id,"selected_filter":selected_filter,
                         "identity":{"namespace":identity.namespace,
@@ -1633,7 +1682,7 @@ def classify_staged_steps(library,actor: Actor,collection: str,items: list[tuple
                         **({"reply_criteria":reply} if reply else {})})
                     values[request_id]=value
                     expected[candidate]=version
-                except (CoreError,ValueError,TypeError,UnicodeError):
+                except (CoreError,OSError,ValueError,TypeError,UnicodeError):
                     result.reason="staged_input_unavailable"
                     continue
             def fence():
@@ -1670,7 +1719,7 @@ def classify_staged_steps(library,actor: Actor,collection: str,items: list[tuple
                 result.attempt=(principal,request)
                 row=staging._row(collection,candidate)
                 result.reason=decision["reason"]
-                if not decision["proposed"]:
+                if not decision["proposed"] and decision["outcome"]!="filter":
                     with db:
                         db.execute("""UPDATE stage_candidates SET revision=revision+1
                             WHERE collection=? AND id=? AND revision=? AND state='inbox'""",
@@ -1881,6 +1930,16 @@ def inbox_results(library,actor: Actor,collection: str,results: list[InboxResult
                             "metadata":metadata},source,None,body_format)
                     else:
                         evidence={"title":metadata.get("title"),"source_url":metadata.get("source_url")}
+                        if isinstance(value,DocumentPacket) and len(value.markdown)>65536:
+                            text=value.markdown.decode("utf-8")
+                            evidence.update(excerpt=text[:AUDIT_EXCERPT_CHARS],truncated=len(text)>AUDIT_EXCERPT_CHARS,
+                                            format=body_format)
+                        if identity.namespace=="tweet_status" and isinstance(value,AcquisitionRequest):
+                            from .staging import timeline_record_preview
+                            raw=next((a.data for a in value.evidence if a.role=="tweet_record"),None)
+                            observations={a.name:a.data for a in value.observation_assets}
+                            if raw and (preview:=timeline_record_preview(raw,observations,value.locator,detail=False)):
+                                evidence["tweet_preview"],evidence["truncated"]=_bounded_tweet_preview(preview)
             except (CoreError,OSError,ValueError,KeyError,TypeError,UnicodeError,ET.ParseError):
                 item["preview_error"]="staged_input_unavailable"
         if evidence:

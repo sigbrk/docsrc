@@ -126,7 +126,11 @@ def timeline_post_preview(node: object,observations: dict[str,bytes],*,expected_
 
 
 def _timeline_record(directory: Path, request: dict) -> bytes | None:
-    if request.get("profile")!="tweet":
+    from docsrc.acquisition.dispatch import url_profile
+    profile=request.get("profile")
+    if profile=="auto" and request.get("locator"):
+        profile=url_profile(request["locator"])
+    if profile!="tweet":
         return None
     from docsrc.acquisition.tweet_timeline import MAX_RECORD_BYTES
     records=[entry for entry in request["evidence"]
@@ -137,23 +141,48 @@ def _timeline_record(directory: Path, request: dict) -> bytes | None:
     return verify(directory/record["sha256"],record["sha256"],record["size"])
 
 
-def _timeline_preview(directory: Path, request: dict, *, detail: bool) -> dict | None:
-    """Present already retained tweet evidence without acquisition or writes."""
-    from docsrc.acquisition.tweet_identity import live_status_id
+def _timeline_observations(directory: Path, request: dict, prepared=None) -> dict[str,bytes]:
+    """Read only bounded status records. A later acquisition can supply the article body."""
     from docsrc.acquisition.tweet_timeline import MAX_RECORD_BYTES
-    from docsrc.acquisition.x_article import ARTICLE_OBSERVATION, article_text, focal_article_id, observed_article
-    raw=_timeline_record(directory,request)
-    if raw is None:
-        return None
+    from docsrc.acquisition.x_article import ARTICLE_OBSERVATION, ARTICLE_RETRIEVED, NATIVE_ARTICLE
     observations={}
     for entry in request.get("observation_assets",[]):
         if (entry["role"]=="provider_record" and entry["name"] in {"reply-focal.json","reply-parent.json",ARTICLE_OBSERVATION}
                 and 0<entry["size"]<=MAX_RECORD_BYTES):
             observations[entry["name"]]=verify(directory/entry["sha256"],entry["sha256"],entry["size"])
+    if prepared:
+        folder,packet=prepared
+        if packet["provenance"]["producer"]==NATIVE_ARTICLE:
+            for entry in packet["observation_assets"]:
+                if ((entry["role"],entry["name"])==("provider_record",ARTICLE_RETRIEVED)
+                        and 0<entry["size"]<=MAX_RECORD_BYTES):
+                    # The shared observed_article check still requires the exact
+                    # focal status, author and attached article identifier.
+                    observations[ARTICLE_OBSERVATION]=verify(folder/entry["sha256"],entry["sha256"],entry["size"])
+    return observations
+
+
+def _timeline_preview(directory: Path, request: dict, *, detail: bool, prepared=None) -> dict | None:
+    """Present already retained tweet evidence without acquisition or writes."""
+    raw=_timeline_record(directory,request)
+    if raw is None:
+        return None
+    observations=_timeline_observations(directory,request,prepared)
+    result=timeline_record_preview(raw,observations,request["locator"],detail=detail)
+    if result:
+        result["media_mode"]=request["tweet_media"]
+        result["include_thread"]=request["tweet_thread"]
+    return result
+
+
+def timeline_record_preview(raw: bytes,observations: dict[str,bytes],locator: str,*,detail: bool) -> dict | None:
+    """Present a verified status even when the attached article cannot be classified."""
+    from docsrc.acquisition.tweet_identity import live_status_id
+    from docsrc.acquisition.x_article import ARTICLE_OBSERVATION, article_text, focal_article_id, observed_article
     try:
         focal=json.loads(raw)
         limit=32768 if detail else 8192
-        result=timeline_post_preview(focal,observations,expected_id=live_status_id(request["locator"]),
+        result=timeline_post_preview(focal,observations,expected_id=live_status_id(locator),
             focal_limit=limit,context_limit=8192)
         if (article_id:=focal_article_id(focal)):
             evidence=(Artifact("provider_record",ARTICLE_OBSERVATION,"application/json",observations[ARTICLE_OBSERVATION]),) if ARTICLE_OBSERVATION in observations else ()
@@ -166,8 +195,6 @@ def _timeline_preview(directory: Path, request: dict, *, detail: bool) -> dict |
                 result.pop("reply_to",None)
     except (ValueError,TypeError,AttributeError,OverflowError):
         return None
-    result["media_mode"]=request["tweet_media"]
-    result["include_thread"]=request["tweet_thread"]
     return result
 
 
@@ -204,23 +231,10 @@ def _prepared_tweet_media(directory: Path, packet: dict) -> list[dict]:
     return []
 
 
-def _prepared_reply_preview(directory: Path,plan: dict,timeline: dict|None=None) -> dict|None:
-    """Reuse verified native response artifacts for a single prepared tweet.
-
-    Read at most four MiB of existing JSON on the detail path, and expose
-    only the focal post and its exact immediate parent. Never use an
-    adjacent thread element as a guessed parent.
-    """
-    from docsrc.acquisition.tweet_timeline import MAX_RECORD_BYTES,_resolved_reference,reply_reference,validate_reply_parent,validate_status
+def _prepared_tweet_nodes(directory: Path, packet: dict) -> dict:
+    """Index at most four MiB of verified native responses by exact status ID."""
+    from docsrc.acquisition.tweet_timeline import MAX_RECORD_BYTES,validate_status
     from docsrc.acquisition.tweet_identity import live_node_id
-    if plan["kind"]!="packets" or len(plan["packets"])!=1:
-        return None
-    packet=plan["packets"][0]
-    identity=packet["identity"]
-    if identity["namespace"]!="tweet_status" or packet["provenance"]["producer"]!="native-tweet-fetch":
-        return None
-    if timeline is not None and (not (timeline.get("is_reply") or timeline.get("reply_to")) or (timeline.get("reply_to") or {}).get("post")):
-        return None
     nodes={}
     remaining=4*MAX_RECORD_BYTES
     for entry in packet["assets"]:
@@ -250,6 +264,67 @@ def _prepared_reply_preview(directory: Path,plan: dict,timeline: dict|None=None)
                     pass
         except (ValueError,TypeError,UnicodeError):
             pass
+    return nodes
+
+
+def _tweet_classification_input(directory: Path, request: dict, prepared):
+    """Rebuild the verified focal record, never a rendered Markdown thread."""
+    from docsrc.acquisition.tweet_identity import live_status_id
+    from docsrc.acquisition.tweet_timeline import MAX_RECORD_BYTES, reply_reference, validate_status
+    from docsrc.acquisition.x_article import ARTICLE_OBSERVATION, NATIVE_ARTICLE
+    sid=live_status_id(request["locator"])
+    identity=DocumentIdentity("tweet_status",sid)
+    if prepared and prepared[1]["identity"]!=asdict(identity):
+        raise IntegrityError("prepared tweet identity changed")
+    raw=_timeline_record(directory,request)
+    observations=_timeline_observations(directory,request,prepared)
+    if raw is None and prepared:
+        folder,packet=prepared
+        producer=packet["provenance"]["producer"]
+        if producer not in {"native-tweet-fetch",NATIVE_ARTICLE}:
+            return None
+        retained={"profile":"tweet","evidence":packet["observation_assets"],
+                  "observation_assets":packet["observation_assets"]}
+        raw=_timeline_record(folder,retained)
+        observations={**_timeline_observations(folder,retained),**observations}
+        if raw is None and producer==NATIVE_ARTICLE:
+            raw=observations.get(ARTICLE_OBSERVATION)
+            # A direct status fetch can supply the complete article in its
+            # first response. In that case there is no follow-up status asset.
+            if (raw is None and packet["coverage"]=="full_text" and
+                    live_status_id(packet["metadata"]["source_url"])==sid and
+                    packet["markdown"]["size"]<=MAX_RECORD_BYTES):
+                article=decode_packet(folder,{**packet,"assets":[],"observation_assets":[]})
+                return article,packet["metadata"],identity,"markdown"
+        elif raw is None:
+            nodes=_prepared_tweet_nodes(folder,packet)
+            if sid in nodes:
+                raw=json.dumps(nodes[sid],ensure_ascii=False).encode()
+                parent=reply_reference(nodes[sid])
+                if parent and parent["id"] in nodes:
+                    observations["reply-parent.json"]=json.dumps(nodes[parent["id"]],ensure_ascii=False).encode()
+    if raw is None:
+        return None
+    validate_status(json.loads(raw),expected_id=sid)
+    value=AcquisitionRequest(request["locator"],"tweet",
+        evidence=(Artifact("tweet_record","timeline-content.json","application/json",raw),),
+        observation_assets=tuple(Artifact("provider_record",name,"application/json",data)
+                                 for name,data in observations.items()))
+    return value,{"source_url":value.locator},identity,"text"
+
+
+def _prepared_reply_preview(directory: Path,plan: dict,timeline: dict|None=None) -> dict|None:
+    """Expose only the focal post and its exact immediate parent."""
+    from docsrc.acquisition.tweet_timeline import _resolved_reference,reply_reference,validate_reply_parent
+    if plan["kind"]!="packets" or len(plan["packets"])!=1:
+        return None
+    packet=plan["packets"][0]
+    identity=packet["identity"]
+    if identity["namespace"]!="tweet_status" or packet["provenance"]["producer"]!="native-tweet-fetch":
+        return None
+    if timeline is not None and (not (timeline.get("is_reply") or timeline.get("reply_to")) or (timeline.get("reply_to") or {}).get("post")):
+        return None
+    nodes=_prepared_tweet_nodes(directory,packet)
     focal=nodes.get(identity["external_id"])
     if timeline is not None:
         result=timeline
@@ -990,7 +1065,8 @@ class Staging:
             if row["input_payload"] and row["input_payload"]!=row["prepared_payload"]:
                 original, input_plan=self._payload(row,"input_payload")
                 if input_plan["kind"]=="request":
-                    timeline=_timeline_preview(original,input_plan["request"],detail=preview)
+                    prepared=(directory,plan["packets"][0]) if len(plan["packets"])==1 else None
+                    timeline=_timeline_preview(original,input_plan["request"],detail=preview,prepared=prepared)
                     if timeline is not None:
                         result["tweet_preview"]=timeline
             if preview:
@@ -1432,15 +1508,28 @@ class Staging:
         return self._private_examples(collection,kind,author_key,"all",0)["items"]
 
     def _classification_input(self,row):
-        """Load only bounded verified text-bearing evidence, never media or new I/O."""
+        return run_inline(self._classification_input_steps(row))
+
+    def _classification_input_steps(self,row):
+        """Resolve owned manifests on the writer and read bounded X evidence on the file lane."""
         from docsrc.acquisition.identity_hint import acquisition_identity
         directory,plan=self._payload(row,"input_payload")
+        request=plan.get("request")
+        if plan["kind"]=="packets" and len(plan["packets"])==1:
+            packet=plan["packets"][0]
+            if packet["identity"]["namespace"]=="tweet_status":
+                request={"profile":"tweet","locator":packet["metadata"].get("source_url"),"evidence":[]}
+        if (request and request.get("locator") and request.get("profile") in {"tweet","auto"}
+                and self._request_kind(request)=="tweet"):
+            prepared=None
+            if row["prepared_payload"] and row["retrieval"]=="ready":
+                folder,output=self._payload(row,"prepared_payload")
+                if len(output["packets"])==1:prepared=(folder,output["packets"][0])
+            return (yield file_work.FileIO(lambda:_tweet_classification_input(directory,request,prepared)))
         if plan["kind"]=="request":
             request=plan["request"]
             def eligible(a):
-                return (a["role"],a["name"]) in {("tweet_record","timeline-content.json"),
-                    ("provider_record","item.xml"),("provider_record","reply-parent.json"),
-                    ("provider_record","reply-focal.json")} and 0<a["size"]<=65536
+                return (a["role"],a["name"])==("provider_record","item.xml") and 0<a["size"]<=65536
             evidence=[a for a in request["evidence"]+request["observation_assets"] if eligible(a)]
             if not request["locator"] or not evidence or sum(a["size"] for a in evidence)>65536:
                 return None
