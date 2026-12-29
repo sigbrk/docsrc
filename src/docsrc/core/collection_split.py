@@ -222,6 +222,9 @@ PROJECTED_ROWS = {
     "observation_artifacts": "(actor, request_id) NOT IN (SELECT actor, id FROM excluded_requests)",
     "acquisition_requests": "(actor, id) NOT IN (SELECT actor, id FROM excluded_requests)",
     "acquisition_groups": "(actor, id) NOT IN (SELECT actor, id FROM excluded_requests)",
+    "capture_seen": "digest NOT IN (SELECT digest FROM excluded_identities) AND "
+                    "(actor, request_id) NOT IN (SELECT actor, id FROM excluded_requests UNION "
+                    "SELECT actor,id FROM excluded_audit)",
     "capture_requests": "(actor, core_id) NOT IN (SELECT actor, id FROM excluded_requests) "
                         "AND (delivery_event_id IS NULL OR delivery_event_id IN (SELECT id FROM retained_events))",
     "capture_archive_forwards": "(actor,capture_id) IN (SELECT actor,capture_id FROM capture_requests "

@@ -90,6 +90,10 @@ class CollectionSplitTest(unittest.TestCase):
                                          author="Other Writer", request="update-legacy", producer="native", tags=("manual/empty",))
             native_history = self._save(library, "native", body="First revision")
             native = self._save(library, "native", body="Second revision", request="second", tags=("manual/live",))
+            with db:
+                db.executemany("INSERT INTO capture_seen VALUES ('reference','probe',?,?,?)",
+                    [(key, identity_digest(packet(key, "fixture").identity), NOW.isoformat())
+                     for key in ("legacy-drop", "legacy-keep")])
             self.assertEqual(updated_legacy.document_id, legacy_drop.document_id)
             self.assertEqual(native.document_id, native_history.document_id)
             topic = Topic("a" * 32, "research/liquidity", "Liquidity", "Description")
@@ -175,6 +179,8 @@ class CollectionSplitTest(unittest.TestCase):
             library = Library(copy, db)
             self.assertEqual({r[0] for r in db.execute("SELECT id FROM documents")},
                              {legacy_keep.document_id, native.document_id})
+            self.assertEqual([r[0] for r in db.execute("SELECT request_id FROM capture_seen WHERE actor='probe'")],
+                             ["legacy-keep"])
             self.assertEqual(len(library.versions(LOCAL_OWNER, native.document_id)), 2)
             self.assertEqual((copy.library / native.markdown_path).read_bytes(), before[Path(native.markdown_path)])
             self.assertEqual(Catalog(library).vocabulary(LOCAL_OWNER), ("manual/empty",))
