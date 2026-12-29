@@ -204,13 +204,16 @@ function showElapsed(startedAt?:number) {
     update();
     elapsedTimer=setInterval(update,1000);
 }
-const retrievalPhases=new Set<CapturePhase>(['acquiring','media','video_detected','captions','caption_track','caption_warning','preparing_audio','transcribing']);
 let captureStepsSignature='';
-function renderCaptureSteps(phases:CapturePhase[],phase?:CapturePhase,results:ReturnType<typeof videoSteps>=[]) {
+function renderCaptureSteps(phases:CapturePhase[],phase?:CapturePhase,results:ReturnType<typeof videoSteps>=[],message?:string) {
     const list=$('captureSteps');
-    const steps=phases.filter(value=>retrievalPhases.has(value));
-    const current=phase!==undefined&&phase===steps.at(-1);
-    const signature=JSON.stringify([steps,phase,results]);
+    const steps:Array<CapturePhase|'waiting'>=[];
+    if(message){
+        steps.push('waiting',...phases.filter(value=>value!=='preparing'||phase==='preparing'));
+        if(phase&&steps.at(-1)!==phase)steps.push(phase);
+    }
+    const current=!!message&&(!!phase||!phases.length);
+    const signature=JSON.stringify([steps,phase,results,message]);
     if(captureStepsSignature!==signature){
         captureStepsSignature=signature;
         list.replaceChildren(...steps.map((value,index)=>{
@@ -218,8 +221,9 @@ function renderCaptureSteps(phases:CapturePhase[],phase?:CapturePhase,results:Re
             const marker=document.createElement('span');
             marker.setAttribute('aria-hidden','true');
             const label=document.createElement('strong');
-            label.textContent=CAPTURE_PHASES[value].replace(/…$/,'');
             const last=index===steps.length-1;
+            const title=value==='waiting'?'Waiting for Docsrc':CAPTURE_PHASES[value];
+            label.textContent=(last&&current?message!:title).replace(/…$/,'');
             if(value==='caption_warning'){
                 row.dataset.tone='warn';
                 marker.textContent='!';
@@ -256,7 +260,6 @@ function renderCaptureSteps(phases:CapturePhase[],phase?:CapturePhase,results:Re
         list.hidden=!steps.length&&!results.length;
         if(!list.hidden)requestAnimationFrame(()=>{list.scrollTop=list.scrollHeight;});
     }
-    hide('captureWait',!!steps.length||!!results.length);
     return current;
 }
 function renderProgress(entries=state.pendingCaptures??[]) {
@@ -274,7 +277,8 @@ function renderProgress(entries=state.pendingCaptures??[]) {
     }
     if(receipt&&!receipt.rejected&&results.length)text('capturePhase',receipt.outcome.label+' · Video and captions');
     const inLadder=renderCaptureSteps(aggregate?[]:current?.progress?.phases??[],
-        aggregate?undefined:current?.progress?.phase,results);
+        aggregate?undefined:current?.progress?.phase,results,
+        aggregate?undefined:current?.message);
     if (current) {
         const concurrent=count>1?' · +'+(count-1)+' active':'';
         const message=aggregate?count+' captures in progress · See Pending submissions':current.message+concurrent;

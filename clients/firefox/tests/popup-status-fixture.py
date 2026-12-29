@@ -71,7 +71,7 @@ with sync_playwright() as pw:
     assert messages.count('popupState') == messages.count('target') == messages.count('refreshConnection') == messages.count('refresh') == 1, messages
     expect(page.locator('#tags')).to_be_visible()
     expect(page.locator('#note')).to_be_visible()
-    expect(page.locator('#note')).to_have_accessible_description(re.compile('Forward includes it'))
+    expect(page.locator('#note')).to_have_accessible_description(re.compile('Forward and Save & forward share it'))
     expect(page.get_by_text('Save and Stage keep this private.', exact=False)).to_have_count(0)
     bookmark=page.locator('#annotations #bookmarkOnSave')
     expect(bookmark).to_be_visible()
@@ -86,13 +86,19 @@ with sync_playwright() as pw:
         };
         setPending([fixtureCapture]);
     }""")
-    expect(page.locator('#captureSteps')).to_be_hidden()
-    page.wait_for_function("""() => document.querySelector('.meter-fill').getAnimations()
-        .some(animation=>animation.playState==='running' && animation.currentTime>0)""")
-    transform=page.locator('.meter-fill').evaluate('el => getComputedStyle(el).transform')
-    page.wait_for_function('before => getComputedStyle(document.querySelector(".meter-fill")).transform!==before', arg=transform)
+    expect(page.locator('#captureSteps [aria-current=step] strong')).to_have_text('Waiting for Docsrc')
+    expect(page.locator('#captureOperation')).to_have_text('Save and bookmark')
+    expect(page.locator('#captureProgress progress')).to_have_count(0)
+    for phase, label in [('saving','Saving to library'),('forwarding','Queuing for forwarding')]:
+        page.evaluate("""([phase,label])=>{
+            fixtureCapture.progress.phase=phase;
+            fixtureCapture.progress.phases=['preparing',phase];
+            fixtureCapture.message=label+'…';
+            setPending([fixtureCapture]);
+        }""",[phase,label])
+        expect(page.locator('#captureSteps strong')).to_have_text(['Waiting for Docsrc',label])
+        expect(page.locator('#captureSteps [aria-current=step] strong')).to_have_text(label)
     page.emulate_media(reduced_motion='reduce')
-    page.wait_for_function('() => !document.querySelector(".meter-fill").getAnimations().length')
     page.set_viewport_size({"width":300,"height":300})
     page.evaluate("""() => {
         fixtureCapture.progress.phase='transcribing';
@@ -104,11 +110,10 @@ with sync_playwright() as pw:
     expect(page.locator('#captureSteps [aria-current=step] strong')).to_have_text('Transcribing with Whisper')
     expect(page.locator('#captureSteps [aria-current=step]')).to_be_in_viewport()
     expect(page.locator('#captureSteps strong')).to_have_text([
-        'Retrieving source','Looking for captions','Downloading media',
+        'Waiting for Docsrc','Retrieving source','Looking for captions','Downloading media',
         'Preparing audio for Whisper','Transcribing with Whisper'])
-    expect(page.locator('#captureSteps [data-tone=good]')).to_have_count(4)
+    expect(page.locator('#captureSteps [data-tone=good]')).to_have_count(5)
     expect(page.locator('#captureOperation')).to_have_text('Save and bookmark')
-    expect(page.locator('#captureWait')).to_be_hidden()
     assert page.evaluate("document.documentElement.scrollWidth===innerWidth")
     assert page.locator('#captureSteps').evaluate("""list => {
         const rows=[...list.children];
@@ -145,7 +150,8 @@ with sync_playwright() as pw:
     assert messages.count('captureTags')==1
     expect(page.locator('#stageSubmit')).to_have_text('Send to staging')
     page.locator('#stageSubmit').click()
-    expect(page.locator('#sourcePanel')).to_be_hidden()
+    expect(page.locator('#notice')).to_have_text('Capture submitted.')
+    expect(page.locator('#note')).to_have_value('')
     assert messages[-1]=='submit',messages
     browser.close()
-print('Offline popup fixture passed: bookmark placement, live steps, motion preferences, preserved draft and receipt refresh (Chromium).')
+print('Offline popup fixture passed: bookmark placement, progress ladder, preserved draft and receipt refresh (Chromium).')
