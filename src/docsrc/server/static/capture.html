@@ -399,6 +399,7 @@
 <label>Receive <select id="consumer-filter" aria-label="Receive"><option value="all_admitted">All forwarded documents</option><option value="relevant">Relevant documents</option><option value="time_sensitive">Relevant and time-sensitive</option><option value="archived">Archived documents only</option></select></label>
 <label>Maximum queue age (days) <input id="consumer-ttl" type="number" min="0.000011574074074074073" max="365" step="any" placeholder="No expiry"></label>
 <label class="consumer-check"><input id="consumer-horizon" type="checkbox"> Expire stale time-sensitive posts only</label>
+<label class="consumer-check"><input id="consumer-source-metadata" type="checkbox" checked> Share source metadata</label>
 <div class="toolbar"><button class="primary" type="submit">Create subscription</button></div>
 </form>
 <div id="consumer-list" class="rows"></div>

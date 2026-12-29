@@ -234,17 +234,18 @@ including those offered by current backfill, keep their original content.
 
 ### Optional source context
 
-After upgrading to registry v42, set `DOCSRC_SOURCE_CONTEXT_SUBSCRIPTIONS`
-in the Docsrc service environment to a comma-separated list of exact subscription
-IDs and restart the service. Default is empty. This grants access to **all source
-profiles in each selected collection**, including private monitoring reasons.
-Use a dedicated subscription and required authentication on shared networks.
-Trusted mode grants access to reachable native clients with the subscription ID.
-Grants stay on the host across transfers. Remove the ID and restart to stop future
-sharing. Previous recipients may retain snapshots. Never include a publisher
-subscription unless it may receive these private data.
+**Share source metadata** is on by default for new and existing subscriptions
+in registry v43. DSys requests it automatically. To turn sharing off for one
+subscription, open **Consumers → Delivery settings**, clear **Share source
+metadata** and choose **Save delivery settings**. The next request uses the
+saved setting. It travels with the subscription on collection transfer.
 
-Clients opt in with `X-Docsrc-Source-Context: 1`. Only granted clients see
+Sharing covers the collection's source directory, including monitoring reasons.
+It does not change the delivery filter, queue, or recorded event headers.
+The owner API accepts `share_source_metadata` on creation and settings updates.
+Omitting the field on update keeps the current value.
+
+Compatible clients send `X-Docsrc-Source-Context: 1`. When sharing is on they see
 `source_directory: "v1"` on capabilities. Normal installation, authentication
 and active-subscription checks apply. GET `/source-directory` returns
 `SourceDirectory/v1` in schema, installation_id, subscription_id, collection,

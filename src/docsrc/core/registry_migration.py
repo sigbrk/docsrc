@@ -17,8 +17,8 @@ from .filesystem import fsync_dir
 from .installation import Installation, normalized_root, require_migration_ready, writer_lock
 from .schema import SCHEMA, SCHEMA_VERSION, SOURCE_RESEARCH_PRIORITY_COLUMN
 
-SOURCE_VERSIONS = (13, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41)
-TARGET_VERSION = 42
+SOURCE_VERSIONS = (13, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42)
+TARGET_VERSION = 43
 SOURCE_TIME_OBJECTS = ("source_modifications", "source_revision_time")
 INBOX_HISTORY_OBJECTS = ("inbox_classification_runs", "inbox_classification_items", "inbox_classification_outcomes")
 CANDIDATE_INDEXES = ("stage_requests_candidate", "review_requests_candidate", "delivery_ext_intakes_candidate")
@@ -80,7 +80,8 @@ def _schemas() -> tuple[dict[int, dict], dict]:
         target = _objects(fresh)
     # Reconstruct the exact previous subscription DDL solely for offline
     # upgrades. The ordinary runtime has one subscription table and contract.
-    v41 = {name: obj for name, obj in target.items() if name not in SOURCE_TIME_OBJECTS}
+    v42 = {name: obj for name, obj in target.items() if name != "consumer_source_opt_out"}
+    v41 = {name: obj for name, obj in v42.items() if name not in SOURCE_TIME_OBJECTS}
     v40 = {name: obj for name, obj in v41.items() if name not in INBOX_HISTORY_OBJECTS}
     v39 = {name: obj for name, obj in v40.items() if name not in CANDIDATE_INDEXES}
     v38 = {name: obj for name, obj in v39.items() if not name.startswith("capture_seen")}
@@ -159,7 +160,7 @@ def _schemas() -> tuple[dict[int, dict], dict]:
     sql = sql.replace("role IN ('capture','reader') AND collection IS NOT NULL",
                       "role='capture' AND collection IS NOT NULL")
     old["service_credentials"] = kind, table, sql
-    return {13: old, 15: v15, 16: v16, 17: v17, 18: v18, 19: v19, 20: v20, 21: v21, 22: v22, 23: v23, 24: v24, 25: v25, 26: v26, 27: v27, 28: v28, 29: v29, 30: v30, 31: v31, 32: v32, 33: v33, 34: v34, 35: v35, 36: v36, 37: v37, 38: v38, 39: v39, 40: v40, 41: v41}, target
+    return {13: old, 15: v15, 16: v16, 17: v17, 18: v18, 19: v19, 20: v20, 21: v21, 22: v22, 23: v23, 24: v24, 25: v25, 26: v26, 27: v27, 28: v28, 29: v29, 30: v30, 31: v31, 32: v32, 33: v33, 34: v34, 35: v35, 36: v36, 37: v37, 38: v38, 39: v39, 40: v40, 41: v41, 42: v42}, target
 
 
 def _check(db: sqlite3.Connection) -> None:
@@ -761,7 +762,9 @@ def _migrate(db: sqlite3.Connection, state: Path, path: Path, *,
         report["changes"].append("isolate retained connector batches by watched source")
     if version<36:
         report["changes"].append("store explicit source links for library bylines")
-    report["changes"].append("record future monitored source revision times")
+    report["changes"].append("share source metadata by default with per-subscription settings")
+    if version < 42:
+        report["changes"].append("record future monitored source revision times")
     if version < 41:
         report["changes"].append("retain recent Inbox classification results per collection")
     if version < 40:
@@ -866,8 +869,10 @@ def _migrate(db: sqlite3.Connection, state: Path, path: Path, *,
         if version < 41:
             for name in INBOX_HISTORY_OBJECTS:
                 db.execute(target[name][2])
-        for name in SOURCE_TIME_OBJECTS:
-            db.execute(target[name][2])
+        if version < 42:
+            for name in SOURCE_TIME_OBJECTS:
+                db.execute(target[name][2])
+        db.execute(target["consumer_source_opt_out"][2])
         if version < 39:
             for name, (_, _, sql) in target.items():
                 if name.startswith("capture_seen"):

@@ -184,7 +184,7 @@ WHOLE_COLLECTION = {
     "sources", "source_modifications", "source_endpoints", "endpoint_profiles", "source_library_bylines", "connector_instances", "connector_runtime", "connector_items",
     "semantic_taxonomies", "semantic_topics", "semantic_jobs", "semantic_schedules",
     "semantic_taxonomy_proposals", "semantic_review_settings", "semantic_provisional_topics",
-    "admission_settings", "admission_runs", "consumer_subscriptions", "delivery_ext_retention", "delivery_waiting_limits",
+    "admission_settings", "admission_runs", "consumer_subscriptions", "consumer_source_opt_out", "delivery_ext_retention", "delivery_waiting_limits",
     "suppressed_identities", "suppressed_acquisitions", "revoked_requests", "deletion_operations",
 }
 
@@ -266,7 +266,7 @@ UNFINISHED = {
     "replacement_cleanup": "unfinished save cleanup",
     "semantic_note_intents": "unfinished semantic note publication",
 }
-SERVER_ARCHIVE_ONLY = {"collection_storage", "collection_lineage", "consumer_subscriptions",
+SERVER_ARCHIVE_ONLY = {"collection_storage", "collection_lineage", "consumer_subscriptions", "consumer_source_opt_out",
                        "consumer_deliveries", "delivery_ext_offers"}
 
 

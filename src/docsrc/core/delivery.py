@@ -10,7 +10,6 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
-import os
 import re
 import secrets
 import sqlite3
@@ -565,7 +564,7 @@ def _view(db: sqlite3.Connection, row: sqlite3.Row) -> dict:
     if expired:
         counts["expired"]=expired
         counts["revoked"]=max(0,counts.get("revoked",0)-expired)
-    return {**dict(row),"profile":PROFILE,
+    return {**dict(row),"profile":PROFILE,"share_source_metadata":shares_sources(db,row["id"]),
             "horizon_seconds":json.loads(row["horizon_seconds"]) if row["horizon_seconds"] else None,
             "counts":counts,"credential_configured":bool(db.execute(
         "SELECT 1 FROM consumer_credentials WHERE subscription_id=?",(row["id"],)).fetchone())}
@@ -588,8 +587,11 @@ def _validate_filter(filter,max_age_seconds,horizon_seconds):
 
 
 def create_subscription(library: Library, actor: Actor, collection: str, name: str,
-                        backfill: str, *, filter: str="all_admitted", max_age_seconds: int|None=None, horizon_seconds: dict|None=None) -> dict:
+                        backfill: str, *, filter: str="all_admitted", max_age_seconds: int|None=None, horizon_seconds: dict|None=None,
+                        share_source_metadata: bool=True) -> dict:
     _owner(library,actor,collection,write=True)
+    if type(share_source_metadata) is not bool:
+        raise ValueError("invalid source metadata setting")
     if not isinstance(name,str) or not NAME.fullmatch(name) or backfill not in {"from_now","current"}:
         raise ValueError("invalid consumer name or backfill policy")
     _validate_filter(filter,max_age_seconds,horizon_seconds)
@@ -597,7 +599,7 @@ def create_subscription(library: Library, actor: Actor, collection: str, name: s
     prior=db.execute("SELECT * FROM consumer_subscriptions WHERE collection=? AND name=?",
                      (collection,name)).fetchone()
     if prior:
-        if (prior["backfill"]!=backfill or prior["state"]=="revoked" or
+        if (shares_sources(db,prior["id"])!=share_source_metadata or prior["backfill"]!=backfill or prior["state"]=="revoked" or
                 prior["filter"]!=filter or prior["max_age_seconds"]!=max_age_seconds or
                 (json.loads(prior["horizon_seconds"]) if prior["horizon_seconds"] else None)!=horizon_seconds):
             raise Conflict("consumer name already bound; use a new name")
@@ -610,6 +612,7 @@ def create_subscription(library: Library, actor: Actor, collection: str, name: s
             (id,collection,name,state,backfill,revision,created_at,filter,max_age_seconds,horizon_seconds)
             VALUES (?,?,?,?,?,1,?,?,?,?)""",(id,collection,name,"active",backfill,now,
                 filter,max_age_seconds,json.dumps(horizon_seconds,sort_keys=True) if horizon_seconds else None))
+        _set_source_sharing(db,collection,id,share_source_metadata)
         if backfill=="current":
             for row in db.execute("""SELECT e.id FROM delivery_events e
                 JOIN documents s ON s.collection=e.collection AND s.id=e.document_id
@@ -622,7 +625,8 @@ def create_subscription(library: Library, actor: Actor, collection: str, name: s
     return _view(db,_subscription(db,id,collection))
 
 
-def configure_subscription(library,actor,collection,subscription,revision,*,filter,max_age_seconds=None,horizon_seconds=None):
+def configure_subscription(library,actor,collection,subscription,revision,*,filter,max_age_seconds=None,horizon_seconds=None,
+                           share_source_metadata: bool|None=None):
     """Prospective delivery configuration; previously recorded offers are immutable."""
     _owner(library,actor,collection,write=True)
     _validate_filter(filter,max_age_seconds,horizon_seconds)
@@ -634,6 +638,8 @@ def configure_subscription(library,actor,collection,subscription,revision,*,filt
         db.execute("""UPDATE consumer_subscriptions SET filter=?,max_age_seconds=?,horizon_seconds=?,revision=revision+1
             WHERE id=? AND collection=?""",(filter,max_age_seconds,
             json.dumps(horizon_seconds,sort_keys=True) if horizon_seconds else None,subscription,collection))
+        if share_source_metadata is not None:
+            _set_source_sharing(db,collection,subscription,share_source_metadata)
     return _view(db,_subscription(db,subscription,collection))
 
 
@@ -1216,17 +1222,26 @@ def version_delivery_state(db: sqlite3.Connection, collection: str, versions: tu
     return "not_configured"
 
 
-def shares_sources(subscription: str) -> bool:
-    """Host-local grant, intentionally excluded from portable collection state."""
-    return bool(subscription) and subscription in {
-        item.strip() for item in os.environ.get("DOCSRC_SOURCE_CONTEXT_SUBSCRIPTIONS", "").split(",")
-    }
+def shares_sources(db: sqlite3.Connection, subscription: str) -> bool:
+    return db.execute("""SELECT 1 FROM consumer_subscriptions s WHERE id=? AND NOT EXISTS
+        (SELECT 1 FROM consumer_source_opt_out WHERE subscription_id=s.id)""", (subscription,)).fetchone() is not None
+
+
+def _set_source_sharing(db, collection, subscription, enabled):
+    if type(enabled) is not bool:
+        raise ValueError("invalid source metadata setting")
+    if enabled:
+        db.execute("DELETE FROM consumer_source_opt_out WHERE collection=? AND subscription_id=?",
+                   (collection,subscription))
+    else:
+        db.execute("INSERT INTO consumer_source_opt_out VALUES (?,?) ON CONFLICT(subscription_id) DO NOTHING",
+                   (collection,subscription))
 
 
 def source_directory(library, subscription):
     from .source_directory import consumer_directory
 
-    if not shares_sources(subscription):
+    if not shares_sources(library.db,subscription):
         raise Conflict("source directory unavailable")
     collection = _active(library, subscription)["collection"]
     items = consumer_directory(library.db, collection)
@@ -1237,7 +1252,7 @@ def source_directory(library, subscription):
 
 def source_context(library, subscription, result):
     event = result.get("event")
-    if not shares_sources(subscription) or not event or event["kind"] != "accepted":
+    if not shares_sources(library.db,subscription) or not event or event["kind"] != "accepted":
         return None
     collection = _active(library, subscription)["collection"]
     return _assessment_record(library.db, collection, event["id"]).get("_source_context")

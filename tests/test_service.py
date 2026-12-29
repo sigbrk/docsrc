@@ -741,6 +741,18 @@ serve(state,0,authentication="required")
         self.assertEqual(caps["schema"],"DocsrcDelivery/v2")
         self.assertEqual(caps["profile"],"admitted-artifacts/v2")
         self.assertEqual(caps["subscription_id"],one["id"])
+        self.assertNotIn("source_directory",caps)
+        source_headers={"X-Docsrc-Source-Context":"1","X-Docsrc-Installation":caps["installation_id"]}
+        def directory_status(base,auth):
+            return self.http("GET",base+"/source-directory",headers=source_headers|auth)[0]
+        self.assertEqual(directory_status(base1,auth1),200)
+        setting="/api/v2/consumers/"+one["id"]+"/settings"
+        updated=self.owner_call("POST",setting,{"revision":one["revision"],"filter":one["filter"],"share_source_metadata":False})
+        self.assertFalse(updated["share_source_metadata"])
+        self.assertEqual(directory_status(base1,auth1),404)
+        self.assertEqual(directory_status(base2,auth2),200)
+        self.owner_call("POST",setting,{"revision":updated["revision"],"filter":one["filter"],"share_source_metadata":True})
+        self.assertEqual(directory_status(base1,auth1),200)
         pin={"X-Docsrc-Installation":caps["installation_id"]}
         self.assertEqual(self.http("POST",base1+"/pull",{},auth1)[0],409)
         unauthorized=envelope(context={"user_context":"This would disclose private context"})

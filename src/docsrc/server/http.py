@@ -198,6 +198,7 @@ class CollectionSplitInput(Strict):
 
 
 class ConsumerInput(Strict):
+    share_source_metadata: bool=True
     name: str=Field(pattern=r"^[a-z0-9][a-z0-9_-]{0,63}$")
     backfill: str=Field(pattern=r"^(from_now|current)$")
     filter: str="all_admitted"
@@ -206,6 +207,7 @@ class ConsumerInput(Strict):
 
 
 class ConsumerSettingsInput(Strict):
+    share_source_metadata: bool|None=None
     revision: int=Field(ge=1)
     filter: str
     max_age_seconds: int|None=Field(default=None,ge=1,le=365*86400)
@@ -614,7 +616,7 @@ class Handler(BaseHTTPRequestHandler):
             delivery.authorize_consumer(lib.db,subscription,trusted=app.authentication=="trusted",token=token)
         authorize()
         share=(self.headers.get_all("X-Docsrc-Source-Context")==["1"]
-               and delivery.shares_sources(subscription))
+               and delivery.shares_sources(lib.db,subscription))
         if action=="capabilities" and not post:
             caps={**delivery.capabilities(lib,subscription),"authentication":app.authentication}
             if share:
@@ -1242,7 +1244,8 @@ class Handler(BaseHTTPRequestHandler):
             if post:
                 m=self._model(ConsumerInput)
                 self._json(200,delivery.create_subscription(lib,actor,collection,m.name,m.backfill,
-                    filter=m.filter,max_age_seconds=m.max_age_seconds,horizon_seconds=m.horizon_seconds))
+                    filter=m.filter,max_age_seconds=m.max_age_seconds,horizon_seconds=m.horizon_seconds,
+                    share_source_metadata=m.share_source_metadata))
             else:
                 self._json(200,{"items":delivery.list_subscriptions(lib,actor,collection),"listener_origin":self.request_origin})
             return
@@ -1287,7 +1290,8 @@ class Handler(BaseHTTPRequestHandler):
         if consumer_settings and post:
             m=self._model(ConsumerSettingsInput)
             self._json(200,delivery.configure_subscription(lib,actor,collection,consumer_settings[1],m.revision,
-                filter=m.filter,max_age_seconds=m.max_age_seconds,horizon_seconds=m.horizon_seconds))
+                filter=m.filter,max_age_seconds=m.max_age_seconds,horizon_seconds=m.horizon_seconds,
+                share_source_metadata=m.share_source_metadata))
             return
         consumer_control=re.fullmatch(r"/api/v2/consumers/("+HEX+r")/actions",path)
         if consumer_control and post:

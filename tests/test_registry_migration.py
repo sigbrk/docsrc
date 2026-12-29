@@ -28,7 +28,12 @@ V23 = (Path(__file__).parent / "fixtures" / "registry_v23.sql").read_text()
 NOW = "2026-01-01T00:00:00+00:00"
 
 
+def schema_v42(db):
+    db.execute("DROP TABLE consumer_source_opt_out")
+
+
 def schema_v41(db):
+    schema_v42(db)
     db.execute("DROP TRIGGER source_revision_time")
     db.execute("DROP TABLE source_modifications")
 
@@ -706,6 +711,24 @@ class RegistryMigrationTest(unittest.TestCase):
         with open_installation(self.state) as (_, db):
             self.assertEqual([tuple(row) for row in db.execute("SELECT * FROM sources")], before)
             self.assertEqual(db.execute("SELECT count(*) FROM source_library_bylines").fetchone()[0], 0)
+
+    def test_v42_existing_subscription_shares_metadata_without_rewriting_queue(self):
+        from docsrc.core import delivery
+        from docsrc.core.commands import LOCAL_OWNER
+        from docsrc.core.library import Library
+        migration.migrate(self.state,apply=True)
+        with open_installation(self.state) as (i,db):
+            feed=delivery.create_subscription(Library(i,db),LOCAL_OWNER,"reference","desk","from_now")
+            with db:
+                schema_v42(db)
+                db.execute("PRAGMA user_version=42")
+            tables=migration._tables(db)
+            before=migration._data_digest(db,tables)
+        migration.migrate(self.state,apply=True)
+        with open_installation(self.state) as (i,db):
+            self.assertEqual(migration._data_digest(db,tables),before)
+            self.assertEqual(delivery.list_subscriptions(Library(i,db),LOCAL_OWNER,"reference"),[feed])
+            self.assertTrue(feed["share_source_metadata"])
 
     def test_v41_source_time_unknown_until_edit(self):
         from docsrc.core.source_directory import consumer_directory

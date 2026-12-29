@@ -57,6 +57,31 @@ class DeliveryTest(unittest.TestCase):
         with open_installation(self.state) as (i,db):
             create_collection(db,"finance",library=i.library)
 
+    def test_source_metadata_defaults_on_and_tracks_each_subscription(self):
+        with open_installation(self.state) as (i, db):
+            lib=Library(i, db)
+            actor=local_collection_actor(db, "biology")
+            feed=start(lib,actor,"biology","desk")
+            self.assertTrue(feed["share_source_metadata"])
+            other=delivery.create_subscription(lib,actor,"biology","other","from_now",share_source_metadata=False)
+            self.assertFalse(other["share_source_metadata"])
+            self.assertEqual(delivery.source_directory(lib,feed["id"])["items"],{})
+            with self.assertRaises(Conflict):
+                delivery.source_directory(lib,other["id"])
+            change=delivery.configure_subscription(lib,actor,"biology",feed["id"],feed["revision"],
+                filter=feed["filter"],share_source_metadata=False)
+            with self.assertRaises(Conflict):
+                delivery.configure_subscription(lib,actor,"biology",feed["id"],feed["revision"],
+                    filter=feed["filter"],share_source_metadata=True)
+            delivery.configure_subscription(lib,actor,"biology",feed["id"],change["revision"],filter="archived")
+        with open_installation(self.state) as (i, db):
+            lib=Library(i, db)
+            feeds=delivery.list_subscriptions(lib,actor,"biology")
+            self.assertEqual([f["share_source_metadata"] for f in feeds],[False,False])
+            delivery.configure_subscription(lib,actor,"biology",feed["id"],feeds[0]["revision"],
+                filter="archived",share_source_metadata=True)
+            self.assertEqual([f["share_source_metadata"] for f in delivery.list_subscriptions(lib,actor,"biology")],[True,False])
+
     def test_large_video_legacy_lease_is_replaced_without_changing_old_ack(self):
         with open_installation(self.state) as (i, db):
             lib = Library(i, db)
@@ -370,7 +395,8 @@ class DeliveryTest(unittest.TestCase):
     def test_portable_delivery_state_and_origin(self):
         with open_installation(self.state) as (i,db):
             lib=Library(i,db);bio=local_collection_actor(db,"biology")
-            one=start(lib,bio,"biology","one");two=start(lib,bio,"biology","two")
+            one=start(lib,bio,"biology","one")
+            two=delivery.create_subscription(lib,bio,"biology","two","from_now",share_source_metadata=False)
             saved=lib.save(bio,command("biology","source","portable"))
             first=delivery.pull(lib,one["id"])
             receipt=ack(lib,one["id"],first)
@@ -395,6 +421,7 @@ class DeliveryTest(unittest.TestCase):
             with self.assertRaises(Conflict):
                 delivery.control_subscription(lib,bio,"biology",two["id"],two["revision"]+1,"resume")
             activate_transfer(lib,"biology",approval)
+            self.assertEqual([f["share_source_metadata"] for f in delivery.list_subscriptions(lib,bio,"biology")],[True,False])
             delivery.control_subscription(lib,bio,"biology",two["id"],two["revision"]+1,"resume")
             replay=delivery.pull(lib,two["id"])
             self.assertEqual(replay["event"],second["event"])

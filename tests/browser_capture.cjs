@@ -3111,6 +3111,7 @@ async function assertArchiveHttpInspector(page,publication){
     await consumerForm.waitFor({state:"visible"});
     assert.equal(await consumerForm.getByLabel("Receive",{exact:true}).inputValue(),"all_admitted");
     assert.equal(await consumerForm.locator("option").filter({hasText:/\(v[12]\)/}).count(),0);
+    assert.ok(await consumerForm.getByLabel("Share source metadata").isChecked());
     await consumerForm.getByLabel("Name",{exact:true}).fill("fixture-feed");
     assert.match(await consumerForm.locator("#consumer-horizon").getAttribute("title"),/publication time/);
     assert.match(await consumerForm.locator("#consumer-ttl").getAttribute("title"),/enters this queue/);
@@ -3122,7 +3123,11 @@ async function assertArchiveHttpInspector(page,publication){
     assert.equal(await consumerForm.isVisible(),true);
     await consumer.getByText("Delivery settings",{exact:true}).click();
     await consumer.getByLabel("Receive",{exact:true}).selectOption("relevant");
-    await consumer.getByRole("button",{name:"Save future delivery settings",exact:true}).click();
+    assert.ok(await consumer.getByLabel("Share source metadata").isChecked());
+    await consumer.getByLabel("Share source metadata").uncheck();
+    await consumer.getByRole("button",{name:"Save delivery settings",exact:true}).click();
+    await consumer.locator(".connector-facts dd").filter({hasText:/^Off$/}).waitFor();
+    assert.equal(await consumer.getByLabel("Share source metadata").isChecked(),false);
     await consumer.locator(".connector-facts dd").filter({hasText:/^Relevant documents$/}).waitFor();
     await consumer.locator(".connector-facts dd").filter({hasText:/^New documents only$/}).waitFor();
     await consumer.getByText("Connect an external consumer",{exact:true}).click();

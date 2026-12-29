@@ -3178,6 +3178,7 @@ const consumerFilters=[["all_admitted","All forwarded documents"],["relevant","R
   ["time_sensitive","Relevant and time-sensitive"],["archived","Archived documents only"]];
 const deliveryHorizons={hours:86400,days:604800,weeks:2419200};
 const consumerHelp={
+  sources:"Share this collection’s source directory and monitoring context, including reasons, categories and priorities. Changes apply on the next request.",
   name:"A name for this independent pull queue, not the external program or Git repository.",
   backfill:"New documents only starts with future offers. Include current archived documents also offers existing eligible archive versions.",
   filter:"Narrow the source-authorized stream. Relevant and time-sensitive filters require matching confident classifier labels. Archive everything bypasses classification; use All forwarded documents or Archived documents only for those sources.",
@@ -3198,6 +3199,7 @@ for(const [id,key] of [["consumer-name","name"],["consumer-backfill","backfill"]
   ["consumer-ttl","age"],["transient-grace","grace"],["recovery-ttl","recovery"]])
   help(field(id),consumerHelp[key]);
 help(field("consumer-horizon"),horizonHelp());
+help(field("consumer-source-metadata"),consumerHelp.sources);
 function deliveryAge(seconds){
   if(!seconds)return null;
   for(const [unit,size] of [["day",86400],["hour",3600],["minute",60],["second",1]])
@@ -3382,6 +3384,7 @@ async function consumers() {
     const {identity:heading}=panelHeading(row,item.name);badge(heading,item.state);
     const filterLabel=consumerFilters.find(([value])=>value===item.filter)?.[1]||humanLabel(item.filter);
     connectorFacts(row,[["Receives",filterLabel],["Initial delivery",item.backfill==="from_now"?"New documents only":"Includes current archived documents"],
+      ["Source metadata",item.share_source_metadata?"Shared":"Off"],
       ["Expiry",[deliveryAge(item.max_age_seconds),item.horizon_seconds?"Publication age (time-sensitive only)":null].filter(Boolean).join(" · ")||"None"]]);
     const delivery=statSection(row,"Delivery status");
     const counts={pending:0,leased:0,acked:0,expired:0,...item.counts};
@@ -3415,14 +3418,19 @@ async function consumers() {
       const horizonLabel=append(form,"label","");horizonLabel.className="consumer-check";
       const horizon=append(horizonLabel,"input","");horizon.type="checkbox";horizon.checked=!!item.horizon_seconds;
       horizonLabel.append(" Expire stale time-sensitive posts");
+      const sourceLabel=append(form,"label","");sourceLabel.className="consumer-check";
+      const sources=append(sourceLabel,"input","");sources.type="checkbox";sources.checked=item.share_source_metadata;
+      sourceLabel.append(" Share source metadata");
+      help(sources,consumerHelp.sources);
       help(age,consumerHelp.age);help(horizon,horizonHelp(item.horizon_seconds||deliveryHorizons));
       const save=append(form,"div","");save.className="toolbar";
-      const submit=append(save,"button","Save future delivery settings");submit.type="submit";
+      const submit=append(save,"button","Save delivery settings");submit.type="submit";
       form.onsubmit=report(async()=>{
         await call("/api/v2/consumers/"+item.id+"/settings",{revision:item.revision,filter:filter.value,
+          share_source_metadata:sources.checked,
           max_age_seconds:age.value?Math.round(Number(age.value)*86400):null,
           horizon_seconds:horizon.checked?(item.horizon_seconds||deliveryHorizons):null});
-        await consumers();announce("Future delivery settings saved.");
+        await consumers();announce("Delivery settings saved.");
       });
       const connect=collapsible(row,"Connect an external consumer");connect.classList.add("consumer-disclosure");
       connect.dataset.scrollKey="consumer-connect:"+item.id;connect.open=open.has(connect.dataset.scrollKey);
@@ -3472,9 +3480,11 @@ async function consumers() {
 field("consumer-create").onsubmit=report(async()=>{
   const result=await call("/api/v2/consumers",{name:field("consumer-name").value,backfill:field("consumer-backfill").value,
     filter:field("consumer-filter").value,
+    share_source_metadata:field("consumer-source-metadata").checked,
     max_age_seconds:field("consumer-ttl").value?Math.round(Number(field("consumer-ttl").value)*86400):null,
     horizon_seconds:field("consumer-horizon").checked?deliveryHorizons:null});
   field("consumer-name").value="";
+  field("consumer-source-metadata").checked=field("consumer-source-metadata").defaultChecked;
   await consumers();
   field("status").textContent=result.state==="active"?"Subscription active.":"Existing subscription is paused. Resume it to start delivery.";
 });

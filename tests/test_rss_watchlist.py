@@ -327,16 +327,16 @@ class RSSWatchlistTest(unittest.TestCase):
             self.assertNotIn("Private research reason",json.dumps(first))
             set_priority("experimental",source["revision"]+1)
             self.assertEqual(delivery.pull(lib,feed),first)
-            from unittest.mock import patch
-            with patch.dict("os.environ", DOCSRC_SOURCE_CONTEXT_SUBSCRIPTIONS=feed):
-                snapshot=delivery.source_context(lib,feed,first)
-                self.assertEqual(snapshot["monitoring_reason"],"Private research reason")
-                self.assertEqual(snapshot["research_priority"],"high")
-                self.assertIsNone(snapshot["polling_priority"])
-                current=delivery.source_directory(lib,feed)["items"][source["id"]]
-                self.assertEqual(current["research_priority"],"experimental")
-                self.assertGreater(current["revision"],snapshot["revision"])
-            self.assertFalse(delivery.shares_sources(feed))
+            snapshot=delivery.source_context(lib,feed,first)
+            self.assertEqual(snapshot["monitoring_reason"],"Private research reason")
+            self.assertEqual(snapshot["research_priority"],"high")
+            self.assertIsNone(snapshot["polling_priority"])
+            current=delivery.source_directory(lib,feed)["items"][source["id"]]
+            self.assertEqual(current["research_priority"],"experimental")
+            self.assertGreater(current["revision"],snapshot["revision"])
+            delivery.configure_subscription(lib,LOCAL_OWNER,"reference",feed,1,filter="all_admitted",share_source_metadata=False)
+            self.assertIsNone(delivery.source_context(lib,feed,first))
+            self.assertEqual(delivery.pull(lib,feed),first)
             visible=Catalog(lib).search(LOCAL_OWNER,include_source_priority=True)["items"]
             self.assertEqual({row["research_priority"] for row in visible},{"experimental"})
             for _ in range(2):

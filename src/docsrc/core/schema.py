@@ -1,5 +1,5 @@
 """Initial unified registry schema; no legacy database is opened."""
-SCHEMA_VERSION = 42
+SCHEMA_VERSION = 43
 SOURCE_RESEARCH_PRIORITY_COLUMN = "research_priority TEXT NOT NULL DEFAULT 'standard' CHECK (research_priority IN ('high','standard','experimental'))"
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS installation (
@@ -856,6 +856,12 @@ CREATE TABLE IF NOT EXISTS consumer_subscriptions (
     horizon_seconds TEXT,
     UNIQUE (collection,id),
     UNIQUE (collection,name)
+);
+-- Source metadata is shared unless the owner turned it off for this subscription.
+CREATE TABLE IF NOT EXISTS consumer_source_opt_out (
+    collection TEXT NOT NULL,
+    subscription_id TEXT PRIMARY KEY,
+    FOREIGN KEY (collection,subscription_id) REFERENCES consumer_subscriptions(collection,id) ON DELETE CASCADE
 );
 CREATE TABLE IF NOT EXISTS consumer_deliveries (
     collection TEXT NOT NULL REFERENCES collections(id),
