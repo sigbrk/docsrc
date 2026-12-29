@@ -402,6 +402,7 @@ function syncUndoRows(){
       const key=row.dataset.undoKey||(row.dataset.candidate?"stage:"+row.dataset.candidate:"library:"+row.dataset.sourceId);
       if(row.toggleAttribute("data-undo-pending",undoPending(key)))row.closest("dialog.source-inspector")?.close();
     }
+    for(const row of document.querySelectorAll("#classification-results [data-result-audit]"))syncResultUndo(row);
   });
 }
 function cancelPendingUndo(){
@@ -483,6 +484,7 @@ function deferDestructive(label,keys,run,refresh,options){
   const timer=setTimeout(async()=>{
     if(scope!==undoScope()||sessionSuspended){finish(!persisted);return;}
     action.submitted=true;action.row.remove();syncUndoControls();
+    for(const row of document.querySelectorAll("#classification-results [data-result-audit]"))syncResultUndo(row);
     try{await run();}
     catch(error){
       if(scope===undoScope()&&!sessionSuspended){
@@ -10756,25 +10758,29 @@ function assessmentSource(row,item,title){
   }
   if(item.truncated)quietText(body,"Excerpt limited to 4,096 characters.");
 }
+function auditKey(item){return "audit:"+item.actor+":"+item.request_id;}
+function auditBadges(parent,item,showApproval=false){
+  const actions={saved:item.correction?.action?.startsWith("withdraw_")?"Originally saved":"Saved",
+    filtered:item.correction&&["save","forward","save_and_forward"].includes(item.correction.action)?"Originally set aside":"Set aside"};
+  if(item.manual_review&&item.correction?.action==="discard")badge(parent,"Discarded","danger");
+  else if(actions[item.action])badge(parent,actions[item.action],item.action==="filtered"?"neutral":"good");
+  const approved=["forwarded","forwarded_review"].includes(item.action);
+  if(approved&&(showApproval||!item.delivery))badge(parent,"Approved for forwarding","neutral");
+  deliveryBadges(parent,item.delivery,approved||item.action==="saved"&&item.delivery_allowed);
+  if(item.action==="forwarded_review")archivalReviewBadge(parent,
+    item.archival_review_resolved||item.correction?.action==="save"||item.correction?.discarded_review);
+}
 function auditCard(item){
   const row=document.createElement("section");row.className="stage-card";
-  row.dataset.scrollKey="audit:"+item.actor+":"+item.request_id;row.dataset.undoKey=row.dataset.scrollKey;
+  row.dataset.scrollKey=auditKey(item);row.dataset.undoKey=row.dataset.scrollKey;
   const head=append(row,"div","");head.className="stage-card-header no-selection";
   const main=append(head,"div","");main.className="stage-card-heading";
   row.auditItem=item;
-  const actions={saved:item.correction?.action?.startsWith("withdraw_")?"Originally saved":"Saved",
-    filtered:item.correction&&["save","forward","save_and_forward"].includes(item.correction.action)?"Originally set aside":"Set aside"};
   const tweet=item.tweet_preview;
   const title=assessmentTitle(item);
   const titleRow=sourceTitle(main,title,tweet&&(tweet.reply_to||tweet.is_reply)?["Reply"]:[]);
   researchPriorityBadge(titleRow,item.research_priority);
-  if(item.manual_review&&item.correction?.action==="discard")badge(titleRow,"Discarded","danger");
-  else if(actions[item.action])badge(titleRow,actions[item.action],item.action==="filtered"?"neutral":"good");
-  const approved=["forwarded","forwarded_review"].includes(item.action);
-  if(approved&&!item.delivery)badge(titleRow,"Approved for forwarding","neutral");
-  deliveryBadges(titleRow,item.delivery,approved||item.action==="saved"&&item.delivery_allowed);
-  if(item.action==="forwarded_review")archivalReviewBadge(titleRow,
-    item.archival_review_resolved||item.correction?.action==="save"||item.correction?.discarded_review);
+  auditBadges(titleRow,item);
   const detail=[];
   if(item.same_post_decisions>1)detail.push(item.same_post_decisions+" decisions for this post");
   if(item.reused_from)detail.push("Assessment reused");
@@ -10782,6 +10788,10 @@ function auditCard(item){
   addSourcePreferences(head,item);
   assessmentSource(row,item,title);
   renderAdmissionAssessment(row,{proposed:item.proposed,effective:item.effective,rationale:item.rationale,reason:item.reason});
+  auditControls(row,item,title);
+  return row;
+}
+function auditControls(row,item,title){
   const correctionCopy={
     save:{label:"Save",done:"Saved to library",
       help:"Save permanently without initiating a new delivery."},
@@ -10823,7 +10833,7 @@ function auditCard(item){
         option.action==="retract_irrelevant"&&option.discard_review?(option.pending?"Discard from staging & cancel pending delivery":"Discard from staging"):
         copy.effect;
       const control=button(controls,copy.label,()=>{
-        if(destructive)queuePendingAction(label,[row.dataset.undoKey],"audit",body,{subject});
+        if(destructive)queuePendingAction(label,[auditKey(item)],"audit",body,{subject});
         else return run();
       },destructive?"danger":"quiet");
       if(effect){
@@ -10837,7 +10847,6 @@ function auditCard(item){
 
     }
   }
-  return row;
 }
 async function refreshOpenStage(view,snapshot){
   if(activePage!=="staging-page"||stageView!==view||snapshot===stageSnapshot||
@@ -11056,16 +11065,30 @@ async function refreshActionPage(page,{navigation=true}={}){
   if(navigation&&["staging-page","library-page"].includes(page))void refreshNavigationCounts();
 }
 async function applyAuditCorrection(body){
-  const correction=await call(scopedPath("/api/v2/staging/classifier-audit/correct"),body);
+  const scope=undoScope(),key=auditKey(body);
+  const results=()=>[...document.querySelectorAll("#classification-results [data-result-audit]")].filter(r=>r.dataset.resultAudit===key);
+  let correction;
+  try{correction=await call(scopedPath("/api/v2/staging/classifier-audit/correct"),body);}
+  catch(error){
+    if(scope===undoScope()&&!sessionSuspended)for(const row of results()){
+      const alert=row.querySelector("[role=alert]")||append(row,"p","");
+      alert.setAttribute("role","alert");alert.textContent=error.message;
+    }
+    throw error;
+  }
+  if(scope!==undoScope()||sessionSuspended)return;
   preserveViewport(()=>{
-    const row=[...field("results").querySelectorAll("[data-scroll-key]")].find(r=>r.dataset.scrollKey==="audit:"+body.actor+":"+body.request_id);
-    if(row?.auditItem){
+    const audit=[...field("results").querySelectorAll("[data-scroll-key]")].find(r=>r.dataset.scrollKey===key);
+    for(const row of [...results(),...(audit?.auditItem?[audit]:[])]){
       const item=row.auditItem,delivery=item.delivery?{...item.delivery}:null;
+      if(delivery&&["retract_irrelevant","withdraw_irrelevant"].includes(correction.action))delete delivery.waiting;
       if(delivery&&correction.cancelled_pending){
         delivery.pending=Math.max(0,delivery.pending-correction.cancelled_pending);
         delivery.cancelled+=correction.cancelled_pending;
       }
-      row.replaceWith(auditCard({...item,delivery,correction,correction_options:[]}));
+      const updated={...item,delivery,correction,correction_options:[]};
+      if(row.updateReceipt)row.updateReceipt(updated);
+      else row.replaceWith(auditCard(updated));
     }
     syncUndoRows();
   });
@@ -11777,38 +11800,88 @@ function classificationReason(item){
   const archive=policy.archive==="none"?"Archiving was disabled":"The item had no lasting archival value";
   return archive+(item.action==="filtered"?" and forwarding was disabled.":". The item was relevant for forwarding.");
 }
+// Keep the historical card in place during the same undo window as the audit.
+// The global undo toolbar is outside the modal and therefore inert.
+function syncResultUndo(row){
+  const controls=row.querySelector(".audit-correction-actions");
+  if(!controls)return;
+  const action=[...undoActions.values()].find(a=>a.scope===undoScope()&&a.keys.includes(row.dataset.resultAudit));
+  controls.hidden=!!action;
+  let pending=row.querySelector(".result-undo");
+  if(!action){pending?.remove();return;}
+  if(!pending){
+    pending=append(row,"footer","");pending.className="stage-card-actions result-undo";
+    quietText(pending,action.row.getAttribute("aria-label"));
+    button(pending,"Undo",()=>action.row.querySelector("button").click(),"quiet");
+  }
+  pending.querySelector("button").disabled=action.submitted;
+}
 function classificationResultCard(parent,item){
   const row=append(parent,"section","");row.className="stage-card";
   const head=append(row,"div","");head.className="stage-card-header no-selection";
   const main=append(head,"div","");main.className="stage-card-heading";
   const title=assessmentTitle(item),tweet=item.tweet_preview;
   const group=sourceTitle(main,title,tweet&&(tweet.reply_to||tweet.is_reply)?["Reply"]:[]);
-  badge(group,classificationActions[item.action],item.action==="promoted"?"good":"neutral");
+  if(!item.audit||item.action==="staged")
+    badge(group,classificationActions[item.action],item.action==="promoted"?"good":"neutral");
   const reason=classificationReason(item);
   if(reason)quietText(main,reason);
   assessmentSource(row,item,title);
   if(item.previous)renderAdmissionAssessment(row,item.previous,"Previous assessment");
   if(item.current?.proposed)renderAdmissionAssessment(row,item.current,item.reused?"Reused assessment":"New assessment");
   else if(item.action!=="skipped")quietText(row,"Assessment no longer available.");
+  if(item.audit){
+    row.dataset.resultAudit=auditKey(item.audit);
+    const badges=append(group,"span","");badges.className="result-delivery";
+    row.updateReceipt=audit=>{
+      row.auditItem=audit;
+      badges.replaceChildren();auditBadges(badges,audit,true);
+      for(const control of row.querySelectorAll(":scope > footer, :scope > [role=alert]"))control.remove();
+      auditControls(row,audit,title);
+      syncResultUndo(row);
+    };
+    row.updateReceipt(item.audit);
+  }
 }
 function showClassificationResults(preferredId){
   const scope=undoScope(),dialog=append(document.body,"dialog","");
   dialog.className="dashboard-dialog-wide";dialog.id="classification-results";
   dialog.setAttribute("aria-labelledby","classification-results-heading");
-  append(dialog,"h3","Reclassification results").id="classification-results-heading";
+  const header=append(dialog,"div","");header.className="classification-heading";
+  append(header,"h3","Reclassification results").id="classification-results-heading";
+  const position=append(header,"span","");position.className="classification-position";
   const toolbar=append(dialog,"div","");toolbar.className="toolbar";toolbar.hidden=true;
   const picker=append(append(toolbar,"label","Run "),"select","");
   picker.setAttribute("aria-label","Run");
   const select=append(append(toolbar,"label","Outcome "),"select","");
   select.setAttribute("aria-label","Outcome");
-  const info=quietText(dialog,""),settings=quietText(dialog,"");
-  const rows=append(dialog,"div","");rows.className="rows staging-rows";
-  const status=quietText(dialog,"");status.setAttribute("role","status");
-  let epoch=0,next=0,runs=[];
-  const retry=button(dialog,"Retry",()=>load(next),"quiet");retry.hidden=true;
+  const list=append(dialog,"div","");list.className="classification-results-list";list.tabIndex=0;
+  const info=quietText(list,""),settings=quietText(list,"");
+  const rows=append(list,"div","");rows.className="rows staging-rows";
+  const status=quietText(list,"");status.setAttribute("role","status");
+  let epoch=0,next=0,runs=[],total=null;
+  const retry=button(list,"Retry",()=>load(next),"quiet");retry.hidden=true;
   const observer=new IntersectionObserver(entries=>{
     if(entries.some(e=>e.isIntersecting)&&next!==null)void load(next);
-  },{root:dialog,rootMargin:"240px"});
+  },{root:list,rootMargin:"240px"});
+  function updatePosition(){
+    if(total===null){position.textContent="";return;}
+    // Find the first visible card without measuring every page on each scroll.
+    const cards=rows.children,top=list.getBoundingClientRect().top;
+    let low=0,high=cards.length;
+    while(low<high){
+      const mid=Math.floor((low+high)/2);
+      if(cards[mid].getBoundingClientRect().bottom<=top)low=mid+1;
+      else high=mid;
+    }
+    const atEnd=list.scrollTop>0&&list.scrollTop+list.clientHeight>=list.scrollHeight-1;
+    const index=atEnd?cards.length:Math.min(cards.length,low+1);
+    const count=formatNumber(index)+" / "+formatNumber(total);
+    if(position.textContent!==count)position.textContent=count;
+  }
+  list.addEventListener("scroll",updatePosition);
+  const resize=new ResizeObserver(updatePosition);
+  resize.observe(list);resize.observe(rows);
   function chooseRun(){
     const index=picker.selectedIndex,run=runs[index],criteria=run.criteria;
     const previous=runs[index+1]?.criteria;
@@ -11834,14 +11907,18 @@ function showClassificationResults(preferredId){
   }
   async function load(offset){
     const request=++epoch;
-    observer.disconnect();retry.hidden=true;
-    if(!offset){rows.replaceChildren();dialog.scrollTop=0;}
+    observer.disconnect();next=null;retry.hidden=true;
+    if(!offset){rows.replaceChildren();list.scrollTop=0;total=null;updatePosition();}
     status.textContent="Loading results…";
     try{
       if(!runs.length){
         const history=await call(stageClassificationPath+"/results");
         if(request!==epoch||!dialog.open||scope!==undoScope())return;
         runs=history.runs;
+        if(preferredId&&!runs.some(run=>run.id===preferredId)){
+          status.textContent="This run is no longer available. Open Reclassification results to see recent runs.";
+          return;
+        }
         if(!runs.length){
           status.textContent="No results yet. Completed batches will appear here after you classify or reclassify Inbox items.";
           return;
@@ -11859,8 +11936,9 @@ function showClassificationResults(preferredId){
       const page=await call(stageClassificationPath+"/results?"+params);
       if(request!==epoch||!dialog.open||scope!==undoScope())return;
       for(const item of page.items)classificationResultCard(rows,item);
-      next=page.next_offset;
+      next=page.next_offset;total=page.total;
       status.textContent=next===null?"":formatNumber(rows.childElementCount)+" of "+formatNumber(page.total);
+      updatePosition();
       if(next!==null)observer.observe(status);
     }catch(error){
       if(request!==epoch||!dialog.open||scope!==undoScope())return;
@@ -11870,7 +11948,7 @@ function showClassificationResults(preferredId){
   }
   picker.onchange=()=>{chooseRun();void load(0);};
   select.onchange=()=>load(0);
-  dialog.addEventListener("close",()=>{epoch++;observer.disconnect();dialog.remove();},{once:true});
+  dialog.addEventListener("close",()=>{epoch++;observer.disconnect();resize.disconnect();dialog.remove();},{once:true});
   showDashboardDialog(dialog);void load(0);
 }
 function stageClassificationSummary(run){
@@ -11897,11 +11975,21 @@ async function receiveStageClassification(run){
     formatNumber(run.classified)+" classified"+(run.skipped?" · "+formatNumber(run.skipped)+" skipped":"");
   progressNotice("reclassification","Reclassification",{value:run.processed,total:run.total,scope,
     state:run.phase==="pausing"?"running":run.phase,detail:summary});
-  if(settled&&changed&&activePage==="staging-page")field("status").textContent=summary;
+  let notice;
+  if(settled&&changed&&activePage==="staging-page"){
+    const status=field("status");
+    status.replaceChildren();
+    if(run.processed){
+      notice=button(status,summary,()=>{
+        if(scope===undoScope()&&!sessionSuspended)showClassificationResults(run.id);
+      },"notice-link");
+      notice.title="Open reclassification results";
+    }else notice=append(status,"span",summary);
+  }
   if(previous?.id!==run.id||previous.processed!==run.processed||settled&&changed){
     const counts=await refreshNavigationCounts(true);
-    if(settled&&changed&&scope===undoScope()&&activePage==="staging-page"&&Number.isSafeInteger(counts?.staging)&&field("status").textContent===summary)
-      field("status").textContent=summary+" · Inbox remaining (unfiltered): "+formatNumber(counts.staging);
+    if(notice?.isConnected&&scope===undoScope()&&activePage==="staging-page"&&Number.isSafeInteger(counts?.staging))
+      notice.textContent=summary+" · Inbox remaining (unfiltered): "+formatNumber(counts.staging);
   }
 }
 async function refreshStageClassification(){

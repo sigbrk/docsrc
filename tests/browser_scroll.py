@@ -1038,7 +1038,8 @@ with sync_playwright() as pw:
               if(!window.historyFixture)return {runs:[]};
               const criteria={model:"codex",revision:3,system:"changed",collection:"same",
                 thresholds:{relevance_positive:.8,relevance_negative:.85}};
-              return {runs:[{...historyFixture,criteria},{...historyFixture,selected:false,id:"older",
+              return {runs:[...(window.newerRun?[{...historyFixture,criteria,id:"newer"}]:[]),
+                {...historyFixture,criteria},{...historyFixture,selected:false,id:"older",
                 started_at:"2026-01-01T00:00:00Z",criteria:{...criteria,revision:2,system:"older"},
                 processed:1,total:1,classified:1,skipped:0,dispositions:{staged:1}}]};
             }
@@ -1052,9 +1053,15 @@ with sync_playwright() as pw:
               const previous={...auditFixture,rationale:"Original assessment."};
               const negative={relevance:{label:"irrelevant",confidence:.98}};
               const current={effective:negative,proposed:negative,rationale:"No useful evidence.",policy:{archive:"none"}};
-              const entries=[{action:"filtered",title:"Filtered sample",excerpt:"Source excerpt",previous,current},
+              const entries=[{action:"filtered",title:"Filtered sample",excerpt:"Source excerpt",previous,current,
+                  audit:{actor:"fixture",request_id:"filtered-id",action:"filtered",
+                    correction_options:[{action:"save",binding:"b".repeat(64)}]}},
                 {action:"staged",reason:"manual_approval",previous,current,tweet_preview:{author:"Writer",handle:"test",
                   text:"Focal reply",reply_to:{post:{author:"Parent",handle:"parent",text:"The original post"}}}},
+                {action:"transient",title:"Forwarded sample",current:previous,
+                  audit:{actor:"fixture",request_id:"forwarded-id",action:"forwarded",
+                    delivery:{pending:1,expired:0,cancelled:0,delivered:0},
+                    correction_options:[{action:"retract_irrelevant",pending:1,binding:"a".repeat(64)}]}},
                 {action:"skipped",title:"Changed",reason:"candidate_changed",previous}];
               const matching=entries.filter(row=>action==="all"||action===row.action);
               return {items:matching.slice(offset,offset+2),total:matching.length,next_offset:matching.length>offset+2?offset+2:null};
@@ -1068,6 +1075,7 @@ with sync_playwright() as pw:
             if(path.endsWith("/classifier-audit/correct")){
               correctionCalls.push(body);
               if(window.failAuditCorrection)throw Object.assign(Error("The correction target changed. Refresh Classifier audit and choose an available correction."),{code:"action_conflict"});
+              if(body.action==="retract_irrelevant")return {action:body.action,cancelled_pending:1};
               return {action:body.action,labels:{relevance:"irrelevant"}};
             }
             if(path.includes("/classifier-audit?"))return {items:[auditFixture],total:1,retention_days:14,next_offset:null};
@@ -1243,15 +1251,19 @@ with sync_playwright() as pw:
     assert "selected items" in staging.locator("#stage-classification-progress").inner_text()
     staging.evaluate("releaseClassification()")
     staging.evaluate("""async()=>{
-      window.resultsFail=true;
-      window.historyFixture={...stageClassificationResult,total:3,processed:3,classified:2,
-        skipped:1,dispositions:{staged:1,filtered:1},reasons:{candidate_changed:1}};
+      window.resultsFail=true;window.newerRun=true;
+      window.historyFixture={...stageClassificationResult,total:4,processed:4,classified:3,
+        skipped:1,dispositions:{staged:1,filtered:1,transient:1},reasons:{candidate_changed:1}};
       await receiveStageClassification(historyFixture);
     }""")
     history=staging.get_by_role("button",name="Reclassification results",exact=True)
-    history.click()
+    notice=staging.locator("#status .notice-link")
+    assert notice.count()==1 and "Inbox remaining" in notice.inner_text()
+    notice.click()
     results=staging.get_by_role("dialog",name="Reclassification results")
     results.get_by_text("Fixture read failed",exact=False).wait_for()
+    assert results.get_by_role("combobox",name="Run",exact=True).input_value()==staging.evaluate("historyFixture.id")
+    staging.evaluate("newerRun=false")
     assert "System prompt changed" in results.inner_text()
     assert "Settings revision 3" in results.inner_text()
     results.get_by_role("button",name="Retry",exact=True).click()
@@ -1261,13 +1273,53 @@ with sync_playwright() as pw:
     assert "Original assessment." in rows.first.inner_text() and "No useful evidence." in rows.first.inner_text()
     assert "The original post" in rows.nth(1).locator("blockquote").inner_text()
     assert "Source policy requires manual approval" in rows.nth(1).inner_text()
-    results.evaluate("el=>el.scrollTop=el.scrollHeight")
-    rows.nth(2).wait_for()
-    assert "Item changed or left the Inbox" in rows.nth(2).inner_text()
+    position=results.locator(".classification-position")
+    viewport=results.locator(".classification-results-list")
+    heading=results.get_by_role("heading",name="Reclassification results")
+    top=heading.bounding_box()["y"]
+    assert position.inner_text()=="1 / 4"
+    viewport.evaluate("el=>el.scrollTop=el.scrollHeight")
+    rows.nth(3).wait_for()
+    viewport.evaluate("""el=>el.scrollTop+=el.querySelectorAll('.stage-card')[1].getBoundingClientRect().top
+                         -el.getBoundingClientRect().top""")
+    results.get_by_text("2 / 4",exact=True).wait_for()
+    viewport.evaluate("el=>el.scrollTop=el.scrollHeight")
+    results.get_by_text("4 / 4",exact=True).wait_for()
+    assert "Item changed or left the Inbox" in rows.nth(3).inner_text()
+    assert heading.bounding_box()["y"]==top and results.evaluate("el=>el.scrollTop===0")
+    assert rows.nth(3).get_by_role("button",name="Irrelevant").count()==0
+    forwarded=rows.nth(2)
+    retract=forwarded.get_by_role("button",name="Irrelevant — Cancel pending delivery")
+    retract.click()
+    forwarded.get_by_role("button",name="Undo",exact=True).click()
+    assert staging.evaluate("readPendingActions().length===0 && correctionCalls.length===0")
+    retract.click()
+    staging.clock.fast_forward(31000)
+    forwarded.get_by_text("Delivery cancelled",exact=True).wait_for()
+    assert "Pending delivery cancelled" in forwarded.inner_text()
+    assert staging.evaluate("correctionCalls")==[{"actor":"fixture","request_id":"forwarded-id",
+        "action":"retract_irrelevant","binding":"a"*64}]
+    viewport.evaluate("el=>el.scrollTop=0")
+    results.get_by_text("1 / 4",exact=True).wait_for()
+    assert heading.bounding_box()["y"]==top and rows.first.bounding_box()["y"]>=viewport.bounding_box()["y"]
+    assert results.evaluate("el=>el.scrollHeight<=el.clientHeight")
     results.get_by_role("combobox",name="Outcome").select_option("filtered")
     assert rows.count()==1 and "Set aside" in rows.first.inner_text()
+    assert position.inner_text()=="1 / 1"
+    save=rows.first.get_by_role("button",name="Save",exact=True)
+    staging.evaluate("window.failAuditCorrection=true")
+    save.click()
+    assert "The correction target changed" in rows.first.inner_text()
+    staging.evaluate("failAuditCorrection=false")
+    save.click()
+    assert "Saved to library" in rows.first.inner_text() and "Original assessment." in rows.first.inner_text()
+    assert "Originally set aside" in rows.first.inner_text() and "The correction target changed" not in rows.first.inner_text()
+    assert staging.evaluate("correctionCalls.at(-1)")=={"actor":"fixture","request_id":"filtered-id",
+        "action":"save","binding":"b"*64}
+    staging.evaluate("correctionCalls=[]")
     staging.set_viewport_size({"width":375,"height":720})
     assert results.evaluate("el=>el.scrollWidth<=el.clientWidth")
+    assert viewport.evaluate("el=>el.scrollWidth<=el.clientWidth && el.clientHeight>200")
     results.get_by_role("combobox",name="Run",exact=True).select_option("older")
     results.get_by_text("Earlier sample",exact=True).wait_for()
     assert results.get_by_role("combobox",name="Outcome").input_value()=="all"
@@ -1282,6 +1334,11 @@ with sync_playwright() as pw:
     staging.keyboard.press("Escape")
     results.wait_for(state="detached")
     # The active job is gone after restart. The registry still supplies history.
+    staging.evaluate("showClassificationResults('pruned-run')")
+    results.get_by_text("This run is no longer available.",exact=False).wait_for()
+    assert rows.count()==0
+    staging.keyboard.press("Escape")
+    results.wait_for(state="detached")
     staging.evaluate("receiveStageClassification(null)")
     history.click()
     rows.first.wait_for()

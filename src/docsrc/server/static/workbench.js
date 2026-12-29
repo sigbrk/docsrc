@@ -822,8 +822,10 @@ const desk=(()=>{
       const progress=row.querySelector("progress");
       if(progress&&!row.hidden)line.append(progress.cloneNode(true));
       if(row===progressNotices.get("reclassification")?.row&&stageClassificationResult?.processed&&
-          !["running","pausing"].includes(state))
-        button(line,"Reclassification results",()=>{pane.close();showClassificationResults(stageClassificationResult.id);},"quiet");
+          !["running","pausing"].includes(state)){
+        const runId=stageClassificationResult.id;
+        button(line,"Reclassification results",()=>{pane.close();showClassificationResults(runId);},"quiet");
+      }
     }
     if(!notices.length)quietText(log,"No current task notifications.");
   }

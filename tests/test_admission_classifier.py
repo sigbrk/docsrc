@@ -415,7 +415,8 @@ class AdmissionIntegrationTest(unittest.TestCase):
                 submit([first,dict(second,candidate_id="f"*32)])
             self.assertIsNone(jobs.status(LOCAL_OWNER,"reference"))
             with patch.object(classifier,"infer",return_value=result(initial)) as provider:
-                self.assertEqual(submit([first])["total"],1)
+                earlier=submit([first])
+                self.assertEqual(earlier["total"],1)
                 run_inline(jobs.tick())
                 self.assertEqual(jobs.status(LOCAL_OWNER,"reference")["dispositions"],{"staged":1})
                 provider.assert_called_once()
@@ -445,6 +446,11 @@ class AdmissionIntegrationTest(unittest.TestCase):
             self.assertNotIn("current",page["items"][1])
             self.assertEqual(page["items"][0]["previous"]["effective"]["relevance"]["label"],"uncertain")
             self.assertEqual(page["items"][0]["current"]["effective"]["relevance"]["label"],"irrelevant")
+            self.assertNotIn("audit",page["items"][1])
+            self.assertNotIn("audit",jobs.results(lib,LOCAL_OWNER,"reference",earlier["id"])["items"][0])
+            receipt=page["items"][0]["audit"]
+            self.assertEqual(receipt["action"],"filtered")
+            self.assertEqual({o["action"] for o in receipt["correction_options"]},{"save","forward","save_and_forward"})
             with self.assertRaises(Conflict):
                 jobs.results(lib,LOCAL_OWNER,"reference",str(uuid4()))
 
@@ -1346,9 +1352,11 @@ class AdmissionIntegrationTest(unittest.TestCase):
         from test_twitter_timeline import NOW,PHOTO,node,page
         self.now=NOW
         missing=node(43,text="Observe",replying_to="unknown")
-        useful=node(42,text="Observe",replying_to_status="40",replying_to="parent")
-        parent=node(40,author="parent",text="The model projects a 50 basis point rate change.")
-        ambiguous=node(44,text="This estimate is 50 basis points higher.",replying_to="unknown")
+        useful=node(42,text="Reversed after correcting for repeat visits.",replying_to_status="40",replying_to="parent")
+        parent=node(40,author="parent",text="The city transit survey shows a decline in weekly ridership.")
+        ambiguous=node(44,text="The transit survey's 20% drop in ridership may cover just one route.",replying_to="unknown")
+        endorsement=node(59,text="Worth reading.",replying_to_status="40",replying_to="parent")
+        unidentified=node(60,text="It will hit 170 before it falls.",replying_to="unknown")
         short=node(45,text="lol")
         bare=node(46,text="https://example.org/research")
         media={"photos":[{"url":PHOTO}]}
@@ -1366,17 +1374,17 @@ class AdmissionIntegrationTest(unittest.TestCase):
         clarification=node(58,text="Mine excludes small firms. Same story.",replying_to_status="57",replying_to="parent")
         low_value={question["text"]:vague["text"],opinion["text"]:ethics["text"],
                    agreement["text"]:prediction["text"],omission["text"]:linked["text"],
-                   clarification["text"]:chart_question["text"]}
+                   clarification["text"]:chart_question["text"],endorsement["text"]:parent["text"]}
         calls=[]
         def get(url,*_):
             path=urlsplit(url).path
             calls.append(path)
             if path.endswith("/statuses"):
                 return page(missing,useful,parent,ambiguous,short,bare,claim,chart,vague,question,ethics,opinion,
-                            prediction,agreement,linked,omission,chart_question,clarification)
+                            prediction,agreement,linked,omission,chart_question,clarification,endorsement,unidentified)
             # No exact parent is available for these replies. Do not infer
             # one from an adjacent status or a non-matching thread record.
-            focal=missing if path.endswith("/43") else ambiguous if path.endswith("/44") else None
+            focal={"43":missing,"44":ambiguous,"60":unidentified}.get(path.rsplit("/",1)[-1])
             if focal is None:raise AssertionError(path)
             return json.dumps({"code":200,"tweet":focal,"status":focal,"thread":[parent]}).encode()
 
@@ -1391,10 +1399,14 @@ class AdmissionIntegrationTest(unittest.TestCase):
                 self.assertIn("falls below the required bar, return irrelevant with high confidence",system)
                 self.assertIn("The mere presence of media is insufficient.",system)
                 self.assertIn("near 1 (for example, 0.98) for an unmistakable mismatch",system)
-                self.assertIn("A highly useful parent",system)
+                self.assertIn("If the subject is withheld or requires guessing, choose irrelevant with high confidence",system)
+                self.assertIn("An implicit subject is enough",system)
+                self.assertIn("A bare endorsement or reaction does not inherit",system)
+                self.assertIn("Do not turn sarcasm into a literal claim",system)
+                self.assertNotIn("A highly useful parent",system)
                 self.assertNotRegex(system.lower(), r"\b(finance|trading|ticker|investment|market)\b")
                 items=wire["items"]
-                self.assertEqual(len(items),11)  # bare URL still lacks usable evidence
+                self.assertEqual(len(items),13)  # bare URL still lacks usable evidence
                 judgments=[]
                 for item in items:
                     source=item["source"]
@@ -1403,10 +1415,11 @@ class AdmissionIntegrationTest(unittest.TestCase):
                         self.assertEqual(source["reply_context_status"],"verified")
                         self.assertEqual(source["reply_context"],low_value[source["text"]])
                         label="irrelevant"
-                    elif source["text"]=="Observe" and source["reply_context_status"]=="verified":
+                    elif source["text"]==useful["text"]:
+                        self.assertEqual(source["reply_context_status"],"verified")
                         self.assertEqual(source["reply_context"],parent["text"])
                         label="relevant"
-                    elif source["text"]=="Observe":
+                    elif source["text"] in ("Observe",unidentified["text"]):
                         self.assertEqual(source["reply_context_status"],"unavailable")
                         self.assertNotIn("reply_context",source)
                         label="irrelevant"
@@ -1431,7 +1444,7 @@ class AdmissionIntegrationTest(unittest.TestCase):
                 infer.assert_called_once()
             stage=Staging(lib)
             rejected={x["tweet_preview"]["url"].split("/")[-1]:x for x in stage.list(LOCAL_OWNER,state="filtered")["items"]}
-            self.assertEqual(set(rejected),{"43","45","47","50","52","54","56","58"})
+            self.assertEqual(set(rejected),{"43","45","47","50","52","54","56","58","59","60"})
             self.assertTrue(all(x["classifications"][0]["effective"]["relevance"]["label"]=="irrelevant" for x in rejected.values()))
             inbox={x["tweet_preview"]["url"].split("/")[-1]:x for x in stage.list(LOCAL_OWNER)["items"]}
             self.assertEqual(set(inbox),{"42","44","46","48"})
@@ -2580,6 +2593,13 @@ class AdmissionIntegrationTest(unittest.TestCase):
             self.assertEqual(classifier.audit(lib,LOCAL_OWNER,"reference",limit=1,offset=7)["total"],4)
             audit=classifier.audit(lib,LOCAL_OWNER,"reference")["items"]
             self.assertEqual({item["action"] for item in audit},{"saved","filtered","forwarded","forwarded_review"})
+            for row,action in zip(rows,("saved","filtered","forwarded",None,"forwarded_review")):
+                if not action:
+                    self.assertNotIn("audit",row)
+                    continue
+                receipt=next(item for item in audit if item["action"]==action)
+                for key in ("actor","request_id","action","delivery","correction_options"):
+                    self.assertEqual(row["audit"][key],receipt[key])
             self.assertTrue(all("preference_sources" not in item for item in audit)) # No unsupported fixture adapter actions.
             self.assertEqual(classifier.audit(lib,LOCAL_OWNER,"reference",kind="tweet")["total"],0)
             saved=next(item for item in audit if item["action"]=="saved")
@@ -2599,11 +2619,25 @@ class AdmissionIntegrationTest(unittest.TestCase):
                 infer.assert_not_called()
             self.assertEqual(classifier.status(lib,LOCAL_OWNER,"reference")["last_run"]["state"],"succeeded")
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(),[])
+            # Reuse the exact correction binding and retain the run's original outcome.
+            from docsrc.core.admission_corrections import correct_steps
+            receipt=rows[4]["audit"]
+            option=next(o for o in receipt["correction_options"] if o["action"]=="retract_irrelevant")
+            corrected=run_inline(correct_steps(lib,LOCAL_OWNER,"reference",receipt["actor"],
+                receipt["request_id"],option["action"],option["binding"]))
+            self.assertTrue(corrected["discarded_review"])
+            self.assertEqual(len(stage.list(LOCAL_OWNER)["items"]),1)
+            again=jobs.results(lib,LOCAL_OWNER,"reference",request_id,action="forwarded_review")["items"][0]
+            self.assertEqual(again["action"],"forwarded_review")
+            self.assertEqual(again["audit"]["correction"],corrected)
+            self.assertEqual(again["audit"]["correction_options"],[])
+            self.assertTrue(again["audit"]["archival_review_resolved"])
             # The service retains receipt IDs only. A later page request
             # cannot restore evidence after audit expiry or source deletion.
             with db:
                 db.execute("UPDATE admission_audit SET acted_at='2000-01-01' WHERE action='forwarded'")
             expired=jobs.results(lib,LOCAL_OWNER,"reference",request_id,action="transient")["items"][0]
+            self.assertNotIn("audit",expired)
             self.assertNotIn("excerpt",expired)
             self.assertIsNone(expired["current"]["rationale"])
             [document]=lib.list(LOCAL_OWNER)
@@ -2611,6 +2645,7 @@ class AdmissionIntegrationTest(unittest.TestCase):
             plan=plan_batch_delete(lib,LOCAL_OWNER,selection)
             self.assertEqual(delete_batch(lib,LOCAL_OWNER,selection,plan["digest"])["status"],"completed")
             removed=jobs.results(lib,LOCAL_OWNER,"reference",request_id,action="promoted")["items"][0]
+            self.assertNotIn("audit",removed)
             self.assertNotIn("excerpt",removed)
             self.assertNotIn("Synthetic source judgment",json.dumps(removed))
 

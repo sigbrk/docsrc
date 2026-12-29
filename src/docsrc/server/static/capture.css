@@ -684,10 +684,35 @@ label.classifier-check{display:flex;flex-direction:row;align-items:center;justif
 .classifier-examples-section{min-width:0;padding:8px 0}
 .classification-example-results{max-height:52vh;overflow:auto;min-width:0;overscroll-behavior:contain}
 .dashboard-dialog-wide .toolbar{flex-wrap:wrap}
-#classification-results .toolbar{margin-bottom:12px}
+#classification-results[open]{
+  --results-padding:clamp(12px,3vw,20px);
+  display:flex;flex-direction:column;gap:12px;height:calc(100dvh - 32px);
+  overflow:clip;padding:var(--results-padding) 0 0
+}
+#classification-results>.dialog-close{position:absolute;inset:var(--results-padding) var(--results-padding) auto auto;margin:0}
+#classification-results .classification-heading{
+  display:flex;align-items:center;flex-wrap:wrap;gap:4px 14px;
+  min-height:var(--dialog-close-size);margin-inline:var(--results-padding);
+  padding-inline-end:calc(var(--dialog-close-size) + 10px)
+}
+.classification-heading h3{margin:0}
+.classification-position{font-variant-numeric:tabular-nums;color:var(--muted);white-space:nowrap}
+#classification-results>.toolbar{margin-inline:var(--results-padding);flex-shrink:0}
 #classification-results .toolbar label{flex:1 1 240px;min-width:0}
 #classification-results .toolbar label:first-child{flex-grow:2}
 #classification-results .toolbar select{width:100%;min-width:0}
+.classification-results-list{
+  min-height:0;flex:auto;overflow:auto;overscroll-behavior:contain;
+  padding:0 var(--results-padding) var(--results-padding);border-top:1px solid var(--border);
+  overflow-wrap:anywhere
+}
+.classification-results-list>p:first-child{margin-block-start:12px}
+.classification-results-list .result-delivery{display:contents}
+.classification-results-list .stage-card>[role=alert]{padding-inline:18px;color:var(--danger)}
+@media(max-height:460px){
+  #classification-results[open]{--results-padding:8px;gap:6px}
+  #classification-results .toolbar label{flex-basis:0}
+}
 .dashboard-dialog-wide button[aria-pressed="true"]{border-color:var(--accent)}
 .rubric-example-choice{padding:8px 0;border-bottom:1px solid var(--border);overflow-wrap:anywhere}
 .rubric-example-choice .staged-tweet-text{white-space:pre-wrap}
