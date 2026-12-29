@@ -1485,6 +1485,93 @@ def check_overview_cache(page, origin):
     assert library.evaluate("(card,previous)=>card===previous",card)
 
 
+def check_overview_reload(page, origin):
+    requests = []
+    path = "**/collections/reference/overview?days=all"
+    page.route(path, lambda route: requests.append(route))
+    overview = page.locator("#overview")
+    rows = overview.locator(".overview-connector-table tbody tr")
+    status = page.locator("#overview-updated")
+
+    def layout():
+        return overview.evaluate("""async root => {
+          await document.fonts.ready;
+          return [...root.querySelectorAll(
+            ".overview-jumps, [data-scroll-key], .overview-connector-table tbody tr, .overview-consumer-row, .overview-chart"
+          )].map(node => {
+            const {x,y,width,height}=node.getBoundingClientRect();
+            return [node.dataset.scrollKey||node.className,x,y+scrollY,width,height];
+          });
+        }""")
+
+    with page.expect_request(path):
+        page.goto(origin+"/#collection=reference&page=overview-page")
+    expect(overview.get_by_role("button",name="Review staging")).to_be_visible()
+    response = requests[0].fetch()
+    data = response.json()
+    data["tool_health"] = {"checking":False,"issues":[],"checked_at":None}
+    data["bookmarks"] = [{"title":"A saved bookmark","source_id":"private-bookmark-id"}]
+    data["bookmark_count"] = 1
+    for period in data["periods"].values():
+        period["connectors"].append(dict(period["connectors"][0],kind="youtube",poll_health=None))
+        period["buckets"][-1].update(discovered=2,accepted=1,saved_only=1)
+        period["consumers"] = [dict(name="Example consumer",state="paused",counts={},acknowledged=0)]
+    requests[0].fulfill(json=data)
+    expect(rows).to_have_count(2)
+    overview.get_by_role("button",name="7d",exact=True).click()
+    slot = overview.locator(".overview-reliability .overview-chart-column").first
+    slot.click()
+    overview.locator(".overview-breakdown summary").click()
+    overview.locator(".overview-connector-table").scroll_into_view_if_needed()
+    before = layout()
+    scroll = page.evaluate("scrollY")
+    assert scroll > 0
+    with page.expect_request(path):
+        page.reload()
+    expect(rows).to_have_count(2)
+    expect(overview).to_have_attribute("aria-busy","true")
+    expect(status).to_contain_text("Cached")
+    expect(slot).to_have_attribute("aria-pressed","true")
+    bookmark = overview.get_by_role("button",name="A saved bookmark")
+    expect(bookmark).to_be_disabled()
+    stored = page.evaluate("sessionStorage.getItem(overviewPreviewKey(selectedCollection))")
+    assert data["library"] not in stored and "private-bookmark-id" not in stored
+    assert layout() == before
+    assert abs(page.evaluate("scrollY")-scroll) < 3
+    requests[1].fulfill(json=data)
+    expect(status).to_contain_text("Updated")
+    expect(bookmark).to_be_enabled()
+    expect(slot).to_have_attribute("aria-pressed","true")
+    assert layout() == before
+    assert abs(page.evaluate("scrollY")-scroll) < 3
+    with page.expect_request(path):
+        page.reload()
+    expect(rows).to_have_count(2)
+    for period in data["periods"].values():
+        period["connectors"].pop()
+    requests[2].fulfill(status=503,json={"detail":"Temporary fixture failure"})
+    expect(status).to_contain_text("Showing cached information")
+    expect(rows).to_have_count(2)
+    with page.expect_request(path):
+        status.get_by_role("button",name="Retry").click()
+    requests[3].fulfill(json=data)
+    expect(rows).to_have_count(1)
+    expect(overview).not_to_have_attribute("aria-busy","true")
+
+    # A mismatched preview must never render, even while the live read is paused.
+    page.evaluate("""() => {
+      const key=overviewPreviewKey(selectedCollection), preview=JSON.parse(sessionStorage.getItem(key));
+      preview.collection="another-collection";
+      sessionStorage.setItem(key,JSON.stringify(preview));
+    }""")
+    with page.expect_request(path):
+        page.reload()
+    expect(overview.get_by_text("Loading library totals…")).to_be_visible()
+    expect(bookmark).to_have_count(0)
+    requests[4].fulfill(json=data)
+    expect(rows).to_have_count(1)
+
+
 with tempfile.TemporaryDirectory() as tmp:
     state = Path(tmp)/"state"
     initialize(state,Path(tmp)/"notes")
@@ -1552,6 +1639,10 @@ with tempfile.TemporaryDirectory() as tmp:
             overview_page = browser.new_page(viewport={"width":1280,"height":850})
             check_overview_cache(overview_page,origin)
             overview_page.close()
+            for width in (1280,390):
+                reload_page = browser.new_page(viewport={"width":width,"height":680})
+                check_overview_reload(reload_page,origin)
+                reload_page.close()
             tool_page = browser.new_page(viewport={"width":390,"height":680})
             check_tool_health(tool_page,origin)
             tool_page.close()

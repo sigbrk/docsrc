@@ -68,6 +68,7 @@ function sessionDetails(session) {
 function requireSignIn(message="Your session is no longer valid. Sign in again to continue.") {
   closeDashboardDialogs();closeSourceMenu();sessionSuspended=true;cancelPendingUndo();
   activitySnapshots.clear();
+  clearOverviewPreviews();
   clearProgressNotices();
   field("dashboard").hidden=true;field("login-brand").hidden=false;
   field("reconnect-card").hidden=true;field("connect").hidden=false;
@@ -1378,10 +1379,10 @@ function overviewIssues(data,now){
   }
   return issues.sort((a,b)=>Number(b.tone==="danger")-Number(a.tone==="danger"));
 }
-function renderOverviewHealth(parent,data,now){
+function renderOverviewHealth(parent,data,now,preview){
   const issues=overviewIssues(data,now);
-  if(data.tool_health?.checking)watchToolCheck();
-  desk.overviewStatus(data,issues,parent);
+  if(!preview&&data.tool_health?.checking)watchToolCheck();
+  desk.overviewStatus(data,issues,parent,{preview});
   const {panel,identity}=overviewPanel(parent,"health",issues.length?"Needs attention":"No operational alerts",["Inspect operations",()=>showPage("operations-page")]);
   panel.classList.add("overview-health");panel.dataset.tone=issues.length?"warn":"good";
   panel.hidden=!issues.length;
@@ -1392,10 +1393,12 @@ function renderOverviewHealth(parent,data,now){
     const body=append(row,"div","");
     if(issue.tool){
       const action=button(body,issue.title,issue.run,"quiet");
+      action.disabled=preview;
       action.dataset.overviewFocus="tool-"+issue.title;
       action.title="How to fix "+issue.title;
       row.dataset.tool=issue.title;
       const fix=button(row,issue.action,issue.run,"quiet");
+      fix.disabled=preview;
       fix.setAttribute("aria-label","How to fix "+issue.title);
       fix.dataset.overviewFocus="fix-"+issue.title;
     }else if(issue.provider){
@@ -1480,10 +1483,11 @@ function renderOverviewChart(parent,pulse,key,title,series,unit,{compact=false,c
   }
   select(selected);
 }
+const activityDays=[1,7,30];
 function activityPeriods(header,selected,onPeriod,includeLifetime=false){
   const periods=append(header,"div","");periods.className="dashboard-tabs overview-periods";periods.setAttribute("role","group");periods.setAttribute("aria-label","Activity period");
   let pending=null;
-  for(const days of includeLifetime?[1,7,30,"lifetime"]:[1,7,30]){
+  for(const days of includeLifetime?[...activityDays,"lifetime"]:activityDays){
     const control=button(periods,days==="lifetime"?"Lifetime":days===1?"24h":days+"d",async()=>{
       if(pending?.button===control)return;
       pending?.button.removeAttribute("aria-busy");
@@ -1626,8 +1630,8 @@ function renderOverviewConsumers(parent,pulse,now){
   quietText(panel,"ACKs count subscription receipts, including notices, not unique documents.").classList.add("overview-history-note");
 }
 const indexedActivitySeries=[{key:"index",label:"Completed",value:b=>b.indexed}];
-function renderOverviewIndex(parent,index,pulse,now){
-  if(index.running_job||["running","stopping"].includes(index.manual_run?.state))syncIndexProgressNotices(index);
+function renderOverviewIndex(parent,index,pulse,now,preview=false){
+  if(!preview&&(index.running_job||["running","stopping"].includes(index.manual_run?.state)))syncIndexProgressNotices(index);
   const {panel,identity}=overviewPanel(parent,"index","Semantic indexing",["Manage indexing",()=>showPage("index-page")]);
   const schedule=index.schedule,failed=schedule&&overviewIndexFailures.has(schedule.last_status);
   badge(identity,failed?"Needs attention":index.running_job?"Running":schedule?.enabled?"Scheduled":schedule?"Paused":"Not scheduled",failed?"warn":index.running_job?"info":schedule?.enabled?"good":"neutral");
@@ -1683,14 +1687,14 @@ function renderOverviewPeriod(root,data){
     restoreOverviewFocus(root,focus);
   });
 }
-function renderOverview(data){
+function renderOverview(data,{preview=false}={}){
   const root=field("overview"),pulse=data.activity,index=data.index,now=Date.parse(pulse.as_of);
   const focused=root.contains(document.activeElement)?document.activeElement.dataset.overviewFocus:null;
   delete root.dataset.stale;
   const detailsOpen=root.querySelector('[data-scroll-key="overview-recovery"]')?.open||false;
   const breakdownOpen=root.querySelector('[data-scroll-key="overview-activity-breakdown"]')?.open||false;
   preserveViewport(()=>{
-    root.replaceChildren();renderOverviewHealth(root,data,now);
+    root.replaceChildren();renderOverviewHealth(root,data,now,preview);
     renderOverviewIntake(root,pulse,breakdownOpen);
     if(data.bookmarks?.length){
       const {panel:bookmarks,identity}=overviewPanel(root,"bookmarks","Bookmarks",["View bookmarks",()=>{
@@ -1700,12 +1704,13 @@ function renderOverview(data){
       const saved=append(bookmarks,"div","");saved.className="overview-bookmarks";
       for(const item of data.bookmarks){
         const control=button(saved,item.title,()=>openCapturedDocument(item.source_id,null),"quiet");
-        control.dataset.overviewFocus="bookmark:"+item.source_id;
+        if(preview)control.disabled=true;
+        else control.dataset.overviewFocus="bookmark:"+item.source_id;
       }
     }
     renderOverviewConnectors(root,pulse,data.scheduler_status,now);
     const automation=append(root,"div","");automation.className="overview-grid card-grid";
-    renderOverviewConsumers(automation,pulse,now);renderOverviewIndex(automation,index,pulse,now);
+    renderOverviewConsumers(automation,pulse,now);renderOverviewIndex(automation,index,pulse,now,preview);
     const {staging:{panel:capacity,identity},library:{panel:library}}=overviewWorkspacePanels(root);
     badge(identity,formatNumber(data.staging.inbox_items)+" inbox",data.staging.backpressure?"warn":"neutral");
     meter(capacity,"Retained items",data.staging.items,data.staging.max_items);
@@ -1743,6 +1748,69 @@ function selectOverviewActivityPeriod(days){
   if(snapshot.data)renderOverviewSnapshot(snapshot,{periodOnly:true});
   else return overview();
 }
+// Keep only the last displayed period in this tab. It can reserve the entire
+// view on reload, but must never satisfy a data request or drive notifications.
+const overviewPreviewPrefix="docsrc-overview-v1:";
+const overviewPreviewKey=collection=>overviewPreviewPrefix+browserSession.installation+":"+collection;
+function clearOverviewPreviews(){
+  try{
+    for(const key of Object.keys(sessionStorage))if(key.startsWith(overviewPreviewPrefix))sessionStorage.removeItem(key);
+  }catch{/* Browser storage can be blocked. */}
+}
+function forgetOverviewPreview(collection){
+  try{sessionStorage.removeItem(overviewPreviewKey(collection));}catch{}
+}
+function rememberOverviewPreview(view){
+  const {activity,index,tool_health,bookmarks,transfer}=view;
+  const fields=(item,keys)=>item&&Object.fromEntries(keys.map(key=>[key,item[key]]));
+  // Omit local paths, document identifiers, tool remedies and job payloads.
+  const preview={
+    ...fields(view,["collection","installation_id","documents","versions","withdrawn_documents",
+      "staging","recovery_required","scheduler_status","bookmark_count","uncertain_vision_attempts",
+      "pending_deletions","pending_saves","pending_save_cleanup","pending_acquisition_groups",
+      "pending_stage_payload_cleanup","pending_reviews","pending_independent_reviews",
+      "pending_transient_cleanup","pending_connector_batches","pending_semantic_note_intents"]),
+    transfer:fields(transfer,["state"]),
+    bookmarks:bookmarks?.map(({title})=>({title})),
+    tool_health:tool_health&&{...fields(tool_health,["checking","checked_at"]),
+      issues:tool_health.issues.map(item=>fields(item,["tool","feature","problem"]))},
+    index:{
+      ...fields(index,["indexed","active_sources","pending_review_documents","topics","unindexed",
+        "partial_sources","pending_publication","pending_reindex_documents","provisional_topics",
+        "publication_intents","catalog_missing"]),
+      running_job:!!index.running_job,
+      manual_run:fields(index.manual_run,["state","finished_at","reason"]),
+      schedule:fields(index.schedule,["enabled","last_status","due_at","interval_seconds"])
+    },
+    activity:{
+      ...fields(activity,["as_of","days","bucket_seconds","buckets","connectors","last_indexed_batch","lifetime"]),
+      consumers:activity.consumers.filter(item=>item.state!=="revoked"),
+      classifier:{...fields(activity.classifier,["enabled","daily_requests","usage"]),
+        last_run:fields(activity.classifier?.last_run,["state","error_code","started_at"])}
+    }
+  };
+  try{sessionStorage.setItem(overviewPreviewKey(selectedCollection),JSON.stringify(preview));}
+  catch{forgetOverviewPreview(selectedCollection);}
+}
+function restoreOverviewPreview(root){
+  try{
+    const view=JSON.parse(sessionStorage.getItem(overviewPreviewKey(selectedCollection)));
+    if(!view||view.collection!==selectedCollection||view.installation_id!==browserSession.installation||
+        !activityDays.includes(view.activity.days))return false;
+    const activity=projectConnectorActivity(view.activity);
+    renderOverview({...view,activity,enabled_connectors:activity.connectors.some(item=>item.enabled)},{preview:true});
+    for(const choice of root.querySelectorAll(".overview-periods button"))choice.disabled=true;
+    field("overview-updated").replaceChildren(dateStamp(activity.as_of,"Cached "));
+    root.setAttribute("aria-busy","true");
+    overviewDays=activity.days;
+    overviewLifetime=!!activity.lifetime;
+    restoreDashboardPosition();
+    return true;
+  }catch{
+    forgetOverviewPreview(selectedCollection);
+    return false;
+  }
+}
 function renderOverviewSnapshot(snapshot,{periodOnly=false,projectionChanged=false}={}){
   const root=field("overview"),{data,error}=snapshot;
   const sameView=overviewRendered?.snapshot===snapshot;
@@ -1750,19 +1818,36 @@ function renderOverviewSnapshot(snapshot,{periodOnly=false,projectionChanged=fal
   if(!periodOnly&&!projectionChanged&&sameData&&overviewRendered.error===error)return;
   if(!sameView){
     overviewChartSelections.clear();
+    const saved=dashboardPositions.get(navigationHash);
+    if(saved?.scope===snapshot.scope){
+      for(const [key,time] of Object.entries(saved.charts||{}))
+        if(Number.isFinite(time))overviewChartSelections.set(key,time);
+    }
     delete root.dataset.stale;
     if(data)root.replaceChildren();
   }
-  if(!data)renderOverviewShell(root,error);
-  else if(periodOnly||projectionChanged||!sameData){
+  root.removeAttribute("aria-busy");
+  let preview=false;
+  if(!data){
+    preview=error?sameView&&overviewRendered.preview:restoreOverviewPreview(root);
+    if(!preview)renderOverviewShell(root,error);
+    else if(error){
+      root.dataset.stale="true";
+      const status=field("overview-updated");
+      status.textContent="Could not refresh overview: "+error.message+" · Showing cached information ";
+      button(status,"Retry",()=>overview(),"quiet");
+    }
+  }else if(periodOnly||projectionChanged||!sameData){
     const period=data.periods[overviewDays],lifetime=data.lifetime_intake;
     const activity=overviewLifetime?{...period,lifetime:lifetime.lifetime,connectors:lifetime.connectors}:period;
     const projected=projectConnectorActivity(activity);
-    if(periodOnly)renderOverviewPeriod(root,{...data,activity:projected});
+    const view={...data,activity:projected,enabled_connectors:projected.connectors.some(item=>item.enabled)};
+    if(periodOnly)renderOverviewPeriod(root,view);
     else{
-      renderOverview({...data,activity:projected,enabled_connectors:projected.connectors.some(item=>item.enabled)});
+      renderOverview(view);
       field("overview-updated").replaceChildren(dateStamp(activity.as_of,"Updated "));
     }
+    rememberOverviewPreview(view);
   }
   if(data&&error){
     root.dataset.stale="true";
@@ -1770,7 +1855,7 @@ function renderOverviewSnapshot(snapshot,{periodOnly=false,projectionChanged=fal
     health.querySelector(".status-title h3").textContent="Status unavailable";
     field("overview-updated").textContent="Status unavailable · showing last confirmed information";
   }
-  overviewRendered={snapshot,data,error};
+  overviewRendered={snapshot,data,error,preview};
 }
 async function overview(force=true,{entry=false}={}){
   if(!selectedCollection||sessionSuspended)return;
@@ -2626,6 +2711,7 @@ async function deleteCollection(item){
     await loadCollectionSettings();
     throw error;
   }
+  forgetOverviewPreview(item.id);
   try{sessionStorage.removeItem(collectionViewKey(item.id));}catch{}
   if(active){
     history.replaceState(null,"","#page=settings-page&settings=Collections");
@@ -2764,7 +2850,7 @@ async function connected(session) {
   }
 }
 field("connect").onsubmit=report(async()=>connected(await call("/api/v2/session",{},field("token").value)));
-field("logout").onclick=report(async()=>{await call("/api/v2/session/logout",{});location.reload();});
+field("logout").onclick=report(async()=>{await call("/api/v2/session/logout",{});clearOverviewPreviews();location.reload();});
 let navigationHash=null,navigationInProgress=null,dashboardVisit=null;
 const dashboardPositions=new Map();
 const dashboardDisclosures="details[data-scroll-key]";
@@ -2804,7 +2890,8 @@ function rememberDashboardPosition(){
   const disclosures=[...page.querySelectorAll(dashboardDisclosures+"[open]")]
     .filter(details=>details.getClientRects().length&&!details.closest("dialog")).map(details=>details.dataset.scrollKey);
   dashboardPositions.delete(navigationHash);
-  dashboardPositions.set(navigationHash,{position,disclosures,source:desk.inspectedSource(),scope:undoScope()});
+  const charts=activePage==="overview-page"?Object.fromEntries(overviewChartSelections):undefined;
+  dashboardPositions.set(navigationHash,{position,disclosures,charts,source:desk.inspectedSource(),scope:undoScope()});
   if(dashboardPositions.size>80)dashboardPositions.delete(dashboardPositions.keys().next().value);
 }
 function restoreDashboardPosition({source=false,initial=false}={}){
@@ -4468,6 +4555,7 @@ function showConnectorRemoval(generation,scope){
   if(card?.contains(connectorEditPanel))connectorEditPanel=null;
   card?.remove();
   syncConnectorProgressNotices(connectorItems);
+  forgetOverviewPreview(selectedCollection);
   activitySnapshots.delete("/api/v2/overview");
   activitySnapshots.delete("/api/v2/connectors/activity");
   delete field("connector-collection-status").dataset.scope;

@@ -1081,8 +1081,8 @@ const desk=(()=>{
     if(run){event.preventDefault();void run();}
   }
 
-  function overviewStatus(data,issues,root){
-    activitySnapshot={scope:undoScope(),issues};activity();
+  function overviewStatus(data,issues,root,{preview=false}={}){
+    if(!preview){activitySnapshot={scope:undoScope(),issues};activity();}
     const strip=el(root,"div","overview-jumps");
     const connectors=data.activity.connectors;
     const jobs=connectors.filter(c=>["discovering","admitting"].includes(c.phase));
