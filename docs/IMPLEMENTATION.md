@@ -137,8 +137,6 @@ New native notes follow the established collection/type layout: `tweets/posts/Au
 
 ## Notes and local reading
 
-1. **Dashboard notes.** Show existing capture notes and forwarding context on saved documents. List each document once in Library → Notes, including after Inbox approval. Keep bookmarks independent. Verify counts, filters, withdrawal and literal text rendering. No new storage or migration.
-2. **Local reading.** Try a one-way rsync of the whole server library into a dedicated read-only folder in the existing Obsidian vault. Preserve paths and test links, media and search with the full corpus. Keep personal writing outside that folder. User context lives in the registry, so this file copy alone will not include it. If needed, render notes as linked Markdown alongside the generated views.
-3. **Topic browsing.** Try the existing author and topic views in Obsidian. Use the same Markdown for a local Quartz preview. Check navigation and cross-links before adding synthesis. Publish selected pages to GitHub Pages only when wanted.
+[Knowledge roadmap](KNOWLEDGE.md) owns the milestones, design decisions, workflows and acceptance checks for notes, Obsidian, static publication, research, synthesis and domain findings. Library → Notes and Markdown rendering are available. The next trial is a one-way local reading copy.
 
-Evaluate each step before starting the next. Defer additional indexing and AI extraction until a concrete retrieval gap appears.
+Use the [existing scheduled Git publisher](KNOWLEDGE.md#one-publishing-path-per-purpose) for selected Library repositories. For a full filesystem mirror including generated views, use one direct copy instead. No additional publication worker is planned.

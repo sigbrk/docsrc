@@ -267,7 +267,7 @@ In **Connectors**, choose a provider and open **Telemetry** for the polling time
 
 Overview shows the total number of bookmarked documents and the most recent bookmarks. **Library → Bookmarks** uses the same search and filters as Documents.
 
-**Library → Notes** lists saved documents with User context. The document reader shows capture notes and context attached for forwarding above the source, marking notes from earlier versions. Use `in:notes` to switch views. Search filters the documents, not the note text. See the [implementation plan](docs/IMPLEMENTATION.md#notes-and-local-reading).
+**Library → Notes** lists saved documents with User context. The document reader shows capture notes and context attached for forwarding above the source, marking notes from earlier versions. Use `in:notes` to switch views. Search filters the documents, not the note text. See the [knowledge roadmap](docs/KNOWLEDGE.md).
 
 Docsrc manages general documents, not clinical records, domain datasets, scientific interpretation or financial analysis.
 
@@ -327,6 +327,8 @@ Preferences are private, host-local and collection-scoped. Explicit input flags 
 **Obsidian and legacy migration:** The renamed [Docsrc Twitter Embed plugin](clients/obsidian/docsrc-twitter-embed/README.md) and [offline legacy `.ingest` migration utility](docs/LEGACY-MIGRATION.md) are implemented in the stacked migration slice. The disabled ingest-source plugin is outside MVP scope. No production migration or actual plugin cutover has been performed.
 
 ### Share the Library over Git SSH
+
+For Obsidian and wiki use, [choose one reading copy](docs/KNOWLEDGE.md#one-publishing-path-per-purpose). Git publishes current selected documents. A direct filesystem mirror also carries generated navigation pages.
 
 In **Settings → Storage → Share Library with Git**, choose a collection, an exact author, a Library search, or all current and future collections. Give each selection its own empty repository. Start with private access and review the first commit before inviting readers. Anyone who can read the repository can also read its earlier commits.
 

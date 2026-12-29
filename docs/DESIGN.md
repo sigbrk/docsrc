@@ -197,6 +197,8 @@ The [admission, archival and delivery amendment](ADMISSION.md) supersedes this s
 
 The approved [semantic indexing specification](SEMANTIC-INDEXING.md) adds an optional collection-scoped LLM-generated taxonomy, summaries, native Obsidian tags, thematic dossiers and cheap deterministic retrieval. Enrichment changes only the visible library projection, never accepted-version bytes, source revisions or consumer delivery. The feature is independent of the admission classifier and remains disabled unless explicitly configured.
 
+The [knowledge roadmap](KNOWLEDGE.md) builds on these managed views. Durable wiki articles and personal notes live outside generated paths. The [scheduled Git publisher](../README.md#share-the-library-over-git-ssh) distributes selected visible Library files independently of consumer subscriptions and their acknowledgments.
+
 ## 6. Collection, export and optional delivery
 
 One in-process scheduler belongs to Docsrc. The CLI can invoke its same poll/run-once core entry point without a server. HTTP/dashboard configure persisted instances, not a second timer. See [connector contract](CONNECTORS.md). RSS/Atom and PubMed are first recurring adapters; feeds can cover newsletters, Substack, video channels and podcasts. Approved locator acquisition delegates to shared retrieval functions, not an independent application. Other providers are added by use and authorization.
