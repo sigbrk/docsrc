@@ -441,26 +441,30 @@ class AdmissionIntegrationTest(unittest.TestCase):
         from docsrc.core.io_steps import run_inline
         with open_installation(self.state) as (i,db):
             lib=Library(i,db)
-            self.configured(lib,delivery_enabled=False)
+            self.configured(lib,delivery_enabled=False,thresholds=Thresholds(relevance_negative=.85))
             scheduler=self.scheduler(lib,self.adapter(("one",)))
             scheduler.configure(LOCAL_OWNER,self.fixture())
-            first=assessment(confidence=.1)
+            first=assessment(relevance="uncertain",confidence=.90)
             del first["time_sensitivity"]
-            with patch.object(classifier,"infer",return_value=result(first)):
-                scheduler.poll(LOCAL_OWNER,"reference-fixture")
             def retry(provider):
                 [row]=Staging(lib).list(LOCAL_OWNER,selection=True)["items"]
                 return run_inline(classifier.classify_staged_steps(lib,LOCAL_OWNER,"reference",
                     [(row["candidate_id"],row["revision"])],reclassify=True,provider=provider))
-            with patch.object(classifier,"infer",return_value=result(first)) as infer:
+            with (patch.object(classifier,"SYSTEM","Earlier fixture prompt"),
+                  patch.object(classifier,"infer",return_value=result(first)) as infer):
+                scheduler.poll(LOCAL_OWNER,"reference-fixture")
                 with db:
                     db.execute("UPDATE admission_decisions SET rubric_digest=substr(rubric_digest,1,64)")
                 self.assertEqual(retry(infer)["classified"],1)
                 self.assertEqual(retry(infer)["reasons"],{"classifier_criteria_unchanged":1})
-                with patch.object(classifier,"SYSTEM",classifier.SYSTEM+"\nRevised fixture"):
-                    self.assertEqual(retry(infer)["classified"],1)
-                    self.assertEqual(retry(infer)["reasons"],{"classifier_criteria_unchanged":1})
                 self.assertEqual(infer.call_count,2)
+            # At the same confidence, a directional proposal can now pass the 85% minimum.
+            revised=assessment(relevance="irrelevant",archival="ephemeral",confidence=.90)
+            del revised["time_sensitivity"]
+            with patch.object(classifier,"infer",return_value=result(revised)) as infer:
+                self.assertEqual(retry(infer)["dispositions"],{"filtered":1})
+                infer.assert_called_once()
+                self.assertEqual(infer.call_args.args[1],classifier.SYSTEM)
 
     def test_frozen_inference_receives_all_three_rubric_scopes(self):
         with open_installation(self.state) as (i,db):
@@ -1134,13 +1138,22 @@ class AdmissionIntegrationTest(unittest.TestCase):
         question=node(50,text="Can you explain?",replying_to_status="49",replying_to="parent")
         ethics=node(51,author="parent",text="Should traders in debt accept sponsorships from brokers?")
         opinion=node(52,text="Debt makes no moral difference.",replying_to_status="51",replying_to="parent")
-        low_value={question["text"]:vague["text"],opinion["text"]:ethics["text"]}
+        prediction=node(53,author="parent",text="Automated tools will replace every analyst soon.")
+        agreement=node(54,text="Feels that way.",replying_to_status="53",replying_to="parent")
+        linked=node(55,author="parent",text="Great resource https://example.org/rankings")
+        omission=node(56,text="Why was this company excluded?",replying_to_status="55",replying_to="parent")
+        chart_question=node(57,author="parent",text="Are both charts using the same sample?")
+        clarification=node(58,text="Mine excludes small firms. Same story.",replying_to_status="57",replying_to="parent")
+        low_value={question["text"]:vague["text"],opinion["text"]:ethics["text"],
+                   agreement["text"]:prediction["text"],omission["text"]:linked["text"],
+                   clarification["text"]:chart_question["text"]}
         calls=[]
         def get(url,*_):
             path=urlsplit(url).path
             calls.append(path)
             if path.endswith("/statuses"):
-                return page(missing,useful,parent,ambiguous,short,bare,claim,chart,vague,question,ethics,opinion)
+                return page(missing,useful,parent,ambiguous,short,bare,claim,chart,vague,question,ethics,opinion,
+                            prediction,agreement,linked,omission,chart_question,clarification)
             # No exact parent is available for these replies. Do not infer
             # one from an adjacent status or a non-matching thread record.
             focal=missing if path.endswith("/43") else ambiguous if path.endswith("/44") else None
@@ -1148,26 +1161,25 @@ class AdmissionIntegrationTest(unittest.TestCase):
             return json.dumps({"code":200,"tweet":focal,"status":focal,"thread":[parent]}).encode()
 
         with open_installation(self.state) as (i,db):
-            lib=Library(i,db);self.configured(lib,delivery_enabled=False)
+            lib=Library(i,db);self.configured(lib,delivery_enabled=False,batch_size=16)
             scheduler=Scheduler(lib,get=get,clock=self.clock)
             scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="backfill",backfill_days=1,
                 settings={"accounts":[{"author_url":"https://x.com/fixture","media":"none"}]}))
             def judge(_model,system,wire,*args,**kwargs):
-                self.assertIn("If you can only explain why the observed material offers nothing useful, use irrelevant.",system)
+                self.assertIn("collection prompts below in operator_rubrics",system)
+                self.assertIn("Choose uncertain only when a concrete contribution is visible",system)
+                self.assertIn("falls below the required bar, return irrelevant with high confidence",system)
                 self.assertIn("The mere presence of media is insufficient.",system)
                 self.assertIn("near 1 (for example, 0.98) for an unmistakable mismatch",system)
-                self.assertIn('"Observe", "Exactly" or "Interesting"',system)
                 self.assertIn("A highly useful parent",system)
-                self.assertIn("both exchanges below are irrelevant",system)
-                self.assertIn("What does that mean?",system)
-                self.assertIn("Trading is incidental to a personal ethics debate",system)
-                self.assertIn("only describes a lack of useful information, return irrelevant with high confidence",system)
+                self.assertNotRegex(system.lower(), r"\b(finance|trading|ticker|investment|market)\b")
                 items=wire["items"]
-                self.assertEqual(len(items),8)  # bare URL still lacks usable evidence
+                self.assertEqual(len(items),11)  # bare URL still lacks usable evidence
                 judgments=[]
                 for item in items:
                     source=item["source"]
                     if source["text"] in low_value:
+                        self.assertEqual(item["reply_criteria"],"selective")
                         self.assertEqual(source["reply_context_status"],"verified")
                         self.assertEqual(source["reply_context"],low_value[source["text"]])
                         label="irrelevant"
@@ -1199,7 +1211,7 @@ class AdmissionIntegrationTest(unittest.TestCase):
                 infer.assert_called_once()
             stage=Staging(lib)
             rejected={x["tweet_preview"]["url"].split("/")[-1]:x for x in stage.list(LOCAL_OWNER,state="filtered")["items"]}
-            self.assertEqual(set(rejected),{"43","45","47","50","52"})
+            self.assertEqual(set(rejected),{"43","45","47","50","52","54","56","58"})
             self.assertTrue(all(x["classifications"][0]["effective"]["relevance"]["label"]=="irrelevant" for x in rejected.values()))
             inbox={x["tweet_preview"]["url"].split("/")[-1]:x for x in stage.list(LOCAL_OWNER)["items"]}
             self.assertEqual(set(inbox),{"42","44","46","48"})
