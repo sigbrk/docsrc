@@ -115,6 +115,7 @@
 </form><p id="stage-view-description" class="muted"></p>
 <div id="stage-selection" class="reader-selection" role="group" aria-label="Staging batch selection">
 <label><input type="checkbox" id="stage-select-all" class="reader-checkbox">Select all matching</label>
+<button type="button" id="stage-prompt-filter" class="quiet">Filter with AI</button>
 <button type="button" id="stage-clear-selection" class="quiet" hidden>Clear selection</button>
 </div>
 <div id="stage-classification-progress" hidden></div>
@@ -173,6 +174,7 @@
 </form>
 <div id="library-selection" class="reader-selection" hidden>
 <label><input type="checkbox" id="library-select-page" class="reader-checkbox">Select loaded documents</label>
+<button type="button" id="library-prompt-filter" class="quiet">Filter with AI</button>
 </div>
 <div id="library-bulk" class="toolbar library-bulk" role="group" aria-label="Library batch selection" hidden>
 <span id="library-selected-count" class="muted" aria-live="polite">0 selected</span>

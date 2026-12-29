@@ -349,6 +349,7 @@ class ArchiveQuotaInput(Strict):
 
 
 class SearchInput(Strict):
+    references_only: bool=False
     indexed: bool | None = None
     reposts: bool = False
     sort: Literal["default","newest","oldest","captured-newest","captured-oldest","title"] = "default"
@@ -995,9 +996,33 @@ class Handler(BaseHTTPRequestHandler):
             return
         collection=select_collection(actor.collections)
         actor=replace(actor,collections=frozenset({collection}))
-        if path == "/api/v2/saved-searches" and scoped and not parsed.query:
-            from .saved_searches import Save, preferences
-            self._json(200,preferences(lib,actor,collection,self._model(Save) if post else None))
+        match=re.fullmatch(r"/api/v2/prompt-filters/(library|staging)(/stop)?",path)
+        if match and scoped:
+            from .prompt_filters import Start, Stop
+            if app.inbox_classifications is None:
+                raise HttpError(503,"Prompt filtering requires the running Docsrc service.")
+            jobs=app.inbox_classifications.filters
+            area=match[1]
+            if post and not parsed.query:
+                self._json(202,{"run":jobs.submit(actor,collection,area,self._model(Stop if match[2] else Start))})
+            elif not post and not match[2]:
+                q=parse_qs(parsed.query,keep_blank_values=True,max_num_fields=4)
+                if not q:
+                    self._json(200,jobs.status(lib,actor,collection,area))
+                elif ({"run_id","label"}<=q.keys() and not set(q)-{"run_id","label","offset","refs"}
+                      and all(len(v)==1 for v in q.values())):
+                    self._json(200,jobs.results(lib,actor,collection,area,q["run_id"][0],q["label"][0],
+                                                int(q.get("offset",["0"])[0]),q.get("refs")==["1"]))
+                else:
+                    raise ValueError("Invalid filter results query.")
+            else:
+                raise HttpError(404,"Unknown prompt filter route")
+            return
+        if path in {"/api/v2/saved-searches","/api/v2/saved-prompts"} and scoped and not parsed.query:
+            from .saved_searches import Save, SavePrompts, preferences
+            prompts=path.endswith("/saved-prompts")
+            update=self._model(SavePrompts if prompts else Save) if post else None
+            self._json(200,preferences(lib,actor,collection,update,prompts=prompts))
             return
         if path == "/api/v2/delete" and scoped and post and not parsed.query:
             model = self._model(CollectionDeleteInput)
@@ -1613,6 +1638,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path=="/api/v2/library/search" and post:
             m=self._model(SearchInput)
+            if m.references_only and (m.dashboard_previews or m.offset):
+                raise ValueError("A selection snapshot cannot include previews or a page offset.")
             preview=None
             if m.dashboard_previews:
                 if m.limit>25:
@@ -1622,7 +1649,7 @@ class Handler(BaseHTTPRequestHandler):
             result=Catalog(lib).search(actor,Selection(tuple(m.author),tuple(m.tags),tuple(m.kind),m.since,m.until,tuple(m.topics)),collection,
                                                query=m.query,limit=m.limit,offset=m.offset,dashboard_preview=preview,tag_origin=m.tag_origin,
                                                monitored_source=m.monitored_source,bookmarked=m.bookmarked,noted=m.noted,website=m.website,
-                                               indexed=m.indexed,sort=m.sort,reposts=m.reposts)
+                                               indexed=m.indexed,sort=m.sort,reposts=m.reposts,references_only=m.references_only)
             if m.dashboard_previews:
                 for row in result["items"]:
                     row["notes"]=note_previews(row["notes"])

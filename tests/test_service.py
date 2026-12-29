@@ -183,6 +183,75 @@ serve(Path(sys.argv[1]),0,authentication="required")
             self.assertEqual(item["current"]["rationale"],"Synthetic reason.")
             self.assertEqual(item["action"],"staged")
 
+    def test_prompt_filters_saved_criteria_and_review_only_batches(self):
+        from docsrc.core import admission_classifier
+        from docsrc.core.admission_policy import ClassifierSettings
+        from docsrc.core.collections import create_collection
+        from docsrc.core.staging import Staging
+        from test_staging import command,packet
+        with open_installation(self.state) as (i,db):
+            create_collection(db,"other",library=i.library)
+            lib=Library(i,db)
+            admission_classifier.configure(lib,LOCAL_OWNER,"reference",0,
+                ClassifierSettings(enabled=True,allow_hosted=True,batch_size=2))
+            for n in range(3):
+                lib.save(LOCAL_OWNER,command(f"doc{n}",packet(str(n),"Synthetic case "+str(n)),AdmissionPolicy.AUTO_SAVE))
+            staged=Staging(lib).stage(LOCAL_OWNER,command("manual",packet("manual","Synthetic case 2")))
+            baseline={t:db.execute(f"SELECT count(*) FROM {t}").fetchone()[0]
+                      for t in ("admission_decisions","delivery_events","admission_audit")}
+        self.start(launcher="""
+import sys
+from pathlib import Path
+from docsrc.core import admission_classifier as classifier
+from docsrc.server.runtime import serve
+def fake(model,system,wire,**kwargs):
+    assert wire["criterion"]=="Find even numbers"
+    assert "operator_rubrics" not in wire
+    return classifier.Inference({"results":[{"slot":i["slot"],"label":"match" if
+        i["source"]["text"].strip().endswith(("0","2")) else "other"} for i in reversed(wire["items"])]},80,12,None)
+classifier.infer=fake
+serve(Path(sys.argv[1]),0,authentication="required")
+""")
+        headers=self.login()
+        base="/api/v2/collections/reference/"
+        path=base+"saved-prompts"
+        empty=self.owner_call("GET",path)
+        change={**empty,"prompts":[{"name":"Even","prompt":"Find even numbers"}]}
+        saved=self.owner_call("POST",path,change)
+        self.assertEqual(self.http("POST",path,change,headers)[0],409)
+        self.assertEqual(self.owner_call("GET",path.replace("reference","other")),empty)
+        self.assertEqual(self.http("POST",path,{**saved,"prompts":change["prompts"]*2},headers)[0],422)
+        refs=self.owner_call("POST",base+"library/search",{"query":"Synthetic","references_only":True,"limit":1})["refs"]
+        self.assertEqual(len(refs),3)
+        for area,items,total in [("library",refs,2),("staging",[[staged.candidate_id,staged.revision]],1)]:
+            url=base+"prompt-filters/"+area
+            req={"request_id":str(uuid4()),"revision":1,"prompt":saved["prompts"][0]["prompt"],"items":items}
+            self.assertEqual(self.http("POST",url,req,headers)[0],202)
+            deadline=time.monotonic()+12
+            while time.monotonic()<deadline:
+                run=self.owner_call("GET",url)["run"]
+                if run["phase"]!="running":break
+                time.sleep(.05)
+            self.assertEqual(run["phase"],"completed",run)
+            self.assertEqual(run["counts"]["match"],total)
+            self.assertEqual(run["processed"],len(items))
+            results=self.owner_call("GET",url+"?run_id="+run["id"]+"&label=match")
+            self.assertEqual(len(results["items"]),total)
+            self.assertTrue(all(i["excerpt"].strip().endswith(("0","2")) for i in results["items"]))
+            self.assertEqual(self.http("POST",url,req,headers)[0],202)
+            self.assertEqual(self.owner_call("GET",url)["run"],run)
+        self.stop()
+        with open_installation(self.state) as (i,db):
+            self.assertEqual(db.execute("SELECT count(*) FROM admission_runs WHERE state='succeeded'").fetchone()[0],3)
+            for table,count in baseline.items():
+                self.assertEqual(db.execute(f"SELECT count(*) FROM {table}").fetchone()[0],count)
+            self.assertEqual(db.execute("SELECT count(*) FROM documents WHERE visibility='active'").fetchone()[0],3)
+            self.assertEqual(Staging(Library(i,db)).list(LOCAL_OWNER)["items"][0]["revision"],staged.revision)
+        self.start()
+        self.login()
+        self.assertEqual(self.owner_call("GET",path),saved)
+        self.assertEqual(self.owner_call("POST",path,{**saved,"prompts":[]}),empty)
+
     def test_saved_searches_are_scoped_fenced_and_survive_restart(self):
         from docsrc.core.collections import create_collection
         with open_installation(self.state) as (i,db):

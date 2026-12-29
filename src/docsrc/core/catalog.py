@@ -15,7 +15,7 @@ from urllib.parse import urlsplit
 from docsrc.acquisition.dispatch import FILE_PROFILES
 from docsrc.export.corpus import SX_KINDS, clean_tweet_body, strip_markdown_frontmatter, sx_date, sx_key, sx_terms
 from .author_aliases import load_rules, project_authors, search_aliases
-from .commands import Actor, Conflict, CoreError, IntegrityError
+from .commands import ActionConflict, Actor, Conflict, CoreError, IntegrityError
 from .collections import require_collection_writable
 from .metadata import normalize_user_tag, normalize_path_tag_component, build_path_tag_trie, tags_from_relpath
 from .models import DocumentPacket
@@ -528,7 +528,8 @@ class Catalog:
              *, query: str | None = None, limit: int = 100, offset: int = 0,
              semantic_unindexed: bool = False,
              version_ids: tuple[str, ...] | None = None, tag_origin: str = "all", source_filter: SourceFilter | None = None,
-             bookmarked: bool = False, noted: bool = False, website: str = "", indexed: bool | None = None, sort: str = "default", reposts: bool = False, fields=None):
+             bookmarked: bool = False, noted: bool = False, website: str = "", indexed: bool | None = None, sort: str = "default", reposts: bool = False, fields=None,
+             references_only: bool = False):
         actor.require(collection)
         if not 1 <= limit <= 10001 or not 0 <= offset <= 1_000_000:
             raise ValueError("invalid library page")
@@ -647,6 +648,8 @@ class Catalog:
                     WHERE sta.collection=s.collection AND sta.document_id=s.id
                     ORDER BY st.path)) AS semantic_tags,"""+signals+"""
         """
+        if references_only:
+            columns="SELECT s.id,v.id,"+signals
         source=""" FROM documents s JOIN versions v ON v.id=s.current_version_id
                JOIN library_catalog c ON c.document_id=s.id AND c.version_id=v.id
                JOIN artifacts a ON a.version_id=v.id AND a.role='markdown'
@@ -674,7 +677,8 @@ class Catalog:
                dashboard_preview: Callable[[bytes,str,list[dict[str,str]]],dict] | None = None,
                tag_origin: str = "all", monitored_source: str = "",
                bookmarked: bool = False, noted: bool = False, website: str = "", include_source_priority: bool = False,
-               indexed: bool | None = None, sort: str = "default", reposts: bool = False) -> dict:
+               indexed: bool | None = None, sort: str = "default", reposts: bool = False,
+               references_only: bool = False) -> dict:
         if not 1<=limit<=100:
             raise ValueError("search limit must be 1–100")
         from .source_filter import load_source_filter
@@ -702,8 +706,14 @@ class Catalog:
         if (authors and not selection.author) or (tags and not selection.tags):
             raise ValueError("Invalid author or tag")
         sql,args,count_sql,count_args=self._rows_sql(actor,selection,collection,query=query,fields=fields,
-            limit=limit+1,offset=offset,tag_origin=tag_origin,source_filter=source_filter,bookmarked=bookmarked,noted=noted,website=website,
+            limit=10001 if references_only else limit+1,offset=0 if references_only else offset,
+            references_only=references_only,tag_origin=tag_origin,source_filter=source_filter,bookmarked=bookmarked,noted=noted,website=website,
             indexed=indexed,sort=sort,reposts=reposts)
+        if references_only:
+            refs=[(r[0],r[1]) for r in self.db.execute(sql,args)]
+            if len(refs)>10000:
+                raise ActionConflict("More than 10,000 documents match. Narrow the search or select a batch.")
+            return {"refs":refs}
         rows=self._page_rows(sql,args)
         total=len(rows) if not offset and len(rows)<=limit else self.db.execute(count_sql,count_args).fetchone()[0]
         images={}

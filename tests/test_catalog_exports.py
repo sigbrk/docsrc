@@ -16,6 +16,7 @@ from docsrc.core.commands import Actor, Conflict, CoreError, IntegrityError, Int
 from docsrc.core.installation import initialize, open_installation
 from docsrc.core.library import Library
 from docsrc.core.metadata_edit import MetadataEdit, correct_metadata
+from docsrc.core.search_query import PLATFORM_SITES
 from docsrc.core.models import AdmissionPolicy, Artifact, DocumentMetadata, DocumentPacket, Provenance, DocumentIdentity, sha256
 from docsrc.export.service import ExportOptions, prepare_export, commit_checkpoint
 
@@ -79,8 +80,12 @@ class CatalogExportTest(unittest.TestCase):
             with db:db.execute("INSERT INTO collections VALUES ('private')")
             private=Actor("private",frozenset({"private"}),can_save=True)
             self.save(lib,"private",packet("private","Private","Private material",authors=("Private Author",),tags=("secret/topic",)),private,"private")
-            self.assertEqual(catalog.suggestions(LOCAL_OWNER),{"authors":["Alice"],"tags":["finance","finance/credit","unused","unused/topic"],"kinds":list(KINDS),"file_types":list(FILE_TYPES),"available_kinds":["document"],"available_file_types":[".txt"],"websites":[]})
-            self.assertEqual(catalog.suggestions(private,"private"),{"authors":["Private Author"],"tags":["secret","secret/topic"],"kinds":list(KINDS),"file_types":list(FILE_TYPES),"available_kinds":["document"],"available_file_types":[".txt"],"websites":[]})
+            common={"kinds":list(KINDS),"file_types":list(FILE_TYPES),"available_kinds":["document"],
+                    "available_file_types":[".txt"],"websites":[],"platforms":PLATFORM_SITES}
+            self.assertEqual(catalog.suggestions(LOCAL_OWNER),
+                {**common,"authors":["Alice"],"tags":["finance","finance/credit","unused","unused/topic"]})
+            self.assertEqual(catalog.suggestions(private,"private"),
+                {**common,"authors":["Private Author"],"tags":["secret","secret/topic"]})
             with self.assertRaises(CoreError):
                 catalog.suggestions(private,"reference")
 

@@ -570,6 +570,49 @@ def settle_audit(db,collection: str,principal: str,request_id: str,actual: str,n
             (collection,principal,request_id))
 
 
+def reserve_inference(db,collection: str,principal: str,revision: int,config: ClassifierSettings,
+                      input_budget: int,now: datetime) -> str | None:
+    """Charge the shared daily budget in the caller's writer transaction before any provider I/O."""
+    reserved=input_budget+config.max_output_tokens
+    cost=(input_budget*(config.input_usd_per_million or 0)+
+          config.max_output_tokens*(config.output_usd_per_million or 0))/1000000
+    usage=_usage(db,collection,now)
+    if (usage["requests"]>=config.daily_requests or usage["budget_tokens"]+reserved>config.daily_tokens
+        or config.daily_cost_usd is not None and max(usage["reserved_cost"],usage["reported_cost"])+cost>config.daily_cost_usd):
+        return None
+    run=uuid4().hex
+    db.execute("""INSERT INTO admission_runs
+        (collection,id,actor,config_revision,model,started_at,state,reserved_tokens,reserved_cost)
+        VALUES (?,?,?,?,?,?,'running',?,?)""",
+        (collection,run,principal,revision,config.model,_stamp(now),reserved,cost))
+    return run
+
+
+def check_inference(result: Inference,config: ClassifierSettings) -> None:
+    if not isinstance(result,Inference):
+        raise ValueError("invalid inference result")
+    if (result.input_tokens is not None and (type(result.input_tokens) is not int or
+            not 0<=result.input_tokens<=10**9)
+        or result.output_tokens is not None and (type(result.output_tokens) is not int or
+            not 0<=result.output_tokens<=10**9)
+        or result.cost is not None and (type(result.cost) not in (float,int) or not 0<=result.cost<=1000000)):
+        raise InvalidJudgmentBatch("provider_invalid_usage")
+    if result.input_tokens is not None and result.input_tokens>config.max_input_tokens:
+        raise InvalidJudgmentBatch("provider_input_budget")
+    if result.output_tokens is not None and result.output_tokens>config.max_output_tokens:
+        raise InvalidJudgmentBatch("provider_output_budget")
+
+
+def finish_inference(db,collection: str,run: str,now: datetime,result: Inference|None,error: str|None) -> None:
+    db.execute("""UPDATE admission_runs SET finished_at=?,state=?,input_tokens=?,output_tokens=?,cost=?,error_code=?
+        WHERE collection=? AND id=? AND state='running'""",
+        (_stamp(now),"failed" if error else "succeeded",
+         result.input_tokens if isinstance(result,Inference) and type(result.input_tokens) is int and 0<=result.input_tokens<=10**9 else None,
+         result.output_tokens if isinstance(result,Inference) and type(result.output_tokens) is int and 0<=result.output_tokens<=10**9 else None,
+         result.cost if isinstance(result,Inference) and type(result.cost) in (int,float) and 0<=result.cost<=10**6 else None,
+         error,collection,run))
+
+
 def _usage(db,collection: str,now: datetime) -> dict:
     day=_stamp(now.astimezone(timezone.utc).replace(hour=0,minute=0,second=0,microsecond=0))
     row=db.execute("""SELECT count(*) AS requests,coalesce(sum(reserved_tokens),0) AS reserved_tokens,
@@ -1332,24 +1375,16 @@ def assess_steps(library,collection: str,principal: str,plan: dict,entries: list
             for entry,policy,reason,_ in members(batch):
                 settle(entry,policy,reason,"input_budget_exceeded")
             continue
-        reserved=input_budget+config.max_output_tokens
-        cost=(input_budget*(config.input_usd_per_million or 0)+
-              config.max_output_tokens*(config.output_usd_per_million or 0))/1000000
-        usage=_usage(db,collection,clock())
-        if (usage["requests"]>=config.daily_requests or usage["budget_tokens"]+reserved>config.daily_tokens
-            or config.daily_cost_usd is not None and max(usage["reserved_cost"],usage["reported_cost"])+cost>config.daily_cost_usd):
+        now=clock()
+        with db:
+            run=reserve_inference(db,collection,principal,revision,config,input_budget,now)
+            if run is not None:
+                for entry,policy,reason,_ in members(batch):
+                    _claim(db,collection,principal,entry,policy,reason,revision,config,now,run)
+        if run is None:
             for entry,policy,reason,_ in members(batch):
                 settle(entry,policy,reason,"daily_budget_exhausted")
             continue
-        run=uuid4().hex
-        now=clock()
-        with db:
-            db.execute("""INSERT INTO admission_runs
-                (collection,id,actor,config_revision,model,started_at,state,reserved_tokens,reserved_cost)
-                VALUES (?,?,?,?,?,?,'running',?,?)""",
-                (collection,run,principal,revision,config.model,_stamp(now),reserved,cost))
-            for entry,policy,reason,_ in members(batch):
-                _claim(db,collection,principal,entry,policy,reason,revision,config,now,run)
         result=None; judgments=None; error=None
         if progress:
             progress(len(batch))
@@ -1357,18 +1392,7 @@ def assess_steps(library,collection: str,principal: str,plan: dict,entries: list
             state=library.installation.state
             result=yield IO(lambda:(provider or partial(infer,installation_state=state))(config.model,SYSTEM,wire,
                 max_output_tokens=config.max_output_tokens,output_schema=schema),connector_generation=connector_generation)
-            if not isinstance(result,Inference):
-                raise ValueError("invalid inference result")
-            if (result.input_tokens is not None and (type(result.input_tokens) is not int or
-                    not 0<=result.input_tokens<=10**9)
-                or result.output_tokens is not None and (type(result.output_tokens) is not int or
-                    not 0<=result.output_tokens<=10**9)
-                or result.cost is not None and (type(result.cost) not in (float,int) or not 0<=result.cost<=1000000)):
-                raise InvalidJudgmentBatch("provider_invalid_usage")
-            if result.input_tokens is not None and result.input_tokens>config.max_input_tokens:
-                raise InvalidJudgmentBatch("provider_input_budget")
-            if result.output_tokens is not None and result.output_tokens>config.max_output_tokens:
-                raise InvalidJudgmentBatch("provider_output_budget")
+            check_inference(result,config)
             judgments=BatchJudgments.model_validate(result.response).ordered(len(batch),dimensions)
         except ProviderError as exc:
             error=exc.detail_code or "provider_failure"
@@ -1392,13 +1416,7 @@ def assess_steps(library,collection: str,principal: str,plan: dict,entries: list
             judgments=None
         now=clock()
         with db:
-            db.execute("""UPDATE admission_runs SET finished_at=?,state=?,input_tokens=?,output_tokens=?,cost=?,error_code=?
-                WHERE collection=? AND id=? AND state='running'""",
-                (_stamp(now),"failed" if error else "succeeded",
-                 result.input_tokens if isinstance(result,Inference) and type(result.input_tokens) is int and 0<=result.input_tokens<=10**9 else None,
-                 result.output_tokens if isinstance(result,Inference) and type(result.output_tokens) is int and 0<=result.output_tokens<=10**9 else None,
-                 result.cost if isinstance(result,Inference) and type(result.cost) in (int,float) and 0<=result.cost<=10**6 else None,
-                 error,collection,run))
+            finish_inference(db,collection,run,now,result,error)
             for i,item in enumerate(batch):
                 judgment=judgments[i] if judgments is not None else None
                 finish_group(item,judgment,now,error=error,stale=stale)

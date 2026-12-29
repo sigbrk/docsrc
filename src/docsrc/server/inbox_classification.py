@@ -64,6 +64,9 @@ class InboxClassifications:
     """Schedule live work in memory and publish completed batches to the registry."""
 
     def __init__(self, library: Library):
+        from .prompt_filters import PromptFilters
+        self.filters=PromptFilters(library)
+        self._filter_next=True
         self.library = library
         self.runs: OrderedDict[str, InboxRun] = OrderedDict()
 
@@ -201,11 +204,16 @@ class InboxClassifications:
         return run.view()
 
     def has_work(self) -> bool:
-        return any(run.phase == "running" for run in self.runs.values())
+        return self.filters.has_work() or any(run.phase == "running" for run in self.runs.values())
 
     def tick(self):
         # Rotate collections after each batch so another Inbox gets a turn.
         run = next((item for item in self.runs.values() if item.phase == "running"), None)
+        if self.filters.has_work() and (self._filter_next or run is None):
+            self._filter_next=False
+            yield from self.filters.tick()
+            return
+        self._filter_next=True
         if run is None:
             return
         self.runs.move_to_end(run.collection)

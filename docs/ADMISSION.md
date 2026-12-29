@@ -113,6 +113,18 @@ Classifier audit corrections use exact receipt-bound targets: save, forward or s
 
 With **Use recent review feedback** enabled (default), admission prompts include at most two explicit same-author audit corrections and two recent same-author owner discards of posts the classifier actually judged relevance-uncertain, selected by lexical overlap and recency. Discard is treated as weak negative utility evidence, not an explicit irrelevance label; correction labels are independent and never alter the configured rubric. Feedback is bounded to the last 14 days or the configured shorter audit/recovery retention, excerpts are capped at 800 characters, and the existing token/cost budgets include the examples. No additional model or training call is made. Corrections expire with their audit entries; explicitly curated examples remain the durable policy.
 
+### Filter Library or Staging with a prompt
+
+Narrow the search first, for example to one author. Choose **Filter with AI** in the selection bar. Checked items take precedence. With no selection the filter covers all selectable search matches across pages, up to 10,000 items. The dialog shows the scope and count before you run it.
+
+Describe the items you want to pick out. For example, “Match posts primarily about financial markets. Exclude posts that discuss funding for a research study.” You can run it once or give it a name and choose **Save prompt**. Library and Staging share saved prompts within the collection. They use the same private, revision-checked storage as saved searches. A saved prompt stores only its name and criterion. It can be used with any search.
+
+The owner starts each run explicitly. The service uses the collection's configured classifier model, hosted text consent, batch limits and daily request, token and cost budgets. It submits the criterion and verified source text in batches and requests one label per item. It omits admission rubrics, feedback, rationales and disposition decisions. It never fetches links or sends media. Text that is unavailable, oversized or unverifiable is skipped. The actual cost depends on the model and text length.
+
+Review **Matches**, **Nonmatches**, **Uncertain** and **Skipped**. Select a group or check specific results across pages to replace the current queue selection. Library bulk actions accept up to 100 documents at a time. The service and dashboard recheck versions and search membership before selection. Filtering never changes admission assessments, saves, deletes, sets aside or forwards anything. Use the regular bulk controls for those actions.
+
+You can close the dialog while the service works. Reopen **Filter with AI** to see progress, stop after the current batch or choose **View results**. Only the latest run per collection and queue is held in memory. A service restart clears those results and stops unfinished work. Saved prompts and recorded classifier usage survive restart.
+
 ### Inbox search and classification retry
 
 **Classify unclassified** retries retained X evidence without downloading anything. It checks the exact status ID, uses an acquired X Article body when available, and reads native post records separately from rendered threads. Provider metadata and media do not count toward **Document text limit**. The limit applies to the complete UTF-8 text, including verified parent and quote context. The shorter result preview has its own display limit. If the article body is missing, acquire it in Staging before retrying. If the text exceeds the limit, adjust **Classifier settings → Inference limits → Document text limit** before retrying. Docsrc never sends a truncated prefix to fit.

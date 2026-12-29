@@ -10240,6 +10240,7 @@ function syncStageSelection(){
   selection.setAttribute("aria-busy",String(stageSelecting));
   field("stage-clear-selection").hidden=!selectedStage.size;
   field("stage-clear-selection").disabled=stageSelecting;
+  field("stage-prompt-filter").disabled=stageSelecting||stageListBusy;
   syncStageClassification();
   updateBulk();
   if(!stageListBusy)requestAnimationFrame(maybeLoadMoreStage);
@@ -11824,6 +11825,279 @@ field("stage-select-all").onchange=report(()=>{
 field("stage-clear-selection").onclick=()=>{
   clearStageSelection();field("stage-select-all").focus({preventScroll:true});
 };
+// Prompt filters only replace a selection. Dispositions still go through the ordinary bulk controls.
+const promptPath=area=>"/api/v2/prompt-filters/"+area;
+const promptRunning=run=>["running","stopping"].includes(run?.phase);
+const promptGroups={match:"Matches",other:"Nonmatches",uncertain:"Uncertain",skipped:"Skipped"};
+function promptProblem(code){
+  return ({
+    item_changed:"This item changed or left the queue.",
+    verification_failed:"Could not verify the saved text. Inspect the document in its queue.",
+    multiple_outputs:"This item contains multiple documents. Filter the saved documents individually.",
+    input_budget_exceeded:"The prompt and text exceed Input tokens per batch. Shorten the prompt or raise the limit in Classifier settings.",
+    daily_budget_exhausted:"The daily classifier budget is exhausted. Check Classifier settings or wait for the next UTC day.",
+    invalid_classifier_result:"The model returned an invalid set of labels. Check the model in Classifier settings.",
+    filter_batch_failed:"Could not finish the filter batch. Check Operations before starting another run.",
+    provider_failure:"The model request failed. Check the configured provider before trying again."
+  })[code]||admissionReason(code);
+}
+async function promptItems(area,checked){
+  if(area==="staging"){
+    const rows=checked?[...selectedStage.values()].filter(selectableStage):await allMatchingStage();
+    return rows.map(row=>({ref:[row.candidate_id,row.revision],row}));
+  }
+  if(checked)return [...librarySelection.values()].filter(row=>!undoPending("library:"+row.source_id))
+    .map(row=>({ref:[row.source_id,row.version_id],row}));
+  const applied=libraryApplied,signature=libraryFilterSignature;
+  if(!applied||librarySelectionLocked())throw Error("Wait for the Library results to finish loading.");
+  const data=await call("/api/v2/library/search",{...applied.filters,references_only:true});
+  if(signature!==libraryFilterSignature||activePage!=="library-page"||!libraryScopeMatches(applied.filters))
+    throw Error("Library results changed. Reopen the filter.");
+  return data.refs.filter(([id])=>!undoPending("library:"+id)).map(ref=>({ref}));
+}
+function promptDialog(title,area){
+  const dialog=append(document.body,"dialog","");
+  dialog.setAttribute("aria-label",title);
+  const scope=undoScope();
+  dialog.current=()=>dialog.open&&scope===undoScope()&&!sessionSuspended&&activePage===area+"-page";
+  dialog.addEventListener("close",()=>dialog.remove(),{once:true});
+  showDashboardDialog(dialog);
+  return dialog;
+}
+async function openPromptFilter(area){
+  const scope=undoScope(),path=promptPath(area);
+  const data=await call(path);
+  if(scope!==undoScope()||sessionSuspended||activePage!==area+"-page")return;
+  if(promptRunning(data.run)){showPromptResults(area,data.run);return;}
+  const checked=!!(area==="library"?librarySelection:selectedStage).size;
+  const dialog=promptDialog("Filter with AI",area);
+  append(dialog,"h3","Filter with AI");
+  const info=quietText(dialog,checked?"Checking selection…":"Finding all matching items…");
+  if(data.run){
+    const previous=panelActions(dialog);
+    button(previous,"View results",()=>{dialog.close();showPromptResults(area,data.run);},"quiet");
+    quietText(previous,humanLabel(data.run.phase)+" · "+formatNumber(data.run.processed)+" items · "+shortDate(new Date(data.run.finished_at)));
+  }
+  const form=append(dialog,"div","");form.className="form-grid";
+  const saved=append(append(form,"label","Saved prompts"),"select","");
+  const name=append(append(form,"label","Prompt name"),"input","");name.maxLength=60;name.placeholder="Optional for one-time use";
+  const criterion=append(form,"label","What should match?");criterion.className="form-wide";
+  const prompt=append(criterion,"textarea","");
+  prompt.rows=5;prompt.maxLength=4096;
+  prompt.placeholder="Describe which items to select and any exceptions.";
+  const tools=panelActions(dialog),error=quietText(dialog,"");error.setAttribute("role","alert");
+  const detail=quietText(dialog,"");
+  const actions=panelActions(dialog);
+  let store=null,refs=[],busy=false;
+  const save=button(tools,"Save prompt",()=>edit("save"),"quiet");
+  const copy=button(tools,"Save as new",()=>edit("copy"),"quiet");
+  const remove=button(tools,"Delete prompt",()=>edit("delete"),"danger");
+  const submit=button(actions,"Run filter",async()=>{
+    if(busy||!dialog.current())return;
+    busy=true;sync();error.textContent="";
+    try{
+      const result=await call(path,{request_id:requestId(),prompt:prompt.value.trim(),revision:data.revision,items:refs});
+      if(dialog.current()){dialog.close();showPromptResults(area,result.run);}
+    }catch(e){error.textContent=e.message+" Reopen the filter to check the run before retrying.";}
+    finally{busy=false;sync();}
+  },"primary");
+  function sync(){
+    const prior=store?.prompts[saved.value],valid=!!prompt.value.trim();
+    saved.disabled=busy||!store;name.disabled=prompt.disabled=busy;
+    save.textContent=prior?"Update prompt":"Save prompt";
+    save.disabled=busy||!store||!valid||!name.value.trim()||
+      (prior?.name===name.value.trim()&&prior.prompt===prompt.value.trim());
+    copy.hidden=remove.hidden=!prior;
+    copy.disabled=save.disabled||prior?.name===name.value.trim();remove.disabled=busy;
+    submit.disabled=busy||!data.enabled||!valid||!refs.length;
+    submit.textContent="Run filter on "+formatNumber(refs.length)+(refs.length===1?" item":" items");
+  }
+  function options(index){
+    saved.replaceChildren(new Option("New prompt",""));
+    store.prompts.forEach((entry,i)=>saved.add(new Option(entry.name,String(i))));
+    saved.value=index===-1?"":String(index);
+    sync();
+  }
+  saved.onchange=()=>{
+    const entry=store.prompts[saved.value];
+    name.value=entry?.name||"";prompt.value=entry?.prompt||"";error.textContent="";sync();
+  };
+  name.oninput=prompt.oninput=sync;
+  async function edit(action){
+    if(busy||!dialog.current())return;
+    const prompts=store.prompts.slice();
+    let index=saved.value===""||action==="copy"?prompts.length:Number(saved.value);
+    if(action==="delete"){
+      if(!await confirmDashboardAction("Delete prompt","Delete “"+prompts[index].name+"” from this collection?","Delete prompt",{destructive:true})||!dialog.current())return;
+      prompts.splice(index,1);index=-1;
+    }else{
+      const chosen=name.value.trim();
+      if(prompts.some((p,i)=>i!==index&&p.name.toLowerCase()===chosen.toLowerCase())){
+        error.textContent="Choose a different prompt name.";return;
+      }
+      prompts[index]={name:chosen,prompt:prompt.value.trim()};
+    }
+    busy=true;sync();error.textContent="";
+    try{
+      store=await call("/api/v2/saved-prompts",{revision:store.revision,prompts});
+      if(!dialog.current())return;
+      options(index);saved.onchange();
+      announce(action==="delete"?"Prompt deleted":"Prompt saved");
+    }catch(e){error.textContent=e.message+" Reopen the filter to reload saved prompts.";}
+    finally{busy=false;sync();}
+  }
+  sync();
+  detail.textContent=data.enabled?"Sends the prompt and source text to "+data.model+" using this collection’s classifier budget. Review matches before taking any action.":
+    "Enable the classifier and allow hosted text in Classifier settings to run a filter.";
+  await Promise.all([
+    call("/api/v2/saved-prompts").then(value=>{store=value;options(-1);}).catch(e=>{error.textContent="Could not load saved prompts. "+e.message;}),
+    promptItems(area,checked).then(items=>{
+      if(items.length>10000)throw Error("More than 10,000 items match. Narrow the search or select a batch.");
+      refs=items.map(item=>item.ref);
+      info.textContent=formatNumber(refs.length)+(checked?" selected":" matching the current search")+" · "+
+        compactByteLabel(data.max_item_bytes)+" text limit per item";
+    }).catch(e=>{info.textContent=e.message;})
+  ]);
+  sync();
+}
+
+field("stage-prompt-filter").onclick=report(()=>openPromptFilter("staging"));
+field("library-prompt-filter").onclick=report(()=>openPromptFilter("library"));
+
+async function applyPromptSelection(dialog,area,url,chosen,expected,titles){
+  const {refs}=await call(url+"&refs=1");
+  if(!dialog.current())return;
+  const wanted=new Map(refs.filter(([id])=>!chosen.size||chosen.has(id)));
+  const items=(await promptItems(area,false)).filter(({ref:[id,version]})=>wanted.get(id)===version);
+  if(!dialog.current())return;
+  if(items.length!==expected)throw Error("Some items changed or left this search. Check specific items or rerun the filter.");
+  if(area==="library"){
+    if(librarySelectionLocked()||items.length>MAX_LIBRARY_SELECTION)throw Error("Check up to "+MAX_LIBRARY_SELECTION+" available documents.");
+    queueRanges.library.reset();
+    librarySelection.clear();
+    for(const {ref:[id,version]} of items){
+      librarySelection.set(id,{source_id:id,version_id:version,title:titles.get(id)||"Document"});
+    }
+    syncLibrarySelection();
+  }else{
+    if(stageSelecting||stageListBusy)throw Error("Wait for Staging to finish loading.");
+    queueRanges.stage.reset();stageMatchingSelection=null;selectedStage.clear();
+    for(const {row} of items)selectedStage.set(row.candidate_id,row);
+    syncStageSelection();
+  }
+  dialog.close();
+  announce(formatNumber(items.length)+" selected");
+}
+function showPromptResults(area,run){
+  const path=promptPath(area),dialog=promptDialog("AI filter results",area);
+  dialog.id="prompt-results";dialog.classList.add("dashboard-dialog-wide");
+  const header=append(dialog,"div","");header.className="classification-heading";
+  append(header,"h3","AI filter results");
+  const position=append(header,"span","");position.className="classification-position";
+  const controls=append(dialog,"div","");controls.className="toolbar";
+  const list=append(dialog,"div","");list.className="classification-results-list";
+  const prompt=append(list,"details","");append(prompt,"summary","Filter prompt · "+run.model);
+  append(prompt,"p",run.prompt).className="reading-text";
+  const error=quietText(list,"");error.setAttribute("role","alert");
+  const cards=append(list,"div","");
+  const progress=meter(cards,"Items checked",run.processed,run.total);
+  quietText(cards,"You can close this window and return through Filter with AI.");
+  const stop=button(controls,"Stop after batch",()=>refresh(true),"quiet");
+  let timer=0;
+  dialog.addEventListener("close",()=>clearTimeout(timer),{once:true});
+  async function refresh(stopping=false){
+    clearTimeout(timer);stop.disabled=true;
+    try{
+      const data=await call(path+(stopping?"/stop":""),stopping?{action:"stop",run_id:run.id}:undefined);
+      if(!dialog.current())return;
+      if(data.run?.id!==run.id)throw Error("Run unavailable. Reopen Filter with AI.");
+      run=data.run;
+      draw();
+    }catch(e){error.textContent=e.message+" Reopen Filter with AI to check progress.";}
+  }
+  function draw(){
+    position.textContent=humanLabel(run.phase)+" · "+formatNumber(run.processed)+" / "+formatNumber(run.total);
+    if(promptRunning(run)){
+      stop.disabled=run.phase==="stopping";
+      updateMeter(progress,run.processed,run.total);
+      timer=setTimeout(refresh,900);
+      return;
+    }
+    controls.replaceChildren();cards.replaceChildren();
+    if(run.error)error.textContent=promptProblem(run.error);
+    if(!run.processed)return;
+    const group=append(append(controls,"label",""),"select","");group.setAttribute("aria-label","Result group");
+    for(const [label,name] of Object.entries(promptGroups)){
+      const option=new Option(name+" ("+formatNumber(run.counts[label]||0)+")",label);
+      option.disabled=!run.counts[label];group.add(option);
+    }
+    group.value=Object.keys(promptGroups).find(key=>run.counts[key]);
+    const chosen=new Set(),titles=new Map();
+    const prev=button(controls,"Previous",()=>load(offset-25),"quiet");
+    const next=button(controls,"Next",()=>load(offset+25),"quiet");
+    const page=button(controls,"Check page",()=>{
+      for(const box of cards.querySelectorAll("input.reader-checkbox")){
+        if(!box.checked)box.click();
+      }
+    },"quiet");
+    const select=button(controls,"Select group",async()=>{
+      if(busy||!dialog.current())return;
+      busy=true;sync();
+      try{await applyPromptSelection(dialog,area,url(),chosen,chosen.size||total,titles);}
+      catch(e){problem.textContent=e.message;list.scrollTop=0;}
+      finally{busy=false;sync();}
+    },"primary");
+    const hint=quietText(list,""),problem=quietText(list,"");problem.setAttribute("role","alert");
+    list.append(cards);
+    let offset=0,total=0,busy=false;
+    function url(){return path+"?"+new URLSearchParams({run_id:run.id,label:group.value});}
+    function sync(){
+      const n=chosen.size||total,over=area==="library"&&n>MAX_LIBRARY_SELECTION;
+      group.disabled=busy;prev.hidden=next.hidden=total<=25;
+      prev.disabled=busy||!offset;next.disabled=busy||offset+25>=total;
+      page.hidden=area!=="library"||total<=MAX_LIBRARY_SELECTION;page.disabled=busy;
+      select.disabled=busy||!n||over;
+      const noun=({match:"match",other:"nonmatch",uncertain:"uncertain item",skipped:"skipped item"})[group.value];
+      select.textContent=chosen.size?"Use "+formatNumber(n)+" checked item"+(n===1?"":"s"):
+        "Select "+formatNumber(n)+" "+noun+(n===1?"":noun.endsWith("match")?"es":"s");
+      hint.textContent=over?"Check up to "+MAX_LIBRARY_SELECTION+" documents per Library action.":
+        "Replaces the current selection. Review before taking a bulk action.";
+      for(const check of cards.querySelectorAll("input.reader-checkbox"))
+        check.disabled=busy||area==="library"&&chosen.size>=MAX_LIBRARY_SELECTION&&!check.checked;
+    }
+    async function load(start){
+      busy=true;offset=start;total=run.counts[group.value];sync();
+      cards.replaceChildren();problem.textContent="";list.scrollTop=0;
+      try{
+        const data=await call(url()+"&offset="+offset);
+        if(!dialog.current())return;
+        position.textContent=humanLabel(run.phase)+" · "+formatNumber(run.processed)+" / "+formatNumber(run.total)+
+          (total>25?" · "+(offset+1)+"–"+(offset+data.items.length)+" of "+formatNumber(total):"");
+        for(const item of data.items){
+          const id=item.ref[0],title=assessmentTitle(item);
+          titles.set(id,item.title||title);
+          const row=append(cards,"section","");row.className="stage-card";
+          const head=append(row,"div","");head.className="stage-card-header reader-task-header";
+          if(item.reason!=="item_changed"){
+            const label=append(head,"label","");label.className="stage-select";
+            const check=append(label,"input","");check.type="checkbox";check.className="reader-checkbox";
+            check.setAttribute("aria-label","Select "+title);check.checked=chosen.has(id);
+            check.onchange=()=>{if(check.checked)chosen.add(id);else chosen.delete(id);sync();};
+          }else head.classList.add("no-selection");
+          const main=append(head,"div","");main.className="stage-card-heading";
+          sourceTitle(main,title,[]);
+          if(item.reason)quietText(main,promptProblem(item.reason));
+          if(item.excerpt||item.tweet_preview)assessmentSource(row,item,title);
+        }
+      }catch(e){problem.textContent=e.message;total=0;}
+      finally{busy=false;sync();}
+    }
+    group.onchange=()=>{chosen.clear();void load(0);};
+    void load(0);
+  }
+  draw();
+}
+
 field("stage-classify").onclick=report(()=>classifyInbox(false));
 field("stage-reclassify").onclick=report(()=>classifyInbox(true));
 field("stage-run-results").onclick=report(()=>showClassificationResults());
@@ -12243,6 +12517,7 @@ function syncLibrarySelectionContent(){
   field("library-clear-selection").disabled=locked||!n;
   field("library-delete-selected").disabled=locked||!n;
   field("library-reindex-selected").disabled=locked||!n;
+  field("library-prompt-filter").disabled=locked;
   field("library-forward-selected").disabled=locked||!n;
   for(const box of field("library-results").querySelectorAll(".library-select input")){
     box.checked=librarySelection.has(box.dataset.source);

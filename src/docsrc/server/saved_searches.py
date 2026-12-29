@@ -1,4 +1,4 @@
-"""Owner-only search preferences stored atomically in private installation state."""
+"""Owner-only searches and filter prompts stored atomically in private installation state."""
 import hashlib
 import json
 import os
@@ -24,30 +24,47 @@ class Save(Strict):
     views: list[View]
 
 
-def preferences(lib, actor, collection: str, update: Save | None = None) -> dict:
+class Prompt(Strict):
+    name: str = Field(min_length=1,max_length=60)
+    prompt: str = Field(min_length=1,max_length=4096)
+
+
+class SavePrompts(Strict):
+    revision: str
+    prompts: list[Prompt]
+
+
+def preferences(lib, actor, collection: str, update: Save | SavePrompts | None = None, *, prompts=False) -> dict:
     actor.require(collection)
+    kind,key=("prompts","prompts") if prompts else ("searches","views")
     if not actor.can_manage_identity or not actor.can_review:
-        raise AuthorizationError("Saved searches require owner access")
-    path = lib.installation.state / ("saved-searches-"+validate_collection_id(collection)+".json")
+        raise AuthorizationError(f"Saved {kind} require owner access")
+    path = lib.installation.state / ("saved-"+kind+"-"+validate_collection_id(collection)+".json")
     data = read_regular(path,LIMIT) if os.path.lexists(path) else b"[]"
     if update is not None:
         require_collection_writable(lib.db,collection)
         if update.revision != hashlib.sha256(data).hexdigest():
-            raise Conflict("Saved searches changed. Reload and try again.")
+            raise Conflict(f"Saved {kind} changed. Reload and try again.")
         names = set()
-        for view in update.views:
-            params = parse_qs(view.hash.removeprefix("#"),keep_blank_values=True)
-            if (not view.hash.startswith("#") or params.get("collection") != [collection]
-                    or params.get("page") not in (["library-page"],["staging-page"])
-                    or not view.name.strip() or view.name.casefold() in names):
-                raise ValueError("Invalid collection, page or duplicate search name")
-            names.add(view.name.casefold())
-        data = json.dumps([v.model_dump() for v in update.views],ensure_ascii=False).encode()
+        entries=getattr(update,key)
+        for entry in entries:
+            if isinstance(entry,View):
+                params = parse_qs(entry.hash.removeprefix("#"),keep_blank_values=True)
+                if (not entry.hash.startswith("#") or params.get("collection") != [collection]
+                        or params.get("page") not in (["library-page"],["staging-page"])):
+                    raise ValueError("Invalid saved search collection or page")
+            elif not entry.prompt.strip():
+                raise ValueError("Enter a filter prompt")
+            name=entry.name.strip().casefold()
+            if not name or name in names:
+                raise ValueError(f"Saved {kind} require unique, nonempty names")
+            names.add(name)
+        data = json.dumps([v.model_dump() for v in entries],ensure_ascii=False).encode()
         if len(data)>LIMIT:
-            raise ValueError("Saved searches exceed the collection preference size limit")
-        if update.views:
+            raise ValueError(f"Saved {kind} exceed the collection preference size limit")
+        if entries:
             write_preferences(path,data)
         elif os.path.lexists(path):
             path.unlink()
             fsync_dir(path.parent)
-    return {"revision":hashlib.sha256(data).hexdigest(),"views":json.loads(data)}
+    return {"revision":hashlib.sha256(data).hexdigest(),key:json.loads(data)}
