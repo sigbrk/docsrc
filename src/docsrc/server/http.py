@@ -371,6 +371,7 @@ class BookmarkInput(Strict):
 # Explicit read-only allowlist: committed metadata, verified bounded
 # previews, and synchronized in-memory session operations. Arbitrary GETs
 # (including downloads and destructive-operation planning) are not included.
+_MONITORING_ROUTE=re.compile(r"/api/v2/monitoring/([a-z][a-z0-9_]{0,62})/([A-Za-z0-9_][A-Za-z0-9_.-]{0,127})")
 _METADATA_GET={"/api/v2/saved-searches","/api/v2/capture-tags","/api/v2/access","/api/v2/session","/api/v2/capabilities",
                "/api/v2/collections","/api/v2/name","/api/v2/overview","/api/v2/tool-health","/api/v2/navigation-counts","/api/v2/operations","/api/v2/models/codex",
                "/api/v2/settings","/api/v2/settings/videos","/api/v2/settings/credentials","/api/v2/settings/server-transfers","/api/v2/sources","/api/v2/sources/profiles","/api/v2/sources/library-authors","/api/v2/connectors","/api/v2/connectors/status","/api/v2/connectors/twitter/debug","/api/v2/connectors/twitter/timeline","/api/v2/connectors/activity","/api/v2/connectors/classifier","/api/v2/consumers",
@@ -393,6 +394,7 @@ def snapshot_route(method,path):
         return False
     if method=="GET":
         return (route in STATIC_ASSETS or route=="/api/v2/research/capabilities" or route in _METADATA_GET
+            or bool(_MONITORING_ROUTE.fullmatch(route))
             or (urlsplit(path).query=="progress=1" and bool(re.fullmatch(r"/api/v2/captures/by-request/[0-9a-fA-F-]{36}",route)))
             or bool(re.fullmatch(r"/api/v2/library/"+HEX+r"/versions(?:/"+HEX+r"/(?:preview|body-preview|image))?",route))
             or (bool(re.fullmatch(r"/api/v2/library/"+HEX+r"/versions/"+HEX+r"/artifact",route))
@@ -855,7 +857,7 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200,capture_lookup(lib,actor,select_collection(actor.collections),model.locator,
                 trusted_capture=principal.credential_id==TRUSTED_CAPTURE))
             return
-        monitoring=re.fullmatch(r"/api/v2/monitoring/([a-z][a-z0-9_]{0,62})/([A-Za-z0-9_][A-Za-z0-9_.-]{0,127})",path)
+        monitoring=_MONITORING_ROUTE.fullmatch(path)
         if monitoring:
             from .auth import TRUSTED_CAPTURE
             from .monitoring import AuthorEdit

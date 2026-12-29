@@ -105,7 +105,8 @@ with sync_playwright() as pw:
     expect(priority.get_by_role("radio",name="High",exact=True)).to_be_checked()
     assert priority.locator("label").all_text_contents()==["High","Standard","Experimental"]
     priority.get_by_role("radio",name="Experimental",exact=True).check()
-    assert page.locator("select, details").count()==0
+    assert page.locator("select, details:not(#captureAssessment)").count()==0
+    expect(page.locator("#captureAssessment")).to_be_hidden()
     assert page.locator("#sourcePaths,#confidence,#rationale").count()==0
     assert page.locator("#sourcePanel").inner_text().count("@Example")==1
     assert page.locator("#sourcePanel").inner_text().count("https://x.com/Example")==1

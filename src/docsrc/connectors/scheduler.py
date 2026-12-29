@@ -1208,22 +1208,26 @@ class Scheduler:
             from docsrc.core.collections import require_collection_writable
             require_collection_writable(self.db,collection)
 
-    def _author_definition(self,collection: str,kind: str):
+    def _author_definition(self,collection: str,kind: str,*,for_edit: bool):
         from .monitoring import author_adapter
         adapter=author_adapter(kind)
         instance_id=f"{collection}-{kind}"
-        exists=self.db.execute("SELECT 1 FROM connector_instances WHERE id=? AND collection=?",
-                               (instance_id,collection)).fetchone()
-        row=self._row(instance_id) if exists else None
+        row=self.db.execute("""SELECT i.generation,i.enabled,i.config_revision,i.definition,r.counts
+            FROM connector_instances i JOIN connector_runtime r ON r.instance_id=i.id
+            WHERE i.id=? AND i.collection=?""",(instance_id,collection)).fetchone()
         pending=_poll_counts(row["counts"]).get("pending_configuration") if row else None
-        definition=ScheduleDefinition.model_validate(directory.project_definition(self.db,pending["definition"] if pending else
-                    json.loads(row["definition"]))) if row else None
+        definition=None
+        if row:
+            raw=pending["definition"] if pending else json.loads(row["definition"])
+            # Only edits rebuild the whole watch list. Inspection joins the
+            # selected author's canonical source fields in monitoring_author.
+            definition=ScheduleDefinition.model_validate(directory.project_definition(self.db,raw) if for_edit else raw)
         rev=pending["revision"] if pending else row["config_revision"] if row else None
         return adapter,row,definition,rev,bool(pending)
 
     def monitoring_author(self,actor: Actor,collection: str,kind: str,handle: str) -> dict:
         self._monitoring_author_access(actor,collection)
-        adapter,row,definition,rev,queued=self._author_definition(collection,kind)
+        adapter,row,definition,rev,queued=self._author_definition(collection,kind,for_edit=False)
         _,settings=classifier.settings(self.db,collection)
         row_source=directory.endpoint_source(self.db,collection,kind,canonical_author("https://x.com/"+handle))
         view=adapter.inspect(definition,handle,settings.defaults,row_source["research_priority"] if row_source else "standard")
@@ -1241,7 +1245,7 @@ class Scheduler:
     def save_monitoring_author(self,actor: Actor,collection: str,kind: str,handle: str,
                                *,generation: str|None,revision: int|None,account: dict) -> dict:
         self._monitoring_author_access(actor,collection)
-        adapter,row,definition,rev,_=self._author_definition(collection,kind)
+        adapter,row,definition,rev,_=self._author_definition(collection,kind,for_edit=True)
         if generation!=(row["generation"] if row else None) or revision!=rev:
             raise ActionConflict("Author settings changed. Reopen the author editor to load the latest settings before saving.")
         desired=adapter.upsert(collection,definition,handle,account)

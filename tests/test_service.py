@@ -711,7 +711,9 @@ serve(state,0,authentication="required")
     def test_extension_monitoring_route_without_socket(self):
         from types import SimpleNamespace
         from email.message import Message
-        from docsrc.server.http import Handler
+        from docsrc.server.http import Handler, snapshot_route
+        from docsrc.server.runtime import Application
+        from docsrc.server.auth import Sessions
         from docsrc.server.auth import AuthorizationError
         from docsrc.connectors.scheduler import Scheduler
         from docsrc.connectors.base import ScheduleDefinition
@@ -722,7 +724,7 @@ serve(state,0,authentication="required")
             credentials=Credentials(db)
             Scheduler(lib).configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",
                 settings={"accounts":[{"author_url":"https://x.com/OfflineFixture"}]}))
-            app=SimpleNamespace(library=lib,credentials=credentials,authentication="trusted")
+            app=Application(lib,credentials,Sessions(credentials,trusted=True),"fixture-service","fixture-nonce","trusted")
             route="/api/v2/collections/reference/monitoring/twitter/Example"
             pins={"X-Docsrc-Installation":i.id,"X-Docsrc-Principal":"trusted-capture"}
             def request(method,path,extra,body=None):
@@ -736,7 +738,13 @@ serve(state,0,authentication="required")
                 h._buffered_body=json.dumps(body).encode() if body is not None else None
                 response=[]
                 h._json=lambda status,value:response.append((status,value))
-                run_inline(h._route())
+                self.assertEqual(snapshot_route(method,path),method=="GET")
+                if method=="GET":
+                    with patch("docsrc.core.source_directory.project_definition",
+                               side_effect=AssertionError("lookup projected every watched source")):
+                        self.assertTrue(h._read_snapshot())
+                else:
+                    run_inline(h._route())
                 return response[0]
             headers={"X-Docsrc-Client":"1",**pins}
             status,view=request("GET",route,headers)
@@ -750,6 +758,7 @@ serve(state,0,authentication="required")
             self.assertTrue(saved["monitored"])
             self.assertFalse(saved["connector_enabled"])
             self.assertEqual(saved["account"]["backfill_days"],365)
+            self.assertEqual(request("GET",route,headers)[1],saved)
             with self.assertRaises(Conflict):
                 request("POST",route,headers,body)
             with self.assertRaises(AuthorizationError):
