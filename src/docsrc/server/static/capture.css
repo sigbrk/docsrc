@@ -38,8 +38,6 @@
 #notification-stack{display:grid;gap:8px}
 #notification-pages{display:flex;flex:none;justify-content:flex-end;gap:8px;padding:6px;border:1px solid var(--border);border-radius:9px;background:var(--surface)}
 #notice,.operation-notice{display:flex;align-items:start;gap:14px;border:1px solid var(--border-strong);border-radius:9px;background:var(--surface);padding:11px 12px;box-shadow:0 6px 25px #0002}
-.detail:not(:empty){border-left:1px solid var(--border)}
-.desk-row[aria-current=true]{box-shadow:none}
 #notice{grid-row:1}
 #notice:has(#status:empty){display:none}
 #notice.error,.operation-notice[data-state=failed]{color:var(--danger)}
