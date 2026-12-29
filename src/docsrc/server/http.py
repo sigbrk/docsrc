@@ -37,6 +37,7 @@ from docsrc.core.deletion import plan_delete,delete_steps,withdraw,withdrawn,pla
 from docsrc.core.staging import AlreadySavedForStaging, StagedAcquisitionFailed, Staging, StagingCapacityExceeded
 from docsrc.core.status import status,operations,recover_operations,navigation_counts,library_sequence,staging_snapshot,connector_http_failure
 from docsrc.core import delivery,server_transfer,manual_media,video_retention
+from docsrc.core.git_backup import DEFAULT_MINUTES, MAX_MINUTES, PublishError
 from docsrc.core.models import TEMPORARY_VIDEO_ROLE
 from docsrc.core.metadata_edit import MetadataEdit,correct_metadata_steps
 from docsrc.connectors.scheduler import Scheduler,MAX_CONFIG_BYTES,PollTierConflict
@@ -220,6 +221,16 @@ class RetentionInput(Strict):
 class ServerTransferRetentionInput(Strict):
     revision: int=Field(ge=0)
     retention_days: int|None=Field(ge=1,le=server_transfer.MAX_RETENTION_DAYS)
+
+
+class GitLibraryInput(Strict):
+    revision: int = Field(ge=0)
+    action: Literal["configure","remove","check"]
+    scope: Literal["vault","library","author","query"]
+    collection: str | None
+    value: str = ""
+    remote: str | None = None
+    interval_minutes: int = Field(default=DEFAULT_MINUTES,ge=1,le=MAX_MINUTES)
 
 
 class WaitingLimitInput(Strict):
@@ -959,6 +970,24 @@ class Handler(BaseHTTPRequestHandler):
             limits=self._model(manual_media.ManualMedia)
             limits.save()
             self._json(200,limits.settings())
+            return
+        if path=="/api/v2/settings/git-library" and not scoped and not parsed.query:
+            if post:
+                change=self._model(GitLibraryInput)
+                if change.scope=="vault":
+                    if change.collection is not None:
+                        raise HttpError(422,"Choose one collection or the entire Library.")
+                elif change.collection not in actor.collections:
+                    raise AuthorizationError("collection not authorized")
+                if bool(change.value.strip()) != (change.scope in ("author","query")):
+                    raise HttpError(422,"Check the author key or Library search.")
+                try:
+                    app.git_backups.change(lib,change.collection,change.value if change.scope=="author" else None,
+                        change.action,query=change.value if change.scope=="query" else "",remote=change.remote,
+                        interval_minutes=change.interval_minutes,revision=change.revision)
+                except PublishError as exc:
+                    raise HttpError(422,str(exc)) from None
+            self._json(200,app.git_backups.status(lib.installation.state))
             return
         if path=="/api/v2/settings/server-transfers" and not scoped and not parsed.query:
             state=lib.installation.state

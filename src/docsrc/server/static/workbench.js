@@ -191,7 +191,7 @@ const desk=(()=>{
       for(const card of cards)card.hidden=label!==group;
     }
     if(group==="Acquisition"&&activePage==="settings-page")void refreshVideoInventory(new Event("refresh"));
-    if(group==="Storage")void loadServerTransferStorage();
+    if(group==="Storage"){void loadServerTransferStorage();void loadGitLibrary();}
     if(group==="Credentials")void loadProviderCredentials();
     if(group==="Collections")void loadCollectionSettings();
   }
@@ -240,7 +240,7 @@ const desk=(()=>{
     add("Classification",jump("Collection defaults and examples","Open admission classifier","connectors-page","overview"));
     add("Indexing",card("semantic-review-mode-form"));
     add("Delivery",jump("Retention and recovery","Open delivery settings","consumers-page"));
-    add("Storage",field("server-transfer-storage"),card("obsidian-routing"),field("settings"));
+    add("Storage",field("git-library"),field("server-transfer-storage"),card("obsidian-routing"),field("settings"));
     add("Credentials",field("provider-keys"),field("provider-cookies"),field("settings-installation").parentElement);
     for(const id of ["settings-browser-preferences","settings-collection-preferences"])field(id).parentElement.remove();
     const index=[];

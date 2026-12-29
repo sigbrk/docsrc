@@ -34,6 +34,7 @@ from docsrc.core.filesystem import fsync_dir,write_new
 from docsrc.core.installation import open_installation, require_migration_ready
 from docsrc.core.library import Library
 from docsrc.core.io_steps import IO
+from docsrc.core.git_backup import Backups
 from docsrc.core.server_transfer import expire_workspaces
 from .auth import Credentials,Sessions
 from .local import DESCRIPTOR,SOCKET,LocalServer,private_file
@@ -82,7 +83,7 @@ class WriterDispatch:
         self.ready=Event()
         self.queue=Queue()
         services=backend_lanes()
-        self.network_queues={lane:Queue() for lane in ("interactive","manual-media","poll","backfill","classification","recurring","capture","cli")}
+        self.network_queues={lane:Queue() for lane in ("interactive","manual-media","poll","backfill","classification","recurring","capture","cli","git-library")}
         # Workers share a FIFO within each class. A busy worker never owns
         # the next item, and an idle one can take it immediately.
         width=os.environ.get("DOCSRC_CAPTURE_WORKERS","4")
@@ -373,6 +374,7 @@ class Application:
     video_cleanup_error: str | None = None
     tool_health: ToolHealth = field(default_factory=ToolHealth)
     connector_scheduler: Scheduler | None = None
+    git_backups: Backups = field(default_factory=Backups)
 
 
 def serve(state: Path,port: int=8765, *, lan: str | None=None, authentication: str | None=None,
@@ -541,6 +543,7 @@ def serve(state: Path,port: int=8765, *, lan: str | None=None, authentication: s
                 # One outstanding job per lane. Browser retrieval can wait
                 # on an unrelated provider without delaying the next poll.
                 jobs={"recurring":recurring,
+                      "git-library":lambda:app.git_backups.tick(lib),
                       "backfill":lambda:scheduler.backfill_steps(local_installation_actor(db),mutate=dispatch.mutate),
                       "capture":lambda:acquire_pending_capture_steps(lib),
                       "classification":inbox_classifications.tick}

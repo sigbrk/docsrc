@@ -227,6 +227,9 @@ def _delete_blocker(library: Library, collection: str, keys: dict[str, str], tra
     state = library.installation.state
     root = library.installation.library
     folder = root / keys[collection]
+    from .git_backup import settings as git_settings
+    if any(target.collection==collection for target in git_settings(state).targets):
+        return "Remove this collection’s Git destinations in Settings → Storage first."
     if os.path.lexists(state / ("saved-searches-"+collection+".json")):
         return "Delete this collection's saved searches before removing the collection."
     if os.path.lexists(state / ("saved-prompts-"+collection+".json")):

@@ -326,6 +326,33 @@ Preferences are private, host-local and collection-scoped. Explicit input flags 
 
 **Obsidian and legacy migration:** The renamed [Docsrc Twitter Embed plugin](clients/obsidian/docsrc-twitter-embed/README.md) and [offline legacy `.ingest` migration utility](docs/LEGACY-MIGRATION.md) are implemented in the stacked migration slice. The disabled ingest-source plugin is outside MVP scope. No production migration or actual plugin cutover has been performed.
 
+### Share the Library over Git SSH
+
+In **Settings → Storage → Share Library with Git**, choose a collection, an exact author, a Library search, or all current and future collections. Give each selection its own empty repository. Start with private access and review the first commit before inviting readers. Anyone who can read the repository can also read its earlier commits.
+
+Install Git and OpenSSH on the server. As the account running `doc serve`, verify the SSH host key and configure a noninteractive key with read and push access to that repository. Check access with `git ls-remote git@host:owner/repo.git`. Docsrc accepts that SSH form or `ssh://git@host:port/path.git`. Keep passwords, tokens and keys out of the URL. The service uses strict host key checking and never prompts.
+
+The CLI uses the same settings. These examples are independent. Replace the example URLs, collection and author with your own.
+
+```sh
+doc --collection research library authors
+doc --collection research backup git configure --author @alice --remote git@host:owner/alice.git
+doc --collection research backup git configure --query 'tag:energy -type:book' --remote git@host:owner/energy.git
+doc --collection research backup git configure --library --remote git@host:owner/research.git
+doc backup git configure --vault --remote git@host:owner/library.git --interval-minutes 15
+doc backup git status
+doc --collection research backup git check --author @alice
+doc --collection research backup git remove --author @alice
+```
+
+- **What gets shared.** Each current, active Library note keeps its visible Markdown, frontmatter and relative path. The job includes linked registered media, captions and sections. Author repositories also get a chronological `all.md` with the full bodies and rebased media links. Posts, articles, replies and threads follow the saved notes. A note may include other authors’ words, filenames, source URLs, tags and summaries. Check the content before sharing.
+- **What stays local.** The job skips untracked files, past revisions, generated navigation pages, unlinked originals, acquisition evidence, temporary videos, staging, private annotations, credentials and registry checkpoints. Continue backing up the installation separately for recovery.
+- **Selection.** Use the exact `author_key` for an individual author. Search destinations re-evaluate the Library query at every check, including relative dates and new matches. Search bylines can match display aliases. Try the query in Library first. Use a different repository for a new audience or narrower selection. Withdrawals, deletions and lost matches leave the next tree, but Git history and other people's copies remain.
+- **Timing.** Sharing is off until configured. The service checks on startup, on configuration changes and every 5 minutes by default (1–1440 per destination). Checks use the catalog and skip Git when the selection is unchanged. The first nonempty selection starts `main`. **Check now** queues a service check. Use **Edit** or repeat `configure` with the same selection to change its URL or interval. Stopping sharing preserves local and remote history.
+- **Recovery.** Settings and `doc backup git status` report push time, document count and errors. Failed checks retry automatically. Check SSH access, disk space, file size limits and remote branch history. Leave `main` under Docsrc's control. Divergent history requires a new empty destination. The service never force-pushes. Set `DOCSRC_GIT_TIMEOUT_SECONDS` on the host to change the timeout per Git command (120 seconds by default, 1–3600). Restart the service after changing the environment.
+
+Configuration and per-destination bare Git repositories live in private installation state. Allow disk space for each repository's history and temporary files for modified content. Docsrc leaves any existing Git working tree and index in the vault untouched.
+
 ### Live retrieval diagnostics
 
 If a provider fetch fails, the CLI reports the provider HTTP status, DNS/connection error, TLS verification failure or bounded response error where available. Python provider connections use the operating system's native trust store (macOS Keychain or Linux system CAs) via truststore, irrespective of the interpreter used by `doc`. Ordinary users do not need certifi or SSL_CERT_FILE. Explicit SSL_CERT_FILE/SSL_CERT_DIR locations can add operator-managed CA material. If verification fails, correct the host trust configuration; do not disable TLS or bypass certificate validation. Direct provider connections validate all public DNS addresses and do not use ambient HTTP proxy settings. Re-run the same `doc add URL` after correcting the issue; a pre-save retrieval failure does not create a library document.

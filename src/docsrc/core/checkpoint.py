@@ -18,6 +18,7 @@ import shutil
 import sqlite3
 import stat
 import tempfile
+from typing import BinaryIO
 
 from . import corpus_audit
 from .author_views import inventory as view_inventory
@@ -48,7 +49,7 @@ def _digest(value) -> str:
     return hashlib.sha256(_json(value)).hexdigest()
 
 
-def _hash_file(path: Path) -> dict:
+def _hash_file(path: Path, *, copy_to: BinaryIO | None = None) -> dict:
     """Stream bytes; reject nonregular files and observed concurrent edits."""
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, "rb") as stream:
@@ -62,6 +63,8 @@ def _hash_file(path: Path) -> dict:
             h.update(block)
             if count > before.st_size:
                 raise IntegrityError("file grew during checkpoint")
+            if copy_to is not None:
+                copy_to.write(block)
         corpus_audit._same(before, os.fstat(stream.fileno()), str(path))
         corpus_audit._same(before, path.lstat(), str(path))
         if count != before.st_size:

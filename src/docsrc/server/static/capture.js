@@ -49,7 +49,7 @@ field("lan-warning").hidden=location.protocol!=="http:"||["127.0.0.1","localhost
 function scopedPath(path) {
   if(selectedCollection && path.startsWith("/api/v2/") &&
      !path.startsWith("/api/v2/session") && path!=="/api/v2/access" && path!=="/api/v2/models/codex" && path.split("?")[0]!=="/api/v2/collections" &&
-     path!=="/api/v2/settings/server-transfers" && path!=="/api/v2/settings/credentials" && path!=="/api/v2/settings/twexapi/balance" && path!=="/api/v2/settings/manual-media" &&
+     path!=="/api/v2/settings/server-transfers" && path!=="/api/v2/settings/git-library" && path!=="/api/v2/settings/credentials" && path!=="/api/v2/settings/twexapi/balance" && path!=="/api/v2/settings/manual-media" &&
      !path.startsWith("/api/v2/collections/")) {
     return "/api/v2/collections/"+selectedCollection+path.slice("/api/v2".length);
   }
@@ -822,6 +822,8 @@ async function refreshNavigationCounts(force=false){
 setInterval(()=>{
   void refreshNavigationCounts();
   void refreshStageClassification();
+  if(activePage==="settings-page"&&!document.hidden&&!sessionSuspended&&!field("git-library").hidden)
+    void refreshGitProgress();
   if(activePage==="consumers-page"&&selectedCollection&&!document.hidden&&!sessionSuspended&&
      !field("consumer-audit-results").hasAttribute("aria-busy"))
     void consumerAudit(consumerAuditOffset,{background:true});
@@ -13080,9 +13082,8 @@ function resolveQueueValue(prefix,facet,value){
   // A shared alias is ambiguous unless the user supplied an exact identity.
   return state.choices.some(c=>c.facet===facet&&c.value===value)?value:null;
 }
-function queueSearchMatches(prefix,term,facet=null,allowed=suggestionFilter(prefix)){
+function queueSearchMatches(prefix,term,facet=null,allowed=suggestionFilter(prefix),choices=queueSearches[prefix].choices){
   const key=queueSearchKey(term);
-  const choices=queueSearches[prefix].choices;
   const ranked=[];
   for(const choice of choices){
     if(facet&&choice.facet!==facet)continue;
@@ -13174,14 +13175,15 @@ function suggestionFilter(prefix,query="",negative=false){
     return true;
   };
 }
-function querySuggestions(prefix,term){
+function querySuggestions(prefix,term,standalone=null){
+  const allow=(query,negative)=>standalone?choice=>choice.facet!=="in":suggestionFilter(prefix,query,negative);
   const match=term.match(/(?:^|\s)(-?)([a-z]+):"?((?:(?!\s-?[a-z]+:)[^"])*)$/i);
   const options=queueOptions(prefix);
   if(!match){
-    const choices=queueSearchMatches(prefix,term);
+    const choices=standalone?queueSearchMatches(prefix,term,null,allow(),standalone):queueSearchMatches(prefix,term);
     const last=term.match(/(?:^|\s)(-?)([a-z]+)$/i);
     if(!last)return choices;
-    const allowed=suggestionFilter(prefix,term.slice(0,last.index).trim(),!!last[1]);
+    const allowed=allow(term.slice(0,last.index).trim(),!!last[1]);
     for(const facet of ["author","kind","tag","source","website",...Object.keys(options)]){
       const name=operatorNames[facet];
       if(!name.startsWith(last[2].toLowerCase())||!allowed({facet}))continue;
@@ -13194,10 +13196,10 @@ function querySuggestions(prefix,term){
   if(!facet)return [];
   const negative=!!match[1]||facet==="author"&&match[3].startsWith("-");
   const key=negative&&facet==="author"?match[3].replace(/^-/,""):match[3];
-  const allowed=suggestionFilter(prefix,query,negative),values=options[facet];
+  const allowed=allow(query,negative),values=options[facet];
   const choices=values?values.filter(v=>v.startsWith(key.toLowerCase())&&allowed({facet,value:v}))
     .map(value=>({facet,value,label:value,detail:operatorNames[facet]})):
-    queueSearchMatches(prefix,key,facet,allowed);
+    queueSearchMatches(prefix,key,facet,allowed,standalone||undefined);
   return choices.map(choice=>({...choice,negative,query}));
 }
 function putChip(chips,chip){
@@ -13416,9 +13418,8 @@ function restoreQueueSearch(prefix,filters){
   state.chips=parsed.chips;state.editing=null;input.value=state.text=parsed.text;
   state.suggestions.close();syncQueueControls(prefix);renderQueueFacets(prefix);
 }
-function updateQueueSuggestions(prefix,data){
-  const state=queueSearches[prefix],choices=[];
-  const syncWebsite=prefix==="library"&&libraryWebsiteInput.value===libraryWebsiteLabel();
+function queueChoices(prefix,data){
+  const choices=[];
   for(const {value,aliases,search} of authorChoices(data))
     choices.push({facet:"author",detail:"Author",value:search,label:data.author_labels?.[value]||value,aliases:[value,...aliases]});
   for(const tag of new Set(data.tags||[]))
@@ -13429,6 +13430,11 @@ function updateQueueSuggestions(prefix,data){
   if(prefix==="library")for(const {value,label,aliases} of data.websites||[])
     choices.push({facet:"website",detail:"Website",value,label,aliases});
   for(const source of data.sources||[])choices.push({...source,facet:"source",detail:"Source"});
+  return choices;
+}
+function updateQueueSuggestions(prefix,data){
+  const state=queueSearches[prefix],choices=queueChoices(prefix,data);
+  const syncWebsite=prefix==="library"&&libraryWebsiteInput.value===libraryWebsiteLabel();
   state.choices=choices;
   state.aliases=new Map();
   for(const choice of choices){
@@ -13446,6 +13452,118 @@ function updateQueueSuggestions(prefix,data){
   renderQueueFacets(prefix);
   state.suggestions.refresh();
 }
+const gitForm=field("git-form"),gitScope=field("git-scope"),gitValue=field("git-value"),gitRemote=field("git-remote");
+let gitSettings,gitInterval,gitContext,gitChoices=[],gitEpoch=0;
+const gitSuggestions=DardaUI.bindSearchSuggestions(gitValue,field("git-suggestions"),{
+  tabComplete:true,
+  suggest:term=>gitScope.value==="author"?queueSearchMatches("library",term,"author",()=>true,gitChoices):
+    querySuggestions("library",term,gitChoices),
+  choose:choice=>{
+    if(choice.start!=null){
+      gitValue.value=(gitValue.value.slice(0,choice.start)+" "+choice.label).trim();
+      gitSuggestions.refresh();return;
+    }
+    gitValue.value=gitScope.value==="author"?choice.value:((choice.query||"")+" "+operatorToken(choice)).trim();
+  },
+});
+function gitScopeChanged(){
+  gitSuggestions.close();gitValue.value="";
+  const author=gitScope.value==="author";
+  gitValue.required=author||gitScope.value==="query";
+  field("git-filter").hidden=!gitValue.required;
+  field("git-filter-label").textContent=author?"Author key":"Library search";
+  gitValue.placeholder=author?"Name or @handle":"tag:research -type:book";
+}
+gitScope.onchange=gitScopeChanged;
+function gitIntervalControl(minutes){
+  const parent=field("git-interval");
+  parent.replaceChildren();
+  gitInterval=choiceSlider(parent,"Check every",[...powersOfTwo(1,gitSettings.max_interval_minutes),5,10,15,30,60,120,360,720],
+    minutes,value=>value+" min");
+}
+function resetGitForm(){
+  gitForm.reset();gitScopeChanged();
+  gitScope.disabled=gitValue.disabled=false;
+  field("git-cancel").hidden=true;
+  field("git-save").textContent="Start sharing";
+  if(gitSettings)gitIntervalControl(gitSettings.default_interval_minutes);
+}
+field("git-cancel").onclick=resetGitForm;
+function renderGitLibrary(data){
+  gitSettings=data;
+  const list=field("git-targets");
+  list.replaceChildren();
+  for(const t of data.targets){
+    if(t.collection&&t.collection!==selectedCollection)continue;
+    const scope=t.author?"author":t.query?"query":t.collection?"library":"vault",value=t.author||t.query||"";
+    const label=t.collection?collectionLabel(t.collection):"All collections";
+    const row=append(list,"div","");
+    append(row,"strong",label+(value?" · "+(t.author?"Author ":"Search ")+value:""));
+    quietText(row,t.remote+" · every "+t.interval_minutes+" min");
+    const status=quietText(row,t.running?"Checking…":!t.last_check?"Check queued":t.error?"Check failed":
+      t.documents===1?"1 note":t.documents?formatNumber(t.documents)+" notes":"No matching notes");
+    if(t.last_check)status.append(dateStamp(t.last_check," · Checked "));
+    if(t.last_push)status.append(dateStamp(t.last_push," · Pushed "));
+    if(t.error)append(row,"p",t.error+" Retrying automatically.").className="warning-text";
+    const actions=panelActions(row);
+    const change=action=>loadGitLibrary({revision:data.revision,scope,value,collection:t.collection,action});
+    button(actions,"Check now",()=>change("check"),"quiet").disabled=t.running;
+    button(actions,"Edit",()=>{
+      gitScope.value=scope;gitScopeChanged();gitValue.value=value;gitRemote.value=t.remote;
+      gitScope.disabled=gitValue.disabled=true;field("git-cancel").hidden=false;
+      gitIntervalControl(t.interval_minutes);gitRemote.focus();
+      field("git-save").textContent="Save sharing";
+    },"quiet");
+    button(actions,"Stop sharing",()=>change("remove"),"danger").disabled=t.running;
+  }
+}
+async function loadGitLibrary(update){
+  const context=undoScope(),epoch=++gitEpoch,status=field("git-status"),save=field("git-save");
+  if(context!==gitContext){
+    gitContext=context;gitChoices=[];gitSettings=null;gitInterval=null;
+    field("git-targets").replaceChildren();resetGitForm();
+  }
+  save.disabled=true;
+  status.textContent=update?"Updating sharing…":"";
+  try{
+    const data=await call("/api/v2/settings/git-library",update);
+    if(context!==undoScope()||epoch!==gitEpoch)return;
+    renderGitLibrary(data);
+    if(!gitInterval||update?.action==="configure"||update?.action==="remove")resetGitForm();
+    save.disabled=false;
+    if(update)status.textContent=update.action==="remove"?"Sharing stopped. Existing commits remain available.":"";
+    else{
+      const suggestions=await call("/api/v2/library/suggestions");
+      if(context===undoScope()&&epoch===gitEpoch)gitChoices=queueChoices("library",suggestions);
+    }
+  }catch(error){
+    if(context!==undoScope()||epoch!==gitEpoch)return;
+    status.textContent=actionFailure(update?"Update Git sharing":"Load Git settings",error,{area:"Settings"});
+    save.disabled=!gitSettings;
+  }
+}
+let gitProgressBusy=false;
+async function refreshGitProgress(){
+  if(gitProgressBusy||gitContext!==undoScope()||field("git-save").disabled||
+     !gitSettings?.targets.some(t=>t.running||!t.last_check))return;
+  gitProgressBusy=true;
+  const epoch=gitEpoch;
+  try{
+    const data=await call("/api/v2/settings/git-library");
+    if(epoch===gitEpoch&&gitContext===undoScope()&&data.revision===gitSettings.revision&&
+       JSON.stringify(data.targets)!==JSON.stringify(gitSettings.targets))renderGitLibrary(data);
+  }catch(error){
+    if(epoch===gitEpoch)field("git-status").textContent=actionFailure("Refresh Git status",error,{area:"Settings"});
+  }finally{gitProgressBusy=false;}
+}
+field("git-refresh").onclick=()=>void loadGitLibrary();
+gitForm.onsubmit=event=>{
+  event.preventDefault();
+  if(gitContext!==undoScope()||field("git-save").disabled)return;
+  void loadGitLibrary({action:"configure",revision:gitSettings.revision,scope:gitScope.value,
+    collection:gitScope.value==="vault"?null:selectedCollection,value:gitValue.value.trim(),
+    remote:gitRemote.value.trim(),interval_minutes:gitInterval.read()});
+};
 async function refreshSearchSuggestions(prefix,collection){
   const staging=prefix==="stage",index=prefix==="index",page=staging?"staging-page":index?"index-page":"library-page";
   const epoch=++suggestionEpoch,scope=undoScope(),authors=index?field("research-author-options"):null;

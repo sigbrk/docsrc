@@ -529,11 +529,16 @@ class Catalog:
              semantic_unindexed: bool = False,
              version_ids: tuple[str, ...] | None = None, tag_origin: str = "all", source_filter: SourceFilter | None = None,
              bookmarked: bool = False, noted: bool = False, website: str = "", indexed: bool | None = None, sort: str = "default", reposts: bool = False, fields=None,
-             references_only: bool = False):
+             references_only: bool = False, manifest: bool = False, author_key: str | None = None):
         actor.require(collection)
         if not 1 <= limit <= 10001 or not 0 <= offset <= 1_000_000:
             raise ValueError("invalid library page")
         conditions,args=self._scope(selection,collection,tag_origin=tag_origin,source_filter=source_filter,website=website)
+        if author_key is not None:
+            # Publication to an author's repository must never expand a
+            # display label into other accounts with the same name.
+            conditions.append("EXISTS (SELECT 1 FROM library_authors u WHERE u.document_id=s.id AND u.author_key=?)")
+            args.append(author_key)
         if fields:
             predicates, params = self._query_conditions(actor, collection, fields, tag_origin)
             conditions.extend(predicates)
@@ -656,6 +661,13 @@ class Catalog:
                LEFT JOIN semantic_note_projections p ON (p.collection,p.document_id,p.version_id)=(s.collection,s.id,v.id)
                LEFT JOIN semantic_classifications sc ON (sc.collection,sc.document_id,sc.version_id)=(s.collection,s.id,v.id)"""+joins+"""
                WHERE """+" AND ".join(conditions)
+        if manifest:
+            columns="""SELECT v.id AS version_id,c.kind,c.date_key,
+                      json_extract(v.metadata,'$.published_at') AS published_at,
+                      json_extract(v.metadata,'$.title') AS title,json_extract(v.metadata,'$.source_url') AS url,
+                      coalesce(p.path,a.path) AS path,coalesce(p.sha256,a.sha256) AS sha256,
+                      coalesce(p.size,a.size) AS size"""
+            return prefix+columns+source+" ORDER BY s.id", (*leading,*args)
         return (prefix+columns+source+" ORDER BY "+order+" LIMIT ? OFFSET ?",
                 (*leading,*args,limit,offset),prefix+"SELECT count(*)"+source,(*leading,*args))
 
@@ -672,17 +684,8 @@ class Catalog:
                  "metadata":json.loads(r["metadata"]),"semantic_tags":json.loads(r["semantic_tags"])}
                 for r in self.db.execute(sql,args)]
 
-    def search(self, actor: Actor, selection: Selection = Selection(), collection: str = "reference",
-               *, query: str | None = None, limit: int = 50, offset: int = 0,
-               dashboard_preview: Callable[[bytes,str,list[dict[str,str]]],dict] | None = None,
-               tag_origin: str = "all", monitored_source: str = "",
-               bookmarked: bool = False, noted: bool = False, website: str = "", include_source_priority: bool = False,
-               indexed: bool | None = None, sort: str = "default", reposts: bool = False,
-               references_only: bool = False) -> dict:
-        if not 1<=limit<=100:
-            raise ValueError("search limit must be 1–100")
-        from .source_filter import load_source_filter
-        source_filter=load_source_filter(self.db,actor,collection,monitored_source) if monitored_source else None
+    def _search_filters(self, actor: Actor, selection: Selection, collection: str, query: str | None,
+                        tag_origin: str, sort: str, indexed: bool | None):
         from .search_query import parse
         actor.require(collection)
         fields = parse(query or "")
@@ -705,6 +708,32 @@ class Catalog:
         selection = Selection(authors,tags,kinds,since,until,selection.topics)
         if (authors and not selection.author) or (tags and not selection.tags):
             raise ValueError("Invalid author or tag")
+        return selection, query, fields, tag_origin, sort, indexed
+
+    def publication_manifest(self, actor: Actor, collection: str, *, query: str = "",
+                             author_key: str | None = None) -> sqlite3.Cursor:
+        """All visible notes for one snapshot, independent of interactive pagination."""
+        if self.missing_count(actor,collection):
+            raise IntegrityError("Reconcile the Library catalog before publishing.")
+        selection, text, fields, origin, sort, indexed = self._search_filters(
+            actor, Selection(), collection, query, "all", "default", None)
+        sql, args = self._rows_sql(actor,selection,collection,query=text,fields=fields,
+            tag_origin=origin,sort=sort,indexed=indexed,manifest=True,author_key=author_key)
+        return self.db.execute(sql,args)
+
+    def search(self, actor: Actor, selection: Selection = Selection(), collection: str = "reference",
+               *, query: str | None = None, limit: int = 50, offset: int = 0,
+               dashboard_preview: Callable[[bytes,str,list[dict[str,str]]],dict] | None = None,
+               tag_origin: str = "all", monitored_source: str = "",
+               bookmarked: bool = False, noted: bool = False, website: str = "", include_source_priority: bool = False,
+               indexed: bool | None = None, sort: str = "default", reposts: bool = False,
+               references_only: bool = False) -> dict:
+        if not 1<=limit<=100:
+            raise ValueError("search limit must be 1–100")
+        from .source_filter import load_source_filter
+        source_filter=load_source_filter(self.db,actor,collection,monitored_source) if monitored_source else None
+        selection,query,fields,tag_origin,sort,indexed=self._search_filters(
+            actor,selection,collection,query,tag_origin,sort,indexed)
         sql,args,count_sql,count_args=self._rows_sql(actor,selection,collection,query=query,fields=fields,
             limit=10001 if references_only else limit+1,offset=0 if references_only else offset,
             references_only=references_only,tag_origin=tag_origin,source_filter=source_filter,bookmarked=bookmarked,noted=noted,website=website,

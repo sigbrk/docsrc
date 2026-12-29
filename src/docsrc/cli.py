@@ -96,9 +96,24 @@ def parser(parser_type=argparse.ArgumentParser) -> argparse.ArgumentParser:
     prepare_model.add_argument("--yes", action="store_true", help="authorize the approximately 1.61 GB model download without prompting")
     from .core.corpus_audit import configure as configure_corpus_audit
     configure_corpus_audit(commands.add_parser("corpus-audit", help="read-only full reference tree snapshots and integrity comparison"))
-    backup = commands.add_parser("backup", help="save a verified registry checkpoint")
+    backup = commands.add_parser("backup", help="save a verified registry checkpoint or manage Git Library sharing")
     backup.add_argument("--checkpoint-dir",type=Path,help="private checkpoint directory outside the vault (required with transient delivery state)")
     backup_actions = backup.add_subparsers(dest="backup_action")
+    from .core.git_backup import DEFAULT_MINUTES
+    git = backup_actions.add_parser("git", help="publish active Library notes over SSH while the service runs")
+    actions = git.add_subparsers(dest="git_action",required=True)
+    actions.add_parser("status",help="show this installation's Git destinations and recent outcomes")
+    for name in ("configure","remove","check"):
+        action = actions.add_parser(name,help={"configure":"enable or update a destination",
+            "remove":"stop publishing without changing remote history","check":"queue an immediate service check"}[name])
+        scope = action.add_mutually_exclusive_group(required=True)
+        scope.add_argument("--vault",action="store_true",help="all collections, including future ones")
+        scope.add_argument("--library",action="store_true",help="the selected collection")
+        scope.add_argument("--author",help="exact author key in the selected collection").completer = completion.authors
+        scope.add_argument("--query",help="Library search in the selected collection")
+        if name=="configure":
+            action.add_argument("--remote",required=True,help="dedicated empty Git SSH repository, e.g. git@host:owner/repo.git")
+            action.add_argument("--interval-minutes",type=int,default=DEFAULT_MINUTES,help="1–1440 (default %(default)s)")
     backup_verify = backup_actions.add_parser("verify", help="verify a saved checkpoint against its corpus without a live registry")
     backup_restore = backup_actions.add_parser("restore", help="restore a verified checkpoint into a new private installation")
     for action in (backup_verify,backup_restore):
@@ -853,7 +868,7 @@ def execute(library: Library, args: argparse.Namespace, *, live_polls=None) -> i
 
 
 def execute_steps(library: Library, args: argparse.Namespace, *, cwd: Path, stdout, stderr,
-                  live_polls=None, mutate=lambda work:work(), write_result=emit):
+                  live_polls=None, mutate=lambda work:work(), write_result=emit, git_backups=None):
     """Use invocation-local paths and output, including across I/O suspension."""
     from functools import partial
     emit=partial(write_result,stream=stdout)
@@ -862,6 +877,27 @@ def execute_steps(library: Library, args: argparse.Namespace, *, cwd: Path, stdo
         from .core.installation import require_migration_ready
         require_migration_ready(installation)
     if args.command == "backup":
+        if args.backup_action=="git":
+            from .core.git_backup import Backups, DEFAULT_MINUTES
+            jobs = git_backups or Backups()
+            if args.destination is not None or args.checkpoint_dir is not None:
+                raise CoreError("Git sharing uses local installation settings only")
+            if args.git_action=="status":
+                if args.collection is not None:
+                    raise CoreError("Git status is installation-wide. Omit --collection.")
+                emit(jobs.status(installation.state))
+                return 0
+            if args.vault and args.collection is not None:
+                raise CoreError("Choose --library for a single collection or omit --collection with --vault.")
+            if args.query is not None and not args.query.strip():
+                raise CoreError("Enter a Library search.")
+            if args.git_action=="check" and git_backups is None:
+                raise CoreError("Start doc serve to check Git destinations. Startup checks all destinations.")
+            name = None if args.vault else select_collection(local_installation_actor(db).collections,args.collection,
+                library=installation.library,cwd=cwd,db=db)
+            emit(jobs.change(library,name,args.author,args.git_action,query=args.query or "",
+                remote=getattr(args,"remote",None),interval_minutes=getattr(args,"interval_minutes",DEFAULT_MINUTES)))
+            return 0
         if args.collection is not None or args.destination is not None or args.backup_action is not None:
             raise CoreError("backup creates an installation-wide offline checkpoint")
         from .core.checkpoint import create
@@ -1350,7 +1386,7 @@ def main(argv: list[str] | None = None) -> int:
                 raise CoreError("stop this installation's service before creating the collection split") from exc
             emit(result)
             return 0
-        if args.command == "backup":
+        if args.command == "backup" and args.backup_action!="git":
             if args.destination is not None or args.collection is not None:
                 raise ValueError("backup operates on the complete local installation, not a collection or remote destination")
             if args.backup_action=="verify":
@@ -1489,7 +1525,8 @@ def main(argv: list[str] | None = None) -> int:
                 with model_download_consent(lambda: _approve_model_download(getattr(args, "download_model", False))):
                     return execute(Library(installation,db),args)
         except WriterActive:
-            if args.command in {"transfer","migrate-legacy","backup","cleanup-legacy","prune"}:
+            if args.command in {"transfer","migrate-legacy","cleanup-legacy","prune"} or (
+                    args.command=="backup" and args.backup_action!="git"):
                 raise CoreError("stop this installation's service before offline transfer, legacy migration, cleanup or checkpoint")
             from .server.local import DESCRIPTOR, route_cli
             if not os.path.lexists(args.installation.expanduser()/DESCRIPTOR):

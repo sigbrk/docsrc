@@ -136,6 +136,69 @@ class ServiceTest(unittest.TestCase):
         self.assertEqual(code,202,body)
         return json.loads(body)
 
+    def test_git_library_service_owner_fencing_and_slow_push(self):
+        from test_git_backup import transport, git
+        from test_catalog_exports import packet
+        transport(self.root)
+        with open_installation(self.state) as (i,db):
+            Library(i,db).save(LOCAL_OWNER,IntakeRequest("item","reference",AdmissionPolicy.AUTO_SAVE,
+                packet("item","Fixture","Share this",authors=("Alice",))))
+        launcher = """
+import sys, time
+from pathlib import Path
+from docsrc.core import git_publish
+from docsrc.server.runtime import serve
+state=Path(sys.argv[1])
+original=git_publish._git
+def slow(repo,*args,**kwargs):
+    if args[0]=="push":
+        (state/"started").touch()
+        deadline=time.monotonic()+15
+        while not (state/"release").exists() and time.monotonic()<deadline:
+            time.sleep(.02)
+    return original(repo,*args,**kwargs)
+git_publish._git=slow
+serve(state,port=0,authentication="required")
+"""
+        endpoint="/api/v2/settings/git-library"
+        with patch.dict(os.environ,PATH=str(self.root)+os.pathsep+os.environ["PATH"]):
+            self.start(launcher=launcher)
+            self.assertEqual(self.http("GET",endpoint,headers=self.bearer())[0],403)
+            headers=self.login()
+            change=dict(action="configure",scope="author",value="Alice",collection="reference",
+                        remote="git@backup:author.git",interval_minutes=17,revision=0)
+            self.assertEqual(self.http("POST",endpoint,change,{"Cookie":self.cookie,"Origin":self.origin})[0],403)
+            self.assertEqual(self.http("POST",endpoint,dict(change,value=""),headers)[0],422)
+            self.assertEqual(self.owner_call("POST",endpoint,change)["revision"],1)
+            self.assertEqual(self.http("POST",endpoint,change,headers)[0],409)
+            try:
+                for _ in range(150):
+                    if (self.state/"started").exists():
+                        break
+                    time.sleep(.05)
+                self.assertTrue((self.state/"started").exists())
+                self.capture_call(envelope("unrelated interactive capture"))
+                status=self.cli("backup","git","status")
+                self.assertEqual(status.returncode,0,status.stderr)
+                self.assertTrue(json.loads(status.stdout)["targets"][0]["running"])
+                self.assertEqual(self.http("POST",endpoint,dict(change,revision=1,action="remove"),headers)[0],409)
+            finally:
+                (self.state/"release").touch()
+            for _ in range(150):
+                result=self.owner_call("GET",endpoint)["targets"][0]
+                if not result["running"]:
+                    break
+                time.sleep(.05)
+            self.assertIsNotNone(result["last_push"],result)
+            self.assertIn(b"Share this",git(self.root/"author.git","show","main:all.md"))
+            self.stop()
+            self.start()
+            self.login()
+            self.assertEqual(self.owner_call("GET",endpoint)["targets"][0]["interval_minutes"],17)
+            removed=self.cli("backup","git","remove","--author","Alice")
+            self.assertEqual(removed.returncode,0,removed.stderr)
+            self.assertEqual(self.owner_call("GET",endpoint)["targets"],[])
+
     def test_reclassification_history_survives_service_restart(self):
         from docsrc.core import admission_classifier
         from docsrc.core.admission_policy import ClassifierSettings,SourcePolicy,Rubric

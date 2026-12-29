@@ -539,6 +539,33 @@
 <button id="obsidian-clear" type="button" class="quiet">Clear Obsidian routing</button></div>
 </form><p id="obsidian-routing-status" class="muted" role="status"></p></section>
 
+<section class="card" id="git-library">
+<h4>Share Library with Git</h4>
+<p class="muted">Publish current Markdown and linked media to a dedicated SSH repository. Anyone with access can read earlier commits, even after a note leaves the Library.</p>
+<details><summary>Set up Git and SSH</summary>
+<p>Create an empty repository for each selection. Install Git and OpenSSH on the server. As the service user, verify the host key and set up a key with push access. Test with <code>git ls-remote</code> and the SSH URL. Never paste a password or key here.</p>
+<p>The service checks on startup and at the selected interval. Changes go to main. Individual notes include their metadata and may quote other authors. Author repositories also contain a chronological all.md. Private state, staging and unlinked originals stay local.</p>
+<p>Use Library search to review matches first. For example, <code>tag:research -type:book</code> includes matching future notes too. For an exact account choose Author. Stopping sharing leaves Git history intact.</p>
+</details>
+<div id="git-targets"></div>
+<form id="git-form" class="form-grid">
+<label class="form-wide">Share
+<select id="git-scope"><option value="library">Current collection</option><option value="author">Author</option>
+<option value="query">Library search</option><option value="vault">All current and future collections</option></select></label>
+<div class="search-suggestions-field form-wide" id="git-filter" hidden>
+<label id="git-filter-label" for="git-value">Author</label>
+<input id="git-value" autocomplete="off" type="search">
+<ul id="git-suggestions" class="search-suggestions" aria-label="Library suggestions" hidden></ul>
+</div>
+<label class="form-wide">Git SSH URL<input id="git-remote" type="text" required autocomplete="off" placeholder="git@host:owner/library.git"></label>
+<div id="git-interval" class="form-wide"></div>
+<div class="toolbar"><button class="primary" id="git-save" type="submit" disabled>Start sharing</button>
+<button class="quiet" id="git-cancel" type="button" hidden>Cancel</button>
+<button class="quiet" id="git-refresh" type="button">Refresh</button></div>
+</form>
+<p id="git-status" role="status" class="muted"></p>
+</section>
+
 <section class="card" id="server-transfer-storage">
 <h4>Server transfers</h4>
 <p class="muted">Expiry runs while the source service is online. Transfers awaiting server activation confirmation are kept.</p>

@@ -31,15 +31,19 @@ def resolve_asset_links(body: str, paths: dict[str,str]) -> str:
     return _WIKI.sub(lambda match: wiki_path(path(match)),body)
 
 
-def restore_asset_links(body: str, paths: dict[str,str]) -> str:
+def restore_asset_links(body: str, paths: dict[str,str], *, linked: set[str] | None = None) -> str:
     """Inverse only links to artifacts owned by the registered version."""
-    encoded={quote(path,safe="/.-_~"):digest for path,digest in paths.items()}
-    encoded.update(paths)
+    def restore(path: str) -> str:
+        if linked is not None:
+            linked.add(path)
+        return "docsrc-asset:"+paths[path]
+    encoded={quote(path,safe="/.-_~"):path for path in paths}
+    encoded.update({path:path for path in paths})
     body = re.sub(r"(?<=\]\()([^)\n]+)(?=\))",
-                  lambda m:"docsrc-asset:"+encoded[m[1]] if m[1] in encoded else m[1],body)
-    wiki = {wiki_path(path):digest for path,digest in paths.items()}
+                  lambda m:restore(encoded[m[1]]) if m[1] in encoded else m[1],body)
+    wiki = {wiki_path(path):path for path in paths}
     return re.sub(r"(?<=\[\[)([^\]\|\n]+)(?=\||\]\])",
-                  lambda m:"docsrc-asset:"+wiki[m[1]] if m[1] in wiki else m[1],body)
+                  lambda m:restore(wiki[m[1]]) if m[1] in wiki else m[1],body)
 
 
 def relative_wikilink(target: str, containing_file: str, label: str | None=None, *, embed: bool=False) -> str:

@@ -142,7 +142,8 @@ class LocalHandler(socketserver.BaseRequestHandler):
         stderr=io.TextIOWrapper(err,encoding="utf-8",write_through=True)
         try:
             args=local_arguments(argv,cwd)
-            if args.command not in LOCAL_COMMANDS or normalized_root(args.installation)!=app.library.installation.state:
+            git_settings = args.command=="backup" and args.backup_action=="git"
+            if (args.command not in LOCAL_COMMANDS and not git_settings) or normalized_root(args.installation)!=app.library.installation.state:
                 raise CoreError("command not available through this installation service")
             if "listed_urls" in request:
                 from docsrc.acquisition.batch import validate_url_list
@@ -153,7 +154,7 @@ class LocalHandler(socketserver.BaseRequestHandler):
                 raise CoreError("URL-list inputs must be expanded by the invoking CLI")
             dispatch=self.server.dispatch
             def command():
-                return execute_steps(app.library,args,live_polls=app.live_polls,mutate=dispatch.mutate,
+                return execute_steps(app.library,args,live_polls=app.live_polls,mutate=dispatch.mutate,git_backups=app.git_backups,
                                      cwd=cwd,stdout=stdout,stderr=stderr)
             # Keep ordinary mutations available even when all CLI acquisition
             # workers are busy. Only commands with suspension points need one.
