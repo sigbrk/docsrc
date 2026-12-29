@@ -27,7 +27,7 @@ Standardize a single-user host on the following paths. These are deployment conv
 | `~/prod/backups/` | Private local backup staging, not the sole durable backup location |
 | `~/Library/LaunchAgents/` | Optional per-user macOS startup, with logs and installation paths bound explicitly |
 
-Use an explicit, absolute installation path (for example `dsys --installation "$HOME/prod/dsys/state" start`), not the current directory. Honor existing installations and custom paths; do not silently move, reinitialize or adopt mutable data to enforce this layout. Back up and verify the application/database identity before any intentional migration. Keep secrets in the system keychain or permission-restricted files such as libpq's standard `~/.pgpass`. Never commit production state.
+Pass an absolute installation path such as `$HOME/prod/<service>/state` with `--installation`. Replace `<service>` with the installed service name. Honor existing installations and custom paths; do not silently move, reinitialize or adopt mutable data to enforce this layout. Back up and verify the application/database identity before any intentional migration. Keep secrets in the system keychain or permission-restricted files such as libpq's standard `~/.pgpass`. Never commit production state.
 
 Prefer one local PostgreSQL instance for services that require it, with dedicated databases and least-privilege roles per application. SQLite-based applications need not migrate to PostgreSQL. Initialize a custom cluster only if one does not already exist; do not start a second Homebrew default cluster on the same port. Keep database listeners private. Use database-aware backups, not a live filesystem copy of database files.
 

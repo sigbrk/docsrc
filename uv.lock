@@ -44,7 +44,7 @@ wheels = [
 [[package]]
 name = "dardatech-platform"
 version = "0.1.0"
-source = { git = "https://github.com/dardatech/platform.git?rev=6ea51a477d7ac3e3e7217d1f5ce2ff0040be650c#6ea51a477d7ac3e3e7217d1f5ce2ff0040be650c" }
+source = { git = "https://github.com/dardatech/platform.git?rev=bc12659e090c34cb35084b50309b894eec3e59cd#bc12659e090c34cb35084b50309b894eec3e59cd" }
 dependencies = [
     { name = "colorlog" },
 ]
@@ -69,7 +69,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "argcomplete", specifier = "==3.8.0" },
-    { name = "dardatech-platform", git = "https://github.com/dardatech/platform.git?rev=6ea51a477d7ac3e3e7217d1f5ce2ff0040be650c" },
+    { name = "dardatech-platform", git = "https://github.com/dardatech/platform.git?rev=bc12659e090c34cb35084b50309b894eec3e59cd" },
     { name = "markdown-it-py", specifier = "==4.2.0" },
     { name = "pydantic", specifier = "==2.14.4" },
     { name = "truststore", specifier = "==0.10.5" },
