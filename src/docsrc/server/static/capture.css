@@ -1283,6 +1283,43 @@ time:is([data-relative="compact"],[data-relative="slot"]){white-space:nowrap;fon
 #connector-list .monitor-alert{color:var(--warn);border-left:2px solid;padding:4px 12px}
 .monitor-table,.monitor-table .desk-grid{min-width:0;max-width:100%;font-variant-numeric:tabular-nums}
 .monitor-table .desk-tools{margin-bottom:10px}
+.timeline-switches{container:switches / inline-size;margin:0 0 16px;border-block:1px solid var(--border);font-size:12px;font-variant-numeric:tabular-nums}
+.timeline-switches :is(.switch-head,.switch-total){display:flex;align-items:center;flex-wrap:wrap;gap:8px;padding:12px 0}
+.timeline-switches .switch-head{position:relative;z-index:2}
+.timeline-switches h4{margin:0;font-size:14px}
+.timeline-switches .switch-head>span{margin-inline-start:auto;color:var(--muted)}
+.timeline-switches .switch-head button{border-radius:50%;font:600 12px/1 serif;width:20px;height:20px;min-height:0;padding:0;color:var(--muted)}
+.timeline-switches [role=tooltip]{display:none;position:absolute;top:calc(100% - 8px);left:0;width:min(370px,100%);box-sizing:border-box;padding:14px;border:1px solid var(--border-strong);border-radius:6px;background:var(--surface);box-shadow:0 6px 24px #0004;font-size:12px;line-height:1.5}
+.timeline-switches .switch-head button:is(:hover,:focus)+[role=tooltip]:not([hidden]){display:block}
+.timeline-switches [role=tooltip] p{margin:2px 0 10px;color:var(--muted)}
+.timeline-switches [role=tooltip] p:last-child{margin:0}
+.timeline-switches table{width:100%;margin:0;min-width:0;border-collapse:collapse;font-size:12px;table-layout:fixed}
+.timeline-switches :is(th,td){text-transform:none;letter-spacing:normal;position:static;padding:9px 6px;text-align:right;vertical-align:middle;border-block-end:1px solid var(--border);white-space:normal;overflow-wrap:anywhere;line-height:1.4}
+#dashboard .timeline-switches th{text-transform:none;letter-spacing:normal}
+.timeline-switches thead th{background:var(--surface-2);color:var(--muted);font-size:11px;letter-spacing:0;text-transform:none;font-weight:500;position:static}
+.timeline-switches tr>:first-child{width:22%;text-align:left}
+.timeline-switches tr>:nth-child(2){width:21%;text-align:left;color:var(--muted)}
+.timeline-switches tr>:last-child{width:14%}
+.timeline-switches tbody td:nth-child(3){color:var(--warning,var(--accent));font-weight:700}
+.timeline-switches tbody td:last-child{font-weight:700}
+.timeline-switches tbody button.quiet{padding:0;border:0;min-height:0;background:none;color:var(--accent);text-align:left;font-weight:600;white-space:normal;overflow-wrap:anywhere}
+.timeline-switches tbody button:hover{text-decoration:underline}
+.timeline-switches small{display:block;color:var(--muted);font-size:11px;font-weight:400}
+.timeline-switches .switch-total span{color:var(--muted);margin-right:auto}
+.timeline-switches .switch-total strong{margin-right:6px}
+@container switches (max-width:640px){
+  .timeline-switches .switch-head>span{width:100%}
+  .timeline-switches thead{position:absolute;clip-path:inset(50%);width:1px;height:1px;overflow:hidden}
+  .timeline-switches :is(table,tbody){display:block}
+  .timeline-switches tbody tr{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px 8px;padding:12px 0;border-top:1px solid var(--border)}
+  #dashboard .timeline-switches tbody tr>:is(th,td){display:block;width:100%;min-width:0;padding:0;border:0;text-align:left}
+  #dashboard .timeline-switches tbody tr>:nth-child(even){text-align:right}
+  .timeline-switches tbody tr>:nth-child(2){font-size:11px}
+  .timeline-switches td:nth-child(2)::before{content:attr(data-label);display:block;font-size:10px}
+  .timeline-switches td:nth-child(n+3)::before{content:attr(data-label);display:block;font-size:11px;line-height:1.5;color:var(--muted);font-weight:400}
+  .timeline-switches .switch-total{border-top:1px solid var(--border)}
+  .timeline-switches .switch-total button{width:100%}
+}
 .freshness-progress{margin-bottom:12px;padding:12px 14px;background:var(--surface-2);border:1px solid var(--border);border-inline-start:3px solid var(--accent);border-radius:8px;overflow-wrap:anywhere}
 .freshness-progress .meter{margin:0 0 8px}
 .freshness-progress strong,.freshness-recent{font-size:12px;line-height:1.6}

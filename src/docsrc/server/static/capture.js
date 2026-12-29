@@ -6157,9 +6157,61 @@ function bulkFreshnessButton(tools,item,open){
     check.title=!item.enabled?"Resume the connector first.":!n?"No eligible warnings. Check TwexAPI access, open windows and paused sources.":label;
   };
   if(!active)launch(tools,"start","Check freshness & catch up");
-  if(!job&&!actions.apply)return;
+  if(actions.apply){
+    const advice=actions.apply.sources;
+    const cost=advice.every(a=>a.daily!=null)?"≈ "+formatNumber(advice.reduce((n,a)=>n+a.daily,0))+" credits/day":"Daily estimate unavailable";
+    const section=document.createElement("section");tools.after(section);
+    section.className="timeline-switches";
+    section.setAttribute("aria-label","Recommended timeline switches");
+    const head=append(section,"div","");head.className="switch-head";
+    append(head,"h4","Recommended timeline switches");
+    const info=append(head,"button","i");info.type="button";
+    info.setAttribute("aria-label","How recommendations and costs are calculated");
+    const tip=append(head,"div","");tip.id="switch-help-"+id;tip.setAttribute("role","tooltip");
+    info.setAttribute("aria-describedby",tip.id);
+    info.onclick=()=>info.focus({preventScroll:true});
+    info.onkeydown=e=>{
+      if(e.key==="Escape"){e.stopPropagation();info.blur();tip.hidden=true;}
+    };
+    info.onfocus=info.onmouseenter=()=>{tip.hidden=false;};
+    append(tip,"strong","When to switch");
+    append(tip,"p","Automatic, individual and bulk checks count for 30 days, plus ongoing outages. A source qualifies after two checks with misses, 10 missed posts in one check, or 48 hours of suspected staleness with confirmed misses.");
+    append(tip,"strong","When it clears");
+    append(tip,"p","Three consecutive clean checks and fresh FxTwitter activity clear the recommendation. Empty and inconclusive checks don’t count.");
+    append(tip,"strong","Estimated daily cost");
+    append(tip,"p","One timeline page per poll at current intervals and average page sizes, before subtracting existing checks. Extra pages and lookups cost more.");
+    append(head,"span","FxTwitter → TwexAPI");
+    const table=append(section,"table","");table.setAttribute("aria-label","Timeline switch estimates");
+    const headings=["Source","Last confirmed miss","Late posts","Checks with misses","Clean streak","Credits/day"];
+    const header=append(append(table,"thead",""),"tr","");
+    for(const label of headings)append(header,"th",label).scope="col";
+    const body=append(table,"tbody","");
+    for(const a of advice){
+      const row=append(body,"tr","");
+      const source=append(row,"th","");source.scope="row";
+      button(source,connectorHandle({author_url:a.url}),()=>desk.showSource(section.closest(".connector-group"),a.url),"quiet");
+      if(a.hours>=48)append(source,"small","Suspected stale for "+a.hours+" h");
+      const values=[dateStamp(a.last_miss),formatNumber(a.missed),formatNumber(a.incidents),
+        formatNumber(a.clean_checks),a.daily==null?"—":formatNumber(a.daily)];
+      values.forEach((value,i)=>{
+        const cell=append(row,"td",value);cell.dataset.label=headings[i+1];
+        if(i===1&&a.peak>=10&&a.incidents>1)append(cell,"small",a.peak+" in one check");
+        if(i===3)cell.title=plural(a.clean_checks,"consecutive clean check");
+      });
+    }
+    const footer=append(section,"div","");footer.className="switch-total";
+    append(footer,"span",plural(advice.length,"source"));
+    append(footer,"strong",cost);
+    button(footer,"Apply recommendations",async()=>{
+      if(await confirmDashboardAction("Switch "+plural(advice.length,"source")+" to TwexAPI?",
+        "Change only the timeline backend for "+advice.map(a=>connectorHandle({author_url:a.url})).join(", ")+
+        ". "+cost+" for first pages. Thread and archive settings stay unchanged.","Switch to TwexAPI"))
+        await send("apply",actions.apply.digest);
+    }).disabled=pendingFreshness.has(id)||!!item.pending_configuration;
+  }
+  if(!job)return;
   const panel=document.createElement("section");tools.after(panel);
-  panel.className="freshness-progress";panel.setAttribute("aria-label",job?"Bulk freshness progress":"Freshness recommendations");
+  panel.className="freshness-progress";panel.setAttribute("aria-label","Bulk freshness progress");
   if(job){
     const entries=Object.values(job.sources),done=entries.filter(r=>!sweepPending(r));
     const title=append(panel,"div","");title.className="toolbar";
@@ -6189,23 +6241,7 @@ function bulkFreshnessButton(tools,item,open){
       }
     }else if(actions.retry)launch(title,"retry","Retry unresolved sources");
   }
-  if(actions.apply){
-    const advice=actions.apply.sources;
-    const cost=advice.every(a=>a.daily!=null)?"≈ "+formatNumber(advice.reduce((n,a)=>n+a.daily,0))+" credits/day":"Daily estimate unavailable";
-    const detail=collapsible(panel,"Recommended timeline switches · "+advice.length+" · "+cost);
-    detail.dataset.scrollKey="switch:"+id;detail.open=open.has(detail.dataset.scrollKey);
-    quietText(detail,"The last 30 days of automatic, individual and bulk checks count, plus ongoing outages. Two checks with misses, 10 misses in one check, or 48 hours of suspected staleness with misses qualify. Three clean checks and fresh FxTwitter activity clear the recommendation. Empty checks don’t count. Estimate assumes one timeline page per poll at current intervals and average page sizes, before subtracting existing checks. Extra pages and lookups cost more.");
-    for(const a of advice)quietText(detail,connectorHandle({author_url:a.url})+" · "+"Last confirmed miss "+absoluteDate(a.last_miss)+" · "+plural(a.clean_checks,"consecutive clean check")+" · "+plural(a.incidents,"check")+" with misses"+" · "+
-      plural(a.missed,"late post")+(a.hours>=48?" · Suspected stale for "+a.hours+" h":"")+
-      (a.peak>=10?" · "+a.peak+" missed in one check":"")+(a.daily==null?"":" · ≈ "+formatNumber(a.daily)+" credits/day"));
-    button(detail,"Apply recommendations",async()=>{
-      if(await confirmDashboardAction("Switch "+plural(advice.length,"source")+" to TwexAPI?",
-        "Change only the timeline backend for "+advice.map(a=>connectorHandle({author_url:a.url})).join(", ")+
-        ". "+cost+" for first pages. Thread and archive settings stay unchanged.","Switch to TwexAPI"))
-        await send("apply",actions.apply.digest);
-    }).disabled=pendingFreshness.has(id)||!!item.pending_configuration;
-  }
-  if(!job)return;
+
   const report=(parent,run,latest)=>{
     const detail=collapsible(parent,(latest?"Run report":absoluteDate(run.started_at)+" · "+humanLabel(run.status))+
       " · "+plural(Object.keys(run.sources).length,"source"));
