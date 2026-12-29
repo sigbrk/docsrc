@@ -1266,6 +1266,24 @@ remaining posts go directly to the Library. Live monitoring continues from
 the handoff time. A backfill converted without an explicit processing choice
 keeps its original date-based processing rules.
 
+**One-time repair for an older X archive.** If a full archive inherited
+a normal processing interval and the entire remaining run should be **Archive
+only**, stop the service and back up the installation and Library together.
+From the updated checkout, preview the affected author with
+`uv run --locked python tools/repair_x_archive.py --collection ID --author https://x.com/HANDLE`.
+Use the collection ID from `doc collections list`. Check the interval and
+the post IDs under `save_to_library`. Repeat with `--apply DIGEST` using
+the returned `apply_digest` to make the change, then restart the service.
+
+The repair preserves the live cutoff, provider cursors and buffered post
+evidence. It uses local Save without forwarding for untouched first-time
+captures sent to review by a classifier settings change under Automatic,
+Archive everything and delivery disabled. Other reviews remain in place.
+The original intake counts remain historical. Check pending review and
+Staging capacity for the current totals. If interrupted, finish any pending
+promotion in Operations and preview again. A completed repair returns no
+apply digest. Skip this procedure for intentional date-based processing.
+
 Live polling skips classification for posts already saved by a historical
 archive with the same verified focal record. When the archive saves a post
 already waiting in Staging, it releases the redundant connector candidate and

@@ -706,6 +706,87 @@ class AdmissionIntegrationTest(unittest.TestCase):
             infer.assert_not_called()
             self.assertFalse(db.execute("SELECT 1 FROM consumer_deliveries").fetchone())
 
+    def test_repair_shared_archive_after_classifier_edit(self):
+        from test_twitter_timeline import NOW,node,page
+        from tools.repair_x_archive import repair
+        from docsrc.core.status import navigation_counts
+        self.now=NOW
+        source="https://x.com/fixture"
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            config=self.configured(lib,archive="all",delivery_enabled=False)
+            reply=node(42,replying_to="other",replying_to_status="40")
+            scheduler=Scheduler(lib,get=lambda *_:page(reply,node(43),node(44),node(45)),clock=self.clock)
+            self.start_normal_archive(scheduler)
+            self.assertEqual(self.step_archive(scheduler)["pending"],4)
+            classifier.configure(lib,LOCAL_OWNER,"reference",1,config.model_copy(update={"batch_size":1}))
+            # Recreate the old settlement of previously frozen archive-all items.
+            finish=classifier._finish
+            def old_finish(*args,**kwargs):
+                return finish(*args,**{**kwargs,"reason":"classifier_configuration_changed","stale":True})
+            with patch.object(classifier,"_finish",old_finish):
+                for _ in range(2):
+                    job=self.step_archive(scheduler)
+            self.assertEqual(job["counts"]["staged"],2)
+            self.assertFalse(lib.list(LOCAL_OWNER))
+            state=json.loads(db.execute("SELECT state FROM connector_archives").fetchone()[0])
+            state["options"]["normal_processing"]=False
+            shared={"begin":(NOW-timedelta(days=180)).isoformat(),"end":state["anchor"]}
+            state["shared_backfill"]=shared
+            state["prefetched"]=[{**state,"pending":[state["pending"].pop()],"pages":2,"counts":{"skipped":0}}]
+            runtime=json.loads(scheduler._row("reference-twitter")["counts"])
+            member=runtime["author_schedule"][source]
+            member.update(shared_head=state["anchor"],shared_range=shared)
+            with db:
+                db.execute("UPDATE connector_archives SET state=?",(json.dumps(state),))
+                db.execute("UPDATE connector_runtime SET counts=?",(json.dumps(runtime),))
+            before=db.total_changes
+            plan=repair(lib,"reference",source)
+            self.assertEqual(set(plan["save_to_library"]),{"42","43"})
+            self.assertEqual(plan["buffered_admissions"],2)
+            with self.assertRaisesRegex(CoreError,"plan changed"):
+                repair(lib,"reference",source,"outdated")
+            self.assertEqual(db.total_changes,before)
+            self.assertEqual(Staging(lib).list(LOCAL_OWNER,query="sort:captured-newest")["total"],2)
+            # Independent delivery work excludes the post and invalidates the reviewed plan.
+            candidate=db.execute("SELECT id FROM stage_candidates LIMIT 1").fetchone()[0]
+            with db:
+                db.execute("INSERT INTO delivery_waiting_staged VALUES (?,?)",("reference",candidate))
+            self.assertEqual(len(repair(lib,"reference",source)["save_to_library"]),1)
+            with self.assertRaisesRegex(CoreError,"plan changed"):
+                repair(lib,"reference",source,plan["apply_digest"])
+            self.assertFalse(lib.list(LOCAL_OWNER))
+            with db:
+                db.execute("DELETE FROM delivery_waiting_staged WHERE candidate_id=?",(candidate,))
+        with open_installation(self.state) as (i,db),patch.object(classifier,"infer") as infer:
+            lib=Library(i,db)
+            result=repair(lib,"reference",source,plan["apply_digest"])
+            self.assertGreater(result["released_bytes"],0)
+            self.assertNotIn("apply_digest",repair(lib,"reference",source))
+            self.assertEqual(navigation_counts(lib,LOCAL_OWNER),{"library":2,"staging":0})
+            usage=Staging(lib).capacity(LOCAL_OWNER)
+            self.assertEqual((usage["items"],usage["bytes"]),(0,0))
+            self.assertFalse(list(i.staging.iterdir()))
+            scheduler=Scheduler(lib,get=lambda *_:self.fail("unexpected request"),clock=self.clock)
+            restored=json.loads(scheduler.archives.row("reference-twitter",source)["state"])
+            for old,new in zip((state,*state["prefetched"]),(restored,*restored["prefetched"])):
+                self.assertEqual(old["cursor"],new["cursor"])
+                self.assertEqual(old["pending"][0]["blobs"],new["pending"][0]["blobs"])
+                self.assertNotIn("admission",new["pending"][0])
+                self.assertNotIn("shared_backfill",new)
+            live=json.loads(scheduler._row("reference-twitter")["counts"])["author_schedule"][source]
+            self.assertEqual(live["shared_head"],state["anchor"])
+            self.assertNotIn("shared_range",live)
+            for _ in range(6):
+                if self.step_archive(scheduler)["status"]=="completed":
+                    break
+            self.assertEqual({r["external_id"] for r in lib.list(LOCAL_OWNER)},{"42","43","44","45"})
+            self.assertEqual(db.execute("SELECT count(*) FROM admission_decisions").fetchone()[0],2)
+            self.assertEqual(scheduler.list(LOCAL_OWNER)[0]["acceptance"]["pending_review"],0)
+            self.assertFalse(db.execute("SELECT 1 FROM consumer_deliveries").fetchone())
+            self.assertFalse(db.execute("PRAGMA foreign_key_check").fetchall())
+            infer.assert_not_called()
+
     def test_archive_waits_if_inbox_fills_during_classification(self):
         from test_staging import command,packet,action
         from test_twitter_timeline import NOW,node,page
