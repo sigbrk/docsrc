@@ -158,7 +158,15 @@ def configure(library,actor: Actor,collection: str,revision: int,value: Classifi
             ON CONFLICT(collection) DO UPDATE SET revision=excluded.revision,config=excluded.config""",
             (collection,revision+1,encoded))
         _prune_audit(library.db,collection,value.audit_retention_days,datetime.now(timezone.utc))
+        prune_inbox_history(library.db,collection,value.inbox_history_runs)
     return status(library,actor,collection)
+
+
+def prune_inbox_history(db,collection: str,keep: int) -> None:
+    """Only remove run summaries and their links, never the admission receipts."""
+    db.execute("""DELETE FROM inbox_classification_runs WHERE collection=? AND id IN (
+        SELECT id FROM inbox_classification_runs WHERE collection=?
+        ORDER BY started_at DESC,id DESC LIMIT -1 OFFSET ?)""",(collection,collection,keep))
 
 
 AUDIT_EXCERPT_CHARS=4096
@@ -1796,7 +1804,7 @@ def inbox_results(library,actor: Actor,collection: str,results: list[InboxResult
     cutoff=_stamp(datetime.now(timezone.utc)-timedelta(days=settings(db,collection)[1].audit_retention_days))
     items=[]
     for result in results:
-        item={"action":result.action,"reason":result.reason or (result.hold if result.action=="staged" else None)}
+        item={"action":result.action,"reason":result.reason}
         items.append(item)
         evidence=None
         for field,key in (("previous",result.previous),("current",result.attempt)):

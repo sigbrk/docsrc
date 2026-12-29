@@ -163,6 +163,10 @@ with sync_playwright() as pw:
     assert facts.get_by_text("Last run",exact=True).is_visible()
     classifier_panel.get_by_role("button",name="Classifier settings",exact=True).click()
     assert classifier_panel.get_by_role("button",name="Close settings",exact=True).get_attribute("aria-expanded")=="true"
+    retained=classifier_panel.get_by_role("slider",name="Inbox runs to keep",exact=True)
+    assert retained.get_attribute("aria-valuetext")=="5"
+    retained.press("ArrowRight")
+    assert retained.get_attribute("aria-valuetext")=="6"
     page.locator("#classifier-model").fill("codex:gpt-6-luna")
     assert "credits" in classifier_panel.locator(".token-credit-estimate").first.inner_text()
     daily=classifier_panel.get_by_role("slider",name="Tokens per day",exact=True)
@@ -1030,9 +1034,19 @@ with sync_playwright() as pw:
               }
               return {run:structuredClone(run)};
             }
+            if(path.endsWith("/staging/classification/results")){
+              if(!window.historyFixture)return {runs:[]};
+              const criteria={model:"codex",revision:3,system:"changed",collection:"same",
+                thresholds:{relevance_positive:.8,relevance_negative:.85}};
+              return {runs:[{...historyFixture,criteria},{...historyFixture,selected:false,id:"older",
+                started_at:"2026-01-01T00:00:00Z",criteria:{...criteria,revision:2,system:"older"},
+                processed:1,total:1,classified:1,skipped:0,dispositions:{staged:1}}]};
+            }
             if(path.includes("/staging/classification/results?")){
               const params=new URLSearchParams(path.split("?")[1]);
-              if(params.get("run_id")!==run.id)throw Error("Wrong run");
+              if(params.get("run_id")==="older")
+                return {items:[{action:"staged",title:"Earlier sample",reason:"prior_review"}],total:1,next_offset:null};
+              if(params.get("run_id")!==historyFixture.id)throw Error("Wrong run");
               if(window.resultsFail){resultsFail=false;throw Error("Fixture read failed");}
               const offset=Number(params.get("offset")),action=params.get("action");
               const previous={...auditFixture,rationale:"Original assessment."};
@@ -1230,13 +1244,16 @@ with sync_playwright() as pw:
     staging.evaluate("releaseClassification()")
     staging.evaluate("""async()=>{
       window.resultsFail=true;
-      await receiveStageClassification({...stageClassificationResult,total:3,processed:3,classified:2,
-        skipped:1,dispositions:{staged:1,filtered:1},reasons:{candidate_changed:1}});
+      window.historyFixture={...stageClassificationResult,total:3,processed:3,classified:2,
+        skipped:1,dispositions:{staged:1,filtered:1},reasons:{candidate_changed:1}};
+      await receiveStageClassification(historyFixture);
     }""")
-    staging.locator("#stage-run-results").click()
+    history=staging.get_by_role("button",name="Reclassification results",exact=True)
+    history.click()
     results=staging.get_by_role("dialog",name="Reclassification results")
     results.get_by_text("Fixture read failed",exact=False).wait_for()
-    assert "Started" in results.inner_text()
+    assert "System prompt changed" in results.inner_text()
+    assert "Settings revision 3" in results.inner_text()
     results.get_by_role("button",name="Retry",exact=True).click()
     rows=results.locator(".stage-card")
     rows.nth(1).wait_for()
@@ -1251,13 +1268,30 @@ with sync_playwright() as pw:
     assert rows.count()==1 and "Set aside" in rows.first.inner_text()
     staging.set_viewport_size({"width":375,"height":720})
     assert results.evaluate("el=>el.scrollWidth<=el.clientWidth")
+    results.get_by_role("combobox",name="Run",exact=True).select_option("older")
+    results.get_by_text("Earlier sample",exact=True).wait_for()
+    assert results.get_by_role("combobox",name="Outcome").input_value()=="all"
+    assert "Settings revision 2" in results.inner_text() and "Filtered sample" not in results.inner_text()
     staging.keyboard.press("Escape")
     results.wait_for(state="detached")
     staging.set_viewport_size({"width":1280,"height":820})
     staging.locator("#activity").click()
-    staging.locator("#activity-log").get_by_role("button",name="View results").click()
+    staging.locator("#activity-log").get_by_role("button",name="Reclassification results").click()
     rows.first.wait_for()
     assert "Filtered sample" in rows.first.inner_text()
+    staging.keyboard.press("Escape")
+    results.wait_for(state="detached")
+    # The active job is gone after restart. The registry still supplies history.
+    staging.evaluate("receiveStageClassification(null)")
+    history.click()
+    rows.first.wait_for()
+    assert "Filtered sample" in rows.first.inner_text()
+    staging.keyboard.press("Escape")
+    results.wait_for(state="detached")
+    staging.evaluate("window.historyFixture=null")
+    history.click()
+    results.get_by_text("No results yet.",exact=False).wait_for()
+    assert results.get_by_role("combobox",name="Run",exact=True).is_hidden()
     staging.keyboard.press("Escape")
     results.wait_for(state="detached")
     layout.select_option("feed")

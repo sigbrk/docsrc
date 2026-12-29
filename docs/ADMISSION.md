@@ -136,9 +136,13 @@ To try a change on a sample, check one or more Inbox items and choose **Reclassi
 
 **Reclassify selected** can move a previously reviewed connector item to **Set aside** when the source uses automatic processing and the new assessment meets the rejection threshold. Prior review still blocks automatic saving and forwarding. The Inbox-wide action keeps the prior review protection for all outcomes. Explicit submissions to Staging and sources configured for manual approval stay in review.
 
-After a batch finishes, pause the run or wait for it to finish, then choose **View results** in Staging or Activity. Filter by outcome to find individual saves, forwarding approvals, set-asides, items left for review and skips. Results show the action taken during the run, the reason and available assessments before and after processing. Forwarding approval is separate from delivery confirmation. Use **Classifier audit** for current delivery receipts and corrections.
+### Reclassification results
 
-The service keeps references for the latest Inbox classification run per collection until the next run starts or the service restarts. Reloading the dashboard preserves access to that run. Result pages read the original decisions and available excerpts under existing staging and audit retention rules. They do not retain separate copies of the content.
+Open **Staging → Reclassification results** and select a run by date and scope. The latest run appears first. The summary shows the model, settings revision, relevance thresholds and outcome counts. It flags a change in the system prompt or collection criteria since the preceding retained run. Filter by outcome to compare the previous and new assessments, rationales and action taken for each item. A forwarding approval is separate from delivery confirmation. Use **Classifier audit** for current delivery receipts and corrections.
+
+Each collection keeps its five most recent Inbox classification and reclassification runs by default. Change **Inbox runs to keep** in classifier settings under **Audit and feedback** (1–20). Reducing it removes older run summaries and links when you save. The original decisions remain in place. History stores references to assessments and fingerprints of the prompts. Excerpts and rationales remain subject to staging, audit and deletion rules.
+
+Each completed batch updates history. A restart marks unfinished runs as interrupted and preserves their completed batches without repeating any model calls. Runs with no completed batch do not displace older results. Registry v41 starts with empty history because earlier releases kept run membership only in memory.
 
 To evaluate a lower negative relevance threshold, compare the proposed label and confidence with the effective label first. At an 85% minimum, `irrelevant` at 90% stays `irrelevant`, while `uncertain` at 90% stays `uncertain`. When testing a new prompt, keep thresholds fixed and include both obvious misses and useful short posts in the sample. Check **Classifier audit** for automatic decisions as well as the items still in the Inbox.
 

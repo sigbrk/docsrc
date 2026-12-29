@@ -1,5 +1,5 @@
 """Initial unified registry schema; no legacy database is opened."""
-SCHEMA_VERSION = 40
+SCHEMA_VERSION = 41
 SOURCE_RESEARCH_PRIORITY_COLUMN = "research_priority TEXT NOT NULL DEFAULT 'standard' CHECK (research_priority IN ('high','standard','experimental'))"
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS installation (
@@ -942,6 +942,32 @@ CREATE TABLE IF NOT EXISTS admission_decisions (
     FOREIGN KEY (collection,run_id) REFERENCES admission_runs(collection,id)
 );
 CREATE INDEX IF NOT EXISTS admission_source_decisions ON admission_decisions(collection,actor,author_key);
+-- One operator-initiated run spans multiple admission requests. Keep only
+-- receipt references here so history cannot extend the life of evidence.
+CREATE TABLE IF NOT EXISTS inbox_classification_runs (
+    collection TEXT NOT NULL REFERENCES collections(id),
+    id TEXT NOT NULL,
+    started_at TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    PRIMARY KEY (collection,id)
+);
+CREATE TABLE IF NOT EXISTS inbox_classification_items (
+    collection TEXT NOT NULL,
+    run_id TEXT NOT NULL,
+    position INTEGER NOT NULL CHECK (position>=0),
+    candidate TEXT NOT NULL,
+    previous_actor TEXT,
+    previous_request TEXT,
+    attempt_actor TEXT,
+    attempt_request TEXT,
+    action TEXT NOT NULL,
+    reason TEXT,
+    PRIMARY KEY (collection,run_id,position),
+    FOREIGN KEY (collection,run_id) REFERENCES inbox_classification_runs(collection,id) ON DELETE CASCADE,
+    CHECK ((previous_actor IS NULL)=(previous_request IS NULL)),
+    CHECK ((attempt_actor IS NULL)=(attempt_request IS NULL))
+);
+CREATE INDEX IF NOT EXISTS inbox_classification_outcomes ON inbox_classification_items(collection,run_id,action,position);
 -- Short-lived private evidence for automated decisions; independent of replay records.
 CREATE TABLE IF NOT EXISTS admission_audit (
     collection TEXT NOT NULL,

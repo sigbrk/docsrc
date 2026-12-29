@@ -152,6 +152,11 @@ class CollectionTransferTest(unittest.TestCase):
                     db.execute("""INSERT INTO admission_audit VALUES
                         (?,'connector-fixture','audit-request','[]',?,?,?,'filtered')""",
                         (collection,json.dumps({"excerpt":collection+"-audit-marker"}),NOW.isoformat(),NOW.isoformat()))
+                    db.execute("INSERT INTO inbox_classification_runs VALUES (?,'run',?,?)",
+                               (collection,NOW.isoformat(),json.dumps({"phase":"completed","processed":1})))
+                    db.execute("""INSERT INTO inbox_classification_items VALUES
+                        (?,'run',0,?,NULL,NULL,'connector-fixture','audit-request','filtered',NULL)""",
+                        (collection,collection+"-history-marker"))
             plan = plan_transfer(lib, "biology")
             self.assertTrue(plan["can_export"], plan)
             exported = export_transfer(lib, "biology", self.bundle, plan["snapshot_digest"])
@@ -191,6 +196,7 @@ class CollectionTransferTest(unittest.TestCase):
         self.assertNotIn(b"transfer-cookie-regression", db_bytes)
         self.assertFalse(any(p.name == "cookies" for p in self.bundle.rglob("*")))
         self.assertNotIn(b"finance-audit-marker", db_bytes)
+        self.assertNotIn(b"finance-history-marker", db_bytes)
         self.assertNotIn(b"private-finance-marker", db_bytes)
         self.assertNotIn(old["token"].encode(), db_bytes)
         self.assertFalse((self.bundle / "library" / other.markdown_path).exists())
@@ -199,6 +205,9 @@ class CollectionTransferTest(unittest.TestCase):
             self.assertEqual(bundle_db.execute("SELECT id FROM collections").fetchall(), [("biology",)])
             self.assertEqual(bundle_db.execute("SELECT count(*) FROM service_credentials").fetchone()[0], 0)
             self.assertEqual(bundle_db.execute("SELECT collection FROM admission_audit").fetchall(),[("biology",)])
+            self.assertEqual(bundle_db.execute("SELECT collection FROM inbox_classification_runs").fetchall(),[("biology",)])
+            self.assertEqual(bundle_db.execute("SELECT candidate FROM inbox_classification_items").fetchall(),
+                             [("biology-history-marker",)])
             self.assertEqual(bundle_db.execute("SELECT count(*) FROM library_catalog").fetchone()[0], 0)
             self.assertEqual(bundle_db.execute("PRAGMA foreign_key_check").fetchall(), [])
 

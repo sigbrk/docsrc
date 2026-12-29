@@ -448,6 +448,51 @@ class AdmissionIntegrationTest(unittest.TestCase):
             with self.assertRaises(Conflict):
                 jobs.results(lib,LOCAL_OWNER,"reference",str(uuid4()))
 
+    def test_inbox_history_survives_restart_and_keeps_exact_assessments(self):
+        from uuid import uuid4
+        from docsrc.core.io_steps import run_inline
+        from docsrc.server.inbox_classification import InboxClassifications
+        ids=[str(uuid4()) for _ in range(6)]
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            config=self.configured(lib)
+            scheduler=self.scheduler(lib,self.adapter(("one",)))
+            scheduler.configure(LOCAL_OWNER,self.fixture())
+            with patch.object(classifier,"infer",return_value=result(assessment(relevance="uncertain"))):
+                scheduler.poll(LOCAL_OWNER,"reference-fixture")
+            jobs=InboxClassifications(lib)
+            for k,run_id in enumerate(ids):
+                [item]=Staging(lib).list(LOCAL_OWNER)["items"]
+                jobs.start(LOCAL_OWNER,"reference",run_id,reclassify=True,exclude=set(),filters={},
+                           selected=((item["candidate_id"],item["revision"]),))
+                judgment=assessment(relevance="uncertain",confidence=.5+k/100)
+                with patch.object(classifier,"infer",return_value=result(judgment)):
+                    run_inline(jobs.tick())
+                self.assertEqual(jobs.status(LOCAL_OWNER,"reference")["phase"],"completed")
+            original=jobs.results(lib,LOCAL_OWNER,"reference",ids[-1])
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            jobs=InboxClassifications(lib)
+            self.assertEqual(jobs.results(lib,LOCAL_OWNER,"reference",ids[-1]),original)
+            self.assertFalse(jobs.has_work())
+            history=jobs.history(lib,LOCAL_OWNER,"reference")
+            self.assertEqual([run["id"] for run in history],ids[:0:-1])
+            self.assertTrue(all(r["selected"] and r["phase"]=="completed" for r in history))
+            self.assertNotIn("filters",history[0])
+            with self.assertRaises(Conflict):
+                jobs.results(lib,LOCAL_OWNER,"reference",ids[0])
+            [prior]=jobs.results(lib,LOCAL_OWNER,"reference",ids[2])["items"]
+            self.assertEqual(prior["current"]["proposed"]["relevance"]["confidence"],.52)
+            self.assertEqual(prior["previous"]["proposed"]["relevance"]["confidence"],.51)
+            # Replaying a request ID after restart must never repeat a paid classification.
+            replay=jobs.start(LOCAL_OWNER,"reference",ids[-1],reclassify=True,exclude=set(),filters={})
+            self.assertEqual(replay["phase"],"completed")
+            self.assertFalse(jobs.has_work())
+            classifier.configure(lib,LOCAL_OWNER,"reference",1,config.model_copy(update={"inbox_history_runs":2}))
+            self.assertEqual([r["id"] for r in jobs.history(lib,LOCAL_OWNER,"reference")],ids[:-3:-1])
+            self.assertEqual(db.execute("SELECT count(*) FROM inbox_classification_items").fetchone()[0],2)
+            self.assertEqual(db.execute("SELECT count(*) FROM admission_decisions").fetchone()[0],7)
+
     def test_selected_reviewed_items_only_move_on_fresh_confident_rejection(self):
         from uuid import uuid4
         from docsrc.core.io_steps import run_inline
@@ -1610,9 +1655,8 @@ class AdmissionIntegrationTest(unittest.TestCase):
             stage.stage(LOCAL_OWNER,command("inbox",packet("inbox")))
             self.assertIsNone(db.execute("SELECT rationale FROM admission_decisions").fetchone()[0])
             with db:
-                from docsrc.core.registry_migration import CANDIDATE_INDEXES
-                for name in CANDIDATE_INDEXES:
-                    db.execute("DROP INDEX IF EXISTS "+name)
+                from test_registry_migration import schema_v39
+                schema_v39(db)
                 db.execute("DROP TRIGGER capture_seen_suppress")
                 db.execute("DROP TABLE capture_seen")
                 db.execute("PRAGMA user_version=38")
@@ -2449,6 +2493,11 @@ class AdmissionIntegrationTest(unittest.TestCase):
                 self.assertEqual((paused["id"],paused["phase"],paused["processed"],paused["active"]),
                                  (request_id,"paused",4,[]))
                 self.assertEqual(jobs.results(lib,LOCAL_OWNER,"reference",request_id)["total"],4)
+                self.assertEqual(jobs.history(lib,LOCAL_OWNER,"reference")[0]["phase"],"paused")
+                restarted=InboxClassifications(lib)
+                [partial]=restarted.history(lib,LOCAL_OWNER,"reference")
+                self.assertEqual((partial["phase"],partial["processed"]),("interrupted",4))
+                self.assertFalse(restarted.has_work())
                 self.assertFalse(jobs.has_work())
                 self.assertEqual(jobs.control(LOCAL_OWNER,"reference",request_id,"resume")["phase"],"running")
                 with patch.object(classifier,"infer",return_value=last_batch) as provider:
@@ -2498,7 +2547,10 @@ class AdmissionIntegrationTest(unittest.TestCase):
                     results_page("&action=unknown")
                 with self.assertRaises(Conflict):
                     jobs.results(read,other_owner,other,request_id)
+                self.assertEqual(jobs.history(read,other_owner,other),[])
                 from docsrc.server.auth import AuthorizationError
+                with self.assertRaises(AuthorizationError):
+                    jobs.history(read,replace(LOCAL_OWNER,can_manage_identity=False),"reference")
                 with self.assertRaises(AuthorizationError):
                     jobs.results(read,replace(LOCAL_OWNER,can_manage_identity=False),"reference",request_id)
                 del handler._snapshot_app

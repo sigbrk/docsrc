@@ -136,6 +136,51 @@ class ServiceTest(unittest.TestCase):
         self.assertEqual(code,202,body)
         return json.loads(body)
 
+    def test_reclassification_history_survives_service_restart(self):
+        from docsrc.core import admission_classifier
+        from docsrc.core.admission_policy import ClassifierSettings,SourcePolicy,Rubric
+        from docsrc.core.staging import Staging
+        from test_staging import command,packet
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            admission_classifier.configure(lib,LOCAL_OWNER,"reference",0,ClassifierSettings(
+                enabled=True,allow_hosted=True,defaults=SourcePolicy(archive="none",delivery_enabled=False,
+                    classifier=Rubric(research_interests="Synthetic evidence"))))
+            Staging(lib).stage(LOCAL_OWNER,command("item",packet("item")))
+        self.start(launcher="""
+import sys
+from pathlib import Path
+from docsrc.core import admission_classifier as classifier
+from docsrc.server.runtime import serve
+classifier.infer=lambda *a,**kw: classifier.Inference({"results":[{"slot":0,
+    "relevance":{"label":"irrelevant","confidence":.98},"rationale":"Synthetic reason."}]},100,100,None)
+serve(Path(sys.argv[1]),0,authentication="required")
+""")
+        headers=self.login()
+        path="/api/v2/collections/reference/staging/classification"
+        ids=[str(uuid4()),str(uuid4())]
+        for k,run_id in enumerate(ids):
+            code,_,body=self.http("POST",path,{"request_id":run_id,"reclassify":bool(k)},headers)
+            self.assertEqual(code,202,body)
+            deadline=time.monotonic()+10
+            while time.monotonic()<deadline:
+                run=self.owner_call("GET",path)["run"]
+                if run["phase"]!="running":break
+                time.sleep(.05)
+            self.assertEqual((run["phase"],run["classified"]),("completed",1),run)
+        history=self.owner_call("GET",path+"/results")
+        self.assertEqual([r["id"] for r in history["runs"]],ids[::-1])
+        self.stop()
+        self.start()
+        self.login()
+        self.assertIsNone(self.owner_call("GET",path)["run"])
+        self.assertEqual(self.owner_call("GET",path+"/results"),history)
+        for k,run_id in enumerate(ids):
+            [item]=self.owner_call("GET",path+"/results?run_id="+run_id)["items"]
+            self.assertEqual("previous" in item,bool(k))
+            self.assertEqual(item["current"]["rationale"],"Synthetic reason.")
+            self.assertEqual(item["action"],"staged")
+
     def test_saved_searches_are_scoped_fenced_and_survive_restart(self):
         from docsrc.core.collections import create_collection
         with open_installation(self.state) as (i,db):
@@ -1063,7 +1108,7 @@ serve(state,0,authentication="required")
             began=time.monotonic()
             self.assertEqual(self.owner_call("GET","/api/v2/collections")["items"],["reference"])
             self.assertEqual(self.owner_call("GET","/api/v2/overview")["documents"],0)
-            for path in ("staging/classification","captures","connectors","connectors/activity?days=all",
+            for path in ("staging/classification","staging/classification/results","captures","connectors","connectors/activity?days=all",
                          "sources","consumers","settings","operations","index/status"):
                 with self.subTest(path=path):
                     self.owner_call("GET","/api/v2/"+path)

@@ -132,6 +132,14 @@ class CollectionSplitTest(unittest.TestCase):
             self._audit(db, "stage-keep", staged_packet.identity, "INDEPENDENT AUDIT MARKER")
             self._audit(db, "stage-drop", excluded_packet.identity, "LINKED AUDIT MARKER")
             self._audit(db, "filtered", packet("filtered", "Filtered").identity, "FILTERED AUDIT MARKER")
+            with db:
+                for name,candidates in (("keep",[queued]),("mixed",[queued,linked])):
+                    db.execute("INSERT INTO inbox_classification_runs VALUES ('reference',?,?,?)",
+                               (name,NOW.isoformat(),json.dumps({"phase":"completed","processed":len(candidates)})))
+                    for pos,item in enumerate(candidates):
+                        db.execute("""INSERT INTO inbox_classification_items VALUES
+                            ('reference',?,?,?,NULL,NULL,NULL,NULL,'skipped','candidate_changed')""",
+                            (name,pos,item.candidate_id))
             active_event = dict(db.execute("SELECT * FROM delivery_events WHERE version_id=?", (native.version_id,)).fetchone())
             queue_entry = dict(db.execute("SELECT * FROM consumer_deliveries WHERE event_id=?",
                                           (active_event["id"],)).fetchone())
@@ -188,6 +196,8 @@ class CollectionSplitTest(unittest.TestCase):
             self.assertEqual(Staging(library).show(LOCAL_OWNER, queued.candidate_id)["state"], "inbox")
             self.assertIsNone(db.execute("SELECT 1 FROM stage_candidates WHERE id=?", (linked.candidate_id,)).fetchone())
             self.assertEqual({r[0] for r in db.execute("SELECT request_id FROM admission_audit")}, {"stage-keep", "filtered"})
+            self.assertEqual([r[0] for r in db.execute("SELECT id FROM inbox_classification_runs")],["keep"])
+            self.assertEqual([r[0] for r in db.execute("SELECT candidate FROM inbox_classification_items")],[queued.candidate_id])
             self.assertEqual(dict(db.execute("SELECT * FROM delivery_events WHERE id=?", (active_event["id"],)).fetchone()),
                              active_event)
             self.assertEqual(dict(db.execute("SELECT * FROM consumer_deliveries WHERE event_id=?",

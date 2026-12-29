@@ -823,7 +823,7 @@ const desk=(()=>{
       if(progress&&!row.hidden)line.append(progress.cloneNode(true));
       if(row===progressNotices.get("reclassification")?.row&&stageClassificationResult?.processed&&
           !["running","pausing"].includes(state))
-        button(line,"View results",()=>{pane.close();showClassificationResults(stageClassificationResult);},"quiet");
+        button(line,"Reclassification results",()=>{pane.close();showClassificationResults(stageClassificationResult.id);},"quiet");
     }
     if(!notices.length)quietText(log,"No current task notifications.");
   }

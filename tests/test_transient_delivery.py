@@ -348,9 +348,8 @@ class TransientTest(unittest.TestCase):
             before = list(map(tuple, db.execute(query)))
             self.assertEqual(len(before), 4)
             with db:
-                from docsrc.core.registry_migration import CANDIDATE_INDEXES
-                for name in CANDIDATE_INDEXES:
-                    db.execute("DROP INDEX IF EXISTS "+name)
+                from test_registry_migration import schema_v39
+                schema_v39(db)
                 db.execute("DROP TRIGGER IF EXISTS capture_seen_suppress")
                 db.execute("DROP TABLE IF EXISTS capture_seen")
                 db.execute("DROP TABLE endpoint_profiles")

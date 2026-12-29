@@ -5096,6 +5096,10 @@ function classifierEditor(parent){
     {type:"number",min:1,max:365,required:true});
   auditDays.parentElement.title="How long the classifier audit retains excerpts and reasons. Does not change staging recovery, delivery expiry or library retention.";
   numeric.audit_retention_days=()=>Number(auditDays.value);
+  const history=choiceSlider(retentionGrid,"Inbox runs to keep",Array.from({length:20},(_,i)=>i+1),
+    config.inbox_history_runs??5,formatNumber);
+  history.input.title="Keep results from the most recent classification and reclassification runs in this collection. Reducing this limit removes older runs when you save.";
+  numeric.inbox_history_runs=history.read;
   const readPolicy=classifierPolicyEditor(form,config.defaults,()=>basePolicy,{baseline:true});
   readCollectionDraft=readPolicy.operational;
   const previewDefaults=event=>{
@@ -11704,16 +11708,12 @@ field("stage-clear-selection").onclick=()=>{
 };
 field("stage-classify").onclick=report(()=>classifyInbox(false));
 field("stage-reclassify").onclick=report(()=>classifyInbox(true));
-field("stage-run-results").onclick=report(()=>showClassificationResults(stageClassificationResult));
+field("stage-run-results").onclick=report(()=>showClassificationResults());
 function stageClassificationFilters(){
   return {...stageApplied,sort:stageSort,monitored_source:stageSourceScope?.id||""};
 }
 function syncStageClassification(){
   const action=field("stage-classify"),run=stageClassification;
-  const results=field("stage-run-results"),latest=stageClassificationResult;
-  const showResults=!!latest?.processed&&(!run||run.phase==="paused");
-  if(results.hidden===showResults)preserveViewport(()=>{results.hidden=!showResults;});
-  results.title="View the latest Inbox classification results for this collection";
   const matching=!!run&&stageView==="inbox";
   const phase=matching?run.phase:null;
   const reclassify=field("stage-reclassify");
@@ -11791,37 +11791,71 @@ function classificationResultCard(parent,item){
   if(item.current?.proposed)renderAdmissionAssessment(row,item.current,item.reused?"Reused assessment":"New assessment");
   else if(item.action!=="skipped")quietText(row,"Assessment no longer available.");
 }
-function showClassificationResults(run){
-  if(!run?.processed)return;
+function showClassificationResults(preferredId){
   const scope=undoScope(),dialog=append(document.body,"dialog","");
   dialog.className="dashboard-dialog-wide";dialog.id="classification-results";
   dialog.setAttribute("aria-labelledby","classification-results-heading");
-  append(dialog,"h3",run.reclassify?"Reclassification results":"Classification results").id="classification-results-heading";
-  const summary=run.selected?"Selected items":"Inbox";
-  const info=quietText(dialog,summary+" · "+formatNumber(run.processed)+" of "+formatNumber(run.total)+" processed · "+
-    humanLabel(run.phase));
-  if(run.started_at)info.append(dateStamp(run.started_at," · Started "));
-  const toolbar=append(dialog,"div","");toolbar.className="toolbar";
+  append(dialog,"h3","Reclassification results").id="classification-results-heading";
+  const toolbar=append(dialog,"div","");toolbar.className="toolbar";toolbar.hidden=true;
+  const picker=append(append(toolbar,"label","Run "),"select","");
+  picker.setAttribute("aria-label","Run");
   const select=append(append(toolbar,"label","Outcome "),"select","");
   select.setAttribute("aria-label","Outcome");
-  select.append(new Option("All outcomes ("+formatNumber(run.processed)+")","all"));
-  for(const [action,count] of Object.entries({...run.dispositions,skipped:run.skipped})){
-    if(count)select.append(new Option(classificationActions[action]+" ("+formatNumber(count)+")",action));
-  }
+  const info=quietText(dialog,""),settings=quietText(dialog,"");
   const rows=append(dialog,"div","");rows.className="rows staging-rows";
   const status=quietText(dialog,"");status.setAttribute("role","status");
-  let epoch=0,next=0;
+  let epoch=0,next=0,runs=[];
   const retry=button(dialog,"Retry",()=>load(next),"quiet");retry.hidden=true;
   const observer=new IntersectionObserver(entries=>{
     if(entries.some(e=>e.isIntersecting)&&next!==null)void load(next);
   },{root:dialog,rootMargin:"240px"});
+  function chooseRun(){
+    const index=picker.selectedIndex,run=runs[index],criteria=run.criteria;
+    const previous=runs[index+1]?.criteria;
+    const changes=[];
+    if(previous&&previous.system!==criteria.system)changes.push("System prompt changed");
+    if(previous&&previous.collection!==criteria.collection)changes.push("Collection criteria changed");
+    const thresholds=criteria.thresholds;
+    const percent=n=>n.toLocaleString(undefined,{style:"percent",maximumFractionDigits:4});
+    settings.textContent=[criteria.model,"Settings revision "+criteria.revision,
+      "Relevant ≥ "+percent(thresholds.relevance_positive),"Irrelevant ≥ "+percent(thresholds.relevance_negative),
+      ...changes].join(" · ");
+    const action=select.value;
+    select.replaceChildren(new Option("All outcomes ("+formatNumber(run.processed)+")","all"));
+    const outcomes=[];
+    for(const [key,count] of Object.entries({...run.dispositions,skipped:run.skipped})){
+      if(!count)continue;
+      const label=classificationActions[key]+" ("+formatNumber(count)+")";
+      select.append(new Option(label,key,false,key===action));
+      outcomes.push(label);
+    }
+    info.textContent=[humanLabel(run.phase),formatNumber(run.processed)+" of "+formatNumber(run.total)+" processed",
+      ...outcomes].join(" · ");
+  }
   async function load(offset){
     const request=++epoch;
     observer.disconnect();retry.hidden=true;
     if(!offset){rows.replaceChildren();dialog.scrollTop=0;}
     status.textContent="Loading results…";
     try{
-      const params=new URLSearchParams({run_id:run.id,offset,action:select.value});
+      if(!runs.length){
+        const history=await call(stageClassificationPath+"/results");
+        if(request!==epoch||!dialog.open||scope!==undoScope())return;
+        runs=history.runs;
+        if(!runs.length){
+          status.textContent="No results yet. Completed batches will appear here after you classify or reclassify Inbox items.";
+          return;
+        }
+        const timestamp=new Intl.DateTimeFormat(undefined,{dateStyle:"short",timeStyle:"medium",hourCycle:"h23"});
+        for(const run of runs){
+          const mode=run.selected?"Selected":run.reclassify?"Inbox":"Unclassified";
+          const label=timestamp.format(new Date(run.started_at))+" · "+mode;
+          picker.append(new Option(label,run.id,false,run.id===preferredId));
+        }
+        toolbar.hidden=false;
+        chooseRun();
+      }
+      const params=new URLSearchParams({run_id:picker.value,offset,action:select.value});
       const page=await call(stageClassificationPath+"/results?"+params);
       if(request!==epoch||!dialog.open||scope!==undoScope())return;
       for(const item of page.items)classificationResultCard(rows,item);
@@ -11834,6 +11868,7 @@ function showClassificationResults(run){
       next=offset;retry.hidden=false;
     }
   }
+  picker.onchange=()=>{chooseRun();void load(0);};
   select.onchange=()=>load(0);
   dialog.addEventListener("close",()=>{epoch++;observer.disconnect();dialog.remove();},{once:true});
   showDashboardDialog(dialog);void load(0);

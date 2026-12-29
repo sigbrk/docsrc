@@ -167,6 +167,7 @@ class ClassifierSettings(Typed):
     output_usd_per_million: float|None=Field(default=None,ge=0,le=10000)
     use_recent_feedback: bool=Field(default=True,strict=True)
     audit_retention_days: int=Field(default=14,ge=1,le=365,strict=True)
+    inbox_history_runs: int=Field(default=5,ge=1,le=20,strict=True)
     review_recovery_days: int=Field(default=14,ge=1,le=365,strict=True)
 
     @model_validator(mode="after")

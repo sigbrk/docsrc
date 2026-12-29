@@ -4,12 +4,14 @@ from __future__ import annotations
 from collections import Counter, OrderedDict
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+import json
 import logging
 
 from docsrc.core import admission_classifier
 from docsrc.core.collections import require_collection_writable
 from docsrc.core.commands import ActionConflict, Actor
 from docsrc.core.library import Library
+from docsrc.core.models import fingerprint
 from docsrc.core.staging import Staging
 from .auth import AuthorizationError
 
@@ -27,6 +29,7 @@ class InboxRun:
     items: tuple[tuple[str, int], ...]
     total: int
     filters: dict[str, str]
+    criteria: dict
     started_at: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
     selected: bool = False
     phase: str = "running"
@@ -36,7 +39,6 @@ class InboxRun:
     active: tuple[str, ...] = ()
     reasons: Counter[str] = field(default_factory=Counter)
     dispositions: Counter[str] = field(default_factory=Counter)
-    results: list[admission_classifier.InboxResult] = field(default_factory=list)
     error: str | None = None
 
     def view(self) -> dict:
@@ -53,7 +55,7 @@ class InboxRun:
 
 
 class InboxClassifications:
-    """Keep the latest run per collection for the lifetime of the service."""
+    """Schedule live work in memory and publish completed batches to the registry."""
 
     def __init__(self, library: Library):
         self.library = library
@@ -70,21 +72,70 @@ class InboxClassifications:
         run = self.runs.get(collection)
         return run.view() if run else None
 
+    def _publish(self, run: InboxRun, batch: list[admission_classifier.InboxResult]) -> None:
+        if not run.processed:
+            return
+        db = self.library.db
+        require_collection_writable(db, run.collection)
+        # No search terms, source text, credentials, errors or executable work
+        # survive in history. Only the existing receipts can supply evidence.
+        view = run.view()
+        summary = {key: view[key] for key in ("phase", "total", "processed", "classified", "skipped",
+                                              "reclassify", "selected", "reasons", "dispositions")}
+        summary["criteria"] = run.criteria
+        start = run.processed - len(batch)
+        with db:
+            db.execute("""INSERT INTO inbox_classification_runs(collection,id,started_at,summary)
+                VALUES (?,?,?,?) ON CONFLICT(collection,id) DO UPDATE SET summary=excluded.summary""",
+                (run.collection, run.id, run.started_at, json.dumps(summary, separators=(",", ":"))))
+            db.executemany("""INSERT INTO inbox_classification_items
+                (collection,run_id,position,candidate,previous_actor,previous_request,attempt_actor,attempt_request,action,reason)
+                VALUES (?,?,?,?,?,?,?,?,?,?)""", (
+                (run.collection, run.id, pos, item.candidate, *(item.previous or (None, None)),
+                 *(item.attempt or (None, None)), item.action, item.reason or (item.hold if item.action == "staged" else None))
+                for pos, item in enumerate(batch, start)))
+            if start == 0:
+                _, config = admission_classifier.settings(db, run.collection)
+                admission_classifier.prune_inbox_history(db, run.collection, config.inbox_history_runs)
+
+    def history(self, library: Library, actor: Actor, collection: str) -> list[dict]:
+        self._owner(actor, collection)
+        live = self.runs.get(collection)
+        runs = []
+        for row in library.db.execute("""SELECT id,started_at,summary FROM inbox_classification_runs
+                WHERE collection=? ORDER BY started_at DESC,id DESC""", (collection,)):
+            run = dict(json.loads(row["summary"]), id=row["id"], started_at=row["started_at"])
+            # A restart retains settled batches, never resumes paid work.
+            if run["phase"] in {"running", "pausing", "paused"}:
+                run["phase"] = live.phase if live and live.id == run["id"] else "interrupted"
+            runs.append(run)
+        return runs
+
     def results(self, library: Library, actor: Actor, collection: str, run_id: str, *,
                 offset: int = 0, limit: int = 25, action: str = "all") -> dict:
         self._owner(actor, collection)
         if offset < 0 or not 1 <= limit <= 100:
             raise ValueError("Invalid classification results page.")
-        run = self.runs.get(collection)
-        if not run or run.id != run_id:
-            raise ActionConflict("These results are no longer available. Open the latest run in Staging.")
         if action not in {"all", "skipped", "staged", "filtered", "promoted", "transient", "forwarded_review"}:
             raise ValueError("Invalid classification result action.")
-        # Only completed batches are published. The service's writer connection
-        # is never used by a read worker.
-        results = run.results if action == "all" else [r for r in run.results if r.action == action]
-        total = len(results)
-        page = results[offset:min(offset+limit, total)]
+        row = library.db.execute("""SELECT summary FROM inbox_classification_runs
+            WHERE collection=? AND id=?""", (collection, run_id)).fetchone()
+        if not row:
+            raise ActionConflict("This run is no longer available. Reopen Reclassification results to see recent runs.")
+        summary = json.loads(row["summary"])
+        total = (summary["processed"] if action == "all" else summary["skipped"] if action == "skipped"
+                 else summary["dispositions"].get(action, 0))
+        query = "SELECT * FROM inbox_classification_items WHERE collection=? AND run_id=?"
+        params = [collection, run_id]
+        if action != "all":
+            query += " AND action=?"
+            params.append(action)
+        page = [admission_classifier.InboxResult(
+            item["candidate"],
+            (item["previous_actor"], item["previous_request"]) if item["previous_actor"] else None,
+            (item["attempt_actor"], item["attempt_request"]) if item["attempt_actor"] else None,
+            item["action"], item["reason"])
+            for item in library.db.execute(query + " ORDER BY position LIMIT ? OFFSET ?", (*params, limit, offset))]
         return {"items": admission_classifier.inbox_results(library, actor, collection, page),
                 "total": total, "next_offset": offset+limit if offset+limit < total else None}
 
@@ -98,6 +149,9 @@ class InboxClassifications:
                 return previous.view()
             if previous.phase in {"running", "pausing", "paused"}:
                 raise ActionConflict("This collection already has an Inbox classification run. Open Staging to control it.")
+        for prior in self.history(self.library, actor, collection):
+            if prior["id"] == request_id:
+                return dict(prior, active=[], filters={}, error=None)
         revision, config = admission_classifier.settings(self.library.db, collection)
         if not config.enabled or not config.allow_hosted:
             raise ActionConflict("The admission classifier is off for this collection. Enable it in Classifier settings before starting a run.")
@@ -113,7 +167,10 @@ class InboxClassifications:
             if any(not eligible.get(candidate) for candidate, _ in selected):
                 raise ActionConflict("The selection includes items no longer eligible for reclassification. Refresh Staging and select again.")
             items = selected
-        run = InboxRun(request_id, collection, actor, revision, config.batch_size, reclassify, items, len(items), filters,
+        criteria = {"revision": revision, "model": config.model, "thresholds": config.thresholds.model_dump(),
+                    "system": fingerprint(admission_classifier.SYSTEM),
+                    "collection": fingerprint(config.defaults.classifier.model_dump(mode="json"))}
+        run = InboxRun(request_id, collection, actor, revision, config.batch_size, reclassify, items, len(items), filters, criteria,
                        selected=selected is not None)
         if not items:
             run.finish("completed")
@@ -131,6 +188,7 @@ class InboxClassifications:
             run.phase = "running"
         elif action == "end" and run.phase == "paused":
             run.finish("ended")
+            self._publish(run, [])
         return run.view()
 
     def has_work(self) -> bool:
@@ -148,7 +206,6 @@ class InboxClassifications:
             result = yield from admission_classifier.classify_staged_steps(
                 self.library, run.actor, run.collection, batch,
                 reclassify=run.reclassify, selected=run.selected, expected_revision=run.revision)
-            run.results.extend(result["results"])
             run.classified += result["classified"]
             run.skipped += result["skipped"]
             run.processed += len(batch)
@@ -167,3 +224,9 @@ class InboxClassifications:
             run.finish("failed")
         finally:
             run.active = ()
+        try:
+            self._publish(run, [] if run.phase == "failed" else result["results"])
+        except Exception as exc:
+            logger.warning("Inbox results publication failed (exception=%s)", type(exc).__name__)
+            run.error = "Docsrc could not record the latest results. Check Staging and Classifier audit before retrying."
+            run.finish("failed")

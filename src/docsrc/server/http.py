@@ -1710,6 +1710,9 @@ class Handler(BaseHTTPRequestHandler):
                 raise HttpError(503,"Inbox classification requires the running Docsrc service.")
             if path.endswith("/results"):
                 q=parse_qs(parsed.query,keep_blank_values=True,max_num_fields=4)
+                if not q:
+                    self._json(200,{"runs":jobs.history(lib,actor,collection)})
+                    return
                 if not q.get("run_id") or set(q)-{"run_id","offset","limit","action"} or any(len(v)!=1 for v in q.values()):
                     raise ValueError("Invalid classification results query.")
                 page=jobs.results(lib,actor,collection,q["run_id"][0],offset=int(q.get("offset",["0"])[0]),

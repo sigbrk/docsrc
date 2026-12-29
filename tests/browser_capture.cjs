@@ -716,7 +716,7 @@ async function assertIndependentStagingActions(page) {
     const filters=await openQueueFilters(page,"stage");
     const capacity=page.locator("#staging-capacity");
     await capacity.getByText("Collection storage limit reached").waitFor();
-    assert.equal(await capacity.locator("dd").first.innerText(),"2 / 1,000");
+    assert.equal(await capacity.locator("dd").first().innerText(),"2 / 1,000");
     const apply=await page.locator("#stage-filter-options button[type=submit]").boundingBox();
     assert.ok((await capacity.boundingBox()).y>=apply.y+apply.height);
     await filters.click();

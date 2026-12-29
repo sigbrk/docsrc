@@ -28,6 +28,17 @@ V23 = (Path(__file__).parent / "fixtures" / "registry_v23.sql").read_text()
 NOW = "2026-01-01T00:00:00+00:00"
 
 
+def schema_v40(db):
+    db.execute("DROP TABLE inbox_classification_items")
+    db.execute("DROP TABLE inbox_classification_runs")
+
+
+def schema_v39(db):
+    schema_v40(db)
+    for index in migration.CANDIDATE_INDEXES:
+        db.execute("DROP INDEX "+index)
+
+
 class RegistryMigrationTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -677,9 +688,7 @@ class RegistryMigrationTest(unittest.TestCase):
         with open_installation(self.state) as (_, db), db:
             _new_source(db, "reference", "Fixture source", "person")
             before = [tuple(row) for row in db.execute("SELECT * FROM sources")]
-            from docsrc.core.registry_migration import CANDIDATE_INDEXES
-            for name in CANDIDATE_INDEXES:
-                db.execute("DROP INDEX IF EXISTS "+name)
+            schema_v39(db)
             db.execute("DROP TRIGGER IF EXISTS capture_seen_suppress")
             db.execute("DROP TABLE IF EXISTS capture_seen")
             db.execute("DROP TABLE endpoint_profiles")
@@ -692,11 +701,24 @@ class RegistryMigrationTest(unittest.TestCase):
             self.assertEqual([tuple(row) for row in db.execute("SELECT * FROM sources")], before)
             self.assertEqual(db.execute("SELECT count(*) FROM source_library_bylines").fetchone()[0], 0)
 
+    def test_v40_adds_empty_inbox_history_without_changing_existing_records(self):
+        migration.migrate(self.state, apply=True)
+        with sqlite3.connect(self.path) as db:
+            schema_v40(db)
+            db.execute("PRAGMA user_version=40")
+            tables=migration._tables(db)
+            preserved=migration._data_digest(db,tables)
+        plan=migration.migrate(self.state,apply=False)
+        self.assertEqual((plan["from_version"],plan["to_version"]),(40,SCHEMA_VERSION))
+        self.assertEqual(migration.migrate(self.state,apply=True)["plan_digest"],plan["plan_digest"])
+        with open_installation(self.state) as (_,db):
+            self.assertEqual(migration._data_digest(db,tables),preserved)
+            self.assertEqual(db.execute("SELECT count(*) FROM inbox_classification_runs").fetchone()[0],0)
+
     def test_v39_indexes_without_replaying_history(self):
         migration.migrate(self.state, apply=True)
         with sqlite3.connect(self.path) as db:
-            for index in migration.CANDIDATE_INDEXES:
-                db.execute("DROP INDEX "+index)
+            schema_v39(db)
             db.execute("PRAGMA user_version=39")
         with patch.object(migration, "_backfill_seen", side_effect=AssertionError):
             self.assertEqual(migration.migrate(self.state, apply=True)["from_version"], 39)
@@ -718,9 +740,7 @@ class RegistryMigrationTest(unittest.TestCase):
             stage.stage(LOCAL_OWNER, command("video", AcquisitionRequest("https://youtu.be/abcdefghijk")))
             stage.stage(LOCAL_OWNER, command("article", AcquisitionRequest("https://example.org/page?utm_source=a")))
             with db:
-                from docsrc.core.registry_migration import CANDIDATE_INDEXES
-                for name in CANDIDATE_INDEXES:
-                    db.execute("DROP INDEX IF EXISTS "+name)
+                schema_v39(db)
                 db.execute("DROP TRIGGER capture_seen_suppress")
                 db.execute("DROP TABLE capture_seen")
                 db.execute("PRAGMA user_version=38")
@@ -736,9 +756,7 @@ class RegistryMigrationTest(unittest.TestCase):
     def test_v37_adds_endpoint_profiles_without_renaming_sources(self):
         migration.migrate(self.state, apply=True)
         with open_installation(self.state) as (_, db), db:
-            from docsrc.core.registry_migration import CANDIDATE_INDEXES
-            for name in CANDIDATE_INDEXES:
-                db.execute("DROP INDEX IF EXISTS "+name)
+            schema_v39(db)
             db.execute("DROP TRIGGER IF EXISTS capture_seen_suppress")
             db.execute("DROP TABLE IF EXISTS capture_seen")
             db.execute("DROP TABLE endpoint_profiles")
@@ -760,9 +778,7 @@ class RegistryMigrationTest(unittest.TestCase):
         with open_installation(self.state) as (i, db):
             before=submit(Library(i,db),LOCAL_OWNER,json.dumps(envelope()).encode())
             with db:
-                from docsrc.core.registry_migration import CANDIDATE_INDEXES
-                for name in CANDIDATE_INDEXES:
-                    db.execute("DROP INDEX IF EXISTS "+name)
+                schema_v39(db)
                 db.execute("DROP TRIGGER IF EXISTS capture_seen_suppress")
                 db.execute("DROP TABLE IF EXISTS capture_seen")
                 db.execute("DROP TABLE endpoint_profiles")
@@ -794,9 +810,7 @@ class RegistryMigrationTest(unittest.TestCase):
                     self.connector_batches_v33(db)
                     db.execute("UPDATE connector_runtime SET due_at=?",(blocked["authors"][0]["due_at"],))
                 else:
-                    from docsrc.core.registry_migration import CANDIDATE_INDEXES
-                    for name in CANDIDATE_INDEXES:
-                        db.execute("DROP INDEX IF EXISTS "+name)
+                    schema_v39(db)
                     db.execute("DROP TRIGGER IF EXISTS capture_seen_suppress")
                     db.execute("DROP TABLE IF EXISTS capture_seen")
                     db.execute("DROP TABLE endpoint_profiles")
@@ -830,9 +844,7 @@ class RegistryMigrationTest(unittest.TestCase):
 
     @staticmethod
     def connector_batches_v33(db):
-        from docsrc.core.registry_migration import CANDIDATE_INDEXES
-        for name in CANDIDATE_INDEXES:
-            db.execute("DROP INDEX IF EXISTS "+name)
+        schema_v39(db)
         db.execute("DROP TRIGGER IF EXISTS capture_seen_suppress")
         db.execute("DROP TABLE IF EXISTS capture_seen")
         db.execute("DROP TABLE IF EXISTS endpoint_profiles")

@@ -57,6 +57,7 @@ DIRECT = (
     "semantic_review_settings", "semantic_provisional_topics",
     "semantic_review_documents", "semantic_pending_assignments", "semantic_reindex_results",
     "admission_settings", "admission_runs", "admission_decisions", "admission_audit", "admission_delivery_blocks",
+    "inbox_classification_runs", "inbox_classification_items",
     "delivery_ext_assessments", "delivery_ext_offers", "delivery_ext_archived",
     "delivery_ext_transients", "delivery_ext_retention", "delivery_ext_reviews", "delivery_ext_intakes",
     "delivery_waiting", "delivery_waiting_limits", "delivery_waiting_staged",

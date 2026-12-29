@@ -253,6 +253,8 @@ PROJECTED_ROWS = {
     "admission_audit": "(actor, request_id) NOT IN (SELECT actor, id FROM excluded_requests UNION "
                        "SELECT actor,id FROM excluded_audit)",
     "admission_delivery_blocks": KEPT_VERSION,
+    "inbox_classification_runs": "id NOT IN (SELECT run_id FROM excluded_inbox_runs)",
+    "inbox_classification_items": "run_id NOT IN (SELECT run_id FROM excluded_inbox_runs)",
     "connector_archives": "1",  # Excluded pending inputs are removed during projection.
     "export_checkpoints": "1",  # Paths are projected to the retained file manifest.
 }
@@ -396,6 +398,14 @@ def _index_exclusions(library: Library, collection: str, ignored: list[str], *,
             OR EXISTS (SELECT 1 FROM json_each(a.evidence,'$.delivery_versions') j
                        WHERE j.value IN (SELECT id FROM excluded_versions UNION SELECT id FROM excluded_transients)))""",
                (collection,))
+    # A run's totals describe its complete selection. Keep it only when the
+    # split includes all of its candidates and both sides of each comparison.
+    db.execute("""CREATE TEMP TABLE excluded_inbox_runs AS
+        WITH excluded(actor,id) AS (SELECT actor,id FROM excluded_requests UNION SELECT actor,id FROM excluded_audit)
+        SELECT DISTINCT run_id FROM inbox_classification_items WHERE collection=? AND (
+            candidate IN (SELECT id FROM excluded_candidates)
+            OR (previous_actor,previous_request) IN (SELECT actor,id FROM excluded)
+            OR (attempt_actor,attempt_request) IN (SELECT actor,id FROM excluded))""", (collection,))
     db.execute("""CREATE TEMP TABLE retained_events(id TEXT PRIMARY KEY) WITHOUT ROWID""")
     db.execute("""INSERT INTO retained_events SELECT e.id FROM delivery_events e WHERE e.collection=?
         AND e.document_id NOT IN (SELECT id FROM excluded_documents)
