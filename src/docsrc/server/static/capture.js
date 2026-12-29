@@ -10147,7 +10147,7 @@ function setStageView(view,{navigate=true}={}){
     stageGeneration++;stagePending=false;stageOffset=0;
     stageFooterResize.disconnect();stageCards.clear();clearStageSelection();
     field("results").replaceChildren();resetStagePagination();field("staging-capacity").textContent="";
-    appliedQueueFilters("stage",[]);
+    field("stage-clear-filters").hidden=true;
   }
 }
 function awaitingAcquisition(item){
@@ -10831,9 +10831,7 @@ async function list(offset=0,refresh=false,{background=false}={}){
       stageUnclassified=!audit&&view==="inbox"&&Number.isSafeInteger(data.unclassified_total)?data.unclassified_total:null;
       stageReclassifiable=view==="inbox"?data.reclassifiable_total||0:0;
       matchCount("stage-match-count",data.total);
-      appliedQueueFilters("stage",[
-        queueSearches.stage.text&&"Keyword: "+queueSearches.stage.text
-      ],!!queueSearches.stage.chips.length);
+      field("stage-clear-filters").hidden=!queueSearches.stage.text&&!queueSearches.stage.chips.length;
       if(audit){
         if(!appendPage)panel.replaceChildren();
         const existing=new Set([...panel.children].map(row=>row.dataset.scrollKey));
@@ -11536,16 +11534,29 @@ function updateBulkContent(){
   if(!selectedStage.size)return;
   append(box,"strong",selectedStage.size+" selected");
   const items=[...selectedStage.values()];
+  const reassess=stageView==="inbox"?items.filter(i=>i.reclassifiable):[];
   for(const [label,action,eligible,media] of [
     ["Save selected","archive_only",items.every(canForwardStage)],
     ["Save selected + media","archive_only",items.every(canSaveTweet)&&items.some(tweetHasMedia),"all"],
     ["Forward selected","deliver",items.every(i=>canForwardStage(i)&&!i.forwarding_approved)],
     ["Save & forward selected","save_and_forward",items.every(canForwardStage)&&items.every(i=>!i.forwarding_approved)],
     ["Acquire selected","acquire",items.every(i=>i.state==="inbox"&&i.retrieval==="unacquired"&&!i.tweet_preview&&!i.input?.vision_model&&!awaitingAcquisition(i))],
+    ["Reclassify selected","reclassify",reassess.length>0],
     ["Set aside selected","filter",items.every(i=>i.state==="inbox")],
     ["Restore selected","restore",items.every(i=>i.state==="filtered")],
     ["Discard selected","discard",true]]){
     if(!eligible)continue;
+    if(action==="reclassify"){
+      const retry=button(box,label,()=>{
+        if(stageClassification||stageClassificationSaving||!contextAllowsAction(action,reassess))return;
+        const selected=reassess.map(({candidate_id,revision})=>({candidate_id,revision}));
+        return submitStageClassification(stageClassificationPath,{request_id:requestId(),reclassify:true,selected});
+      },"quiet");
+      retry.disabled=!!stageClassification||stageClassificationSaving||stageSelecting||stageListBusy||!reassess.every(selectableStage);
+      retry.title="Reassess previously classified selections with changed criteria. Current admission rules and budgets apply.";
+      if(reassess.length<items.length)append(retry,"span",formatNumber(reassess.length)).className="nav-count";
+      continue;
+    }
     button(box,label,async()=>{
       if(items.some(i=>stageItemBusy(i.candidate_id))||!contextAllowsAction(action,items))return;
       if(action==="discard"){queueStageDiscard(items);return;}
@@ -11678,7 +11689,8 @@ function syncStageClassification(){
     });
   }
   const row=host.querySelector(".meter");
-  row.querySelector(".meter-heading span").textContent=Object.entries(stageClassificationFilters()).every(([key,value])=>run.filters?.[key]===value)?
+  row.querySelector(".meter-heading span").textContent=run.selected?"Reclassification · selected items":
+    Object.entries(stageClassificationFilters()).every(([key,value])=>run.filters?.[key]===value)?
     "Reclassification":"Reclassification · original filters";
   const text=formatNumber(run.processed)+" / "+formatNumber(run.total)+" processed · "+
     formatNumber(run.classified)+" classified"+(run.skipped?" · "+formatNumber(run.skipped)+" skipped":"")+
@@ -11739,7 +11751,12 @@ async function submitStageClassification(path,body){
   stageClassificationRequest++;stageClassificationSaving=true;syncStageSelection();
   try{
     const {run}=await call(path,body);
-    if(scope===undoScope()&&!sessionSuspended)await receiveStageClassification(run);
+    if(scope===undoScope()&&!sessionSuspended){
+      for(const {candidate_id,revision} of body.selected||[]){
+        if(selectedStage.get(candidate_id)?.revision===revision)selectedStage.delete(candidate_id);
+      }
+      await receiveStageClassification(run);
+    }
   }finally{stageClassificationSaving=false;syncStageSelection();}
 }
 function changeStageClassification(action){

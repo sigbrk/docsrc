@@ -276,11 +276,16 @@ class InboxClassificationFilters(Strict):
     monitored_source: str=Field(default="",max_length=128)
 
 
+class InboxSelection(ReplyContextInput):
+    candidate_id: str=Field(pattern=r"^[0-9a-f]{32}$")
+
+
 class InboxClassificationInput(Strict):
     request_id: UUID4
     reclassify: bool=False
     filters: InboxClassificationFilters=Field(default_factory=InboxClassificationFilters)
     exclude: list[Annotated[str,Field(pattern=r"^[0-9a-f]{32}$")]]=Field(default_factory=list,max_length=10000)
+    selected: list[InboxSelection] | None=Field(default=None,min_length=1,max_length=10000)
 
 
 class InboxClassificationControl(Strict):
@@ -1709,8 +1714,13 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(200,{"run":jobs.control(actor,collection,str(m.run_id),m.action)})
             else:
                 m=self._model(InboxClassificationInput)
+                selected=None
+                if "selected" in m.model_fields_set:
+                    if not m.selected or not m.reclassify or m.model_fields_set.intersection({"filters","exclude"}):
+                        raise ValueError("Selected reclassification requires explicit Inbox revisions without filters or exclusions.")
+                    selected=tuple((item.candidate_id,item.revision) for item in m.selected)
                 self._json(202,{"run":jobs.start(actor,collection,str(m.request_id),reclassify=m.reclassify,
-                    exclude=set(m.exclude),filters=m.filters.model_dump())})
+                    exclude=set(m.exclude),filters=m.filters.model_dump(),selected=selected)})
             return
         if path=="/api/v2/staging/classifier-audit/correct" and post:
             from docsrc.core.admission_corrections import correct_steps

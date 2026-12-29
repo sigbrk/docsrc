@@ -20,8 +20,8 @@ async function waitUntil(check, description, timeout=30000) {
 async function openQueueFilters(page,prefix) {
   const trigger=page.locator(`#${prefix}-filter-toggle`);
   const layout=()=>trigger.evaluate(button=>{
-    const row=button.parentElement, origin=row.getBoundingClientRect();
-    return [...row.querySelectorAll("input, :scope > button")].map(control=>{
+    const row=button.closest(".queue-search"), origin=row.getBoundingClientRect();
+    return [row.querySelector("input"),row.querySelector("button[type=submit]"),button].map(control=>{
       const {x,y,width,height}=control.getBoundingClientRect();
       return [x-origin.x,y-origin.y,width,height];
     });
@@ -30,7 +30,9 @@ async function openQueueFilters(page,prefix) {
   await trigger.click();
   await page.locator(`#${prefix}-filter-options`).waitFor({state:"visible"});
   assert.deepEqual(await layout(),closed);
-  assert.equal(closed[0][1],closed[2][1]);
+  assert.equal(closed[0][1],closed[1][1]);
+  if(prefix==="stage")assert.ok(closed[2][1]>=closed[0][1]+closed[0][3]);
+  else assert.equal(closed[0][1],closed[2][1]);
   assert.equal(closed[0][3],closed[2][3]);
   return trigger;
 }
@@ -628,11 +630,11 @@ async function assertIndependentStagingActions(page) {
     staging+"/classification"];
   let started=false,settled=false,acquired=false,run=null;
   const item=(id,ready=false)=>({candidate_id:id,revision:ready?2:1,state:"inbox",
-    retrieval:ready?"ready":"unacquired",unclassified:id===first&&!settled,
+    retrieval:ready?"ready":"unacquired",unclassified:id===first&&!settled,reclassifiable:id===second,
     input:{locator:"https://example.org/"+(id===first?"classifying":"unrelated"),profile:"website"}});
   try {
     await page.route(paths[0],route=>route.fulfill({json:{items:[item(first),item(second,acquired)],
-      total:2,unclassified_total:settled?0:1,next_offset:null,
+      total:2,unclassified_total:settled?0:1,reclassifiable_total:1,next_offset:null,
       capacity:{items:2,max_items:1000,bytes:10000,max_bytes:10000,overflow_policy:"oldest-first",
         backpressure:true,capacity_reasons:["collection_bytes"]}}}));
     await page.route(paths[1],route=>route.fulfill({json:item(first)}));
@@ -645,6 +647,13 @@ async function assertIndependentStagingActions(page) {
     await page.route(paths[4],route=>{
       if(route.request().method()==="POST"){
         const body=route.request().postDataJSON();
+        if(body.reclassify){
+          assert.deepEqual(body.selected,[{candidate_id:second,revision:1}]);
+          assert.ok(!("filters" in body)&&!("exclude" in body));
+          run={id:body.request_id,phase:"completed",total:1,processed:1,classified:0,skipped:1,
+            active:[],reasons:{classifier_criteria_unchanged:1},dispositions:{},reclassify:true,selected:true,error:null};
+          return route.fulfill({json:{run}});
+        }
         assert.equal(body.reclassify,false);
         run={id:body.request_id,phase:"running",total:1,processed:0,classified:0,skipped:0,filters:body.filters,
           active:[first],reasons:{},dispositions:{},reclassify:false,error:null};
@@ -656,9 +665,29 @@ async function assertIndependentStagingActions(page) {
     await page.locator("#staging-page .reader-heading select").selectOption("feed");
     const row=id=>page.locator('.stage-card[data-candidate="'+id+'"]');
     await row(second).getByRole("button",{name:"Acquire content",exact:true}).waitFor();
+    const desktop=page.viewportSize();
+    for(const width of [1080,390,320]){
+      await page.setViewportSize({width,height:850});
+      const tools=page.locator("#filters .queue-search");
+      const [bounds,query,submit,count,classify,reclassify]=await Promise.all([
+        tools,tools.locator("input"),tools.locator("button[type=submit]"),page.locator("#stage-match-count"),
+        page.locator("#stage-classify"),page.locator("#stage-reclassify")
+      ].map(control=>control.boundingBox()));
+      assert.equal(query.x,bounds.x);
+      assert.equal(submit.x+submit.width,bounds.x+bounds.width);
+      assert.ok(count.y>=query.y+query.height);
+      assert.ok(count.x+count.width<=classify.x||count.y+count.height<=classify.y);
+      assert.ok(classify.x+classify.width<=reclassify.x||classify.y+classify.height<=reclassify.y);
+      assert.ok(await tools.evaluate(el=>el.scrollWidth<=el.clientWidth));
+    }
+    await page.setViewportSize(desktop);
     const filters=await openQueueFilters(page,"stage");
     await page.locator("#staging-capacity").filter({hasText:/2 \/ 1,000 retained items.*Collection storage limit reached/}).waitFor();
     await filters.click();
+    await row(second).getByRole("checkbox").check();
+    await page.getByRole("button",{name:"Reclassify selected",exact:true}).click();
+    await waitUntil(()=>run?.selected,"reclassification scoped to the checked revision");
+    await page.locator("#bulk").waitFor({state:"hidden"});
     await page.locator("#stage-classify").click();
     await waitUntil(()=>started,"classifier request is in flight");
     await waitUntil(()=>row(first).locator("footer").evaluate(el=>el.inert),"classifying row is locked");

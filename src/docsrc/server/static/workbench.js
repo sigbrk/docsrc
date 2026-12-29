@@ -283,9 +283,10 @@ const desk=(()=>{
     const tools=el(heading,"div","desk-tools");
     const mode=append(tools,"select","");mode.setAttribute("aria-label","Reading layout");
     for(const layout of ["Split","List","Feed"])mode.add(new Option(layout,layout.toLowerCase()));
-    icon(form.querySelector(".queue-search"),"Save search","☆",()=>pinView());
-    const summary=field(prefix+"-match-count").parentElement;
-    form.querySelector(".queue-search").append(summary);
+    const toolbar=field(prefix+"-filter-toggle").parentElement;
+    const pin=icon(toolbar,"Save search","☆",()=>pinView());
+    field(prefix+"-filter-toggle").after(pin);
+    if(!stage)toolbar.append(field("library-match-count").parentElement);
     const search=field(prefix+"-keyword");
     search.title="Tab cycles suggestions or accepts a single match. Enter picks the highlight. Escape closes suggestions. Stack filters with Space. Click to edit. Select all to edit the full query. Use from:, -from:, tag:, type:, source:, sort:"+(stage?"":" site:, indexed:, origin:, has:, is:, since:, until:, added:");
     const container=el(panel.parentElement,"div","desk-split reading-queue");
@@ -339,8 +340,6 @@ const desk=(()=>{
     const sort=field(prefix+"-sort");
     sort.addEventListener("change",()=>rememberOrder(prefix));
     if(stage){
-      const toolbar=form.querySelector(".queue-search");
-      toolbar.append(field("stage-classify"),field("stage-reclassify"));
       const status=field("staging-capacity");
       field("stage-filter-options").append(status);
       form.querySelector(".stage-view-toolbar").remove();

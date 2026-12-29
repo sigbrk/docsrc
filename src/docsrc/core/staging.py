@@ -1329,7 +1329,11 @@ class Staging:
             rows=self.db.execute(sql+" LIMIT ? OFFSET ?",(*args,limit,offset)).fetchall()
             count_sql,count_args=(sql,args) if sort=="newest" else self._matching_rows(collection,state,query,author)
             total=self.db.execute("SELECT count(*) FROM ("+count_sql.rsplit(" ORDER BY ",1)[0]+")",count_args).fetchone()[0]
-        return {"items": [self._summary(row) for row in rows],"total":total,
+        items=[self._summary(row) for row in rows]
+        if state=="inbox":
+            for item in items:
+                item["reclassifiable"]=retry_states.get(item["candidate_id"]) is True
+        return {"items":items,"total":total,
                 "unclassified_total":unclassified_total,"reclassifiable_total":reclassifiable_total,
                 "next_offset": offset+limit if offset+limit<total else None, "capacity":self._usage(collection)}
 

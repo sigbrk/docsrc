@@ -369,6 +369,74 @@ class AdmissionIntegrationTest(unittest.TestCase):
             self.assertEqual([d["outcome"] for d in entry["classifications"]],["filter","review"])
             self.assertEqual(classifier.status(lib,LOCAL_OWNER,"reference")["outcomes"],{"filter":1})
 
+    def test_selected_inbox_run_only_reassesses_checked_revisions(self):
+        from email.message import Message
+        from types import SimpleNamespace
+        from uuid import uuid4
+        from docsrc.core.io_steps import run_inline
+        from docsrc.server.http import Handler
+        from docsrc.server.inbox_classification import InboxClassifications
+
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            config=self.configured(lib,delivery_enabled=False,batch_size=1)
+            scheduler=self.scheduler(lib,self.adapter())
+            scheduler.configure(LOCAL_OWNER,self.fixture())
+            initial=assessment(confidence=.1)
+            del initial["time_sensitivity"]
+            with patch.object(classifier,"infer",return_value=result(initial)):
+                self.assertEqual(scheduler.poll(LOCAL_OWNER,"reference-fixture")["counts"]["staged"],3)
+            stage=Staging(lib)
+            page=stage.list(LOCAL_OWNER)["items"]
+            self.assertTrue(all(row["reclassifiable"] for row in page))
+            first,second,other=[{k:row[k] for k in ("candidate_id","revision")} for row in page]
+            jobs=InboxClassifications(lib)
+            def submit(selected,**extra):
+                handler=object.__new__(Handler)
+                handler.command="POST";handler.path="/api/v2/collections/reference/staging/classification"
+                handler.headers=Message();handler.headers["Host"]="127.0.0.1:8080"
+                handler.server=SimpleNamespace(authorities={"127.0.0.1:8080"},app=SimpleNamespace(library=lib,inbox_classifications=jobs))
+                handler._auth=lambda:SimpleNamespace(actor=LOCAL_OWNER,role="owner")
+                body={"request_id":str(uuid4()),"reclassify":True,"selected":selected,**extra}
+                handler._body=lambda *args:json.dumps(body).encode()
+                replies=[]
+                handler._json=lambda code,data:replies.append((code,data))
+                run_inline(handler._route())
+                self.assertEqual(replies[0][0],202)
+                return replies[0][1]["run"]
+
+            for invalid in (None,[],[first,first],[{"candidate_id":first["candidate_id"]}]):
+                with self.assertRaises(ValueError):
+                    submit(invalid)
+            for extra in ({"reclassify":False},{"filters":{}},{"exclude":[other["candidate_id"]]}):
+                with self.assertRaises(ValueError):
+                    submit([first],**extra)
+            with self.assertRaises(Conflict):
+                submit([first,dict(second,candidate_id="f"*32)])
+            self.assertIsNone(jobs.status(LOCAL_OWNER,"reference"))
+            with patch.object(classifier,"infer") as provider:
+                self.assertEqual(submit([first])["total"],1)
+                run_inline(jobs.tick())
+                self.assertEqual(jobs.status(LOCAL_OWNER,"reference")["reasons"],{"classifier_criteria_unchanged":1})
+                provider.assert_not_called()
+
+            classifier.configure(lib,LOCAL_OWNER,"reference",1,config.model_copy(update={"defaults":
+                config.defaults.model_copy(update={"classifier":Rubric(research_interests="Changed synthetic criteria")})}))
+            run=submit([first,dict(second,revision=second["revision"]+1)])
+            self.assertTrue(run["selected"])
+            self.assertEqual(run["total"],2)
+            decision=assessment(relevance="irrelevant")
+            del decision["time_sensitivity"]
+            with patch.object(classifier,"infer",return_value=result(decision)) as provider:
+                run_inline(jobs.tick())
+                run_inline(jobs.tick())
+                provider.assert_called_once()
+            done=jobs.status(LOCAL_OWNER,"reference")
+            self.assertEqual((done["phase"],done["classified"],done["reasons"]),("completed",1,{"candidate_changed":1}))
+            self.assertEqual({row["candidate_id"] for row in stage.list(LOCAL_OWNER)["items"]},
+                             {second["candidate_id"],other["candidate_id"]})
+            self.assertEqual(stage.list(LOCAL_OWNER,state="filtered")["items"][0]["candidate_id"],first["candidate_id"])
+
     def test_prompt_change_allows_one_voluntary_inbox_reassessment(self):
         from docsrc.core.io_steps import run_inline
         with open_installation(self.state) as (i,db):

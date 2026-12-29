@@ -94,13 +94,25 @@
 <span id="staging-capacity" class="muted"></span>
 </div>
 <div class="queue-search">
+<div class="queue-query">
+<div id="stage-facets" class="search-facets" role="group" aria-label="Staging search filters" hidden></div>
 <div class="search-suggestions-field"><label for="stage-keyword">Search staging</label>
 <input id="stage-keyword" type="search" maxlength="4096" placeholder="Keyword, author, tag or type" autocomplete="off">
 <ul id="stage-suggestions" class="search-suggestions" aria-label="Staging search suggestions" hidden></ul></div>
-<button class="primary" type="submit">Search</button>
-<button type="button" class="disclosure-trigger queue-filter-toggle" id="stage-filter-toggle" aria-expanded="false" aria-controls="stage-filter-options">Filters</button>
 </div>
-<div id="stage-facets" class="search-facets" role="group" aria-label="Staging search filters" hidden></div>
+<button class="primary" type="submit">Search</button>
+<div class="queue-tools">
+<button type="button" class="disclosure-trigger queue-filter-toggle" id="stage-filter-toggle" aria-expanded="false" aria-controls="stage-filter-options">Filters</button>
+<button type="button" id="stage-clear-filters" class="quiet" hidden>Clear filters</button>
+<div class="queue-summary">
+<span id="stage-match-count" class="muted search-result-count" role="status"></span>
+</div>
+<div class="queue-actions">
+<button type="button" id="stage-classify" class="quiet" hidden disabled>Classify unclassified</button>
+<button type="button" id="stage-reclassify" class="quiet" hidden disabled>Reclassify Inbox</button>
+</div>
+</div>
+</div>
 <div class="toolbar filter-form queue-filter-options" id="stage-filter-options" hidden>
 <label>Sort by <select id="stage-sort" title="Relevance uses the percentage shown on the card. Confidence uses the lowest confidence across relevance, archival value and time sensitivity. Unclassified items come last when sorting by either.">
 <option value="newest">Newest post</option>
@@ -116,17 +128,11 @@
 <label id="classifier-audit-outcome-field" hidden>Outcome <select id="classifier-audit-outcome"><option value="all">All outcomes</option><option value="saved_only">Saved only</option><option value="delivered_only">Delivered only</option><option value="saved_and_delivered">Saved &amp; delivered</option><option value="pending">Delivery pending</option><option value="waiting">Waiting for consumer</option><option value="rejected">Set aside / discarded</option><option value="archival_review">Archival review requested</option><option value="undelivered">Expired / cancelled delivery</option><option value="no_offers">No delivery offers</option><option value="corrected">Corrected</option></select></label>
 <button type="submit" class="quiet">Apply filters</button>
 </div>
-<div class="queue-summary">
-<span id="stage-match-count" class="muted search-result-count" role="status"></span>
-</div>
-<div id="stage-applied" class="queue-applied" hidden><span class="muted"></span><button type="button" id="stage-clear-filters" class="quiet">Clear filters</button></div>
 <div id="stage-source-scope" class="toolbar source-scope" hidden><span id="stage-source-label" class="muted"></span><button type="button" id="stage-source-clear" class="quiet">Clear source</button></div>
 </form><p id="stage-view-description" class="muted"></p>
 <div id="stage-selection" class="reader-selection" role="group" aria-label="Staging batch selection">
 <label><input type="checkbox" id="stage-select-all" class="reader-checkbox">Select all matching</label>
 <button type="button" id="stage-clear-selection" class="quiet" hidden>Clear selection</button>
-<button type="button" id="stage-classify" class="quiet" hidden disabled title="Retry classification of matching unclassified Inbox items using current criteria and inference budgets. Applies the configured automatic admission policy; uncertain and manual-review items stay in review.">Classify unclassified</button>
-<button type="button" id="stage-reclassify" class="quiet" hidden disabled>Reclassify Inbox</button>
 </div>
 <div id="stage-classification-progress" hidden></div>
 <div id="bulk" class="toolbar staging-bulk" hidden></div>

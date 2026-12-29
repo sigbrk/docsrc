@@ -26,6 +26,7 @@ class InboxRun:
     items: tuple[tuple[str, int], ...]
     total: int
     filters: dict[str, str]
+    selected: bool = False
     phase: str = "running"
     processed: int = 0
     classified: int = 0
@@ -39,7 +40,7 @@ class InboxRun:
         return {
             "id": self.id, "phase": self.phase, "total": self.total, "processed": self.processed,
             "classified": self.classified, "skipped": self.skipped, "active": list(self.active),
-            "reclassify": self.reclassify, "filters": dict(self.filters), "reasons": dict(self.reasons),
+            "reclassify": self.reclassify, "selected": self.selected, "filters": dict(self.filters), "reasons": dict(self.reasons),
             "dispositions": dict(self.dispositions), "error": self.error,
         }
 
@@ -67,7 +68,7 @@ class InboxClassifications:
         return run.view() if run else None
 
     def start(self, actor: Actor, collection: str, request_id: str, *, reclassify: bool,
-              exclude: set[str], filters: dict[str, str]) -> dict:
+              exclude: set[str], filters: dict[str, str], selected: tuple[tuple[str, int], ...] | None = None) -> dict:
         self._owner(actor, collection)
         require_collection_writable(self.library.db, collection)
         previous = self.runs.get(collection)
@@ -79,9 +80,20 @@ class InboxClassifications:
         revision, config = admission_classifier.settings(self.library.db, collection)
         if not config.enabled or not config.allow_hosted:
             raise ActionConflict("The admission classifier is off for this collection. Enable it in Classifier settings before starting a run.")
-        items = Staging(self.library).classification_snapshot(
-            actor, collection, reclassify=reclassify, exclude=exclude, **filters)
-        run = InboxRun(request_id, collection, actor, revision, config.batch_size, reclassify, items, len(items), filters)
+        if selected is None:
+            items = Staging(self.library).classification_snapshot(
+                actor, collection, reclassify=reclassify, exclude=exclude, **filters)
+        else:
+            # The checkboxes already bind exact revisions. Never rerun a search or
+            # substitute a newer revision. Each batch checks its bindings again.
+            if not reclassify or not selected or len(dict(selected)) != len(selected):
+                raise ValueError("Select distinct Inbox items to reclassify.")
+            eligible = admission_classifier.classification_candidates(self.library.db, collection)
+            if any(not eligible.get(candidate) for candidate, _ in selected):
+                raise ActionConflict("The selection includes items no longer eligible for reclassification. Refresh Staging and select again.")
+            items = selected
+        run = InboxRun(request_id, collection, actor, revision, config.batch_size, reclassify, items, len(items), filters,
+                       selected=selected is not None)
         if not items:
             run.finish("completed")
         self.runs[collection] = run

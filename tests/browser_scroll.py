@@ -1011,9 +1011,10 @@ with sync_playwright() as pw:
             if(path.endsWith("/operations"))return {operations:{},recovery_required:false};
             if(path.endsWith("/staging/classification")){
               if(body){
-                snapshot=fixtureItems.filter(i=>i.state==="inbox"&&!i.forwarding_approved&&!!i.classified===body.reclassify&&
+                if(body.selected&&window.failSelection)throw Error("The selected items changed. Refresh Staging.");
+                snapshot=body.selected??fixtureItems.filter(i=>i.state==="inbox"&&!i.forwarding_approved&&!!i.classified===body.reclassify&&
                   !body.exclude.includes(i.candidate_id)).map(({candidate_id,revision})=>({candidate_id,revision}));
-                run={id:body.request_id,reclassify:body.reclassify,filters:body.filters,total:snapshot.length,
+                run={id:body.request_id,reclassify:body.reclassify,selected:!!body.selected,filters:body.filters,total:snapshot.length,
                   phase:snapshot.length?"running":"completed",processed:0,classified:0,skipped:0,active:[],reasons:{},dispositions:{}};
                 if(snapshot.length)advanceClassification();
               }
@@ -1113,6 +1114,12 @@ with sync_playwright() as pw:
     search.fill("tweet")
     staging.get_by_role("option",name="Tweets Document type").click()
     assert staging.locator("#stage-match-count").inner_text()=="3 matching results"
+    chips=staging.locator("#stage-facets")
+    assert chips.bounding_box()["x"]<search.bounding_box()["x"]
+    assert abs(chips.bounding_box()["y"]-search.bounding_box()["y"])<1
+    staging.set_viewport_size({"width":320,"height":780})
+    assert chips.bounding_box()["y"]+chips.bounding_box()["height"]<=search.bounding_box()["y"]
+    staging.set_viewport_size({"width":1280,"height":820})
     staging.get_by_role("button",name="Remove author filter: @fixturea",exact=True).click()
     staging.wait_for_function("stageApplied.author===''")
     assert search.input_value()==""
@@ -1125,6 +1132,8 @@ with sync_playwright() as pw:
     all_matching.check()
     staging.wait_for_function("selectedStage.size===3")
     assert staging.locator("#bulk").get_by_text("3 selected",exact=True).is_visible()
+    selected_retry=staging.locator("#bulk").get_by_role("button",name="Reclassify selected")
+    assert selected_retry.count()==0
     layout=staging.get_by_role("combobox",name="Reading layout")
     layout.select_option("list")
     assert all_matching.is_checked()
@@ -1175,6 +1184,37 @@ with sync_playwright() as pw:
     staging.wait_for_function("field('status').textContent.includes('already use the saved classifier criteria')")
     assert staging.evaluate("classificationCalls.slice(2).every(body=>body.reclassify)")
     assert sum(len(batch["items"]) for batch in staging.evaluate("classificationCalls.slice(2)"))==3
+    # An explicit selection binds the checked revision, even in List layout.
+    layout.select_option("list")
+    staging.locator("#staging-page .desk-row input").nth(1).check()
+    staging.evaluate("window.failSelection=true")
+    selected_retry.click()
+    staging.wait_for_function("field('status').textContent.includes('selected items changed')")
+    assert staging.evaluate("selectedStage.size===1 && classificationCalls.length===4")
+    staging.evaluate("failSelection=false;holdClassification=true")
+    selected_retry.click()
+    staging.wait_for_function("stageClassification?.selected && !stageClassificationSaving")
+    assert staging.evaluate("classificationCalls.at(-1)")=={"reclassify":True,"items":[{"candidate_id":"b"*32,"revision":1}]}
+    assert staging.locator("#bulk").is_hidden()
+    assert "selected items" in staging.locator("#stage-classification-progress").inner_text()
+    staging.evaluate("releaseClassification()")
+    layout.select_option("feed")
+    # Select all matching spans pages. Keep unassessed and unchecked items out.
+    staging.evaluate("""async()=>{
+      window.smallInbox=fixtureItems;
+      fixtureItems=Array.from({length:37},(_,i)=>({...smallInbox[1],classified:i!==1,candidate_id:(i+1).toString(16).padStart(32,"0")}));
+      classificationCalls=[];await list();
+    }""")
+    assert staging.evaluate("stageCards.size < fixtureItems.length")
+    all_matching.check()
+    staging.locator("#results .stage-select input").first.uncheck()
+    assert selected_retry.locator(".nav-count").inner_text()=="35"
+    selected_retry.click()
+    staging.wait_for_function("!stageClassificationSaving && classificationCalls.length>0")
+    assert staging.evaluate("classificationCalls.flatMap(b=>b.items.map(i=>i.candidate_id))")==[format(i,"032x") for i in range(3,38)]
+    assert staging.evaluate("[...selectedStage.keys()]")==[format(2,"032x")]
+    staging.get_by_role("button",name="Clear selection").click()
+    staging.evaluate("fixtureItems=smallInbox")
     # A shrinking Inbox must still auto-page and its global badge must
     # reconcile after each committed batch (without waiting for the timer).
     staging.evaluate("""async()=>{
