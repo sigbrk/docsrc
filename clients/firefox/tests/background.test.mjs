@@ -478,6 +478,7 @@ test('A blocked capture can verify the exact receipt without resending',async t=
  assert.deepEqual(settled.pendingCaptures,[]);
  assert.equal(settled.last.id,id);
  assert.equal(settled.last.outcome.label,'Staged');
+ assert.equal(settled.statusMessage,'Staged.');
  assert.equal(m.requests.length,1);
  await clean();
 });
@@ -512,6 +513,7 @@ test('Checking an unfinished forward enables only exact retry after Docsrc confi
  assert.equal(m.requests.length,2);
  assert.equal(m.requests[1].body,body);
  assert.equal(result.last.outcome.label,'Forward queued');
+ assert.equal(result.statusMessage,'Forward queued.');
  assert.deepEqual(result.pendingCaptures,[]);
  await clean();
 });

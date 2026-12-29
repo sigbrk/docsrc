@@ -322,7 +322,7 @@ function renderReceipts(s: ViewState) {
         detail.className = 'receipt-detail';
         detail.textContent = (entry.stale ? 'Last known: ' + entry.outcome.label + '. ' : '') + entry.outcome.detail;
         row.append(heading, meta);
-        if (index === 0 || entry.rejected) row.append(detail);
+        if (detail.textContent && (index === 0 || entry.rejected)) row.append(detail);
         else row.title = detail.textContent;
         rows.append(row);
     }
@@ -653,15 +653,7 @@ async function submitCapture(handling:Handling) {
         field('largeMediaOverride').checked=false;
         lookup=undefined;
         show(result);
-        const item=receipt?.items[0];
-        const savedArticle=draft.observation.snapshot?.extractor==='x_article_dom'&&item?.accepted_scope==='article_extract'&&
-            item.reference_state==='saved'&&item.native_commit_verified;
-        const savedFallback=item?.accepted_scope==='visible_post_fallback'&&item.reference_state==='partially_saved'&&item.native_commit_verified;
-        const videoWarning=videoSteps(item?.video_results).some(step=>step.tone==='warn');
-        const feedback=completed&&videoWarning&&receipt?receipt.outcome.label+'. Check the video and caption warnings above.':
-            completed?(sharesUserContext(handling)&&receipt
-            ? receipt.outcome.label+'. '+receipt.outcome.detail : savedFallback?'Visible X post saved. Native retrieval was unavailable.':
-            savedArticle?'X Article saved to the Library.':'Capture submitted.'):
+        const feedback=completed ? result.statusMessage??'Capture submitted.' :
             (result.statusMessage?result.statusMessage+' ':'')+'Check this capture under Pending submissions.';
         notice(completed?feedback:failure(operation,result.submissionError??feedback,subject),!completed);
     } finally {

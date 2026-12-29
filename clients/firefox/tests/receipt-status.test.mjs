@@ -36,3 +36,17 @@ test('Terminal dispositions override historical registration',()=>{
 test('Receipt history redacts arbitrary content and preserves canonical status',()=>{
  const r={...parse(),title:'secret title',items:[{...partial,user_assessment:{confidence:'low',rationale:'private rationale'},content:'private source'}]};const safe=redactReceipt(r);assert.equal(safe.items[0].user_assessment.confidence,'low');assert.equal(safe.items[0].reference_state,'partially_saved');assert.ok(!JSON.stringify(safe).includes('private'));assert.ok(!JSON.stringify(safe).includes('secret'));
 });
+
+test('Confirmations distinguish queued and acknowledged forwards without reporting absent video',()=>{
+ const forward=item({handling_intent:'forward',disposition:'forwarded',reference_state:'vault_not_applicable',
+    native_commit_verified:false,delivery_state:'pending',video_results:[{video:'not_detected',captions:['no_video']}]});
+ assert.equal(outcome(forward).message,'Forward queued.');
+ assert.equal(outcome(forward).detail,'');
+ assert.equal(outcome({...forward,delivery_state:'acknowledged'}).message,'Forwarded.');
+ assert.match(outcome({...forward,delivery_state:'waiting'}).message,/Waiting for consumer.*Route/);
+ const combined=item({reference_state:'saved',retrieval_state:'complete',handling_intent:'save_and_forward',delivery_state:'pending'});
+ assert.equal(outcome(combined).message,'Saved. Forward queued.');
+ assert.equal(outcome({...combined,already_saved:true,delivery_state:'acknowledged'}).message,'Already saved. Forwarded.');
+ assert.match(outcome({...combined,delivery_state:'waiting'}).message,/Saved.*Waiting for consumer/);
+ assert.match(outcome({...combined,native_commit_verified:false}).message,/Status unknown/);
+});

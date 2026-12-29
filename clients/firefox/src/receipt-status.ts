@@ -4,9 +4,11 @@ export const RECENT_LIMIT = 5;
 export type CaptureLabel = 'Submitted' | 'Processing' | 'Saved' | 'Already saved' | 'Staged' | 'Partially saved' | 'Failed' | 'Status unknown' | 'Dismissed' | 'Filtered' | 'Deleted' | 'Withdrawn' | 'Unavailable' | 'Registered' | 'Review required' | 'Forward queued' | 'Forwarded' | 'Waiting for consumer';
 export type Outcome = { label: CaptureLabel; detail: string };
 export type ReceiptEntry = { base: string; binding: string; historyBinding?: string; clientKey: string; submittedAt?: string; requestDigest?: string; receipt: Receipt; checkedAt?: number; stale?: boolean; requestedRetrieval?: boolean };
-export function outcome(i: Receipt['items'][number], requested?: boolean): Outcome {
-    const result = (label: CaptureLabel, detail: string): Outcome => ({
-        label, detail:[detail,...videoSteps(i.video_results).map(step=>step.text)].join(' '),
+export function outcome(i: Receipt['items'][number], requested?: boolean): Outcome & { message: string } {
+    // The confirmation is independent of the diagnostics shown in Recent captures.
+    const result = (label: CaptureLabel, detail: string, message = (label+'. '+detail).trim()) => ({
+        message,
+        label, detail:[detail,...videoSteps(i.video_results).map(step=>step.text)].filter(Boolean).join(' '),
     });
     const scope = i.coverage || i.accepted_scope || 'unspecified scope';
     const reasons: Record<string, string> = {
@@ -20,12 +22,12 @@ export function outcome(i: Receipt['items'][number], requested?: boolean): Outco
     };
     const reason = i.reason ? ` (${reasons[i.reason] || i.reason})` : '';
     const unknown = (detail: string) => result('Status unknown', detail);
-    const fallback = i.accepted_scope === 'visible_post_fallback' ? ' Native retrieval was unavailable. This capture contains the visible post from Firefox.' : '';
+    const fallback = i.accepted_scope === 'visible_post_fallback' ? ' Only the visible X post was captured.' : '';
     if (i.handling_intent === 'forward' && i.disposition === 'forwarded') {
         if (i.state !== 'registered' || i.reference_state !== 'vault_not_applicable' || !i.version_id || i.native_commit_verified)
             return unknown('Forwarding has no confirmed delivery receipt.');
-        if (i.delivery_state === 'acknowledged') return result('Forwarded','A consumer acknowledged delivery.' + fallback);
-        if (i.delivery_state === 'pending') return result('Forward queued','Queued for the matching consumers in this collection.' + fallback);
+        if (i.delivery_state === 'acknowledged') return result('Forwarded',fallback.trim());
+        if (i.delivery_state === 'pending') return result('Forward queued',fallback.trim());
         if (i.delivery_state === 'waiting') return result('Waiting for consumer','Route this forward from Consumers in Docsrc.' + fallback);
         return result('Unavailable','The forward has no active or acknowledged consumer delivery.');
     }
@@ -36,7 +38,7 @@ export function outcome(i: Receipt['items'][number], requested?: boolean): Outco
         if (i.reference_state === 'unavailable' || i.retention === 'unavailable' && i.state === 'registered') return result('Unavailable','Reference or retained input unavailable.' + reason);
         if (i.state === 'dismissed') return result('Dismissed','Server dismissed this item.');
         if (i.state === 'needs_reconciliation' || i.reference_state === 'unknown') return unknown('Reconciliation required; commit not confirmed.');
-        if (i.reference_state === 'staged' && i.disposition === 'staged' && i.retention === 'available' && i.state !== 'registered' && !i.native_commit_verified) return result('Staged','Privately retained, not released to ordinary library.' + fallback);
+        if (i.reference_state === 'staged' && i.disposition === 'staged' && i.retention === 'available' && i.state !== 'registered' && !i.native_commit_verified) return result('Staged',fallback.trim());
         if (i.disposition !== 'retained') return unknown('Inconsistent disposition and reference state.');
         if (i.reference_state === 'saved' || i.reference_state === 'partially_saved') {
             if (i.state !== 'registered' || i.native_commit_verified !== true || !i.version_id || !i.coverage || i.retention !== 'available') return unknown('Missing verified reference commit or inconsistent status.');
@@ -49,13 +51,18 @@ export function outcome(i: Receipt['items'][number], requested?: boolean): Outco
             const delivery = i.handling_intent !== 'save_and_forward' ? '' :
                 i.delivery_state === 'pending' ? ' Forward queued.' :
                 i.delivery_state === 'waiting' ? ' Waiting for consumer. Route this forward from Consumers in Docsrc.' :
-                i.delivery_state === 'acknowledged' ? ' A consumer acknowledged delivery.' :
+                i.delivery_state === 'acknowledged' ? ' Forwarded.' :
                 ' The forward has no active or acknowledged consumer delivery.';
-            if (i.reference_state === 'partially_saved') return result('Partially saved',(fallback.trim() || `Reference committed at ${scope}; acquisition or extraction incomplete${reason}.`) + delivery);
+            if (i.reference_state === 'partially_saved') {
+                if (fallback) return result('Partially saved',fallback.trim()+delivery,
+                    'Visible X post saved. Native retrieval was unavailable.'+delivery);
+                return result('Partially saved',`Reference committed at ${scope}; acquisition or extraction incomplete${reason}.` + delivery);
+            }
             if (requestedBody && (i.retrieval_state !== 'complete' || ['locator_only','link_only','metadata_only','response_only','browser_snapshot','supplied_text'].includes(scope))) return unknown('Requested retrieval not confirmed at a content-bearing scope.');
             if (i.retrieval_state !== 'complete' && i.retrieval_state !== 'not_requested') return unknown('Saved result has inconsistent retrieval state.');
-            return result(i.already_saved ? 'Already saved' : 'Saved', (savedArticleSnapshot
-                ? 'Article text from the browser is in the Library.' : `Reference committed at ${scope}${reason}.`) + delivery);
+            const label=i.already_saved ? 'Already saved' : 'Saved';
+            return result(label, (savedArticleSnapshot
+                ? 'Article text from the browser is in the Library.' : `Reference committed at ${scope}${reason}.`) + delivery, label+'.'+delivery);
         }
         if (i.reference_state === 'vault_not_applicable' && i.state === 'registered' && i.version_id) return result('Registered','Registered without a vault note.');
         if (i.reference_state !== 'not_saved' || i.native_commit_verified) return unknown('Inconsistent processing and reference state.');

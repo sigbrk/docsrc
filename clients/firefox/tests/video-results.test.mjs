@@ -14,7 +14,8 @@ test('video and caption diagnostics are independent and exclude provider data',(
     assert.equal(outcome(clean,true).label,'Saved');
     assert.match(outcome(clean,true).detail,/Captions detected, but the download failed. HTTP 403/);
     assert.equal(videoResults([{video:'failed',captions:['constructor']}]),undefined);
-    assert.equal(videoSteps(videoResults([{video:'not_detected',captions:['no_video']}]))[0].tone,'neutral');
+    assert.deepEqual(videoSteps(videoResults([{video:'not_detected',captions:['no_video']}])),[]);
+    assert.equal(videoSteps(videoResults([{video:'not_detected',captions:['inventory_unavailable']}]))[0].tone,'warn');
 });
 
 test('broadcast replay outcomes are distinct from missing video attachments',()=>{

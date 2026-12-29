@@ -24,10 +24,10 @@ label.check input{margin:0}
 #captureScores{white-space:pre-line;margin-top:6px}
 .hint,small{color:var(--muted);font-size:12px}
 #notice{overflow-wrap:anywhere;white-space:pre-wrap}
-#notice:not(:empty){border-left:3px solid var(--accent);background:var(--surface);border-radius:var(--control-radius);padding:8px 10px;margin:10px 0}
-#notice.error,.warning{border-color:var(--danger);color:var(--danger)}
+#notice:not(:empty){background:var(--surface);border-radius:var(--control-radius);padding:8px 10px;margin:10px 0}
+#notice.error,.warning{color:var(--danger)}
 .capture-compatibility{margin:0 0 10px}
-.capture-compatibility:has(.warning:not([hidden])){border-left:3px solid var(--danger);border-radius:var(--control-radius);background:var(--surface);padding:4px 10px}
+.capture-compatibility:has(.warning:not([hidden])){border-radius:var(--control-radius);background:var(--surface);padding:4px 10px}
 .two{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:0 10px}
 .destination-heading{display:flex;align-items:center;justify-content:space-between;gap:10px}
 .choices{min-width:0;max-width:100%;border:0;padding:0;margin:10px 0}
@@ -75,7 +75,7 @@ label.check input{margin:0}
 #bookmarkOnSaveOption input:checked+svg{fill:currentColor;color:var(--accent)}
 #bookmarkOnSaveOption[hidden]{display:none}
 #monitorStatus:empty,#receiptFeedback:empty{display:none}
-.preview{white-space:pre-wrap;overflow-wrap:anywhere;border-left:2px solid var(--border-strong);padding:8px 12px;background:var(--surface-2);font-size:13px;margin:8px 0}
+.preview{white-space:pre-wrap;overflow-wrap:anywhere;padding:8px 12px;background:var(--surface-2);font-size:13px;margin:8px 0}
 .receipt-list{list-style:none;margin:6px 0 0;padding:0}
 .receipt-row{padding:9px 0;border-top:1px solid var(--border);overflow-wrap:anywhere}
 .receipt-heading{display:flex;align-items:center;justify-content:space-between;gap:8px}

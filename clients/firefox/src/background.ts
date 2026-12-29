@@ -398,7 +398,7 @@ async function acceptReceipt(server:Server,a:Connection,p:Pending,r:Receipt) {
     const history=await recentFor(server,a);
     await saveRecent(server,a,[last,...history.filter(e=>e.clientKey!==p.id)]);
     await removePending(p.id,true);
-    return outcome(r.items[0]!,last.requestedRetrieval);
+    return outcome(r.items[0]!,last.requestedRetrieval).message;
 }
 async function checkPending(id:string,route?:PopupRoute) {
     const p=await pending(id);
@@ -434,8 +434,8 @@ async function checkPending(id:string,route?:PopupRoute) {
             }
             return {...await state(undefined,route),statusMessage:previous+'Docsrc has no confirmed delivery for this request.'};
         }
-        const confirmed=await acceptReceipt(connection.server,connection.a,current,result);
-        return {...await state(undefined,route),statusMessage:forward?confirmed.label+'. '+confirmed.detail:'Durable receipt verified.'};
+        const statusMessage=await acceptReceipt(connection.server,connection.a,current,result);
+        return {...await state(undefined,route),statusMessage};
     });
 }
 async function attempt(id:string,route?:PopupRoute) {
@@ -476,8 +476,8 @@ async function attempt(id:string,route?:PopupRoute) {
                 // Settings may have been locked or changed while the network
                 // request was in flight. Keep the outbox entry in that case.
                 await pendingConnection(p);
-                await acceptReceipt(server,a,p,receipt);
-                return {...await state(undefined,route),completedCapture:id};
+                const statusMessage=await acceptReceipt(server,a,p,receipt);
+                return {...await state(undefined,route),completedCapture:id,statusMessage};
             }catch(e){error=e;}
         }
         const e=error instanceof ApiError?error:new ApiError('Receipt not confirmed. Check this attempt before discarding.');

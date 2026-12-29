@@ -9,7 +9,7 @@ const captions = {
     no_public_track: 'The public playlist listed no captions.',
     language_unavailable: 'The playlist had no captions in the requested language.',
     no_master: 'The provider supplied no public video playlist.',
-    no_video: 'No video listed for the focal post. Caption lookup skipped.',
+    no_video: '', // No caption work was needed.
     inventory_unavailable: 'X returned no media inventory. Could not check for captions.',
     master_failed: 'Could not read the public video playlist.',
     playlist_failed: 'Captions detected, but the subtitle playlist could not be read.',
@@ -58,9 +58,9 @@ export function videoResults(raw:unknown):VideoResult[]|undefined {
 export function videoSteps(results:VideoResult[]=[]) {
     return results.flatMap((v,index)=>{
         const name=results.length>1?'Video '+(index+1):'Video';
-        const detail=v.captions.map(c=>captions[c]).join(' ')+(v.http_status?' HTTP '+v.http_status+'.':'')+
+        const detail=v.captions.map(c=>captions[c]).filter(Boolean).join(' ')+(v.http_status?' HTTP '+v.http_status+'.':'')+
             (v.timeout?' Request timed out.':'');
-        if(v.video==='not_detected')return [{text:detail,tone:v.captions.includes('no_video')?'neutral':'warn'}];
+        if(v.video==='not_detected')return detail?[{text:detail,tone:'warn'}]:[];
         return [{text:v.video==='broadcast'?video.broadcast:name+' '+video[v.video],tone:v.video==='failed'?'warn':v.video==='downloaded'?'good':'neutral'},
             {text:detail,tone:!v.captions.includes('timing_warning')&&v.captions.some(c=>c==='retrieved'||c==='transcribed')?'good':'warn'}];
     });

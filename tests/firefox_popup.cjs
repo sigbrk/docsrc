@@ -224,6 +224,13 @@ serve(state, 0)
     await response.body?.cancel();
     throw Error("Fixture lost the save response after commit");
    }
+   // Reproduce the no-video diagnostics returned for an ordinary X forward.
+   if(init?.method==="POST"&&String(input)===home.origin+"/api/v2/collections/biology/captures"&&
+      response.status===202&&biologyCaptures.at(-1).items[0].handling_intent==="forward"){
+    const receipt=await response.json();
+    receipt.items[0].video_results=[{video:"not_detected",captions:["no_video"]}];
+    return Response.json(receipt,{status:202});
+   }
    return response;
   };
   browser=await chromium.launch({headless:true,executablePath:process.env.CAPTURE_TEST_CHROMIUM||undefined,args:["--no-proxy-server"]});
@@ -390,6 +397,10 @@ serve(state, 0)
   await bookmarkOnSave.check();
   await page.getByRole("button",{name:"Forward",exact:true}).click();
   await page.locator(".receipt-label").filter({hasText:/^Forward queued$/}).waitFor();
+  assert.equal(await page.locator("#notice").textContent(),"Forward queued.");
+  assert.equal(await page.locator("#captureProgress").isHidden(),true);
+  assert.equal(await page.locator("#recentReceipts .receipt-row").first().locator(".receipt-detail").count(),0);
+  assert.equal(await page.locator("#notice").evaluate(el=>getComputedStyle(el).borderLeftWidth),"0px");
   assert.deepEqual(biologyCaptures.map(capture=>capture.items[0].bookmark_on_save),[true,undefined]);
   assert.deepEqual(biologyCaptures.map(capture=>capture.context),[
    {tags:[],user_note:"Private note from Save"},{tags:[],user_context:"Please analyze this company."},
@@ -503,7 +514,7 @@ serve(state, 0)
   const deletedText="Synthetic browser content routed to biology.";
   await page.locator("#content").fill(deletedText);
   await page.getByRole("button",{name:"Save to library",exact:true}).click();
-  await page.locator("#notice").filter({hasText:"Capture submitted."}).waitFor();
+  await page.locator("#notice").filter({hasText:"Saved."}).waitFor();
   assert.equal(await page.locator("#pendingPanel").isHidden(),true);
   const restored=home.cli("--collection","biology","library","list").find(item=>item.coverage!=="bookmark");
   assert.notEqual(restored.source_id,old.source_id);
@@ -554,7 +565,7 @@ serve(state, 0)
    await page.locator("#captureSteps [aria-current=step] strong").filter({hasText:"Collecting X Article images in Firefox"}).waitFor();
    assert.equal(await page.locator('progress,[role=progressbar],.meter-track').count(),0);
   }finally{releaseChart();}
-  await page.locator("#notice").filter({hasText:"X Article saved to the Library."}).waitFor()
+  await page.locator("#notice").filter({hasText:"Saved."}).waitFor()
    .catch(async error=>{throw Error(await page.locator("#notice").innerText(),{cause:error});});
   assert.equal(await page.locator(".receipt-label").first().innerText(),"Saved");
   assert.equal(article.url(),tabUrl);
@@ -591,7 +602,7 @@ serve(state, 0)
   assert.match(copied,/Last visible article paragraph/);
   assert.doesNotMatch(copied,/!\[|\/media\/|raw\//);
   await libraryPage.close();
-  async function captureAutomatic(url,html,{select=false,notice="Capture submitted.",overrideMedia=false,stage=false}={}){
+  async function captureAutomatic(url,html,{select=false,overrideMedia=false,stage=false,notice=stage?"Staged.":"Saved."}={}){
    tabUrl=url;
    fixture=html;
    await article.goto(url);
@@ -697,7 +708,7 @@ serve(state, 0)
   await page.locator("#note").fill("Send this context with the archive.");
   await bookmarkOnSave.check();
   await page.getByRole("button",{name:"Save & forward",exact:true}).click();
-  await page.locator("#notice").filter({hasText:"Forward queued."}).waitFor();
+  await page.locator("#notice").filter({hasText:/^Saved\. Forward queued\.$/}).waitFor();
   assert.equal(await page.locator(".receipt-label").first().innerText(),"Saved");
   assert.equal(biologyCaptures.at(-1).items[0].handling_intent,"save_and_forward");
   assert.equal(biologyCaptures.at(-1).items[0].bookmark_on_save,true);
