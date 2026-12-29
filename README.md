@@ -351,7 +351,9 @@ doc --collection research backup git remove --author @alice
 - **Timing.** Sharing is off until configured. The service checks on startup, on configuration changes and every 5 minutes by default (1–1440 per destination). Checks use the catalog and skip Git when the selection is unchanged. The first nonempty selection starts `main`. **Check now** queues a service check. Use **Edit** or repeat `configure` with the same selection to change its URL or interval. Stopping sharing preserves local and remote history.
 - **Recovery.** Settings and `doc backup git status` report push time, document count and errors. Failed checks retry automatically. Check SSH access, disk space, file size limits and remote branch history. Leave `main` under Docsrc's control. Divergent history requires a new empty destination. The service never force-pushes. Set `DOCSRC_GIT_TIMEOUT_SECONDS` on the host to change the timeout per Git command (120 seconds by default, 1–3600). Restart the service after changing the environment.
 
-Configuration and per-destination bare Git repositories live in private installation state. Allow disk space for each repository's history and temporary files for modified content. Docsrc leaves any existing Git working tree and index in the vault untouched.
+Docsrc keeps one bare repository, `git-library.git`, in private installation state. Overlapping selections reuse the same Git objects for identical notes and media. Allow space for unique content, historical versions, author timelines and temporary files during publication and Git maintenance. Any existing working tree and index in the vault stay untouched.
+
+Each selection and SSH URL pair has its own local branch, push receipts and retry schedule. A new pair starts an independent history. Docsrc pushes only that history to the destination's `main`. Use trusted Git hosts for all destinations. Git's transfer protocol cannot guarantee isolation from a malicious server when objects share a local repository.
 
 ### Live retrieval diagnostics
 

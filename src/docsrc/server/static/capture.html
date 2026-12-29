@@ -543,7 +543,7 @@
 <h4>Share Library with Git</h4>
 <p class="muted">Publish current Markdown and linked media to a dedicated SSH repository. Anyone with access can read earlier commits, even after a note leaves the Library.</p>
 <details><summary>Set up Git and SSH</summary>
-<p>Create an empty repository for each selection. Install Git and OpenSSH on the server. As the service user, verify the host key and set up a key with push access. Test with <code>git ls-remote</code> and the SSH URL. Never paste a password or key here.</p>
+<p>Create an empty repository for each selection on a trusted Git host. Destinations share local Git storage and have independent histories. Install Git and OpenSSH on the server. As the service user, verify the host key and set up a key with read and push access. Test with <code>git ls-remote</code> and the SSH URL. Never paste a password or key here.</p>
 <p>The service checks on startup and at the selected interval. Changes go to main. Individual notes include their metadata and may quote other authors. Author repositories also contain a chronological all.md. Private state, staging and unlinked originals stay local.</p>
 <p>Use Library search to review matches first. For example, <code>tag:research -type:book</code> includes matching future notes too. For an exact account choose Author. Stopping sharing leaves Git history intact.</p>
 </details>

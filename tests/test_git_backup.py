@@ -54,6 +54,7 @@ class GitBackupTest(unittest.TestCase):
         installation, db = self.enterContext(open_installation(self.state))
         self.lib = Library(installation, db)
         self.jobs = git_backup.Backups()
+        self.repo = self.state / "git-library.git"
         self.remote = self.root / "vault.git"
         self.author = self.root / "author.git"
 
@@ -68,6 +69,81 @@ class GitBackupTest(unittest.TestCase):
 
     def tick(self):
         run_inline(self.jobs.tick(self.lib))
+
+    def test_overlapping_search_and_library_share_one_physical_copy(self):
+        def illustrated(key,author,count):
+            assets = tuple(Artifact("media",f"image-{i}.png","image/png",f"{key} pixels {i}".encode())
+                           for i in range(count))
+            body = "\n".join(f"![[docsrc-asset:{a.digest}]]" for a in assets)
+            note = packet(key,key,body,authors=(author,))
+            note = replace(note,assets=(*note.assets,*assets))
+            return self.lib.save(LOCAL_OWNER,IntakeRequest(key,"reference",AdmissionPolicy.AUTO_SAVE,note))
+
+        # Start with a small import, then cross Git's default unpack threshold.
+        shared = illustrated("Shared","Alice",1)
+        private = illustrated("Private","Bob",55)
+        illustrated("Private2","Bob",55)
+        self.jobs.change(self.lib,"reference",None,"configure",query="from:Alice",remote="git@backup:author.git")
+        self.configure()
+        self.tick()
+        self.assertEqual(list(self.state.glob("*/objects")),[self.repo/"objects"])
+        self.assertEqual(git(self.repo,"rev-parse","--is-bare-repository").strip(),b"true")
+        counts = dict(row.split(": ") for row in git(self.repo,"count-objects","-v").decode().splitlines())
+        unique = git(self.repo,"cat-file","--batch-all-objects","--batch-check=%(objectname)").splitlines()
+        self.assertEqual(int(counts["count"])+int(counts["in-pack"]),len(unique))
+        self.assertEqual(git(self.author,"rev-parse","main:"+shared.markdown_path),
+                         git(self.remote,"rev-parse","main:"+shared.markdown_path))
+        self.assertEqual(len(git(self.author,"ls-tree","-r","main").splitlines()),2)
+        self.assertIn(private.markdown_path.encode(),git(self.remote,"ls-tree","-r","main"))
+
+        # Repack all branches together, then advance both independently.
+        git(self.repo,"gc","--quiet")
+        self.save("Next")
+        self.jobs = git_backup.Backups()
+        self.tick()
+        tips = set()
+        histories = []
+        for remote in (self.author,self.remote):
+            self.assertEqual(git(remote,"for-each-ref","--format=%(refname)").splitlines(),[b"refs/heads/main"])
+            tips.add(git(remote,"rev-parse","main").strip())
+            history = set(git(remote,"rev-list","main").splitlines())
+            self.assertEqual(len(history),2)
+            histories.append(history)
+            # Check even unreachable objects received by the remote.
+            objects = git(remote,"cat-file","--batch-all-objects","--batch-check=%(objectname)").splitlines()
+            self.assertEqual(set(objects),set(git(remote,"rev-list","--objects","--no-object-names","main").splitlines()))
+        self.assertTrue(histories[0].isdisjoint(histories[1]))
+        self.assertNotIn(b"Private",git(self.author,"rev-list","--objects","main"))
+        self.assertEqual(set(git(self.repo,"for-each-ref","--format=%(objectname)","refs/heads").splitlines()),tips)
+
+    def test_identical_initial_selections_have_independent_roots(self):
+        self.save("Shared")
+        self.configure()
+        self.jobs.change(self.lib,"reference",None,"configure",query="from:Alice",remote="git@backup:author.git")
+        with patch.object(git_publish,"time") as clock:
+            clock.time.return_value=1767225600
+            self.tick()
+        self.assertEqual(git(self.author,"rev-parse","main^{tree}"),git(self.remote,"rev-parse","main^{tree}"))
+        self.assertNotEqual(git(self.author,"rev-parse","main"),git(self.remote,"rev-parse","main"))
+        self.assertEqual(len(git(self.repo,"rev-list","--all","--max-parents=0").splitlines()),2)
+
+    def test_changing_remote_leaves_previous_history_behind(self):
+        old = self.save("Old")
+        self.configure()
+        self.tick()
+        withdraw(self.lib,LOCAL_OWNER,old.document_id,old.version_id)
+        current = self.save("Current")
+        self.configure("git@backup:author.git")
+        self.tick()
+        self.assertEqual(git(self.author,"rev-list","--count","main").strip(),b"1")
+        self.assertEqual(git(self.author,"ls-tree","-r","--name-only","main").decode().splitlines(),
+                         [current.markdown_path])
+        old_blob = git(self.remote,"rev-parse","main:"+old.markdown_path).strip()
+        self.assertNotIn(old_blob,git(self.author,"cat-file","--batch-all-objects","--batch-check=%(objectname)"))
+        self.configure()
+        self.tick()
+        self.assertEqual(git(self.remote,"rev-list","--count","main").strip(),b"2")
+        self.assertEqual(git(self.remote,"rev-parse","main^:"+old.markdown_path).strip(),old_blob)
 
     def test_interval_batches_updates_and_retains_only_surviving_media(self):
         asset = Artifact("media","image.png","image/png",b"synthetic pixels")
@@ -99,13 +175,15 @@ class GitBackupTest(unittest.TestCase):
         self.configure()
         self.configure("git@backup:author.git","Alice")
         self.tick()
-        target = git_backup.settings(self.state).targets[0]
-        receipt = self.state/("git-library-"+target.key)/"published.json"
-        receipt.write_text('{"digest":0}')
+        target,other = git_backup.settings(self.state).targets
+        receipt = self.repo/"receipts"/(target.key+".json")
         self.save("Second")
-        self.jobs = git_backup.Backups()
-        self.tick()
-        self.assertIn("receipt",self.jobs.status(self.state)["targets"][0]["error"])
+        misplaced = self.repo/"receipts"/(other.key+".json")
+        for invalid in (b'{"digest":0}',misplaced.read_bytes()):
+            receipt.write_bytes(invalid)
+            self.jobs = git_backup.Backups()
+            self.tick()
+            self.assertIn("receipt",self.jobs.status(self.state)["targets"][0]["error"])
         self.assertEqual(git(self.remote,"rev-list","--count","main").strip(),b"1")
         self.assertEqual(git(self.author,"rev-list","--count","main").strip(),b"2")
 
@@ -241,9 +319,10 @@ class GitBackupTest(unittest.TestCase):
         self.assertEqual(git(self.remote,"branch"),b"")
         self.assertIn("changed during preparation",self.jobs.status(self.state)["targets"][0]["error"])
         self.save("Current")
+        self.configure("git@backup:author.git","Alice")
         def lost_reply(repo,*args,**kwargs):
             result = original(repo,*args,**kwargs)
-            if args[0]=="push":
+            if args[0]=="push" and "git@backup:vault.git" in args:
                 raise git_publish.PublishError("Lost SSH connection")
             return result
         self.jobs.change(self.lib,None,None,"check")
@@ -251,9 +330,16 @@ class GitBackupTest(unittest.TestCase):
             self.tick()
         self.assertIsNone(self.jobs.status(self.state)["targets"][0]["last_push"])
         head = git(self.remote,"rev-parse","main").decode().strip()
+        other = git(self.author,"rev-parse","main").decode().strip()
+        self.assertEqual(git(self.repo,"for-each-ref","--format=%(objectname)","refs/heads").decode().splitlines(),[other])
+        self.assertEqual(git(self.repo,"for-each-ref","--format=%(objectname)","refs/docsrc/pending").decode().splitlines(),[head])
+        git(self.repo,"gc","--quiet")
         self.jobs = git_backup.Backups()
         self.tick()
         self.assertEqual(self.jobs.status(self.state)["targets"][0]["commit"],head)
+        self.assertEqual(git(self.repo,"for-each-ref","refs/docsrc/pending"),b"")
+        self.assertEqual(set(git(self.repo,"for-each-ref","--format=%(objectname)","refs/heads").decode().splitlines()),
+                         {head,other})
         self.assertEqual(git(self.remote,"rev-list","--count","main").strip(),b"1")
         self.assertNotIn(b"Withdrawn",git(self.remote,"ls-tree","-r","--name-only","main"))
 
