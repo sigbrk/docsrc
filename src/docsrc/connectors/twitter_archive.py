@@ -38,6 +38,24 @@ FOCAL_DETAILS=tuple(provider+FOCAL_SUFFIX+kind for provider in ("fxtwitter-timel
                     for kind in ("","; type=post","; type=reply"))
 
 
+def archived_tweet(library,collection,identity,request):
+    """Match the verified focal record against the current historical Save."""
+    from docsrc.core.collections import storage_key
+    from docsrc.core.storage_layout import asset_directory,asset_name
+
+    source=library._document(collection,identity)
+    if source is None or source["visibility"]!="active":
+        return False
+    record=next((a for a in request.evidence if (a.role,a.name)==("tweet_record","timeline-content.json")),None)
+    if record is None:
+        return False
+    path=asset_directory(storage_key(library.db,collection),"tweet",record)+"/"+asset_name(record)
+    return library.db.execute("""SELECT 1 FROM observation_artifacts a JOIN observations o
+        USING (collection,actor,request_id) WHERE a.path=? AND a.collection=? AND a.actor GLOB 'archive-*'
+        AND a.role=? AND a.name=? AND a.sha256=? AND o.version_id=?""",
+        (path,collection,record.role,record.name,record.digest,source["current_version_id"])).fetchone() is not None
+
+
 def _encode_blob(data: bytes) -> str:
     return base64.b64encode(data).decode("ascii")
 
@@ -301,7 +319,9 @@ class TwitterHistory:
                 (self.collection,self.actor.id,rid)).fetchone():
             self._settle(state,"skipped")
             return True
-        if entry.get("item_key") and (prior:=self.db.execute("""SELECT request_id,disposition FROM connector_items
+        # Only normal intake replays connector dispositions. A staged post
+        # has no Library receipt and still needs its archive-only Save.
+        if entry.get("admission") and (prior:=self.db.execute("""SELECT request_id,disposition FROM connector_items
                 WHERE instance_id=? AND item_key=?""",(self.definition.id,entry["item_key"])).fetchone()):
             same=prior["request_id"]==entry.get("admission",{}).get("request_id")
             self._settle(state,prior["disposition"] if same else "existing")
@@ -554,7 +574,7 @@ class TwitterHistory:
         end=search_boundary(state)
         state["search"]={"begin":floor,"end":end,"continue_history":True,"include_replies":True,
             "include_reposts":self.account.include_reposts,"source_replies":self.account.include_replies,
-            "normal_processing":options["normal_processing"],"estimated_credits":0,"scanned":0,
+            "estimated_credits":0,"scanned":0,
             "empty_ends":0,"reused_intervals":0}
         state.update(search_reposts=self.account.include_reposts,quota_provider="twexapi",recent_pages=[])
         state.pop("page_newest",None)
@@ -960,7 +980,8 @@ class TwitterHistory:
             pending=[]
             admissions=[]
             retained=skipped=0
-            normal_archive=recovery["normal_processing"] if continuing else state.get("options",{}).get("normal_processing")
+            # The job owns admission. A dated search is only a listing cursor.
+            normal_archive=(state.get("recovery") or state.get("options",{})).get("normal_processing",False)
             source_replies=recovery["source_replies"] if continuing else self.account.include_replies
             state.pop("admission_plan",None)
             shared=state.get("shared_backfill")
@@ -968,7 +989,7 @@ class TwitterHistory:
                 begin,end=(datetime.fromisoformat(shared[k]) for k in ("begin","end"))
             for ordinal,item in enumerate(page.items):
                 if item.is_reply and ((recovery and not recovery["include_replies"])
-                        or (normal_archive and not source_replies)):
+                        or (normal_archive and (not recovery or continuing) and not source_replies)):
                     skipped+=1
                     continue
                 if suppressed(self.db,self.collection,[item.identity]):
@@ -985,10 +1006,9 @@ class TwitterHistory:
                 entry["request_id"]=history_request_id(entry,state["pages"]+1,ordinal)
                 normal=normal_archive or (shared and self.account.enabled and begin<=item.published_at<end
                         and (not item.is_reply or source_replies))
-                if recovery or normal:
+                if normal:
                     entry["item_key"]=fingerprint([item.identity.external_id,item.revision])
-                    if normal or (recovery and recovery["normal_processing"]):
-                        admissions.append((item,entry))
+                    admissions.append((item,entry))
                 pending.append(entry)
             state["page_newest"]=page.newest
             if state.get("options",{}).get("begin"):

@@ -366,7 +366,11 @@ class TimelineTest(unittest.TestCase):
                 save(item)
             self.assertNotEqual(staging_snapshot(lib,"reference","inbox"),before)
             self.assertEqual(navigation_counts(lib,LOCAL_OWNER),{"library":4,"staging":2})
-            self.assertEqual(stage.capacity(LOCAL_OWNER)["inbox_items"],2)
+            usage=stage.capacity(LOCAL_OWNER)
+            self.assertEqual((usage["items"],usage["inbox_items"],usage["other_candidate_items"]),(2,2,0))
+            for table in ("stage_candidates","stage_requests","stage_payloads"):
+                self.assertEqual(db.execute("SELECT count(*) FROM "+table).fetchone()[0],2,table)
+            self.assertEqual(len(list(i.staging.iterdir())),2)
             self.assertEqual(scheduler.list(LOCAL_OWNER)[0]["acceptance"]["pending_review"],2)
             expected=set(classification_candidates(db,"reference"))
             self.assertEqual(len(expected),2)
@@ -385,6 +389,43 @@ class TimelineTest(unittest.TestCase):
             # Explicit owner review of the same packet remains visible.
             stage.stage(LOCAL_OWNER,IntakeRequest("manual","reference",AdmissionPolicy.STAGE,produce(items[4].request)))
             self.assertEqual(stage.list(LOCAL_OWNER)["total"],3)
+
+    def test_archive_release_recovers_after_commit_and_protects_independent_work(self):
+        items=fetch_page("https://x.com/fixture",begin=BEGIN,end=NOW,include_thread=False,
+            media="none",get=lambda *_:page(node(42),node(43),node(44),node(45))).items
+        worker=Actor("archive-fixture",frozenset({"reference"}),can_save=True)
+        connector=Actor("connector-fixture",worker.collections,can_stage=True)
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            stage=Staging(lib)
+            saved=[produce(item.request) for item in items]
+            commands=[IntakeRequest("stage-"+str(n),"reference",AdmissionPolicy.STAGE,packet)
+                      for n,packet in enumerate(saved)]
+            commands[3]=replace(commands[3],input=replace(saved[3],markdown=b"Distinct evidence"))
+            rows=[stage.stage(connector,command) for command in commands]
+            stage.stage(LOCAL_OWNER,replace(commands[1],request_id="explicit"))
+            with db:
+                db.execute("INSERT INTO delivery_waiting_staged VALUES (?,?)",("reference",rows[2].candidate_id))
+            def save(n):
+                lib.save(worker,IntakeRequest("archived-"+str(n),"reference",AdmissionPolicy.AUTO_SAVE,
+                    saved[n]),delivery_enabled=False)
+            for n in (1,2,3):
+                save(n)
+            self.assertEqual(stage.capacity(LOCAL_OWNER)["items"],4)
+            with patch.object(Staging,"_cleanup",side_effect=OSError("interrupted")),self.assertRaises(OSError):
+                save(0)
+            self.assertEqual(db.execute("SELECT count(*) FROM stage_payloads WHERE status='cleanup'").fetchone()[0],1)
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            lib.recover()
+            lib.recover()
+            self.assertEqual(len(lib.list(LOCAL_OWNER)),4)
+            expected={r.candidate_id for r in rows[1:]}
+            self.assertEqual({r[0] for r in db.execute("SELECT id FROM stage_candidates")},expected)
+            self.assertEqual({r[0] for r in db.execute("SELECT candidate_id FROM stage_payloads")},expected)
+            self.assertEqual(len(list(i.staging.iterdir())),3)
+            self.assertEqual(Staging(lib).capacity(LOCAL_OWNER)["items"],3)
+            self.assertFalse(db.execute("PRAGMA foreign_key_check").fetchall())
 
     def test_recurring_same_id_distinct_snapshots_are_admitted_once_per_revision(self):
         from docsrc.core import delivery, source_directory, transient

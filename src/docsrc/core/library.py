@@ -60,9 +60,14 @@ def _json(value: object) -> str:
 
 def revision_fingerprint(metadata: dict, coverage: str, markdown: bytes, assets: list[dict]) -> str:
     """The content fingerprint uses the same logical manifest for previews and Save."""
+    return manifest_fingerprint(metadata, coverage, sha256(markdown), assets)
+
+
+def manifest_fingerprint(metadata: dict, coverage: str, markdown_digest: str, assets: list[dict]) -> str:
+    """Compare registered content without reading large payloads on the writer."""
     if "automated_tags" in metadata:
         metadata = {key:value for key,value in metadata.items() if key != "automated_tags"}
-    return fingerprint({"metadata":metadata,"coverage":coverage,"markdown":sha256(markdown),
+    return fingerprint({"metadata":metadata,"coverage":coverage,"markdown":markdown_digest,
                         "assets":sorted(assets,key=lambda a:(a["role"],a["name"]))})
 
 
@@ -752,6 +757,7 @@ class Library:
                                          tweet_handle=tweet["author_key"] if tweet else None,author_rules=rules)
         args = (plan["actor"], plan["collection"], plan["request_id"])
         archive_forward=plan.get("archive_forward")
+        released=False
         with self.db:
             if not plan["duplicate"]:
                 if previous:
@@ -875,7 +881,14 @@ class Library:
             if plan.get("bookmark_on_save"):
                 document = self.db.execute("SELECT document_id FROM versions WHERE id=?", (plan["version_id"],)).fetchone()
                 mark_bookmark(self.db, plan["collection"], document["document_id"])
+            if (not plan["duplicate"] and plan["actor"].startswith("archive-")
+                    and plan["observed_identity"]["namespace"]=="tweet_status"):
+                from .staging import Staging
+                released=Staging(self).release_archived_tweet(plan["collection"],DocumentIdentity(**plan["observed_identity"]),
+                    plan["observation_manifest"],plan["fingerprint"])
             self.db.execute("DELETE FROM save_intents WHERE id=?", (op,))
+        if released:
+            Staging(self)._cleanup()
         self._cleanup(op)
         if (previous and previous.get("projected") and not plan.get("tag_only")
                 and not plan.get("notice_cleanup") and self.db.execute(
@@ -919,8 +932,12 @@ class Library:
         for row in self.db.execute("SELECT id,plan FROM save_intents ORDER BY id").fetchall():
             self._finish(row["id"], json.loads(row["plan"]))
         for row in self.db.execute(
-            "SELECT operation_id FROM requests WHERE status IN ('saved','duplicate') AND operation_id IS NOT NULL"
+            "SELECT actor,operation_id FROM requests WHERE status IN ('saved','duplicate') AND operation_id IS NOT NULL"
         ).fetchall():
+            if row["actor"].startswith("archive-"):
+                # Publication may have committed just before private cleanup.
+                from .staging import Staging
+                Staging(self)._cleanup()
             self._cleanup(row["operation_id"])
 
     def list(self, actor: Actor, collection: str = "reference") -> list[dict[str, Any]]:

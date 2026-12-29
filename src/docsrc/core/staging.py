@@ -28,12 +28,11 @@ from .commands import ActionConflict, Actor, Conflict, CoreError, IntegrityError
 from .collections import require_collection_writable, validate_collection_id
 from .catalog import FILTER_KINDS, KINDS, FILE_TYPES, classify_metadata
 from .filesystem import artifact_limit, checked_dir, fsync_dir, verify, write_new, read_regular
-from .models import AcquisitionRequest, AdmissionPolicy, Artifact, DocumentPacket, fingerprint, sha256
+from .models import AcquisitionRequest, AdmissionPolicy, Artifact, DocumentIdentity, DocumentPacket, fingerprint, sha256
 from .prepared import decode_packet, decode_request, encode_packets, encode_request
 from .capture_history import plan_keys, remember
 from .retention import identity_digest, require_active, require_identity, require_request, require_cache
 from .tweet_reconciliation import choose_source
-from .storage_layout import type_root
 
 if TYPE_CHECKING:
     from .library import Library
@@ -45,43 +44,6 @@ FREE_RESERVE = 16 * 1024**2
 TERMINAL = ("promoted", "discarded")
 OVERFLOW_POLICIES = ("reject", "oldest-first")
 EVICTION_ACTOR = "system-stage-eviction"
-
-
-# timeline-content.json is the immutable provider revision, including the
-# focal status ID. Use the indexed raw asset path to avoid scanning archive
-# history per candidate. Confirm the digest, receipt and current Library owner.
-def _archived_tweet_sql(collection: str, digest: str) -> str:
-    return f"""EXISTS (
-        SELECT 1 FROM observation_artifacts a
-        JOIN observations o USING (collection,actor,request_id)
-        JOIN versions v ON v.id=o.version_id
-        JOIN documents d ON d.id=v.document_id AND d.current_version_id=v.id
-        WHERE a.collection={collection} AND d.collection=a.collection AND d.visibility='active'
-        AND d.namespace='tweet_status' AND a.actor GLOB 'archive-*'
-        AND a.role='tweet_record' AND a.name='timeline-content.json' AND a.sha256={digest}
-        AND a.path=coalesce((SELECT storage_key FROM collection_storage WHERE collection={collection}),
-                            {collection})||'{type_root("", "tweet")}/raw/'||{digest}||'.json')"""
-
-
-def archived_tweet(db: sqlite3.Connection, collection: str, digest: str) -> bool:
-    return bool(db.execute("SELECT "+_archived_tweet_sql(":collection",":digest"),
-                           {"collection":collection,"digest":digest}).fetchone()[0])
-
-
-# An archive can finish after a live discovery. Keep private evidence and
-# receipts, but remove redundant connector work before sorting or pagination.
-# Explicit submissions, revised candidates and delivery work remain reviewable.
-QUEUE_MEMBER = """(c.state NOT IN ('inbox','filtered') OR c.revision<>1 OR NOT EXISTS (
-    SELECT 1 FROM stage_payloads p, json_each(p.plan,CASE json_extract(p.plan,'$.kind')
-        WHEN 'request' THEN '$.request.evidence' ELSE '$.packets[0].observation_assets' END) e
-    WHERE p.id=c.input_payload AND p.collection=c.collection AND p.candidate_id=c.id
-    AND json_extract(e.value,'$.role')='tweet_record' AND json_extract(e.value,'$.name')='timeline-content.json'
-    AND EXISTS (SELECT 1 FROM stage_requests r WHERE r.candidate_id=c.id AND r.actor GLOB 'connector-*')
-    AND NOT EXISTS (SELECT 1 FROM stage_requests r WHERE r.candidate_id=c.id AND r.actor NOT GLOB 'connector-*')
-    AND NOT EXISTS (SELECT 1 FROM delivery_waiting_staged w WHERE w.candidate_id=c.id)
-    AND NOT EXISTS (SELECT 1 FROM delivery_ext_intakes i WHERE i.collection=c.collection AND i.candidate_id=c.id)
-    AND NOT EXISTS (SELECT 1 FROM delivery_ext_reviews r WHERE r.collection=c.collection AND r.candidate_id=c.id)
-    AND """+_archived_tweet_sql("c.collection","json_extract(e.value,'$.sha256')")+"))"
 
 
 class StagingCapacityExceeded(CoreError):
@@ -406,10 +368,10 @@ class Staging:
     def _usage(self, collection: str) -> dict:
         limits = self.db.execute("SELECT max_items,max_bytes FROM staging_limits WHERE collection=?",
                                  (collection,)).fetchone()
-        # All retained payloads count against private storage. Capacity checks
-        # on the write path need only totals, without resolving queue membership.
-        count=self.db.execute("""SELECT count(*) FROM stage_candidates
-            WHERE collection=? AND state NOT IN ('promoted','discarded')""",(collection,)).fetchone()[0]
+        states=dict(self.db.execute("""SELECT state,count(*) FROM stage_candidates
+            WHERE collection=? AND state NOT IN ('promoted','discarded') GROUP BY state""", (collection,)))
+        candidates=sum(states.values())
+        count=candidates
         size = self.db.execute("SELECT coalesce(sum(byte_size),0) FROM stage_payloads WHERE collection=?",
                                (collection,)).fetchone()[0]
         total = self.db.execute("SELECT coalesce(sum(byte_size),0) FROM stage_payloads").fetchone()[0]
@@ -436,6 +398,8 @@ class Staging:
             ("installation_bytes",total>=INSTALLATION_BYTES),("free_disk",free<FREE_RESERVE),
         ) if reached]
         return {"items": count, "bytes": size, "max_items": max_items,
+                "inbox_items": states.get("inbox",0), "set_aside_items": states.get("filtered",0),
+                "other_candidate_items": candidates-states.get("inbox",0)-states.get("filtered",0),
                 "overflow_policy":overflow_policy(self.library.installation.state,collection),
                 "evicted_count":evictions,"transient_items":transient_count,"transient_bytes":transient_bytes,
                 "max_bytes": max_bytes,
@@ -444,12 +408,7 @@ class Staging:
 
     def capacity(self, actor: Actor, collection: str = "reference") -> dict:
         self._review_permission(actor, collection)
-        usage=self._usage(collection)
-        states=dict(self.db.execute("""SELECT c.state,count(*) FROM stage_candidates c
-            WHERE c.collection=? AND c.state IN ('inbox','filtered') AND """+QUEUE_MEMBER+" GROUP BY c.state",
-            (collection,)))
-        return {**usage,"inbox_items":states.get("inbox",0),"set_aside_items":states.get("filtered",0),
-                "other_candidate_items":usage["items"]-usage["transient_items"]-sum(states.values())}
+        return self._usage(collection)
 
     def configure_limits(self, actor: Actor, collection: str, *, max_items: int,
                          max_bytes: int, overflow: str | None = None) -> dict:
@@ -592,6 +551,66 @@ class Staging:
             AND actor NOT LIKE 'connector-%' AND actor NOT LIKE 'stage-classifier-%' UNION ALL SELECT 1 FROM review_requests
             WHERE candidate_id=? AND actor NOT LIKE 'connector-%' AND actor NOT LIKE 'stage-classifier-%'""",
             (row["id"],row["id"])).fetchone()
+
+    def release_archived_tweet(self, collection: str, identity: DocumentIdentity, observations, content_key: str) -> bool:
+        """Retire redundant connector work in the transaction accepting the archive.
+
+        Keep the connector ledger and the Library receipt. No owner approval,
+        rejection, classifier feedback or delivery is implied by a duplicate.
+        """
+        if not self.db.in_transaction or identity.namespace!="tweet_status":
+            raise IntegrityError("expected a publishing tweet archive")
+        from .library import manifest_fingerprint
+        registered={(a["role"],a["name"],a["sha256"]) for a in observations}
+        rows=self.db.execute("""SELECT DISTINCT c.id,p.plan FROM capture_seen s
+            JOIN stage_requests r ON (r.collection,r.actor,r.id)=(s.collection,s.actor,s.request_id)
+            JOIN stage_candidates c ON (c.collection,c.id)=(r.collection,r.candidate_id)
+            JOIN stage_payloads p ON p.id=c.input_payload AND p.candidate_id=c.id AND p.collection=c.collection
+            WHERE s.collection=? AND s.digest=? AND r.actor GLOB 'connector-*'
+            AND c.state IN ('inbox','filtered') AND c.revision=1 AND p.status='owned'
+            AND c.retrieval IN ('unacquired','ready')
+            AND NOT EXISTS (SELECT 1 FROM stage_requests x WHERE x.candidate_id=c.id AND x.actor NOT GLOB 'connector-*')
+            AND NOT EXISTS (SELECT 1 FROM review_requests x WHERE x.candidate_id=c.id)
+            AND NOT EXISTS (SELECT 1 FROM delivery_waiting_staged w WHERE w.candidate_id=c.id)
+            AND NOT EXISTS (SELECT 1 FROM delivery_ext_intakes i WHERE i.collection=c.collection AND i.candidate_id=c.id)
+            AND NOT EXISTS (SELECT 1 FROM delivery_ext_reviews x WHERE x.collection=c.collection AND x.candidate_id=c.id)""",
+            (collection,identity_digest(identity))).fetchall()
+        released=False
+        for candidate,raw in rows:
+            if any(candidate in ids for ids in self.library.active_stage_classifications.values()):
+                continue
+            plan=json.loads(raw)
+            if plan["kind"]=="request":
+                item=plan["request"]
+                if item["profile"]!="tweet" or item.get("tags"):
+                    continue
+                evidence=item["evidence"]
+            else:
+                if len(plan["packets"])!=1:
+                    continue
+                item=plan["packets"][0]
+                if item["identity"]!=asdict(identity):
+                    continue
+                assets=[{**a,"bytes":a["size"]} for a in item["assets"]]
+                for asset in assets:
+                    del asset["size"]
+                if manifest_fingerprint(item["metadata"],item["coverage"],item["markdown"]["sha256"],assets)!=content_key:
+                    continue
+                evidence=[]
+            evidence=[*evidence,*item["observation_assets"]]
+            if not any(a["role"]=="tweet_record" and a["name"]=="timeline-content.json" for a in evidence):
+                continue
+            # A page digest describes the listing, not the post. Keep any
+            # distinct post, reply context, article, thread or media evidence.
+            if any((a["role"],a["name"],a["sha256"]) not in registered for a in evidence
+                   if (a["role"],a["name"])!=("provenance","timeline-page.json")):
+                continue
+            self.db.execute("DELETE FROM stage_requests WHERE collection=? AND candidate_id=?",(collection,candidate))
+            self.db.execute("DELETE FROM stage_candidates WHERE collection=? AND id=?",(collection,candidate))
+            self.db.execute("""UPDATE stage_payloads SET status='cleanup'
+                WHERE collection=? AND candidate_id=? AND status='owned'""",(collection,candidate))
+            released=True
+        return released
 
     def _release_forwarded(self, row, actor: Actor, request_id: str) -> None:
         """Queue cleanup in the transaction publishing a connector's forwarding receipt."""
@@ -1080,7 +1099,7 @@ class Staging:
         inspected=set()
         for r in self.db.execute("""SELECT p.id AS payload_id,p.plan,c.state FROM stage_candidates c JOIN stage_payloads p
             ON p.id IN (c.input_payload,c.prepared_payload) AND p.collection=c.collection
-            AND p.candidate_id=c.id AND p.status='owned' WHERE c.collection=? AND """+QUEUE_MEMBER+""" ORDER BY c.updated_at DESC""",(collection,)):
+            AND p.candidate_id=c.id AND p.status='owned' WHERE c.collection=? ORDER BY c.updated_at DESC""",(collection,)):
             plan=json.loads(r["plan"])
             include_tags=state=="all" or r["state"]==state
             if plan["kind"]=="request":
@@ -1136,7 +1155,7 @@ class Staging:
             raise ValueError("invalid staging view")
         if len(query)>200 or len(author)>200 or len(tag)>512:
             raise ValueError("invalid staging search")
-        clauses=["c.collection=?", QUEUE_MEMBER, """(?='all' OR CASE WHEN c.state IN ('discarding','discarded') AND EXISTS (
+        clauses=["c.collection=?", """(?='all' OR CASE WHEN c.state IN ('discarding','discarded') AND EXISTS (
             SELECT 1 FROM delivery_ext_reviews r WHERE r.collection=c.collection AND r.candidate_id=c.id
             AND r.disposition='delivery' AND r.completed_at IS NOT NULL AND json_extract(r.result,'$.resolved')=1
             UNION ALL SELECT 1 FROM delivery_ext_intakes i WHERE i.collection=c.collection AND i.candidate_id=c.id
@@ -1376,7 +1395,7 @@ class Staging:
                 item["reclassifiable"]=retry_states.get(item["candidate_id"]) is True
         return {"items":items,"total":total,
                 "unclassified_total":unclassified_total,"reclassifiable_total":reclassifiable_total,
-                "next_offset": offset+limit if offset+limit<total else None, "capacity":self.capacity(actor,collection)}
+                "next_offset": offset+limit if offset+limit<total else None, "capacity":self._usage(collection)}
 
     def author_examples(self, actor: Actor, collection: str, *, kind: str, author: str) -> list[dict]:
         return self.example_page(actor,collection,kind=kind,author=author)["items"]
@@ -1507,7 +1526,7 @@ class Staging:
             WHERE c.collection=? AND (CASE json_extract(i.definition,'$.kind') WHEN 'substack' THEN 'rss'
                 ELSE json_extract(i.definition,'$.kind') END)=? AND d.author_key=?
             AND c.state IN ('inbox','filtered') AND (?='all' OR c.state=?) AND c.retrieval IN ('unacquired','ready','failed')
-            AND """+QUEUE_MEMBER+""" ORDER BY c.updated_at DESC,c.id LIMIT 25 OFFSET ?""",(collection,kind,author_key,state,state,offset)).fetchall()
+            ORDER BY c.updated_at DESC,c.id LIMIT 25 OFFSET ?""",(collection,kind,author_key,state,state,offset)).fetchall()
         result=[]
         for row in rows[:24]:
             item=self._example_record(row)

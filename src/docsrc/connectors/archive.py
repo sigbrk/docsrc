@@ -507,8 +507,13 @@ class ArchiveManager:
         if retry or initial:
             begin=retry["begin"] if retry else stamp(ws.initial_floor(definition,account,member["created_at"]))
             end=retry["end"] if retry else member.get("window_end") or stamp(self.clock())
-            state["shared_backfill"]={"begin":begin,"end":end}
-            member["shared_range"]=state["shared_backfill"]
+            # Transfer the listing position and live cutoff independently of
+            # admission. An explicit archive-only job owns every remaining post.
+            if state.get("explicit_processing") and not state["options"]["normal_processing"]:
+                member.pop("shared_range",None)
+            else:
+                state["shared_backfill"]={"begin":begin,"end":end}
+                member["shared_range"]=state["shared_backfill"]
             # Keep newer posts in live intake even if a full archive joins later.
             if not state["pages"]:
                 state["anchor"]=end
@@ -963,7 +968,8 @@ class ArchiveManager:
                 state=checkpoint(definition.kind,now,options)
                 state["last_control"]={"action":action,"at":now}
                 if definition.kind=="twitter":
-                    state["explicit_processing"]=archive_options is not None
+                    state["explicit_processing"]=archive_options is not None and (
+                        "normal_processing" in ArchiveOptions.model_validate(archive_options).model_fields_set)
                     account=next(a for a in config.accounts if ws.member_key(a)==source_key)
                     account=archive_account(account,options)
                     state["quota_provider"]="twexapi" if config.uses_twex(account) else "twitter"

@@ -2478,6 +2478,24 @@ class TwexTest(unittest.TestCase):
         self.assertEqual(self.calls,[twex.BALANCE,twex.SEARCH])
         self.assertEqual(self.db.execute("SELECT count(*) FROM connector_items").fetchone()[0],1)
 
+    def test_archive_only_range_does_not_mistake_an_unreviewed_post_for_a_save(self):
+        from docsrc.core.staging import Staging
+        item=self.start_range(normal=True)
+        first=self.complete_range()
+        self.assertEqual(first["counts"]["staged"],1)
+        self.assertEqual(self.s.library.list(LOCAL_OWNER),[])
+        self.s.archives.control(LOCAL_OWNER,item["id"],"https://x.com/Fixture","archive_start_range",
+            item["revision"],item["generation"],first["revision"],first["job_id"],
+            archive_range={**self.params,"normal_processing":False})
+        self.calls.clear()
+        second=self.complete_range()
+        self.assertEqual(second["counts"]["saved"],1,second["counts"])
+        self.assertEqual(len(self.s.library.list(LOCAL_OWNER)),1)
+        usage=Staging(self.s.library).capacity(LOCAL_OWNER)
+        self.assertEqual((usage["items"],usage["bytes"]),(0,0))
+        self.assertIsNone(self.db.execute("SELECT 1 FROM stage_candidates").fetchone())
+        self.assertIsNone(self.db.execute("SELECT 1 FROM consumer_deliveries").fetchone())
+
     def test_manual_range_default_save_preserves_poll_and_history(self):
         item=self.start_range()
         job=self.complete_range()
@@ -3868,6 +3886,43 @@ class TwexTest(unittest.TestCase):
         self.assertEqual(cursors,[None,"private-first"])
         self.assertEqual(job["status"],"completed",job)
         self.assertEqual(job["counts"]["staged"],1)
+
+    def test_explicit_archive_only_takes_over_backfill_without_admission(self):
+        from docsrc.core import admission_classifier as classifier
+        from docsrc.core.staging import Staging
+        item=self.s.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="backfill",
+            backfill_days=180,admission_default="stage",settings={"backend":"twexapi","accounts":[
+                {"author_url":"https://x.com/Fixture","media":"none","include_thread":False}]}))
+        item=self.s.control(LOCAL_OWNER,item["id"],item["revision"],enabled=True)
+        self.s.archives.control(LOCAL_OWNER,item["id"],"https://x.com/Fixture","archive_start",
+            item["revision"],item["generation"],None,None,
+            archive_options={"method":"timeline","normal_processing":False})
+        reply=dict(tweet(),created_at=(NOW-timedelta(days=90)).isoformat(),
+                   in_reply_to="40",in_reply_to_screen_name="other")
+        data=json.dumps({"data":[reply],"has_next_page":False}).encode()
+        self.poll()
+        def read(url,*args,**kwargs):
+            return data if url==twex.PAGE else self.read(url,*args,**kwargs)
+        with patch.object(twex.network,"fetch",read):
+            for _ in range(5):
+                job=self.archive_slice()
+                if job["pending"]:
+                    break
+            self.assertEqual(job["pending"],1,job)
+            revision,config=classifier.settings(self.db,"reference")
+            classifier.configure(self.s.library,LOCAL_OWNER,"reference",revision,config)
+            for _ in range(5):
+                job=self.archive_slice()
+                if job["status"]!="running":
+                    break
+        self.assertEqual(job["status"],"completed",job)
+        self.assertEqual(job["counts"]["saved"],1,job["counts"])
+        self.assertIsNone(job["shared_backfill"])
+        self.assertEqual(len(self.s.library.list(LOCAL_OWNER)),1)
+        for table in ("stage_candidates","stage_requests","stage_payloads","admission_decisions","consumer_deliveries"):
+            self.assertIsNone(self.db.execute("SELECT 1 FROM "+table).fetchone(),table)
+        usage=Staging(self.s.library).capacity(LOCAL_OWNER)
+        self.assertEqual((usage["items"],usage["bytes"]),(0,0))
 
     def test_shared_full_archive_crosses_backfill_once(self):
         item=self.s.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="backfill",

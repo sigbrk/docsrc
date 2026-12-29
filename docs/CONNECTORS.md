@@ -1251,12 +1251,16 @@ converted backfill. Items already fetched keep their original processing rules.
 Changing classifier settings does not send queued Archive everything posts to
 review. Manual approval still sends them to the Inbox.
 
-If live polling encounters the exact X post revision already saved by a
-historical archive, Docsrc records a duplicate and skips classification.
-If the archive finishes second, the matching unattended connector item drops
-out of Staging across all sort orders. Its private evidence still counts toward
-storage limits. Changed posts, manual submissions, reviewed items and pending
-delivery work stay separate.
+When an explicit **Archive only** run takes over a pending X backfill, the
+remaining posts go directly to the Library. Live monitoring continues from
+the handoff time. A backfill converted without an explicit processing choice
+keeps its original date-based processing rules.
+
+Live polling skips classification for posts already saved by a historical
+archive with the same verified focal record. When the archive saves a post
+already waiting in Staging, it releases the redundant connector candidate and
+its private storage. Separate evidence, manual submissions, owner reviews and
+pending deliveries remain protected.
 
 If a page may require review, Set aside or a delivery copy, a full Staging
 queue holds that archive or date recovery. The source card shows **Staging
