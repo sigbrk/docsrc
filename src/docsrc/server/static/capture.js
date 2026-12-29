@@ -6096,14 +6096,25 @@ function freshnessReport(parent,item,job,open){
     }
     if(streak>1)failures.set(r,streak);
   }
-  const summary=plural(sum("missed"),"late post")+" · "+formatNumber(sum("credits"))+" est. credits";
-  quietText(parent,summary+(totals(counts)?" · Intake across all checked pages · "+totals(counts):""));
-  if(failures.size)quietText(parent,"Repeated failures · "+plural(failures.size,"source"));
-  quietText(parent,"Timeline credits only. Lookups may cost extra. Results describe this run, including any gaps still open when it ended.");
+  const stats=append(parent,"div","");stats.className="freshness-stats";
+  const metric=(label,n)=>{
+    const cell=append(stats,"div","");
+    append(cell,"span",label);
+    append(cell,"strong",formatNumber(n));
+    return cell;
+  };
+  metric("Sources",entries.length);
+  metric("Late posts",sum("missed"));
+  metric("Est. credits",sum("credits")).title="Timeline pages only. Lookups may cost extra.";
+  for(const [key,n] of Object.entries(counts))if(n)metric(humanLabel(key),n);
+  if(failures.size)metric("Repeated failures",failures.size);
   for(const [status,label] of Object.entries(sweepLabels)){
     const group=entries.filter(r=>r.status===status);
     if(!group.length)continue;
-    const detail=collapsible(parent,label+" · "+group.length);
+    const detail=append(parent,"details","");
+    const summary=append(detail,"summary","");
+    append(summary,"span",label);
+    append(summary,"strong",formatNumber(group.length));
     detail.dataset.scrollKey="freshness:"+job.id+":"+status;
     const fill=()=>{
       if(!detail.open||detail.children.length>1)return;
@@ -6123,7 +6134,7 @@ function freshnessReport(parent,item,job,open){
     detail.open=open.has(detail.dataset.scrollKey);fill();
   }
 }
-const pendingFreshness=new Set();
+const pendingFreshness=new Set(),selectedFreshnessReports=new Map();
 function bulkFreshnessButton(tools,item,open){
   const jobs=item.freshness_runs||[],job=jobs[0],actions=item.freshness_actions||{},id=item.generation;
   const active=job&&["running","paused"].includes(job.status);
@@ -6212,50 +6223,72 @@ function bulkFreshnessButton(tools,item,open){
   if(!job)return;
   const panel=document.createElement("section");tools.after(panel);
   panel.className="freshness-progress";panel.setAttribute("aria-label","Bulk freshness progress");
-  if(job){
-    const entries=Object.values(job.sources),done=entries.filter(r=>!sweepPending(r));
-    const title=append(panel,"div","");title.className="toolbar";
-    append(title,"strong",active?"Bulk freshness · "+(item.enabled?humanLabel(job.status):"Connector paused"):
-      "Last freshness run · "+humanLabel(job.status));
-    title.append(dateStamp(job.started_at,"Started "));
-    if(job.finished_at)title.append(dateStamp(job.finished_at,"Finished "));
-    if(active){
-      meter(panel,"TwexAPI · Sources settled",done.length,entries.length);
-      const current=entries.find(r=>r.status==="checking")||entries.find(r=>r.status==="continuing");
-      const waiting=job.wait+(job.next_at?" · "+absoluteDate(job.next_at):"");
-      const status=quietText(panel,job.wait?waiting:current?sweepLabels[current.status]+" "+connectorHandle({author_url:current.url})+
-        " · "+plural(current.pages,"page")+" settled":"Waiting for next source");
-      status.setAttribute("role","status");
-      const recent=append(panel,"div","");recent.className="freshness-recent";
-      for(const r of done.sort((a,b)=>b.at.localeCompare(a.at)).slice(0,3))
-        append(recent,"span",connectorHandle({author_url:r.url})+" · "+sweepLabels[r.status]);
-      const buttons=panelActions(panel);
-      for(const action of [job.status==="running"?"pause":"resume","cancel"]){
-        const label=humanLabel(action)+" checks";
-        const control=button(buttons,label,async()=>{
-          if(action==="cancel"&&!await confirmDashboardAction("Cancel remaining checks?",
-            "A request already in progress can finish. Completed results and saved cursors are kept.","Cancel checks"))return;
-          await send(action,actions.control);
-        },"quiet");
-        control.disabled=pendingFreshness.has(id)||!item.enabled&&action==="resume";
-      }
-    }else if(actions.retry)launch(title,"retry","Retry unresolved sources");
-  }
+  const selected=selectedFreshnessReports.get(id);
+  if(selected?.latest!==job.id||selected.active!==active)selectedFreshnessReports.delete(id);
+  const entries=Object.values(job.sources),done=entries.filter(r=>!sweepPending(r));
+  const title=append(panel,"div","");title.className="freshness-heading";
+  append(title,"h4",active?"Bulk freshness · "+(item.enabled?humanLabel(job.status):"Connector paused"):
+    "Last freshness run · "+humanLabel(job.status));
+  title.append(dateStamp(job.started_at,"Started "));
+  if(job.finished_at)title.append(dateStamp(job.finished_at,"Finished "));
+  if(active){
+    meter(panel,"TwexAPI · Sources settled",done.length,entries.length);
+    const current=entries.find(r=>r.status==="checking")||entries.find(r=>r.status==="continuing");
+    const waiting=job.wait+(job.next_at?" · "+absoluteDate(job.next_at):"");
+    const status=quietText(panel,job.wait?waiting:current?sweepLabels[current.status]+" "+connectorHandle({author_url:current.url})+
+      " · "+plural(current.pages,"page")+" settled":"Waiting for next source");
+    status.setAttribute("role","status");
+    const recent=append(panel,"div","");recent.className="freshness-recent";
+    for(const r of done.sort((a,b)=>b.at.localeCompare(a.at)).slice(0,3))
+      append(recent,"span",connectorHandle({author_url:r.url})+" · "+sweepLabels[r.status]);
+    const buttons=append(title,"div","");buttons.className="freshness-actions";
+    for(const action of [job.status==="running"?"pause":"resume","cancel"]){
+      const label=humanLabel(action)+" checks";
+      const control=button(buttons,label,async()=>{
+        if(action==="cancel"&&!await confirmDashboardAction("Cancel remaining checks?",
+          "A request already in progress can finish. Completed results and saved cursors are kept.","Cancel checks"))return;
+        await send(action,actions.control);
+      },"quiet");
+      control.disabled=pendingFreshness.has(id)||!item.enabled&&action==="resume";
+    }
+  }else if(actions.retry)launch(title,"retry","Retry unresolved sources");
 
-  const report=(parent,run,latest)=>{
-    const detail=collapsible(parent,(latest?"Run report":absoluteDate(run.started_at)+" · "+humanLabel(run.status))+
-      " · "+plural(Object.keys(run.sources).length,"source"));
-    detail.dataset.scrollKey="report:"+run.id;
-    const fill=()=>{if(detail.open&&detail.children.length===1)freshnessReport(detail,item,run,open);};
-    detail.ontoggle=fill;
-    detail.open=open.has(detail.dataset.scrollKey);fill();
+  const reports=append(panel,"div","");
+  const renderReport=()=>{
+    const chosen=selectedFreshnessReports.get(id)?.run;
+    const run=jobs.find(r=>r.id===chosen)||(active?job:null);
+    reports.replaceChildren();
+    if(!run)return;
+    const bar=append(reports,"div","");bar.className="freshness-heading";
+    append(bar,"h4","Run report");
+    if(jobs.length>1){
+      const picker=append(bar,"select","");
+      picker.setAttribute("aria-label","Freshness report history");
+      for(const r of jobs){
+        const name=(r===job?"Latest · ":"")+absoluteDate(r.started_at)+" · "+humanLabel(r.status);
+        picker.add(new Option(name,r.id,false,r===run));
+      }
+      picker.onchange=()=>{
+        selectedFreshnessReports.set(id,{latest:job.id,active,run:picker.value});
+        renderReport();
+      };
+    }
+    freshnessReport(reports,item,run,open);
   };
-  report(panel,job,true);
-  if(jobs.length>1){
-    const history=collapsible(panel,"Previous freshness reports · "+(jobs.length-1));
-    history.dataset.scrollKey="history:"+id;history.open=open.has(history.dataset.scrollKey);
-    for(const old of jobs.slice(1))report(history,old,false);
-  }
+  if(!active){
+    const toggle=button(title,"View report",()=>{
+      if(reports.childElementCount)selectedFreshnessReports.delete(id);
+      else selectedFreshnessReports.set(id,{latest:job.id,active,run:job.id});
+      renderReport();
+      sync();
+    },"quiet");
+    function sync(){
+      toggle.textContent=reports.childElementCount?"Close report":"View report";
+      toggle.setAttribute("aria-expanded",String(!!reports.childElementCount));
+    }
+    renderReport();
+    sync();
+  }else renderReport();
 }
 function nextTwexVerification(item,source){
   const f=source.freshness||{};

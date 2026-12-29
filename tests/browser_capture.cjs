@@ -2545,11 +2545,15 @@ async function assertArchiveHttpInspector(page,publication){
       const progressPanel=card.locator(".freshness-progress");
       await progressPanel.getByText(/Checking @/).waitFor({timeout:4000});
       assert.equal(await progressPanel.locator("progress").getAttribute("value"),"1");
+      await progressPanel.getByRole("heading",{name:"Run report"}).waitFor({timeout:3000});
+      assert.equal(await progressPanel.locator("details details").count(),0);
+      assert.equal(await progressPanel.evaluate(el=>getComputedStyle(el).borderLeftWidth),"0px");
       assert.deepEqual(bulkRequests.map(r=>r.action),["freshness_start"]);
       sweepFixture="completed";
       await page.evaluate(()=>refreshConnectors());
       await progressPanel.getByText(/Last freshness run/).waitFor({timeout:4000});
-      await progressPanel.getByText(/Run report/).click();
+      assert.equal(await progressPanel.getByRole("heading",{name:"Run report"}).count(),0);
+      await progressPanel.getByRole("button",{name:"View report"}).click();
       await progressPanel.getByText(/Missed posts recovered/).click();
       await page.evaluate(()=>refreshConnectors());
       assert.match(await progressPanel.innerText(),/3 late posts/);

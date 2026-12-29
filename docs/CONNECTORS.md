@@ -348,11 +348,12 @@ in-flight requests. Restart resumes unfinished work from committed pages.
 A provider may still bill twice if interrupted between a request and its
 durable checkpoint. Unusually quiet alone does not qualify.
 
-Above the table, **Last freshness run** shows the start and finish times.
-Expand **Run report** for outcomes by source, late posts, intake and estimated
-timeline credits. An empty check is inconclusive. Unavailable does not prove
-deletion or suspension. **Previous freshness reports** retains older results
-within the connector's recovery history limit (20 runs by default).
+Above the table, **Run report** shows live totals for late posts, intake and
+estimated timeline credits. Expand an outcome to inspect its sources. An empty
+check is inconclusive. Unavailable does not prove deletion or suspension.
+After completion, **Last freshness run** shows start and finish times.
+Choose **View report** to reopen results. Use the date selector beside
+**Run report** for older runs (20 runs retained by default).
 **Retry unresolved sources** uses only eligible unfinished or unresolved
 sources from the latest run. Starting a new run can recheck old warnings.
 

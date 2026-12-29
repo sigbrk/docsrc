@@ -37,10 +37,12 @@
 #notification-scroll:focus-visible{outline:var(--focus-ring);outline-offset:var(--focus-offset)}
 #notification-stack{display:grid;gap:8px}
 #notification-pages{display:flex;flex:none;justify-content:flex-end;gap:8px;padding:6px;border:1px solid var(--border);border-radius:9px;background:var(--surface)}
-#notice,.operation-notice{display:flex;align-items:start;gap:14px;border:1px solid var(--border-strong);border-left:3px solid var(--accent);border-radius:9px;background:var(--surface);padding:11px 12px;box-shadow:0 6px 25px #0002}
+#notice,.operation-notice{display:flex;align-items:start;gap:14px;border:1px solid var(--border-strong);border-radius:9px;background:var(--surface);padding:11px 12px;box-shadow:0 6px 25px #0002}
+.detail:not(:empty){border-left:1px solid var(--border)}
+.desk-row[aria-current=true]{box-shadow:none}
 #notice{grid-row:1}
 #notice:has(#status:empty){display:none}
-#notice.error,.operation-notice[data-state=failed]{border-left-color:var(--danger)}
+#notice.error,.operation-notice[data-state=failed]{color:var(--danger)}
 #operation-notices{grid-row:3;display:grid;gap:8px}
 #operation-notices:empty,#operation-notices:not(:has(.operation-notice:not([hidden]))){display:none}
 .operation-notice>div{flex:1;min-width:0}
@@ -49,8 +51,8 @@
 .operation-notice .meter-heading{margin:0 0 4px}
 .operation-notice .meter-heading span{display:none}
 .operation-notice .meter-heading strong{margin-left:auto}
-.operation-notice[data-state=paused]{border-left-color:var(--warn)}
-.operation-notice[data-state=completed]{border-left-color:var(--good)}
+.operation-notice[data-state=paused]{color:var(--warn)}
+.operation-notice[data-state=completed]{color:var(--good)}
 #status{margin:0;font-size:13px;overflow-wrap:anywhere}
 .stage-delivery-badges{display:contents}
 #consumer-audit,#consumer-waiting{scroll-margin-block-start:calc(var(--dashboard-inset-top) + 8px)}
@@ -453,7 +455,7 @@ button.connector-error-control[data-tone=neutral]{--danger:var(--muted);--danger
 .job-failure-detail p{margin:3px 0 5px;font-size:12px}
 .job-failure-detail .muted{font-size:11px}
 .job-identifier{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;overflow-wrap:anywhere}
-.manual-run-status .job-failure-detail{padding:10px 12px;margin:10px 0;border-left:3px solid var(--danger);background:var(--surface-2)}
+.manual-run-status .job-failure-detail{padding:10px 12px;margin:10px 0;background:var(--surface-2)}
 .manual-run-status .job-failure-detail>strong{font-size:13px}
 .manual-run-status .job-failure-detail>p:not(.muted){font-size:13px}
 #index-history td:last-child,#index-recent td:last-child{min-width:230px}
@@ -1280,7 +1282,7 @@ time:is([data-relative="compact"],[data-relative="slot"]){white-space:nowrap;fon
 #connector-list .author-filter-bar{gap:5px;margin:8px 0 12px}
 #connector-list .author-filter-bar button{font-size:11.5px;min-height:29px;padding:4px 6px}
 #connector-list .author-filter-bar .author-filter-count{font-size:11px}
-#connector-list .monitor-alert{color:var(--warn);border-left:2px solid;padding:4px 12px}
+#connector-list .monitor-alert{color:var(--warn);padding:4px 0}
 .monitor-table,.monitor-table .desk-grid{min-width:0;max-width:100%;font-variant-numeric:tabular-nums}
 .monitor-table .desk-tools{margin-bottom:10px}
 .timeline-switches{container:switches / inline-size;margin:0 0 16px;border-block:1px solid var(--border);font-size:12px;font-variant-numeric:tabular-nums}
@@ -1320,13 +1322,23 @@ time:is([data-relative="compact"],[data-relative="slot"]){white-space:nowrap;fon
   .timeline-switches .switch-total{border-top:1px solid var(--border)}
   .timeline-switches .switch-total button{width:100%}
 }
-.freshness-progress{margin-bottom:12px;padding:12px 14px;background:var(--surface-2);border:1px solid var(--border);border-inline-start:3px solid var(--accent);border-radius:8px;overflow-wrap:anywhere}
-.freshness-progress .meter{margin:0 0 8px}
-.freshness-progress strong,.freshness-recent{font-size:12px;line-height:1.6}
-.freshness-recent{display:flex;flex-wrap:wrap;gap:2px 16px;min-height:1.6em}
-.freshness-progress button{margin-top:6px}
-.freshness-progress details{margin-top:6px}
-.freshness-progress .toolbar{font-size:12px;gap:6px 14px}
+.freshness-progress{margin-bottom:14px;padding-block:6px;border-block:1px solid var(--border);overflow-wrap:anywhere;font-size:12px;font-variant-numeric:tabular-nums}
+.freshness-heading,.freshness-actions,.freshness-recent,.freshness-stats{display:flex;align-items:center;flex-wrap:wrap;gap:6px 12px}
+.freshness-heading{padding:6px 0;color:var(--muted)}
+.freshness-heading h4{font-size:14px;margin:0;color:var(--text)}
+.freshness-heading select{max-width:100%;margin-left:auto}
+.freshness-heading button:first-of-type,.freshness-actions{margin-left:auto}
+.freshness-progress .meter{margin:4px 0}
+.freshness-progress [role=status]{margin:6px 0;color:var(--text)}
+.freshness-recent{gap:4px 18px;color:var(--muted);margin-bottom:10px}
+.freshness-stats{gap:8px 28px;padding:8px 10px;background:var(--surface-2);color:var(--muted)}
+.freshness-stats strong{display:block;color:var(--text);font-size:14px}
+.freshness-progress details{margin:0;border:0;border-top:1px solid var(--border);background:none;padding:0;border-radius:0}
+#dashboard .freshness-progress details>summary{padding:6px 10px;min-height:32px;background:none;font-size:12px;font-weight:500;border:0}
+#dashboard .freshness-progress details>summary:hover{background:var(--surface-2)}
+.freshness-progress summary strong{margin-left:auto}
+.freshness-progress .freshness-source button{border:0;background:none;color:var(--accent)}
+@media(max-width:640px){.freshness-heading .freshness-actions{width:100%;margin:0}.freshness-heading button:first-of-type{margin:0}}
 .freshness-source{display:flex;align-items:baseline;flex-wrap:wrap;gap:4px 10px;font-size:12px;padding:4px 0;border-top:1px solid var(--border)}
 .freshness-source time{margin-left:auto;color:var(--muted)}
 .posting-pattern{display:grid;grid-template-columns:repeat(24,minmax(0,1fr));gap:2px;margin:8px 2px 26px}
@@ -1516,7 +1528,7 @@ time:is([data-relative="compact"],[data-relative="slot"]){white-space:nowrap;fon
    These insets belong to Docsrc's overview, source inspector and queue reader. */
 :root[data-dashboard-layout="console"]{
   & #connector-list .monitor-alert{
-    align-items:start;gap:0 1ch;padding:0 1ch;border:0;box-shadow:inset 2px 0 var(--warn);overflow-wrap:anywhere;
+    align-items:start;gap:0 1ch;padding:0 1ch;border:0;overflow-wrap:anywhere;
   }
   & #connector-list .monitor-alert button{
     min-block-size:var(--console-control);padding:0 1ch;border:0;
