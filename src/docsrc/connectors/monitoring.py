@@ -10,9 +10,13 @@ from docsrc.acquisition.tweet_timeline import canonical_author
 from docsrc.core.admission_policy import legacy_override
 from .base import ScheduleDefinition
 from .twitter import TwitterAccount, TwitterSettings
+from .youtube import YouTubeChannel, YouTubeSettings, channel_key
 
 
 class TwitterAuthorMonitoring:
+    def key(self, handle):
+        return canonical_author("https://x.com/"+handle)
+
     def inspect(self, definition, handle, defaults, priority=None):
         url="https://x.com/"+handle
         key=canonical_author(url)
@@ -68,7 +72,49 @@ class TwitterAuthorMonitoring:
         return definition.model_copy(update={"settings":updated.model_dump(mode="json")})
 
 
-AUTHOR_ADAPTERS={"twitter":TwitterAuthorMonitoring()}
+class ChannelLookupFailed(ValueError):
+    """Safe diagnosis when a public handle could not be verified."""
+
+
+class YouTubeChannelMonitoring:
+    def key(self, handle):
+        return channel_key(handle)
+
+    def inspect(self, definition, handle, defaults, priority=None):
+        config=YouTubeSettings.model_validate(definition.settings) if definition else None
+        parent=definition.resolve_policy(defaults,priority) if definition else defaults
+        channel=next((a for a in config.channels if a.channel_id==handle),None) if config else None
+        monitored=channel is not None
+        if channel is None:
+            channel=YouTubeChannel(channel_id=handle,initial_mode="from_now")
+        elif channel.policy is None and channel.admission is not None:
+            channel=channel.model_copy(update={"policy":legacy_override(channel.admission),"admission":None})
+        bounds=config or YouTubeSettings(channels=[channel])
+        return {"monitored":monitored,"account":channel.model_dump(mode="json"),
+                "parent_policy":parent.model_dump(exclude={"classifier"}),
+                "default_language":bounds.language,"min_interval_seconds":bounds.min_interval_seconds,
+                "max_interval_seconds":bounds.max_interval_seconds}
+
+    def upsert(self, collection, definition, handle, raw):
+        channel=YouTubeChannel.model_validate(raw)
+        if channel.channel_id!=handle:
+            raise ValueError("channel identity does not match the selected profile")
+        if definition is None:
+            return ScheduleDefinition(collection=collection,kind="youtube",
+                settings=YouTubeSettings(channels=[channel]).model_dump(mode="json"))
+        config=YouTubeSettings.model_validate(definition.settings)
+        channels=list(config.channels)
+        for i,old in enumerate(channels):
+            if old.channel_id==handle:
+                channels[i]=channel
+                break
+        else:
+            channels.append(channel)
+        updated=YouTubeSettings.model_validate({**config.model_dump(),"channels":channels})
+        return definition.model_copy(update={"settings":updated.model_dump(mode="json")})
+
+
+AUTHOR_ADAPTERS={"twitter":TwitterAuthorMonitoring(),"youtube":YouTubeChannelMonitoring()}
 
 
 def author_adapter(kind):

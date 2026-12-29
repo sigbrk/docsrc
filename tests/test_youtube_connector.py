@@ -116,6 +116,23 @@ class YouTubeTest(unittest.TestCase):
             self.assertEqual(lookup.call_count,2)
             self.assertEqual(endpoint_profiles(db,"reference"),saved)
 
+    def test_first_monitored_channel_starts_polling_from_now(self):
+        from docsrc.server.auth import Credentials
+        self.raw[A]=feed(A,[(ONE,NOW-timedelta(days=1))])
+        with open_installation(self.state) as (installation,db):
+            scheduler=Scheduler(Library(installation,db),get=self.get,clock=lambda:self.now)
+            trusted=Credentials(db).trusted_capture().actor
+            view=scheduler.monitoring_author(trusted,"reference","youtube",A)
+            saved=scheduler.save_monitoring_author(trusted,"reference","youtube",A,
+                generation=view["generation"],revision=view["revision"],account=view["account"])
+            self.assertTrue(saved["connector_enabled"])
+            self.assertTrue(saved["monitored"])
+            self.assertEqual(saved["account"]["initial_mode"],"from_now")
+            result=scheduler.poll(LOCAL_OWNER,"reference-youtube")
+            self.assertEqual(self.calls,[A])
+            self.assertIsNone(result["error_code"])
+            self.assertEqual(result["counts"],{"replayed":0})
+
     def test_verified_feed_title_survives_handle_only_refresh(self):
         from docsrc.core.source_directory import save_endpoint_profile, endpoint_profiles
         self.raw[A]=feed(A,[]).replace(b"</feed>",b"<title>Fixture Channel</title></feed>")

@@ -45,6 +45,11 @@ from docsrc.core.models import DocumentIdentity, DocumentMetadata, DocumentPacke
 with open_installation(Path(argv[1])) as (installation,db):
     lib=Library(installation,db)
     actor=local_collection_actor(db,"finance")
+    # A paused list exercises real configuration without scheduling provider reads.
+    from docsrc.connectors.base import ScheduleDefinition
+    from docsrc.connectors.scheduler import Scheduler
+    Scheduler(lib).configure(local_collection_actor(db,"biology"),ScheduleDefinition(
+        collection="biology",kind="youtube",settings={"channels":[{"channel_id":"UC"+"b"*22}]}))
     subscription=delivery.create_subscription(lib,actor,"finance","fixture-tweets","from_now")["id"]
     packet=DocumentPacket(DocumentIdentity("tweet_status","12345"),
         DocumentMetadata("Synthetic reference","https://x.com/fixture/status/12345"),
@@ -83,6 +88,20 @@ from docsrc.acquisition.tweet_fetch import TweetUnavailable
 from docsrc.core import intake
 from docsrc.core.models import DocumentIdentity, DocumentMetadata, DocumentPacket, Provenance
 from docsrc.server.runtime import serve
+
+from docsrc.acquisition import media_native
+from docsrc.core.commands import CoreError
+channel_attempts=0
+def channel_metadata(target):
+    global channel_attempts
+    if target=="UC"+"b"*22:
+        return {"channel_id":target,"channel":"Existing fixture"}
+    assert target=="https://www.youtube.com/@Creator"
+    channel_attempts+=1
+    if channel_attempts==1:
+        raise CoreError("Synthetic channel lookup failure")
+    return {"channel_id":"UC"+"A"*22,"channel":"Creator","uploader_id":"@Creator"}
+media_native._youtube_channel_metadata=channel_metadata
 
 state = Path(argv[1])
 png = b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aA3sAAAAASUVORK5CYII=")
@@ -692,6 +711,37 @@ serve(state, 0)
    <a href="/example/status/46"><time>Dec 1</time></a><div data-testid="tweetText">The post from Firefox.</div></article>`,
    {notice:"Visible X post saved. Native retrieval was unavailable."});
   assert.equal(visiblePost.snapshot.content,"The post from Firefox.");
+  const beforeChannel=biologyCaptures.length;
+  tabUrl="https://www.youtube.com/@Creator/videos?view=0";
+  tabTitle="Creator - YouTube";
+  await page.reload();
+  await page.locator("#monitorRetry").waitFor();
+  assert.match(await page.locator("#monitorStatus").innerText(),/resolve the YouTube channel/);
+  assert.equal(await page.locator("#captureActions").isVisible(),false);
+  await page.locator("#monitorRetry").click();
+  const follow=page.getByRole("button",{name:"Monitor channel",exact:true});
+  await follow.waitFor();
+  assert.equal(await page.locator("#pageTitle").innerText(),"Creator");
+  assert.equal(await page.getByLabel("Include author thread").count(),0);
+  assert.equal(await page.getByRole("group",{name:"Replies"}).count(),0);
+  const channelLanguage=page.getByLabel("Caption language override");
+  await channelLanguage.fill("fr");
+  await page.getByLabel("Monitoring reason (used by classifier)").fill("New research uploads");
+  // A changed tab must not save another channel’s draft.
+  tabUrl="https://www.youtube.com/@Other";
+  await follow.click();
+  await page.locator("#monitorStatus").filter({hasText:"The active page changed"}).waitFor();
+  tabUrl="https://www.youtube.com/@Creator";
+  await follow.click();
+  await page.locator("#monitorStatus").filter({hasText:"Saved. Connector remains paused."}).waitFor();
+  tabUrl="https://m.youtube.com/channel/UC"+"A".repeat(22)+"/shorts";
+  await page.reload();
+  await page.getByRole("button",{name:"Save changes",exact:true}).waitFor();
+  assert.equal(await channelLanguage.inputValue(),"fr");
+  assert.equal(await page.getByLabel("Monitoring reason (used by classifier)").inputValue(),"New research uploads");
+  assert.equal(await page.locator("#monitorBadge").innerText(),"Paused");
+  assert.equal(biologyCaptures.length,beforeChannel);
+  tabTitle="Synthetic reference";
   const video=await captureAutomatic("https://youtu.be/abcdefghijk","<main><h1>Video fixture</h1><p>Visible player text</p></main>");
   assert.equal(video.capture_intent,"link_only");
   assert.equal(video.acquisition_policy,"server_if_allowed");

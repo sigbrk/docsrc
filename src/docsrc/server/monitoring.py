@@ -9,3 +9,9 @@ class AuthorEdit(BaseModel):
     # The route bounds request bytes. The connector validates the complete
     # account schema, including unknown keys, after checking the revision.
     account: dict[str,JsonValue]
+
+
+class ChannelMonitoring(BaseModel):
+    model_config=ConfigDict(extra="forbid",strict=True)
+    locator: str=Field(min_length=1,max_length=2048)
+    edit: AuthorEdit | None

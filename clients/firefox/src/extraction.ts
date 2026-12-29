@@ -395,7 +395,7 @@ export async function extract(target: Target, mode: Mode, sensitivity: string, l
     const tab = await browser.tabs.get(target.tabId);
     if (tab.incognito || !tab.url || await tabLocator(tab) !== target.url)
         throw Error('Selected tab navigated or closed. Reopen capture.');
-    if (monitorProfile(target.url)) throw Error('Open Docsrc on the author profile to monitor it, or open an individual post to capture it.');
+    if (monitorProfile(target.url)) throw Error('Open Docsrc to monitor this source, or open an individual post or video to capture it.');
     const base = locatorObservation(target.url, target.title, target.privateSignals === true);
     const selected = mode === 'selection';
     const profile = base.profile_hint;

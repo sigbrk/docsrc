@@ -145,18 +145,94 @@ function restoreField(field:EditorField,value:string|boolean):boolean {
     }
     return true;
 }
+function twitterControls(m:Extract<Monitoring,{kind:'twitter'}>,discovery:HTMLElement,checks:HTMLElement,initialFields:HTMLElement){
+    const a=m.account;
+    const thread=box(checks,'Include author thread',a.include_thread);
+    const reposts=box(checks,'Include reposts',a.include_reposts??false);
+    const timing=el('div');discovery.append(timing);
+    const selectedTier=a.poll_tier??(a.priority?'high':'standard');
+    const atHighLimit=selectedTier!=='high'&&m.priority_count>=m.priority_author_limit;
+    const tier=optionField(m.monitored?timing:initialFields,'Polling tier',
+        [['high','High',atHighLimit],['standard','Standard'],['low','Low',a.poll_tier===undefined]],selectedTier);
+    if(atHighLimit)tier.title='Connector High tier limit reached.';
+    const poll=number(timing,'Author poll override (minutes)',a.poll_interval_seconds==null?null:a.poll_interval_seconds/60,m.min_interval_seconds/60,m.max_interval_seconds/60,'any');
+    poll.placeholder='Automatic';
+    const mediaFields=el('div');discovery.append(mediaFields);
+    const media=optionField(mediaFields,'Download media',mediaOptions,a.media,labelFor(mediaOptions,m.default_media));
+    const replies=optionField(mediaFields,'Replies',[['selective','Selective'],['normal','Normal'],['disabled','Disabled']],a.include_replies?(a.reply_criteria??'selective'):'disabled');
+    let preferred=a.reply_criteria??'selective',archiveAll:boolean|undefined;
+    const updateReplies=(all:boolean)=>{
+        if(archiveAll===all)return;
+        const replyValue=choiceValue(replies);
+        const on=replyValue!=='disabled';
+        if(archiveAll===false&&on)preferred=replyValue==='normal'?'normal':'selective';
+        archiveAll=all;
+        const choices:Choice[]=all?[['normal','Yes'],['disabled','No']]:[['selective','Selective'],['normal','Normal'],['disabled','Disabled']];
+        setChoices(replies,choices,on?(all?'normal':preferred):'disabled');
+    };
+    replies.addEventListener('change',()=>{const value=choiceValue(replies);if(!archiveAll&&value!=='disabled')preferred=value==='normal'?'normal':'selective';});
+    const limits=el('div','','two');discovery.append(limits);
+    const image=number(limits,'Max image size (MiB)',a.image_max_bytes/1048576,1/1048576,25,'any');
+    const video=number(limits,'Max video size (MiB)',a.video_max_bytes/1048576,1/1048576,25,'any');
+    image.required=true;video.required=true;
+    const updateMedia=()=>{
+        const mode=choiceValue(media)||m.default_media;
+        for(const [field,show,original] of [[image,['images','all'].includes(mode),a.image_max_bytes],[video,['videos','all'].includes(mode),a.video_max_bytes]] as const){
+            if(!show&&!field.validity.valid)field.value=String(original/1048576);
+            field.disabled=!show;field.parentElement!.hidden=!show;
+        }
+        limits.hidden=image.disabled&&video.disabled;
+    };
+    media.onchange=updateMedia;updateMedia();
+    return {
+        fields:{thread,reposts,tier,poll,media,image,video},
+        updateReplies,
+        draft:()=>({includeReplies:choiceValue(replies)!=='disabled',replyCriteria:preferred}),
+        restore:(changes:DraftValues,original:DraftValues)=>{
+            if(changes.replyCriteria==='selective'||changes.replyCriteria==='normal')preferred=changes.replyCriteria;
+            choose(replies,(changes.includeReplies??original.includeReplies)?archiveAll?'normal':preferred:'disabled');
+        },
+        read:()=>{
+            const tierValue=choiceValue(tier);
+            return {...a,priority:tierValue==='high',...(a.poll_tier===undefined?{}:{poll_tier:tierValue as PollTier}),
+                media:optional(choiceValue(media)),include_replies:choiceValue(replies)!=='disabled',reply_criteria:preferred,
+                include_thread:thread.checked,include_reposts:reposts.checked,
+                poll_interval_seconds:poll.value?Math.round(Number(poll.value)*60):null,
+                image_max_bytes:Math.round(Number(image.value)*1048576),video_max_bytes:Math.round(Number(video.value)*1048576)};
+        },
+    };
+}
+
+function channelControls(m:Extract<Monitoring,{kind:'youtube'}>,discovery:HTMLElement,checks:HTMLElement){
+    const a=m.account;
+    const priority=box(checks,'Priority monitoring',a.priority);
+    const poll=number(discovery,'Channel poll override (hours)',a.poll_interval_seconds==null?null:a.poll_interval_seconds/3600,
+        m.min_interval_seconds/3600,m.max_interval_seconds/3600,'any');
+    poll.placeholder='Automatic';
+    const language=field(discovery,'Caption language override',el('input'),'Language code such as en or fr-CA');
+    language.maxLength=32;
+    language.value=a.language??'';
+    language.placeholder='Inherit · '+m.default_language;
+    return {
+        fields:{priority,poll,language},
+        read:()=>({...a,priority:priority.checked,language:language.value.trim()||null,
+            poll_interval_seconds:poll.value?Math.round(Number(poll.value)*3600):null}),
+    };
+}
+
 function renderForm(m:Monitoring,form:HTMLFormElement,storageKey:string,draft:AuthorDraft|undefined,
                     onSave:(account:Account)=>Promise<void>) {
     form.replaceChildren();
     const formEpoch=epoch;
     const a=m.account,p=a.policy,r=p?.classifier??{};
-    const subject=a.author_url;
+    const channel=m.kind==='youtube';
+    const subject=channel?m.locator:m.account.author_url;
     const combined=[...new Set([a.monitoring_reason,r.research_interests].map(s=>s?.trim()).filter(Boolean))].join('\n\n');
     const researchPriority=a.research_priority===undefined?null:optionField(form,'Research priority',
         Object.entries(researchPriorities),a.research_priority??'standard');
     if(researchPriority)researchPriority.title='Shared across this source’s connectors and included in new delivery events.';
     const reason=textarea(form,'Monitoring reason (used by classifier)',combined,2048);
-    reason.placeholder='Why this author matters to this collection';
+    reason.placeholder=channel?'Why this channel matters to this collection':'Why this author matters to this collection';
     reason.title='Shared by all platforms linked to this source.';
     let sourceIdentity=a.source_identity??null;
     let source:HTMLSelectElement|undefined;
@@ -174,74 +250,42 @@ function renderForm(m:Monitoring,form:HTMLFormElement,storageKey:string,draft:Au
     const validateReason=()=>reason.setCustomValidity(reason.value.length>2048?'Shorten the monitoring reason to 2,048 characters.':'');
     reason.addEventListener('input',validateReason);validateReason();
     const initialFields=el('div');
-    if(!m.monitored)form.append(initialFields);
-    const origin=originEditor(form,a.discovery_context);
+    if(!channel&&!m.monitored)form.append(initialFields);
+    const origin=channel?null:originEditor(form,m.account.discovery_context);
     const policy=formSection(form,'Admission policy');
     const admission=optionField(policy,'Processing',processing,p?.admission??null,labelFor(processing,m.parent_policy.admission));
     const archive=optionField(policy,'Archive policy',archives,p?.archive??null,labelFor(archives,m.parent_policy.archive));
-    const classifierNotice=el('p','Admission classifier is off for this collection. Posts that need classification go to Staging. Enable it in the dashboard’s Classifier settings.','hint monitor-classifier-warning');
+    const classifierNotice=el('p','Admission classifier is off for this collection. Items that need classification go to Staging. Enable it in the dashboard’s Classifier settings.','hint monitor-classifier-warning');
     classifierNotice.setAttribute('role','status');policy.append(classifierNotice);
     const delivery=optionField(policy,'Allow delivery',deliveries,p?.delivery_enabled==null?null:String(p.delivery_enabled),labelFor(deliveries,m.parent_policy.delivery_enabled));
     const criteriaPanel=formSection(form,'Classification criteria');
     const classifiers=el('fieldset');classifiers.className='monitor-criteria';criteriaPanel.append(classifiers);classifiers.append(el('p','Optional additions to collection and connector criteria.','hint'));
     const rubrics=criteria.map(([key,label])=>[key,textarea(classifiers,label,r[key]??'',4096)] as const);
     const examples=groups.map(group=>[group[0],exampleEditor(classifiers,group,r[group[0]]??[],keepDraft)] as const);
-    const discovery=formSection(form,'Polling and media');
+    const discovery=formSection(form,channel?'Polling and captions':'Polling and media');
     const checks=el('div','','checks');discovery.append(checks);
-    const enabled=box(checks,'Monitor this author',a.enabled);
-    const thread=box(checks,'Include author thread',a.include_thread);
-    const reposts=box(checks,'Include reposts',a.include_reposts??false);
-    const timing=el('div');discovery.append(timing);
-    const selectedTier=a.poll_tier??(a.priority?'high':'standard');
-    const atHighLimit=selectedTier!=='high'&&m.priority_count>=m.priority_author_limit;
-    const tier=optionField(m.monitored?timing:initialFields,'Polling tier',
-        [['high','High',atHighLimit],['standard','Standard'],['low','Low',a.poll_tier===undefined]],selectedTier);
-    if(atHighLimit)tier.title='Connector High tier limit reached.';
-    const poll=number(timing,'Author poll override (minutes)',a.poll_interval_seconds==null?null:a.poll_interval_seconds/60,m.min_interval_seconds/60,m.max_interval_seconds/60,'any');
-    poll.placeholder='Automatic';
-    const mediaFields=el('div');discovery.append(mediaFields);
-    const media=optionField(mediaFields,'Download media',mediaOptions,a.media,labelFor(mediaOptions,m.default_media));
-    const replies=optionField(mediaFields,'Replies',[['selective','Selective'],['normal','Normal'],['disabled','Disabled']],a.include_replies?(a.reply_criteria??'selective'):'disabled');
-    let preferred=a.reply_criteria??'selective',archiveAll:boolean|undefined;
+    const enabled=box(checks,channel?'Monitor this channel':'Monitor this author',a.enabled);
+    const controls=channel?channelControls(m,discovery,checks):twitterControls(m,discovery,checks,initialFields);
+    const twitter='updateReplies' in controls?controls:null;
     const updateCriteria=()=>{
         const all=(choiceValue(archive)||m.parent_policy.archive)==='all';
         classifierNotice.hidden=all||m.classifier_enabled!==false;
         criteriaPanel.hidden=all;classifiers.disabled=all;
-        if(archiveAll===all)return;
-        const replyValue=choiceValue(replies);
-        const on=replyValue!=='disabled';
-        if(archiveAll===false&&on)preferred=replyValue==='normal'?'normal':'selective';
-        archiveAll=all;
-        const choices:Choice[]=all?[['normal','Yes'],['disabled','No']]:[['selective','Selective'],['normal','Normal'],['disabled','Disabled']];
-        setChoices(replies,choices,on?(all?'normal':preferred):'disabled');
+        twitter?.updateReplies(all);
     };
-    replies.addEventListener('change',()=>{const value=choiceValue(replies);if(!archiveAll&&value!=='disabled')preferred=value==='normal'?'normal':'selective';});
     archive.onchange=updateCriteria;updateCriteria();
-    const limits=el('div','','two');discovery.append(limits);
-    const image=number(limits,'Max image size (MiB)',a.image_max_bytes/1048576,1/1048576,25,'any');
-    const video=number(limits,'Max video size (MiB)',a.video_max_bytes/1048576,1/1048576,25,'any');
-    image.required=true;video.required=true;
-    const updateMedia=()=>{
-        const mode=choiceValue(media)||m.default_media;
-        for(const [field,show,original] of [[image,['images','all'].includes(mode),a.image_max_bytes],[video,['videos','all'].includes(mode),a.video_max_bytes]] as const){
-            if(!show&&!field.validity.valid)field.value=String(original/1048576);
-            field.disabled=!show;field.parentElement!.hidden=!show;
-        }
-        limits.hidden=image.disabled&&video.disabled;
-    };
-    media.onchange=updateMedia;updateMedia();
-    const submitLabel=m.monitored?'Save changes':'Monitor author';
+    const submitLabel=m.monitored?'Save changes':channel?'Monitor channel':'Monitor author';
     const submit=el('button',submitLabel,'primary');
     submit.type='submit';submit.setAttribute('form',form.id);
     $('monitorPrimary').replaceChildren(submit);
     const fields:Record<string,EditorField>={
         ...(source?{source}:{}),...(researchPriority?{researchPriority}:{}),reason,
-        ...origin.fields,admission,archive,delivery,...Object.fromEntries(rubrics),
-        enabled,thread,reposts,tier,poll,media,image,video,
+        ...origin?.fields,admission,archive,delivery,...Object.fromEntries(rubrics),
+        enabled,...controls.fields,
     };
     const readDraft=():DraftValues=>({
         ...Object.fromEntries(Object.entries(fields).map(([key,field])=>[key,fieldValue(field)])),
-        originPost:origin.hasPost(),includeReplies:choiceValue(replies)!=='disabled',replyCriteria:preferred,
+        ...(origin?{originPost:origin.hasPost()}:{}),...twitter?.draft(),
         ...Object.fromEntries(examples.map(([key,editor])=>[key,editor.read()])),
     });
     const original=readDraft();
@@ -260,27 +304,26 @@ function renderForm(m:Monitoring,form:HTMLFormElement,storageKey:string,draft:Au
         const operation=Object.keys(changes).length
             ? browser.storage.session.set({[storageKey]:{revision:revision(),changes}})
             : browser.storage.session.remove(storageKey);
-        void operation.catch(e=>{if(formEpoch===epoch)setStatus(failure('Keep author draft',e,subject,'Leave the popup open until you save these edits.'));});
+        void operation.catch(e=>{if(formEpoch===epoch)setStatus(failure('Keep monitoring draft',e,subject,'Leave the popup open until you save these edits.'));});
     }
     if(draft){
         const changes=draft.changes;
         const requestedSource=changes.source;
         let unavailable=!source&&typeof requestedSource==='string'
             && requestedSource!==sourceIdentity?.id&&(requestedSource!==''||!m.monitored);
-        if(changes.originPost===false)origin.clearPost();
+        if(changes.originPost===false)origin?.clearPost();
         for(const [key,field] of Object.entries(fields)){
             const value=changes[key];
             if(typeof value==='string'||typeof value==='boolean')unavailable=!restoreField(field,value)||unavailable;
         }
-        if(changes.replyCriteria==='selective'||changes.replyCriteria==='normal')preferred=changes.replyCriteria;
-        choose(replies,(changes.includeReplies??original.includeReplies)?archiveAll?'normal':preferred:'disabled');
+        twitter?.restore(changes,original);
         for(const [key,editor] of examples){
             const value=changes[key];
             if(Array.isArray(value))editor.restore(value);
         }
         if(unavailable||Object.keys(changedFields()).length){
             setStatus(unavailable?'Some choices in your draft are no longer available. Review the settings before saving.':
-                draft.revision!==revision()?'Server settings changed. Review your restored draft before saving.':'Unsaved author edits restored.');
+                draft.revision!==revision()?'Server settings changed. Review your restored draft before saving.':channel?'Unsaved channel edits restored.':'Unsaved author edits restored.');
         }else keepDraft();
     }
     const savesOnChange=(target:EventTarget|null)=>target instanceof HTMLSelectElement||
@@ -302,19 +345,17 @@ function renderForm(m:Monitoring,form:HTMLFormElement,storageKey:string,draft:Au
                     return {...example,horizon:example.time_sensitivity==='time_sensitive'?example.horizon:null};
                 });
             }
-            const tierValue=choiceValue(tier),deliveryValue=choiceValue(delivery);
-            const account:Account={...a,admission:null,enabled:enabled.checked,priority:tierValue==='high',
-                ...(a.poll_tier===undefined?{}:{poll_tier:tierValue as PollTier}),monitoring_reason:reason.value,source_identity:sourceIdentity,
+            const deliveryValue=choiceValue(delivery);
+            const account:Account={...controls.read(),admission:null,enabled:enabled.checked,
+                monitoring_reason:reason.value,source_identity:sourceIdentity,
                 ...(researchPriority?{research_priority:choiceValue(researchPriority) as ResearchPriority}:{}),
-                discovery_context:origin.read(),media:optional(choiceValue(media)),include_replies:choiceValue(replies)!=='disabled',reply_criteria:preferred,include_thread:thread.checked,include_reposts:reposts.checked,
-                poll_interval_seconds:poll.value?Math.round(Number(poll.value)*60):null,
-                image_max_bytes:Math.round(Number(image.value)*1048576),video_max_bytes:Math.round(Number(video.value)*1048576),
+                ...(origin?{discovery_context:origin.read()}:{}),
                 initial_mode:m.monitored?a.initial_mode:'from_now',
                 backfill_days:m.monitored?a.backfill_days:null,
                 policy:{admission:optional(choiceValue(admission)),archive:optional(choiceValue(archive)),delivery_enabled:deliveryValue===''?null:deliveryValue==='true',classifier}};
             form.inert=true;submit.disabled=true;
             submit.textContent='Saving…';await onSave(account);
-        } catch(e){if(formEpoch===epoch)setStatus(failure(submitLabel,e,subject,'Review the author settings, then try again.'));} finally{
+        } catch(e){if(formEpoch===epoch)setStatus(failure(submitLabel,e,subject,'Review the settings, then try again.'));} finally{
             if(formEpoch===epoch) form.inert=false;
             submit.disabled=false;submit.textContent=submitLabel;
         }
@@ -335,9 +376,8 @@ function showBadge(m?:Monitoring){
 function status(m:Monitoring){
     return m.queued?'Settings queued for the current poll to finish.':m.monitored&&m.connector_enabled===false?'Connector paused.':'';
 }
-function edit(m:Monitoring,mark:number,draft?:AuthorDraft){
+function edit(m:Monitoring,mark:number,boundKey:string,draft?:AuthorDraft){
     const boundArgs={...args};
-    const boundKey=storageKey;
     hide('monitorForm',false);form().inert=false;
     renderForm(m,form(),boundKey,draft,async account=>{
         const result=await call<Monitoring>('saveAuthor',{...boundArgs,generation:m.generation,revision:m.revision,account});
@@ -345,41 +385,45 @@ function edit(m:Monitoring,mark:number,draft?:AuthorDraft){
         await browser.storage.session.remove(boundKey).catch(()=>{});
         if(mark!==epoch)return;
         showBadge(result);
-        edit(result,mark);
-        setStatus(result.queued?'Saved. Changes will apply after the current poll.':result.connector_enabled===false?'Saved. Connector remains paused.':'Author settings saved.');
+        edit(result,mark,boundKey);
+        setStatus(result.queued?'Saved. Changes will apply after the current poll.':result.connector_enabled===false?'Saved. Connector remains paused.':result.kind==='youtube'?'Channel settings saved.':'Author settings saved.');
     });
 }
 async function load(mark:number){
     $('monitorPrimary').replaceChildren();
     hide('monitorRetry',true);hide('monitorForm',true);setStatus('Checking monitoring…');
     try{
-        const boundKey=storageKey;
-        const [m,entries]=await Promise.all([
-            call<Monitoring>('inspectAuthor',args),
-            browser.storage.session.get(boundKey).catch(()=>({} as Record<string,unknown>)),
-        ]);
+        const m=await call<Monitoring>('inspectAuthor',args);
         if(mark!==epoch)return;
-        showBadge(m);setStatus(status(m));edit(m,mark,entries[boundKey] as AuthorDraft|undefined);
-    } catch(e){if(mark===epoch){setStatus(failure('Load author monitoring',e,typeof args.authorUrl==='string'?args.authorUrl:$('sourceLabel').textContent||undefined,
+        const boundKey=m.kind==='youtube'?storageKey+':'+m.account.channel_id:storageKey;
+        const entries=await browser.storage.session.get(boundKey).catch(()=>({} as Record<string,unknown>));
+        if(mark!==epoch)return;
+        showBadge(m);setStatus(status(m));edit(m,mark,boundKey,entries[boundKey] as AuthorDraft|undefined);
+    } catch(e){if(mark===epoch){setStatus(failure(monitorProfile(String(args.authorUrl))?.kind==='youtube'?'Load channel monitoring':'Load author monitoring',e,typeof args.authorUrl==='string'?args.authorUrl:$('sourceLabel').textContent||undefined,
         'Check the selected collection and use Retry monitoring.'));hide('monitorRetry',false);}}
 }
 export function syncMonitoring(s:ViewState,target:Target){
     const p=monitorProfile(target.url);
-    const next=p?[s.viewBinding,s.connected,s.capabilities?.authorMonitoring,s.options?.authentication,
+    const channel=p?.kind==='youtube';
+    const supported=channel?s.capabilities?.youtubeMonitoring:s.capabilities?.authorMonitoring;
+    const next=p?[s.viewBinding,s.connected,supported,s.options?.authentication,
         p.url,target.tabId,!!target.linkTarget,location.hash].join('|'):'';
     if(next===key)return;
     key=next;epoch++;form().replaceChildren();form().inert=false;$('monitorPrimary').replaceChildren();
     hide('monitorForm',true);hide('monitorRetry',true);setStatus('');showBadge();
     if(!p||!s.connected)return;
     if(target.linkTarget||location.hash){
-        setStatus('Open this author’s profile and click Docsrc in the browser toolbar to monitor it.');return;
+        setStatus(channel?'Open this channel and click Docsrc in the browser toolbar to monitor it.':'Open this author’s profile and click Docsrc in the browser toolbar to monitor it.');return;
     }
-    if(!s.viewBinding){setStatus('Select a collection to monitor this author.');return;}
-    if(!s.capabilities?.authorMonitoring){
+    if(!s.viewBinding){setStatus('Select a collection to start monitoring.');return;}
+    if(!supported){
+        if(channel){
+            setStatus(s.options?.authentication==='required'?'Channel monitoring requires a trusted server.':'Update and restart the Docsrc server to monitor YouTube channels.');return;
+        }
         setStatus(s.options?.authentication==='required'?'Author monitoring requires a trusted server.':'Update the Docsrc server to edit author monitoring.');return;
     }
     args={profileId:s.activeProfile,viewBinding:s.viewBinding,tabId:target.tabId,authorUrl:p.url};
-    storageKey=`capture-draft:${target.tabId}:${s.viewBinding}:author:${p.handle.toLowerCase()}`;
+    storageKey=`capture-draft:${target.tabId}:${s.viewBinding}:`+(channel?'youtube':'author:'+p.handle.toLowerCase());
     $('monitorRetry').onclick=()=>void load(epoch);
     void load(epoch);
 }

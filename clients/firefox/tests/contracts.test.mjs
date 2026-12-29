@@ -113,7 +113,7 @@ test('Nested tag paths are captured and profile retrieval is blocked',()=>{
     assert.deepEqual(build(draft({tags})).context.tags,['research/ai','macro/énergie']);
     for(const tag of ['a//b','/a','a/','a,b','a b','a\x00b','a'.repeat(513)])
         assert.throws(()=>build(draft({tags:[tag]})),/valid tag paths/);
-    for(const url of ['https://x.com/Example','https://x.com/Example/media?foo=1'])
+    for(const url of ['https://x.com/Example','https://x.com/Example/media?foo=1','https://www.youtube.com/@Creator/videos'])
         assert.throws(()=>build(draft({observation:locatorObservation(url)})),/Author profiles are monitored/);
     assert.equal(build(draft({observation:locatorObservation('https://x.com/Example/status/123')})).items[0].acquisition_policy,'server_if_allowed');
 });

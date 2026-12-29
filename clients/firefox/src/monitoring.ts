@@ -1,8 +1,10 @@
 /** Platform detection is independent of document capture/extraction. */
 import { obj, fail } from './contracts.js';
-import { monitorProfile, type Profile } from './author-profile.js';
+import { channelIdPattern, monitorProfile, type Profile } from './author-profile.js';
 export { monitorProfile, profileTitle, type Profile } from './author-profile.js';
+export const YOUTUBE_MONITORING='/api/v2/monitoring/youtube';
 export function monitoringPath(p:Profile):string {
+    if(p.kind==='youtube')return YOUTUBE_MONITORING;
     return '/api/v2/monitoring/'+p.kind+'/'+p.handle;
 }
 export type Example = {excerpt:string; relevance:string|null; archival_value:string|null; time_sensitivity:string|null; horizon:string|null; explanation:string};
@@ -15,8 +17,28 @@ export const researchPriorities = {high:'High',standard:'Standard',experimental:
 export type ResearchPriority = keyof typeof researchPriorities;
 export type SourceChoice = SourceSelection & {name:string;monitoring_reason:string;research_priority?:ResearchPriority;aliases:string[];endpoints:string[]};
 export type PollTier = 'high'|'standard'|'low';
-export type Account = {source_identity?:SourceSelection|null;research_priority?:ResearchPriority|null;author_url:string; enabled:boolean; priority:boolean; poll_tier?:PollTier|null; monitoring_reason:string; media:string|null; image_max_bytes:number; video_max_bytes:number; include_thread:boolean; include_reposts?:boolean; include_replies:boolean; reply_criteria?:'selective'|'normal'; discovery_context?:DiscoveryContext|null; admission:string|null; policy:Policy|null; initial_mode:string|null; backfill_days:number|null; poll_interval_seconds:number|null};
-export type Monitoring = {source_choices?:SourceChoice[];schema:'AuthorMonitoring/v1'; kind:'twitter'; collection:string; generation:string|null; revision:number|null; queued:boolean; monitored:boolean; connector_enabled:boolean|null; classifier_enabled?:boolean; account:Account; parent_policy:Omit<Policy,'classifier'>; default_media:string; min_interval_seconds:number; max_interval_seconds:number; priority_count:number; priority_author_limit:number; initial_mode:string; backfill_days:number|null};
+type Member = {
+    source_identity?:SourceSelection|null; research_priority?:ResearchPriority|null; monitoring_reason:string;
+    enabled:boolean; priority:boolean; admission:string|null; policy:Policy|null;
+    initial_mode:string|null; backfill_days:number|null; poll_interval_seconds:number|null;
+};
+type TwitterAccount = Member & {
+    author_url:string; poll_tier?:PollTier|null; media:string|null; image_max_bytes:number; video_max_bytes:number;
+    include_thread:boolean; include_reposts?:boolean; include_replies:boolean; reply_criteria?:'selective'|'normal';
+    discovery_context?:DiscoveryContext|null;
+};
+type Channel = Member & {channel_id:string; language:string|null; backfill_uploads:number|null};
+export type Account = TwitterAccount | Channel;
+type WatchList = {
+    source_choices?:SourceChoice[]; schema:'AuthorMonitoring/v1'; collection:string;
+    generation:string|null; revision:number|null; queued:boolean; monitored:boolean;
+    connector_enabled:boolean|null; classifier_enabled?:boolean; parent_policy:Omit<Policy,'classifier'>;
+    min_interval_seconds:number; max_interval_seconds:number;
+};
+export type Monitoring = WatchList & (
+    {kind:'twitter'; account:TwitterAccount; default_media:string; priority_count:number; priority_author_limit:number} |
+    {kind:'youtube'; account:Channel; locator:string; default_language:string}
+);
 function validSourceSelection(value:unknown):boolean {
     if(value===null||value===undefined)return false;
     const r=obj(value);
@@ -34,7 +56,6 @@ export function monitoringResult(value:unknown,p:Profile,collection:string):Moni
        (r.generation!==null&&(typeof r.generation!=='string'||!/^[a-f0-9]{32}$/.test(r.generation)))||
        (r.revision!==null&&(typeof r.revision!=='number'||!Number.isSafeInteger(r.revision)||r.revision<1))||
        ((r.generation===null)!==(r.revision===null))||
-       (typeof a.author_url!=='string'||monitorProfile(a.author_url)?.url.toLowerCase()!==p.url.toLowerCase())||
        !['automatic','review'].includes(String(parent.admission))||
        !['all','all_relevant','relevant_and_durable','none'].includes(String(parent.archive))||
        typeof parent.delivery_enabled!=='boolean'||typeof a.monitoring_reason!=='string'||
@@ -46,9 +67,16 @@ export function monitoringResult(value:unknown,p:Profile,collection:string):Moni
            return typeof s.name!=='string'||typeof s.monitoring_reason!=='string'||!Array.isArray(s.aliases)||!s.aliases.every(v=>typeof v==='string')||!Array.isArray(s.endpoints)||!s.endpoints.every(v=>typeof v==='string');
        })))||
        typeof a.enabled!=='boolean'||typeof a.priority!=='boolean'||
-       (a.poll_tier!=null&&!['high','standard','low'].includes(String(a.poll_tier)))||
-       typeof r.min_interval_seconds!=='number'||typeof r.max_interval_seconds!=='number'||
-       typeof r.priority_count!=='number'||typeof r.priority_author_limit!=='number')
+       typeof r.min_interval_seconds!=='number'||typeof r.max_interval_seconds!=='number')
+        fail('Invalid or mismatched author monitoring response.');
+    if(p.kind==='youtube'){
+        if(r.locator!==p.url||typeof a.channel_id!=='string'||!channelIdPattern.test(a.channel_id)||
+           (p.channelId!==undefined&&p.channelId!==a.channel_id)||typeof r.default_language!=='string'||
+           (a.language!==null&&typeof a.language!=='string'))
+            fail('Invalid or mismatched YouTube channel response.');
+    }else if(typeof a.author_url!=='string'||monitorProfile(a.author_url)?.url.toLowerCase()!==p.url.toLowerCase()||
+             (a.poll_tier!=null&&!['high','standard','low'].includes(String(a.poll_tier)))||
+             typeof r.priority_count!=='number'||typeof r.priority_author_limit!=='number')
         fail('Invalid or mismatched author monitoring response.');
     return value as Monitoring;
 }

@@ -630,7 +630,8 @@ async function captureShortcut(command: string, tab?: Tab) {
         if(!url||current.url!==url||current.incognito) fail('The article tab changed. Press the shortcut again.');
         const target=await inspectTab(tab,'auto');
         if(target.error||!target.url) fail(target.error||'Open an article tab first.');
-        if(monitorProfile(target.url)) fail('Author profiles are monitoring-only. Open an article or an individual post.');
+        const profile=monitorProfile(target.url);
+        if(profile) fail(profile.kind==='youtube'?'Open Docsrc to monitor this channel, or open a video to capture it.':'Author profiles are monitoring-only. Open an article or an individual post.');
         if(target.privateSignals) fail('This page may be private. Open the popup to review the capture.');
         if(tab.cookieStoreId&&current.cookieStoreId!==tab.cookieStoreId)
             fail('Tab container changed. Retry the shortcut.');
@@ -816,16 +817,22 @@ async function dispatch(message:unknown,sender:Sender) {
         case 'inspectAuthor':
         case 'saveAuthor': {
             const {server,opts,a}=await requireConnection(route);
-            if(m.profileId!==server.id||m.viewBinding!==a.binding) fail('Destination changed. Reopen author settings.');
-            if(!a.capabilities.authorMonitoring||a.token) fail('Author monitoring requires a trusted Docsrc server.');
+            if(m.profileId!==server.id||m.viewBinding!==a.binding) fail('Destination changed. Reopen monitoring settings.');
             const tab=(await browser.tabs.query({active:true,currentWindow:true}))[0];
             const profile=tab&&!tab.incognito?monitorProfile(tab.url):undefined;
-            if(!profile||tab?.id!==m.tabId||profile.url.toLowerCase()!==String(m.authorUrl).toLowerCase())
-                fail('The active author page changed. Reopen author settings.');
-            const data=m.type==='saveAuthor'?JSON.stringify({generation:m.generation,revision:m.revision,account:m.account}):undefined;
+            if(!profile||tab?.id!==m.tabId||profile.url!==m.authorUrl)
+                fail('The active page changed. Reopen monitoring settings.');
+            const channel=profile.kind==='youtube';
+            if(a.token||!(channel?a.capabilities.youtubeMonitoring:a.capabilities.authorMonitoring))
+                fail('Monitoring requires a trusted Docsrc server that supports this source.');
+            const edit=m.type==='saveAuthor'?{generation:m.generation,revision:m.revision,account:m.account}:null;
+            const data=channel?JSON.stringify({locator:profile.url,edit}):edit?JSON.stringify(edit):undefined;
             const result=await request(opts,a.token,monitoringPath(profile),data);
-            if(result.status!==200) fail('Author settings were not confirmed. Reopen to inspect current settings.');
-            return monitoringResult(result.data,profile,opts.destination);
+            if(result.status!==200) fail('Monitoring settings were not confirmed. Reopen to inspect current settings.');
+            const view=monitoringResult(result.data,profile,opts.destination);
+            if(edit&&view.kind==='youtube'&&view.account.channel_id!==obj(edit.account).channel_id)
+                fail('The saved channel changed. Reopen monitoring settings.');
+            return view;
         }
         case 'submit': return await locked(()=>submit(m.draft,m.profileId,m.viewBinding,route))??await attempt(uuid(obj(m.draft).clientKey),route);
         case 'checkPending': return checkPending(uuid(m.id),route);

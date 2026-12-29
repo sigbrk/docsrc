@@ -13,6 +13,25 @@ test('Only supported X author profiles are detected',()=>{
         assert.equal(monitorProfile(url),undefined,url);
     }
 });
+test('YouTube channel aliases and tabs route to monitoring, individual videos stay captures',()=>{
+    const id='UC'+'aB'.repeat(11);
+    for(const path of ['@Creator','@Caf%C3%A9','user/Creator','c/Creator','channel/'+id]){
+        const url='https://www.youtube.com/'+path;
+        for(const tab of ['','/videos','/shorts','/streams','/posts','/about']){
+            const profile=monitorProfile('https://m.youtube.com/'+path+tab+'/?view=0#section');
+            assert.equal(profile?.kind,'youtube',path+tab);
+            assert.equal(profile.url,url);
+            assert.equal(monitoringPath(profile),'/api/v2/monitoring/youtube');
+            assert.equal(profileTitle('(2) Channel name - YouTube',profile),'Channel name');
+        }
+    }
+    for(const path of ['watch?v=abcdefghijk','shorts/abcdefghijk','live/abcdefghijk','playlist?list=foo',
+        'channel/fake','feed/subscriptions','@','@bad%2Fname','@bad%','@name/videos/extra','user/','c/..']){
+        assert.equal(monitorProfile('https://youtube.com/'+path),undefined,path);
+    }
+    for(const host of ['youtube.com.evil.org','user@youtube.com','youtube.com:8123','youtu.be'])
+        assert.equal(monitorProfile('https://'+host+'/@Creator'),undefined);
+});
 test('Author display name and handle appear once in the shared source heading',()=>{
     const p=monitorProfile('https://x.com/Example');
     assert.equal(profileTitle('(1) Example Writer (@Example) / X',p),'Example Writer · @Example');
@@ -24,9 +43,25 @@ test('Monitoring rejects arbitrary routes and missing destination binding',async
     await assert.rejects(request(opts,'','/api/v2/capture-tags'),/Missing verified/);
     await assert.rejects(request(opts,'','/api/v2/capture-tags','{}'),/body limit/);
     await assert.rejects(request(opts,'','/api/v2/connectors/configure','{}'),/Disallowed/);
+    await assert.rejects(request(opts,'','/api/v2/monitoring/youtube','{}'),/Missing verified/);
+    await assert.rejects(request(opts,'','/api/v2/monitoring/youtube/other','{}'),/Disallowed/);
     await assert.rejects(request(opts,'','/api/v2/monitoring/twitter/Author'),/Missing verified/);
     await assert.rejects(request(opts,'','/api/v2/monitoring/twitter/Author/status'),/Disallowed/);
     await assert.rejects(request(opts,'','/api/v2/monitoring/twitter/Author','x'.repeat(131073)),/body limit/);
+});
+test('Channel settings bind the resolved ID to the requested profile and collection',()=>{
+    const channel_id='UC'+'a'.repeat(22);
+    const p=monitorProfile('https://youtube.com/channel/'+channel_id);
+    const response={schema:'AuthorMonitoring/v1',kind:'youtube',collection:'reference',generation:null,revision:null,
+        queued:false,monitored:false,connector_enabled:null,locator:p.url,default_language:'en',
+        account:{channel_id,enabled:true,priority:false,language:null,monitoring_reason:''},
+        parent_policy:{admission:'review',archive:'all',delivery_enabled:true},min_interval_seconds:3600,max_interval_seconds:86400};
+    assert.equal(monitoringResult(response,p,'reference'),response);
+    assert.throws(()=>monitoringResult(response,p,'other'),/mismatched/);
+    assert.throws(()=>monitoringResult(response,monitorProfile('https://youtube.com/@different'),'reference'),/mismatched/);
+    for(const id of [channel_id.toUpperCase(),'@Creator','invalid']){
+        assert.throws(()=>monitoringResult({...response,account:{...response.account,channel_id:id}},p,'reference'),/mismatched/);
+    }
 });
 test('Monitoring refuses mismatched identity or collection',()=>{
     const p=monitorProfile('https://x.com/Author');

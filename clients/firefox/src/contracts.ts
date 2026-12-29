@@ -98,6 +98,7 @@ export type Capabilities = {
     principalId: string;
     authentication: 'trusted' | 'required';
     authorMonitoring?: boolean;
+    youtubeMonitoring?: boolean;
     tweetCaptions?: boolean;
     xArticleCapture?: boolean;
     xArticleImages?: boolean;
@@ -434,6 +435,7 @@ export function richCapabilities(v: unknown): Capabilities {
     const authentication = enumValue(o.authentication,['trusted','required'] as const);
     return { version: 2, destinations, limits, dashboardPath, installationId, principalId, authentication,
         captureTags: o.capture_tags === true, captureLookup: o.capture_lookup === true,
+        youtubeMonitoring: o.youtube_monitoring === true && authentication === 'trusted',
         authorMonitoring: o.author_monitoring === true && authentication === 'trusted', tweetCaptions: o.tweet_captions === true,
         xArticleCapture: o.x_article_capture === true, xArticleImages: o.x_article_images === true,
         captureUserContext: o.capture_user_context === true, captureBookmarkOnSave: o.capture_bookmark_on_save === true,
@@ -500,7 +502,7 @@ export function envelope(input: unknown, caps: Capabilities, captureId: string, 
     if (obs.snapshot?.extractor === 'x_article_dom' && !caps.xArticleCapture)
         fail('Update the Docsrc server to capture X Articles.');
     if (monitorProfile(obs.locator) && mode !== 'bookmark' && mode !== 'paired')
-        fail('Author profiles are monitored, not captured. Open an individual post to capture it.');
+        fail('Author profiles are monitored through the popup. Open an individual post or video to capture it.');
     const hasSnapshot = !!obs.snapshot;
     if (!target.sensitivity.includes(sensitivity))
         fail('Sensitivity is not permitted.');

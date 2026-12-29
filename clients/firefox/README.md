@@ -48,7 +48,11 @@ When Whisper succeeds on a manual X Save using the override, the note retains th
 
 When the full X Article is visible in your tab, open the Docsrc popup and choose **Save to library**. Docsrc recognizes the reader even when the address still ends in `/status/<id>`. For public captures Firefox first downloads recognized images from X's image CDN and includes what fits in the server's capture request limit. The server downloads any remaining images from their URLs. For a media permalink or a text-only capture, it uses the exact public post to recover the images. Firefox keeps waiting for the receipt while Docsrc confirms the capture is still running. If the connection is interrupted, use **Check status** in Pending submissions. Unavailable images are kept as links when their URLs are safe. The capture covers the open article body. Replies and comments are outside that capture scope.
 
-## Monitor authors
+## Monitor authors and YouTube channels
+
+On a YouTube channel, open Docsrc, choose the collection and click **Monitor channel**. New channels start with future uploads. The popup also works on channel tabs such as Videos, Shorts and Streams. Individual videos still open transcript capture. You can edit the shared source identity, monitoring reason, policies, polling interval, priority and caption language. The dashboard handles historical imports.
+
+Channel monitoring requires a trusted Docsrc server with YouTube monitoring support. The server uses yt-dlp to verify public handles and legacy channel links. A permanent `/channel/UC…` URL works without a handle lookup. Reopening a monitored channel shows **Save changes**. A paused connector stays paused.
 
 Unsubmitted author edits, including a new author setup or an incomplete classification example, are restored when you reopen the same profile in the same tab and collection during the browser session. Your edits are applied to the current server settings for review. **Monitor author** or **Save changes** sends the form.
 

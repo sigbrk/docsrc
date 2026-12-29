@@ -1,4 +1,5 @@
 import { type Capabilities, type Options, type Receipt, baseUrl, richCapabilities, receipt, permissionPattern, DATA_TYPES, fail, uuid, byteLength } from './contracts.js';
+import { YOUTUBE_MONITORING } from './monitoring.js';
 import { captureCompatibility, compatibilityNotice, type CaptureCompatibility } from './compatibility.js';
 export class ApiError extends Error {
     constructor(message: string, public status = 0, public retryAfter = 0, public code?: string) { super(message); }
@@ -40,12 +41,12 @@ function isCapturePhase(value: unknown): value is CapturePhase {
     return typeof value==='string'&&Object.hasOwn(CAPTURE_PHASES,value);
 }
 export async function request(options: Options, token: string, path: string, body?: string, binding?: string,
-                              timeout = path === ROUTES.captureLookup ? 4000 : 20000,
+                              timeout = path === ROUTES.captureLookup ? 4000 : path === YOUTUBE_MONITORING ? MEDIA_CAPTURE_WAIT_MS : 20000,
                               timing?: { active?: () => boolean; signal?: AbortSignal; captureRevision?: number }): Promise<{
     status: number;
     data: unknown;
 }> {
-    const monitoring = /^\/api\/v2\/monitoring\/twitter\/[A-Za-z0-9_]{1,15}$/.test(path);
+    const monitoring = (path===YOUTUBE_MONITORING && body!==undefined) || /^\/api\/v2\/monitoring\/twitter\/[A-Za-z0-9_]{1,15}$/.test(path);
     const lookup = path === ROUTES.captureLookup;
     const route = path.endsWith('?progress=1') && binding ? path.slice(0, -'?progress=1'.length) : path;
     if (!monitoring && !lookup && path !== ROUTES.capabilities && path !== ROUTES.captures && path !== '/api/v2/capture-tags' && !/^\/api\/v2\/captures\/(?:by-request\/)?[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(route))
@@ -84,6 +85,7 @@ export async function request(options: Options, token: string, path: string, bod
         const errorCode=r.headers.get('X-Docsrc-Error');
         const specific=errorCode&&(r.status===409 &&
             (path.startsWith(ROUTES.captures)&&CAPTURE_ERRORS.has(errorCode)||monitoring&&errorCode==='action_conflict') ||
+            path===YOUTUBE_MONITORING&&r.status===422&&errorCode==='channel_lookup_failed'||
             body!==undefined&&path===ROUTES.captures&&CAPTURE_RETRY_ERRORS.get(errorCode)===r.status);
         if (!r.ok && !specific) {
             if (r.status===422 && path===ROUTES.captures && r.headers.get('X-Docsrc-Error')==='capture_contract_rejected')
@@ -91,10 +93,10 @@ export async function request(options: Options, token: string, path: string, bod
             const messages: Record<number,string>={401:'The server rejected or expired the credential. Reconnect in Settings.',
                 403:'The server denied access. Check the selected collection and its capture token in Settings.',
                 404:'The server could not find this item or route. Verify the server version and collection.',
-                409:monitoring?'The server detected an author settings conflict. Reopen the author editor to reload current settings.':
+                409:monitoring?'The monitoring settings changed. Reopen the popup to reload them.':
                     'Docsrc detected a conflict. Check the original submission’s status before retrying.',
                 413:'The submission exceeds the server size limit. Reduce the selected content or attachments.',
-                422:monitoring?'Docsrc rejected the author settings. Review the polling limits, priority and reply settings.':
+                422:path===YOUTUBE_MONITORING?'Check the channel URL, caption language and polling interval. Reopen the channel if its handle changed.':monitoring?'Docsrc rejected the author settings. Review the polling limits, priority and reply settings.':
                     'Docsrc rejected the submission. Review the capture mode and fields before retrying.',
                 429:'The server is rate-limiting requests. Wait before retrying.',
                 503:'Docsrc is unavailable. Check the server and the original submission before retrying.'};

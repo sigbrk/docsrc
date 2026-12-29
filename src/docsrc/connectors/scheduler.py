@@ -1238,11 +1238,34 @@ class Scheduler:
         rev=pending["revision"] if pending else row["config_revision"] if row else None
         return adapter,row,definition,rev,bool(pending)
 
+    def monitoring_channel_steps(self,actor: Actor,collection: str,locator: str,edit: dict|None):
+        from .youtube import CHANNEL_ID, channel_key, resolve_youtube_channel, youtube_channel_locator
+        self._monitoring_author_access(actor,collection)
+        target=youtube_channel_locator(locator)
+        profiles={}
+        if CHANNEL_ID.fullmatch(target):
+            sid=target
+        else:
+            # Resolve aliases off the writer, also on save in case a handle
+            # moved. The upsert checks the inspected ID and connector revision.
+            from .monitoring import ChannelLookupFailed
+            try:
+                sid,profile=yield IO(lambda:resolve_youtube_channel(target))
+            except CoreError as exc:
+                raise ChannelLookupFailed("Docsrc could not resolve the YouTube channel. Check yt-dlp on the server and retry, or open the channel’s /channel/UC… URL.") from exc
+            if profile:
+                profiles[channel_key(sid)]=profile
+        if edit is None:
+            view=self.monitoring_author(actor,collection,"youtube",sid)
+        else:
+            view=self.save_monitoring_author(actor,collection,"youtube",sid,profiles=profiles,**edit)
+        return {**view,"locator":channel_key(sid) if CHANNEL_ID.fullmatch(target) else target}
+
     def monitoring_author(self,actor: Actor,collection: str,kind: str,handle: str) -> dict:
         self._monitoring_author_access(actor,collection)
         adapter,row,definition,rev,queued=self._author_definition(collection,kind,for_edit=False)
         _,settings=classifier.settings(self.db,collection)
-        row_source=directory.endpoint_source(self.db,collection,kind,canonical_author("https://x.com/"+handle))
+        row_source=directory.endpoint_source(self.db,collection,kind,adapter.key(handle))
         view=adapter.inspect(definition,handle,settings.defaults,row_source["research_priority"] if row_source else "standard")
         if row_source:
             view["account"].update(monitoring_reason=row_source["monitoring_reason"],
@@ -1256,14 +1279,14 @@ class Scheduler:
                 "connector_enabled":bool(row["enabled"]) if row else None,**view}
 
     def save_monitoring_author(self,actor: Actor,collection: str,kind: str,handle: str,
-                               *,generation: str|None,revision: int|None,account: dict) -> dict:
+                               *,generation: str|None,revision: int|None,account: dict,profiles: dict|None=None) -> dict:
         self._monitoring_author_access(actor,collection)
         adapter,row,definition,rev,_=self._author_definition(collection,kind,for_edit=True)
         if generation!=(row["generation"] if row else None) or revision!=rev:
-            raise ActionConflict("Author settings changed. Reopen the author editor to load the latest settings before saving.")
+            raise ActionConflict("Monitoring settings changed. Reopen the editor to load the latest settings before saving.")
         desired=adapter.upsert(collection,definition,handle,account)
-        result=self._configure(desired,expected_revision=rev)
-        # First watch-list creation is explicitly requested via Monitor author.
+        result=self._configure(desired,expected_revision=rev,profiles=profiles)
+        # First watch-list creation is explicitly requested via the popup.
         # Never resume an existing paused connector (which affects other authors).
         if row is None:
             self._control(self._row(result["id"]),result["revision"],enabled=True)

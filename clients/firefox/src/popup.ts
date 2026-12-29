@@ -501,13 +501,13 @@ function updateConstraints() {
     const canRequestCaptions=canRetrieveTweet&&field('tweetMedia').checked&&!!state.capabilities?.tweetCaptions;
     hide('tweetCaptions', !canRequestCaptions);
     field('tweetCaptionLanguage').disabled = !canRequestCaptions;
-    const pageTitle=target.title || (profile ? '@'+profile.handle : target.linkTarget ? 'Selected link' : 'Capture input');
-    text('pageTitle',profile?profileTitle(pageTitle,profile):'');
+    const pageTitle=target.title || (target.linkTarget ? 'Selected link' : 'Capture input');
+    text('pageTitle',profile?profileTitle(target.title||'',profile):'');
     text('sourceLabel',profile?.url||'');
     text('previewTitle',mode==='content'?'':pageTitle);
     text('previewUrl',mode==='content'?'':val('url'));
     text('sourceKind', articlePage?(target.xArticle==='ready'?'X Article':'X Article reader required'):
-        profile?'Author monitoring':(mode==='selection'||mode==='auto'&&target.selectionAvailable)?'Selected text':
+        profile?.kind==='youtube'?'Channel monitoring':profile?'Author monitoring':(mode==='selection'||mode==='auto'&&target.selectionAvailable)?'Selected text':
         mode==='content'?'Pasted text':mode==='bookmark'?'Bookmark only':mode==='url'?'Retrieve this URL':mode==='paired'?'URL and supplied text':
         automaticProfile==='tweet'?'X post and available thread':automaticProfile==='youtube'?'YouTube transcript':
         automaticProfile==='pdf'?'Retrieve PDF':'Visible page text');
@@ -584,7 +584,7 @@ function syncCaptureLookup(mode:Mode) {
 
 async function submitCapture(handling:Handling) {
     if (busy||restoringDraft) return;
-    if (monitorProfile(target.url)) throw Error('Author profiles are monitoring-only.');
+    if (monitorProfile(target.url)) throw Error('Open an individual post or video to capture it.');
     const caps = state.capabilities;
     if (checkingConnection) throw Error('Wait for the server compatibility check.');
     if (!caps || !state.connected || !state.viewBinding) throw Error('Select a server and collection first.');

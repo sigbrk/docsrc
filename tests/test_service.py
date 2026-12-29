@@ -815,6 +815,67 @@ serve(state,0,authentication="required")
             with self.assertRaises(AuthorizationError):
                 request("GET",route,{**headers,"Origin":"https://example.com"})
 
+    def test_extension_youtube_monitoring(self):
+        from docsrc.connectors.scheduler import Scheduler
+        from docsrc.connectors.base import ScheduleDefinition
+        first="UC"+"a"*22
+        second="UC"+"A"*22
+        with open_installation(self.state) as (i,db):
+            Scheduler(Library(i,db)).configure(LOCAL_OWNER,ScheduleDefinition(kind="youtube",
+                settings={"channels":[{"channel_id":first,"initial_mode":"available","backfill_uploads":5}],
+                          "language":"es"}))
+        launcher="""
+from pathlib import Path
+import sys
+from docsrc.acquisition import media_native
+from docsrc.server.runtime import serve
+def resolve(url):
+    if url=="UC"+"a"*22:
+        return {"channel_id":url,"channel":"First creator"}
+    assert url == "https://www.youtube.com/@Creator"
+    return {"channel_id":"UC"+"A"*22,"channel":"Test creator","uploader_id":"@Creator"}
+media_native._youtube_channel_metadata=resolve
+serve(Path(sys.argv[1]),0)
+"""
+        self.start(launcher=launcher)
+        trusted={"X-Docsrc-Client":"1"}
+        caps=json.loads(self.http("GET","/api/v2/capabilities",headers=trusted)[2])
+        headers=trusted|{"X-Docsrc-Installation":caps["installation_id"],"X-Docsrc-Principal":caps["principal_id"]}
+        path="/api/v2/collections/reference/monitoring/youtube"
+        request={"locator":"https://www.youtube.com/@Creator","edit":None}
+        self.assertEqual(self.http("POST",path,request,trusted)[0],403)
+        self.assertEqual(self.http("POST",path,request,self.bearer())[0],403)
+        self.assertTrue(caps["youtube_monitoring"])
+        for invalid in ("https://example.com/@Creator","https://youtube.com/watch?v=abcdefghijk"):
+            self.assertEqual(self.http("POST",path,dict(request,locator=invalid),headers)[0],422)
+        code,_,raw=self.http("POST",path,request,headers)
+        self.assertEqual(code,200,raw)
+        view=json.loads(raw)
+        self.assertEqual(view["account"]["channel_id"],second)
+        self.assertEqual(view["default_language"],"es")
+        self.assertFalse(view["monitored"])
+        edit={k:view[k] for k in ("generation","revision","account")}
+        edit["account"].update(monitoring_reason="Watch for new uploads",language="fr")
+        save=dict(request,edit=edit)
+        self.assertEqual(self.http("POST",path,dict(save,locator=first),headers)[0],422)
+        code,_,raw=self.http("POST",path,save,headers)
+        self.assertEqual(code,200,raw)
+        saved=json.loads(raw)
+        self.assertTrue(saved["monitored"])
+        self.assertFalse(saved["connector_enabled"])
+        self.assertEqual(self.http("POST",path,save,headers)[0],409)
+        self.stop()
+        self.start(launcher=launcher)
+        def inspect(sid):
+            code,_,raw=self.http("POST",path,dict(request,locator="https://www.youtube.com/channel/"+sid),headers)
+            self.assertEqual(code,200,raw)
+            return json.loads(raw)["account"]
+        self.assertEqual(inspect(first)["backfill_uploads"],5)
+        self.assertEqual(inspect(second),saved["account"])
+        self.assertEqual(saved["account"]["monitoring_reason"],"Watch for new uploads")
+        self.assertEqual(saved["account"]["language"],"fr")
+        self.assertEqual(saved["account"]["initial_mode"],"from_now")
+
     def test_extension_monitoring_requires_trusted_pinned_scope(self):
         # Keep the disposable connector paused: no real provider traffic.
         from docsrc.connectors.scheduler import Scheduler

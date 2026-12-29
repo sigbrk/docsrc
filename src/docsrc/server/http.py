@@ -373,7 +373,7 @@ class BookmarkInput(Strict):
     bookmarked: bool
 
 
-_MONITORING_ROUTE=re.compile(r"/api/v2/monitoring/([a-z][a-z0-9_]{0,62})/([A-Za-z0-9_][A-Za-z0-9_.-]{0,127})")
+_MONITORING_ROUTE=re.compile(r"/api/v2/monitoring/(twitter)/([A-Za-z0-9_]{1,15})")
 
 def unscoped_route(path):
     parsed=urlsplit(path)
@@ -648,6 +648,14 @@ class Handler(BaseHTTPRequestHandler):
             self._buffered_body=self._body()
         if route is None:
             return False
+        if route=="/api/v2/monitoring/youtube":
+            from .monitoring import ChannelMonitoring
+            from docsrc.acquisition.author_urls import YOUTUBE_CHANNEL_ID, youtube_channel_locator
+            try:
+                locator=ChannelMonitoring.model_validate_json(self._buffered_body).locator
+                return not YOUTUBE_CHANNEL_ID.fullmatch(youtube_channel_locator(locator))
+            except ValueError:
+                return False  # Report invalid input after authorization.
         if route=="/api/v2/connectors/configure":
             # Only URL resolution can suspend a configuration command. Keep
             # canonical-ID and ordinary policy changes on the mutation lane.
@@ -827,7 +835,8 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200,{**capabilities(actor,capture_only=principal.role=="capture",names=names),
                             "installation_id":lib.installation.id,"principal_id":actor.id,
                             "authentication":app.authentication,
-                            "author_monitoring":principal.credential_id==TRUSTED_CAPTURE,"capture_tags":True})
+                            "author_monitoring":principal.credential_id==TRUSTED_CAPTURE,
+                            "youtube_monitoring":principal.credential_id==TRUSTED_CAPTURE,"capture_tags":True})
             return
         if path=="/api/v2/capture-tags" and not post:
             from .auth import TRUSTED_CAPTURE
@@ -846,16 +855,26 @@ class Handler(BaseHTTPRequestHandler):
                 trusted_capture=principal.credential_id==TRUSTED_CAPTURE))
             return
         monitoring=_MONITORING_ROUTE.fullmatch(path)
-        if monitoring:
+        channel=post and path=="/api/v2/monitoring/youtube"
+        if channel or monitoring:
             from .auth import TRUSTED_CAPTURE
-            from .monitoring import AuthorEdit
+            from .monitoring import AuthorEdit, ChannelMonitoring
             if principal.credential_id!=TRUSTED_CAPTURE and principal.role!="owner":
                 raise AuthorizationError("author monitoring requires trusted access or an owner session")
             if not scoped or parsed.query or self.headers.get_all("X-Docsrc-Installation")!=[lib.installation.id] or self.headers.get_all("X-Docsrc-Principal")!=[actor.id]:
                 raise AuthorizationError("author monitoring requires pinned collection and identity")
             collection=select_collection(actor.collections)
             scheduler=Scheduler(lib)
-            if post:
+            if channel:
+                request=ChannelMonitoring.model_validate_json(self._body(131072))
+                from docsrc.connectors.monitoring import ChannelLookupFailed
+                try:
+                    result=yield from scheduler.monitoring_channel_steps(actor,collection,request.locator,
+                        request.edit.model_dump() if request.edit else None)
+                except ChannelLookupFailed as exc:
+                    self._json(422,{"detail":str(exc)},{"X-Docsrc-Error":"channel_lookup_failed"})
+                    return
+            elif post:
                 m=AuthorEdit.model_validate_json(self._body(131072))
                 result=scheduler.save_monitoring_author(actor,collection,*monitoring.groups(),
                           generation=m.generation,revision=m.revision,account=m.account)
