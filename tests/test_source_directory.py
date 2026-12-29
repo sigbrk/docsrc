@@ -349,7 +349,7 @@ class SourceDirectoryTest(unittest.TestCase):
             self.assertEqual(items["PubMed: fixture query"]["kind"], "search")
             self.assertEqual(items["UC" + "a" * 22]["endpoints"][0]["platform"], "youtube")
             # Only directory metadata changes. Hash all other physical tables.
-            tables = {k: v for k, v in registry_migration._tables(db).items() if k not in {"sources", "source_endpoints"}}
+            tables = {k: v for k, v in registry_migration._tables(db).items() if k not in {"sources", "source_endpoints", "source_modifications"}}
             before = registry_migration._data_digest(db, tables)
             edit = directory.EditInput(id=author["id"], revision=1, name="Macro analyst", kind="person",
                 aliases=[" M. Analyst ", "m. analyst", "Macro Analyst"], categories=["Macro", "macro", "Trading"])
@@ -366,6 +366,8 @@ class SourceDirectoryTest(unittest.TestCase):
             self.assertEqual(len(merged["items"]), 4)
             author = by_name()["Macro analyst"]
             self.assertEqual(author["revision"], 3)
+            self.assertEqual({r[0] for r in db.execute("SELECT source_id FROM source_modifications")},
+                             {s["id"] for s in merged["items"]})
             self.assertEqual(author["aliases"], ["M. Analyst", "Newsletter", "Substack"])
             self.assertEqual(author["categories"], ["Macro", "Research", "Trading"])
             self.assertEqual({e["platform"] for e in author["endpoints"]}, {"twitter", "rss"})

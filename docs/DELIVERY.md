@@ -228,9 +228,46 @@ The priority is `high`, `standard` or `experimental`. It is frozen when the
 event is created and covered by the event digest. Docsrc uses the exact
 connector or archival record, including when a monitored item passes through
 staging. Standalone captures without that binding omit the entry.
-Private monitoring reasons are never exported.
+Private monitoring reasons are excluded from the event and ordinary consumer responses.
 Changing a source's priority applies to future events. Existing event headers,
 including those offered by current backfill, keep their original content.
+
+### Optional source context
+
+After upgrading to registry v42, set `DOCSRC_SOURCE_CONTEXT_SUBSCRIPTIONS`
+in the Docsrc service environment to a comma-separated list of exact subscription
+IDs and restart the service. Default is empty. This grants access to **all source
+profiles in each selected collection**, including private monitoring reasons.
+Use a dedicated subscription and required authentication on shared networks.
+Trusted mode grants access to reachable native clients with the subscription ID.
+Grants stay on the host across transfers. Remove the ID and restart to stop future
+sharing. Previous recipients may retain snapshots. Never include a publisher
+subscription unless it may receive these private data.
+
+Clients opt in with `X-Docsrc-Source-Context: 1`. Only granted clients see
+`source_directory: "v1"` on capabilities. Normal installation, authentication
+and active-subscription checks apply. GET `/source-directory` returns
+`SourceDirectory/v1` in schema, installation_id, subscription_id, collection,
+digest and items keyed by canonical monitored source ID. Replace the local mirror
+atomically after validating the identity and SHA-256 digest of canonical JSON
+items. Send the last digest in `X-Docsrc-Directory-Digest` to omit unchanged
+items. An empty object clears the mirror.
+
+Each profile includes monitored_source_id, name, kind, aliases, categories,
+monitoring_reason, research_priority, revision, modified_at (UTC or null for
+unknown pre-upgrade edits), and polling_priorities keyed by SHA-256 of the
+canonical JSON X locator. A schedule change can change the directory digest
+independently of source revision. No capture annotations or credentials are shared.
+
+For a newly accepted, exactly bound item, POST `/pull` may also return a
+top-level `source_context` snapshot frozen at acceptance. It replaces the tier
+map with polling_priority (high, standard, low or null) and an optional endpoint
+key for a unique X account. Verify `source_context_digest` over canonical JSON
+`[event.event_digest, source_context]` and the ID and priority against
+source_profile/v1. Older events, one-off captures and notices need no snapshot.
+Ordinary digests, lease recovery and ACKs stay identical for every client.
+
+### Artifacts and digests
 
 For an accepted event, artifacts are sorted by (role,name), contain the exact
 admitted version's exact Markdown (canonical for archive, prepared packet for

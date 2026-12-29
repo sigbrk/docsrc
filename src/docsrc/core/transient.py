@@ -224,7 +224,7 @@ def _publish_copy(library,actor,collection,copy: _TransientCopy,*,candidate_id,r
     # Include the admitted document attribution, not private classifier context.
     assessment={**copy.assessment,"document":{"title":packet.metadata.title,"authors":list(packet.metadata.authors),
                 "source_url":packet.metadata.source_url,"coverage":packet.coverage}}
-    profile=delivery_source_profile(db,collection,actor.id,request_id,candidate_id=candidate_id)
+    profile=delivery_source_profile(db,collection,actor.id,request_id,candidate_id=candidate_id,assessment=assessment)
     if profile:
         assessment["extensions"]={**assessment.get("extensions",{}),"source_profile/v1":profile}
     if thread := delivery.tweet_thread(packet):

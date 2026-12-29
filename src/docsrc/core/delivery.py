@@ -10,6 +10,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
+import os
 import re
 import secrets
 import sqlite3
@@ -196,6 +197,7 @@ def store_assessment(db,collection,event,assessment,*,manifest=None,variant=None
 
 def assessment_for(db,collection,event):
     record=_assessment_record(db,collection,event)
+    record.pop("_source_context",None)
     record.pop("_delivery_context",None)
     record.pop(VIDEO_PROJECTIONS,None)
     return record
@@ -210,8 +212,10 @@ def purge_context(db,collection,event):
     # but not the owner's actual private note.
     record=_assessment_record(db,collection,event)
     context=record.get("_delivery_context")
+    private=record.pop("_source_context",None)
     if context and "text" in context:
         del context["text"]
+    if private or context:
         _write_assessment(db,collection,event,record)
 
 
@@ -1210,3 +1214,30 @@ def version_delivery_state(db: sqlite3.Connection, collection: str, versions: tu
                                    (collection,version)).fetchone() for version in versions):
         return "not_released"
     return "not_configured"
+
+
+def shares_sources(subscription: str) -> bool:
+    """Host-local grant, intentionally excluded from portable collection state."""
+    return bool(subscription) and subscription in {
+        item.strip() for item in os.environ.get("DOCSRC_SOURCE_CONTEXT_SUBSCRIPTIONS", "").split(",")
+    }
+
+
+def source_directory(library, subscription):
+    from .source_directory import consumer_directory
+
+    if not shares_sources(subscription):
+        raise Conflict("source directory unavailable")
+    collection = _active(library, subscription)["collection"]
+    items = consumer_directory(library.db, collection)
+    return {"schema": "SourceDirectory/v1", "collection": collection,
+            "subscription_id": subscription, "installation_id": library.installation.id,
+            "digest": fingerprint(items), "items": items}
+
+
+def source_context(library, subscription, result):
+    event = result.get("event")
+    if not shares_sources(subscription) or not event or event["kind"] != "accepted":
+        return None
+    collection = _active(library, subscription)["collection"]
+    return _assessment_record(library.db, collection, event["id"]).get("_source_context")

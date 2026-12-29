@@ -613,14 +613,29 @@ class Handler(BaseHTTPRequestHandler):
         def authorize():
             delivery.authorize_consumer(lib.db,subscription,trusted=app.authentication=="trusted",token=token)
         authorize()
+        share=(self.headers.get_all("X-Docsrc-Source-Context")==["1"]
+               and delivery.shares_sources(subscription))
         if action=="capabilities" and not post:
-            self._json(200,{**delivery.capabilities(lib,subscription),"authentication":app.authentication})
+            caps={**delivery.capabilities(lib,subscription),"authentication":app.authentication}
+            if share:
+                caps["source_directory"]="v1"
+            self._json(200,caps)
             return
         if self.headers.get_all("X-Docsrc-Installation")!=[lib.installation.id]:
             raise Conflict("consumer installation identity changed or missing")
+        if action=="source-directory" and not post and share:
+            directory=delivery.source_directory(lib,subscription)
+            if self.headers.get_all("X-Docsrc-Directory-Digest")==[directory["digest"]]:
+                directory.pop("items")
+            self._json(200,directory)
+            return
         if action=="pull" and post:
             self._model(EmptyInput)
-            self._json(200,(yield from delivery.pull_steps(lib,subscription,authorize=authorize)))
+            result=yield from delivery.pull_steps(lib,subscription,authorize=authorize)
+            if share and (snapshot:=delivery.source_context(lib,subscription,result)):
+                result["source_context"]=snapshot
+                result["source_context_digest"]=delivery.fingerprint([result["event"]["event_digest"],snapshot])
+            self._json(200,result)
             return
         status_match=re.fullmatch(r"events/("+HEX+r")",action)
         if status_match and not post:

@@ -840,7 +840,7 @@ class Library:
                 from .source_directory import delivery_source_profile
                 assessment=accepted_assessment(self.db,plan["collection"],plan["actor"],plan["request_id"],
                                                plan["metadata"],plan["provenance"]["observed_at"])
-                profile=delivery_source_profile(self.db,plan["collection"],plan["actor"],plan["request_id"])
+                profile=delivery_source_profile(self.db,plan["collection"],plan["actor"],plan["request_id"],assessment=assessment)
                 if plan.get("tweet_thread"):
                     assessment.setdefault("extensions", {})["tweet_thread/v1"] = plan["tweet_thread"]
                 if profile:

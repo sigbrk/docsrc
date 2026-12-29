@@ -1,5 +1,5 @@
 """Initial unified registry schema; no legacy database is opened."""
-SCHEMA_VERSION = 41
+SCHEMA_VERSION = 42
 SOURCE_RESEARCH_PRIORITY_COLUMN = "research_priority TEXT NOT NULL DEFAULT 'standard' CHECK (research_priority IN ('high','standard','experimental'))"
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS installation (
@@ -681,6 +681,18 @@ CREATE TABLE IF NOT EXISTS sources (
     revision INTEGER NOT NULL CHECK (revision > 0), """ + SOURCE_RESEARCH_PRIORITY_COLUMN + """,
     UNIQUE (collection,id)
 );
+CREATE TABLE IF NOT EXISTS source_modifications (
+    collection TEXT NOT NULL,
+    source_id TEXT PRIMARY KEY,
+    modified_at TEXT NOT NULL,
+    FOREIGN KEY (collection,source_id) REFERENCES sources(collection,id) ON DELETE CASCADE
+);
+CREATE TRIGGER IF NOT EXISTS source_revision_time AFTER UPDATE OF revision ON sources
+WHEN OLD.revision <> NEW.revision
+BEGIN
+    INSERT INTO source_modifications VALUES (NEW.collection, NEW.id, strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+    ON CONFLICT(source_id) DO UPDATE SET modified_at=excluded.modified_at;
+END;
 CREATE TABLE IF NOT EXISTS source_endpoints (
     collection TEXT NOT NULL,
     platform TEXT NOT NULL,

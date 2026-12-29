@@ -117,13 +117,16 @@ def combine_reasons(*reasons: str) -> str:
 
 
 def _new_source(db: sqlite3.Connection, collection: str, name: str, kind: SourceKind,
-                categories: list[str] | None = None, reason: str = "") -> str:
+                categories: list[str] | None = None, reason: str = "", *, legacy: bool = False) -> str:
     ident = uuid4().hex
     clean = "".join(c if unicodedata.category(c) != "Cc" else " " for c in name).strip()
     name = _label(clean[:MAX_LABEL] or kind.capitalize())
     db.execute("""INSERT INTO sources(id,collection,name,kind,aliases,categories,monitoring_reason,revision)
                   VALUES (?,?,?,?,?,?,?,1)""",
                (ident, collection, name, kind, "[]", _encode(categories or []), _reason(reason)))
+    if not legacy:
+        db.execute("""INSERT INTO source_modifications VALUES (?,?,strftime('%Y-%m-%dT%H:%M:%fZ','now'))""",
+                   (collection, ident))
     return ident
 
 
@@ -168,7 +171,8 @@ def document_research_priorities(db: sqlite3.Connection, collection: str, docume
 
 
 def delivery_source_profile(db: sqlite3.Connection, collection: str, actor: str | None = None,
-                            request_id: str | None = None, *, candidate_id: str | None = None) -> dict[str, str] | None:
+                            request_id: str | None = None, *, candidate_id: str | None = None,
+                            assessment: dict | None = None) -> dict[str, str] | None:
     """Resolve exact discovery bindings at publication, keeping directory details private."""
     if candidate_id is None and request_id is not None:
         promotion = db.execute("""SELECT c.id FROM acquisition_requests a JOIN stage_candidates c
@@ -185,6 +189,7 @@ def delivery_source_profile(db: sqlite3.Connection, collection: str, actor: str 
         WHERE collection=? AND candidate_id=? AND actor GLOB 'connector-*'""",(collection,candidate_id))]
         if candidate_id else [(actor,request_id)] if actor else [])
     profiles={}
+    endpoints_seen=set()
     for principal,request in bindings:
         if principal.startswith("connector-"):
             # A PubMed query is part of the generation's immutable discovery scope.
@@ -210,10 +215,19 @@ def delivery_source_profile(db: sqlite3.Connection, collection: str, actor: str 
         if receipt and receipt["locator"]:
             row=endpoint_source(db,collection,receipt["platform"],receipt["locator"])
             if row:
+                endpoints_seen.add((receipt["platform"],receipt["locator"]))
                 profiles[row["id"]]=row["research_priority"]
     if len(profiles)!=1:
         return None
     ident,priority=next(iter(profiles.items()))
+    if assessment is not None:
+        row=db.execute(_PROFILE_SQL+" AND s.id=?", (collection,ident)).fetchone()
+        snapshot=dict(_profile(row),polling_priority=None)
+        if len(endpoints_seen)==1:
+            platform, locator=next(iter(endpoints_seen))
+            if platform=="twitter":
+                snapshot.update(endpoint=fingerprint(locator),polling_priority=_polling(db,collection,locator).get(locator))
+        assessment["_source_context"]=snapshot
     return {"monitored_source_id":ident,"research_priority":priority}
 
 
@@ -321,7 +335,7 @@ def register_legacy_definition(db: sqlite3.Connection, definition: dict, reasons
         reason = _reason(values.get("monitoring_reason", ""))
         row = endpoint_source(db, collection, ep.platform, ep.locator)
         if row is None:
-            ident = _new_source(db,collection,ep.label,ep.kind)
+            ident = _new_source(db,collection,ep.label,ep.kind,legacy=True)
             db.execute("INSERT INTO source_endpoints VALUES (?,?,?,?)",(collection,ep.platform,ep.locator,ident))
         else:
             ident = row["id"]
@@ -802,3 +816,38 @@ def rename_category(db: sqlite3.Connection, actor: Actor, collection: str, model
                 db.execute("UPDATE sources SET categories=?,revision=revision+1 WHERE collection=? AND id=?",
                            (_encode(renamed),collection,row["id"]))
     return list_sources(db,actor,collection)
+
+
+def _polling(db, collection, locator=None):
+    """Only committed X schedules have an explicit polling tier."""
+    from docsrc.connectors.twitter import TwitterAccount
+
+    tiers = {}
+    for (raw,) in db.execute("""SELECT definition FROM connector_instances
+            WHERE collection=? AND json_extract(definition,'$.kind')='twitter'""", (collection,)):
+        for ep, values in endpoint_records(json.loads(raw)):
+            if locator is None or ep.locator == locator:
+                tiers[ep.locator] = TwitterAccount.model_validate(values).tier
+    return tiers
+
+
+_PROFILE_SQL = """SELECT s.*,m.modified_at FROM sources s LEFT JOIN source_modifications m
+    ON m.collection=s.collection AND m.source_id=s.id WHERE s.collection=?"""
+
+
+def _profile(row):
+    return {"modified_at": row["modified_at"], "monitored_source_id": row["id"], "name": row["name"], "kind": row["kind"],
+            "aliases": json.loads(row["aliases"]), "categories": json.loads(row["categories"]),
+            "monitoring_reason": row["monitoring_reason"], "revision": row["revision"],
+            "research_priority": row["research_priority"]}
+
+
+def consumer_directory(db, collection):
+    items = {row["id"]: dict(_profile(row), polling_priorities={})
+             for row in db.execute(_PROFILE_SQL, (collection,))}
+    tiers = _polling(db, collection)
+    for ident, locator in db.execute("""SELECT source_id,locator FROM source_endpoints
+            WHERE collection=? AND platform='twitter'""", (collection,)):
+        if locator in tiers:
+            items[ident]["polling_priorities"][fingerprint(locator)] = tiers[locator]
+    return items

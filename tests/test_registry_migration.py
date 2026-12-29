@@ -28,7 +28,13 @@ V23 = (Path(__file__).parent / "fixtures" / "registry_v23.sql").read_text()
 NOW = "2026-01-01T00:00:00+00:00"
 
 
+def schema_v41(db):
+    db.execute("DROP TRIGGER source_revision_time")
+    db.execute("DROP TABLE source_modifications")
+
+
 def schema_v40(db):
+    schema_v41(db)
     db.execute("DROP TABLE inbox_classification_items")
     db.execute("DROP TABLE inbox_classification_runs")
 
@@ -700,6 +706,21 @@ class RegistryMigrationTest(unittest.TestCase):
         with open_installation(self.state) as (_, db):
             self.assertEqual([tuple(row) for row in db.execute("SELECT * FROM sources")], before)
             self.assertEqual(db.execute("SELECT count(*) FROM source_library_bylines").fetchone()[0], 0)
+
+    def test_v41_source_time_unknown_until_edit(self):
+        from docsrc.core.source_directory import consumer_directory
+        migration.migrate(self.state,apply=True)
+        with sqlite3.connect(self.path) as db:
+            schema_v41(db)
+            db.execute("PRAGMA user_version=41")
+            db.execute("""INSERT INTO sources(id,collection,name,kind,aliases,categories,revision)
+                          VALUES ('fixture','reference','Existing','person','[]','[]',4)""")
+        migration.migrate(self.state,apply=True)
+        with open_installation(self.state) as (_,db):
+            self.assertIsNone(consumer_directory(db,"reference")["fixture"]["modified_at"])
+            with db:
+                db.execute("UPDATE sources SET revision=revision+1 WHERE id='fixture'")
+            self.assertIsNotNone(consumer_directory(db,"reference")["fixture"]["modified_at"])
 
     def test_v40_adds_empty_inbox_history_without_changing_existing_records(self):
         migration.migrate(self.state, apply=True)
