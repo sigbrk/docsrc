@@ -3596,10 +3596,6 @@ serve(state,0,authentication="required")
                             "extractor_version":"1","content":"Browser focal text"},
             }])
 
-        def native(status_id, *texts):
-            return {"url":f"https://x.com/example/status/{status_id}","author_screen_name":"example",
-                    "tweet_text":texts[0],"thread_texts":texts}
-
         with open_installation(self.state) as (installation,db):
             lib=Library(installation,db)
             actor=Credentials(db).authenticate(self.capture["token"]).actor
@@ -3629,7 +3625,12 @@ serve(state,0,authentication="required")
                 self.assertEqual((forward["delivery_state"],forward["accepted_scope"]),("waiting","visible_post_fallback"))
                 self.assertEqual(len(lib.list(actor)),1)
 
-            with patch.object(LiveTweetFetcher,"fx_data",return_value=native("42","Native focal text","Native author reply")) as fx:
+            # Exercise the real renderer so the thread text and its evidence come
+            # from the same nodes, including the reply's link to the focal post.
+            focal={"id":"42","author":{"screen_name":"example"},"lang":"en","text":"Native focal text"}
+            reply={**focal,"id":"142","text":"Native author reply","replying_to_status":"42","replying_to":"example"}
+            response=json.dumps({"code":200,"status":focal,"thread":[focal,reply]}).encode()
+            with patch("docsrc.acquisition.tweet.live_http",return_value=response) as fx:
                 def url_only():
                     body=value("42")
                     item=body["items"][0]
@@ -3642,13 +3643,21 @@ serve(state,0,authentication="required")
                 self.assertNotEqual(thread["source_version_id"],visible["source_version_id"])
                 self.assertEqual(capture(url_only())["source_version_id"],thread["source_version_id"])
                 fx.assert_called_once()
+                self.assertEqual(fx.call_args.args[0],"https://api.fxtwitter.com/2/thread/42")
                 row=next(r for r in lib.list(actor) if r["namespace"]=="tweet_status")
                 markdown=lib._path(row["markdown_path"]).read_text()
                 self.assertIn("Native author reply",markdown)
                 self.assertNotIn("Browser focal text",markdown)
+                evidence=json.loads(lib.read_artifact(actor,row["document_id"],row["version_id"],
+                                                      "provenance","observation.json"))
+                self.assertEqual(evidence["thread"]["focal_id"],"42")
+                self.assertEqual([(post["id"],post["reply_to"]) for post in evidence["thread"]["posts"]],
+                                 [("42",None),("142","42")])
 
+            oembed={"url":"https://x.com/example/status/45","author_screen_name":"example",
+                    "tweet_text":"Native oEmbed result","thread_texts":["Native oEmbed result"]}
             with patch.object(LiveTweetFetcher,"fx_data",side_effect=ValueError("fixture unavailable")), \
-                 patch.object(LiveTweetFetcher,"oembed_data",return_value=native("45","Native oEmbed result")):
+                 patch.object(LiveTweetFetcher,"oembed_data",return_value=oembed):
                 self.assertEqual(capture(value("45"))["accepted_scope"],"retrieved")
 
             with patch("docsrc.acquisition.dispatch.tweet",side_effect=CoreError("fixture processing failure")):

@@ -951,8 +951,13 @@ class SchedulerTest(unittest.TestCase):
             self.assertEqual(counts.pop("lease_configuration_revision"),lease.revision)
             self.assertEqual(counts.pop("backend_leases")[endpoint]["epoch"],lease.epoch)
         with open_installation(self.state) as (i,db):
+            # First startup seeds the empty publication history for this new
+            # membership. Neither that seed nor lease fencing should repeat.
+            counts["author_schedule"][endpoint]["freshness"]={"hourly_days":{},"history_seeded":2}
             recover_interrupted_polls(db)
+            changes=db.total_changes
             recover_interrupted_polls(db)
+            self.assertEqual(db.total_changes,changes)
             scheduler=Scheduler(Library(i,db),clock=self.clock)
             after=dict(scheduler._row(item["id"]))
             self.assertEqual(json.loads(after.pop("counts")),counts)
