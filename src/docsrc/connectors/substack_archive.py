@@ -18,7 +18,7 @@ from docsrc.core.commands import Actor, CoreError, IntakeRequest
 from docsrc.core.filesystem import verify
 from docsrc.core.models import AdmissionPolicy, Artifact, DocumentIdentity, DocumentMetadata, fingerprint
 from docsrc.core.retention import suppressed
-from .base import HistoricalStep, PollBudgetExceeded, PollLimits, history_request_id, scoped_fetch
+from .base import HistoricalStep, PollLimits, history_request_id, scoped_fetch
 from .rss import CONTENT, _details, _text, feed_item_identity, item_key, publication_date
 from .substack import LIKELY_PAID_PREVIEW, _terminal_preview, article_packet, publication_feed
 
@@ -245,8 +245,6 @@ class SubstackHistory:
             if state.get("buffered") or state.get("exhausted"):
                 self.queue_batch(state)
                 return None
-            if state.get("pages",0)>=self.publication.archive_max_pages:
-                raise PollBudgetExceeded("Historical publication page limit reached. Increase the maximum archive pages and resume.")
             url = archive_listing_url(self.host, state["cursor"])
             return HistoricalStep(lambda: ("page", self.fetch(url,
                 min(self.publication.max_feed_bytes, self.definition.budget.bytes),

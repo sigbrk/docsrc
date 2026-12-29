@@ -626,15 +626,22 @@ with open_installation(Path(sys.argv[1])) as (install,db):
             self.assertEqual(self.calls[-1],"/2/thread/42")
             self.assertEqual(archive.quota_view(db,"twitter",self.now)["archive_attempts"],3)
 
-    def test_page_ceiling_requires_explicit_resume(self):
+    def test_legacy_page_ceiling_resumes_without_changing_settings(self):
         with open_installation(self.root) as (i,db):
             s=self.scheduler(Library(i,db))
             self.action(s,self.configure(s,thread=False,archive_max_pages=1),"archive_start")
             self.step(s);self.step(s)
+            error={"code":"budget_exceeded","phase":"request","at":archive.stamp(self.now),
+                   "detail":"Archive page limit reached (1). Increase the maximum archive pages in Connector settings and resume."}
+            with db:
+                db.execute("UPDATE connector_archives SET status='paused',state=json_set(state,'$.last_error',json(?))",
+                           (json.dumps(error),))
+            item=s.list(LOCAL_OWNER)[0]
+            self.assertEqual(item["authors"][0]["archive"]["last_error"]["code"],"legacy_archive_limit")
+            self.action(s,item,"archive_resume")
             job=self.step(s,5)
-            self.assertEqual(job["status"],"paused",job)
-            self.assertIn("maximum archive pages",job["last_error"]["detail"])
-            self.assertEqual(len(self.calls),1)
+            self.assertEqual(job["pages"],2,job)
+            self.assertEqual(len(self.calls),2)
 
     def test_live_priority_and_thread_attempts(self):
         with open_installation(self.root) as (i,db):

@@ -3628,7 +3628,7 @@ async function assertArchiveHttpInspector(page,publication){
     await subPublication.getByRole("button",{name:"Edit",exact:true}).click();
     const subEditor=subPublication.locator(".connector-inline-editor");
     await subEditor.getByLabel("Acquisition",{exact:true}).selectOption("subscriber");
-    assert.equal(await subEditor.getByLabel("Maximum archive pages",{exact:true}).getAttribute("aria-valuetext"),"900");
+    assert.equal(await subEditor.getByLabel("Maximum archive pages",{exact:true}).count(),0);
     const preciseLimit=subEditor.getByLabel("Max article size",{exact:true});
     assert.equal(await preciseLimit.getAttribute("aria-valuetext"),(3*mib+1).toLocaleString()+" bytes");
     assert.equal(await preciseLimit.locator("..").locator("output").textContent(),"3M");
@@ -4041,7 +4041,7 @@ async function assertArchiveHttpInspector(page,publication){
     await twitterRow.getByRole("button",{name:"Connector settings",exact:true}).click();
     assert.equal(await connectorInline.getByLabel("Connector name",{exact:true}).count(),0);
     assert.equal(await connectorInline.getByLabel("Kind",{exact:true}).isVisible(),false);
-    assert.equal(await connectorInline.getByLabel("Maximum archive pages",{exact:true}).getAttribute("aria-valuetext"),"900");
+    assert.equal(await connectorInline.getByLabel("Maximum archive pages",{exact:true}).count(),0);
     await connectorInline.getByLabel("Minimum poll interval (minutes)",{exact:true}).fill("10");
     assert.equal(await connectorInline.getByLabel("Author profile URL",{exact:true}).count(),0);
     const refreshed=page.waitForResponse(r=>r.url().endsWith("/connectors/status")&&r.status()===200);

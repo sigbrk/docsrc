@@ -695,7 +695,7 @@ class ArchiveTest(unittest.TestCase):
             self.assertIsNone(s.poll(LOCAL_OWNER,item["id"])["error_code"])
             self.assertEqual(db.execute("SELECT count(*) FROM documents").fetchone()[0],0)
 
-    def test_repeated_listing_and_page_ceiling_are_recoverable(self):
+    def test_legacy_page_ceiling_ignored_but_repeated_listing_still_pauses(self):
         with open_installation(self.state) as (i,db):
             self.archive_page_size=1
             s=self.scheduler(Library(i,db))
@@ -706,13 +706,6 @@ class ArchiveTest(unittest.TestCase):
             item=s.configure(LOCAL_OWNER,definition,expected_revision=item["revision"])
             self.action(s,item,"archive_start")
             self.step(s,0);self.step(s,0)
-            job=self.step(s,5)
-            self.assertEqual(job["status"],"paused")
-            self.assertIn("maximum archive pages",job["last_error"]["detail"])
-            item=s.list(LOCAL_OWNER)[0]
-            definition.settings["feeds"][0]["archive_max_pages"]=10
-            item=s.configure(LOCAL_OWNER,definition,expected_revision=item["revision"])
-            self.action(s,item,"archive_resume")
             # A provider returning the same cursor must not loop indefinitely.
             s.get=lambda *_:self.listing(self.archive_records[:1],"after:42")
             job=self.step(s,5)

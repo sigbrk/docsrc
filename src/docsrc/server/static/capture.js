@@ -3412,6 +3412,7 @@ function connectorError(code){
     rate_limited:"Provider rate limited the request (HTTP 429).",credential_required:"Provider denied access (HTTP 401 or 403).",
     invalid_or_incomplete_provider_result:"Provider returned an invalid or incomplete page.",
     timeline_pagination_stalled:"Timeline pagination stalled; collection window incomplete.",
+    legacy_archive_limit:"The previous archive page limit has been removed.",
     budget_exceeded:"Safety budget reached; the current cursor has not advanced.",
     scheduler_configuration:"Could not apply the queued settings. Review and save the connector configuration.",
     scheduler_storage:"Could not prepare the poll. Check installation storage and permissions.",
@@ -3782,9 +3783,7 @@ function historyFields(parent,{job,route,optional=false,joined}={}){
       if(target.disabled&&!box.hidden)methodHint.textContent+=" Pause the archive to change its scope.";
       if(!options.begin&&target.value==="date"&&job)methodHint.textContent+=" Choose "+day(latest)+" or earlier to keep the saved position.";
       const windows=Math.ceil(((reached?Date.parse(reached):Date.now())-Date.parse(from))/86400000);
-      const limit=current.pages??900;
-      if(search&&windows>limit-(job?.pages||0))methodHint.textContent+=" About "+formatNumber(windows)+
-        " daily windows remain. This may pause at "+formatNumber(limit)+" pages. Adjust Maximum archive pages in Connector settings.";
+      if(search&&windows>0)methodHint.textContent+=" About "+formatNumber(windows)+" daily windows remain.";
       if(job?.shared_backfill&&!normal.checked)help.textContent="Normal processing applies within "+connectorDateRange(job.shared_backfill.begin,job.shared_backfill.end)+". Older posts are archived only.";
       backend.options[0].textContent="Inherit · "+(current.backend==="fxtwitter"?"FxTwitter":"TwexAPI with FxTwitter fallback");
       threads.options[0].textContent="Inherit · "+(current.hybrid?"FxTwitter first":"Follow timeline backend");
@@ -3853,8 +3852,7 @@ function confirmArchive(item,source,desired,dated=false,edit=false,selection=nul
   }else{
     const full=append(dialog,"div","");
     fields=historyFields(full,{job:edit?source.archive:null,joined:twitter&&source.author_url?sourceJoinedAt(item,source):null,route:twitter?()=>({
-      backend:desired.backend||defaults.backend||"fxtwitter",hybrid:desired.hybrid_threads??defaults.hybrid_threads,
-      pages:defaults.archive_max_pages}):null});
+      backend:desired.backend||defaults.backend||"fxtwitter",hybrid:desired.hybrid_threads??defaults.hybrid_threads}):null});
     if(twitter)quietText(full,"Local archival includes posts and replies. Normal processing uses the source’s reply rules. "+
       (desired?.include_reposts?"Reposts are included.":"Reposts are excluded."));
     else quietText(dialog,desired.acquisition==="subscriber"?"Uses the configured subscriber session for gated articles.":"Subscriber-only articles will be skipped. Enable subscriber retrieval in publication settings to include them.");
@@ -4142,7 +4140,7 @@ function archiveBufferState(job){
     fetching:"Fetching next search page",draining:"Finishing retained pages",processing:"Loading buffered page",
     pagination_paused:"Pagination paused",
     target:"Final window fetched",next:"No pages ahead",byte_limit:"Search waiting for buffer space",
-    page_limit:"Archive page limit reached",staging_capacity:"Search waiting for Staging space",
+    staging_capacity:"Search waiting for Staging space",
     exhausted:"TwexAPI credits exhausted",auth_failed:"Check TwexAPI key",key_missing:"Add a TwexAPI key",
     waiting:archiveWaitLabel(b.wait?.reason,"twexapi")})[b.state]||humanLabel(b.state);
   return message;
@@ -9168,10 +9166,8 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
         description:"Maximum XML feed response bytes, also constrained by the connector's total poll size. Default 8M unless configured on the server."});
       const maxItem=byteSlider(row,"Max feed item size",value.max_item_bytes,{optional:true,
         description:"Maximum serialized XML item size. Default 2M unless configured on the server."});
-      let skipPreviews,maxArticle,archivePages;
+      let skipPreviews,maxArticle;
       if(substack){
-        archivePages=choiceSlider(row,"Maximum archive pages",[1,10,25,50,100,250,500,900,1000,2000,5000,10000],
-          value.archive_max_pages??900,v=>formatNumber(v));
         maxArticle=byteSlider(row,"Max article size",value.max_article_bytes,{optional:true,
           description:"Maximum article response bytes for subscriber retrieval and historical archival. Default 1M unless configured on the server."});
         skipPreviews=control(row,"Skip likely paid previews",value.skip_paid_previews??false,{type:"checkbox"});
@@ -9218,7 +9214,7 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
           poll_interval_seconds:interval.value?Math.round(Number(interval.value)*60):null,
           acquisition:acquisition.value,max_feed_bytes:maxFeed.read()??undefined,
           max_item_bytes:maxItem.read()??undefined,
-          ...(substack?{skip_paid_previews:skipPreviews.checked,max_article_bytes:maxArticle.input.disabled?value.max_article_bytes:maxArticle.read()??undefined,archive_max_pages:archivePages.read()}:{}),
+          ...(substack?{skip_paid_previews:skipPreviews.checked,max_article_bytes:maxArticle.input.disabled?value.max_article_bytes:maxArticle.read()??undefined}:{}),
           ...source(),
           admission:null,policy:policy(),author_policies:{},author_overrides:Object.fromEntries(pairs)};
       }};
@@ -9514,9 +9510,6 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
     const archive=fields(history,3);
     numericFields.push({key:"archive_buffer_pages",...choiceSlider(archive,"Hybrid page buffer · including current page",
       [1,2,3],twitterSetting(values,"archive_buffer_pages"),v=>v===1?"1 · No lookahead":v+" pages")});
-    const historyPages=choiceSlider(archive,"Maximum archive pages",[1,10,25,50,100,250,500,900,1000,2000,5000,10000],
-      twitterSetting(values,"archive_max_pages"),v=>formatNumber(v));
-    numericFields.push({key:"archive_max_pages",...historyPages});
     numericFields.push({key:"recovery_history_limit",...choiceSlider(archive,"Range recoveries retained per author",
       [1,5,10,20,50,100],twitterSetting(values,"recovery_history_limit"),v=>formatNumber(v))});
     quietText(history,"With FxTwitter thread lookups enabled, archival can spend credits to fetch TwexAPI pages ahead. Choose 1 to disable lookahead. Saved changes apply after pending pages finish. No restart needed.");

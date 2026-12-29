@@ -124,7 +124,8 @@ class TwitterSettings(Config):
     backoff_max_seconds: int = Field(default=DEFAULT_BACKOFF_MAX_SECONDS,ge=60,le=1800)
     page_size: int = Field(default=20,ge=1,le=100)
     recovery_history_limit: int = Field(default=20,ge=1,le=100,strict=True)
-    archive_max_pages: int = Field(default=MAX_SCAN_PAGES,ge=1,le=10000)
+    # Accept old connector definitions without imposing a lifetime archive limit.
+    archive_max_pages: int | None = Field(default=None,exclude=True)
 
     def uses_twex(self, account: TwitterAccount) -> bool:
         return (account.backend or self.backend) in ("twexapi","adaptive")

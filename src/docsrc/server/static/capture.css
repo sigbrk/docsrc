@@ -72,7 +72,6 @@
 #settings .detail-list{grid-template-columns:minmax(120px,11rem) minmax(0,1fr);margin:10px 0 0}
 #settings .detail-list dd{text-align:left}
 .installation-details.disclosure{border:0;background:transparent;padding:0;margin:14px 0 0}
-.installation-details>summary{border:1px solid var(--border)}
 .build-grid{grid-template-columns:minmax(0,1.6fr) minmax(0,1fr)}
 .intake-strip{grid-template-columns:repeat(auto-fit,minmax(min(100%,105px),1fr));column-gap:14px}
 .intake-strip>.connector-accepted-metric{grid-column:span 2;min-width:0}
@@ -500,7 +499,6 @@ button.connector-error-control[data-tone=neutral]{--danger:var(--muted);--danger
 .stage-document{min-width:0;margin-bottom:14px}
 .stage-card-body .stage-document+.stage-document{border-top:1px solid var(--border);padding-top:14px}
 .stage-card-body .stage-details{margin:10px 0 0;padding:0;background:transparent;border:0}
-.stage-details>summary{border:1px solid var(--border)}
 .stage-details[open]>summary{margin-bottom:10px}
 .stage-details pre{max-height:none;overflow:visible}
 .stage-artifacts{display:flex;flex-wrap:wrap;gap:7px 14px}
@@ -718,7 +716,6 @@ label.classifier-check{display:flex;flex-direction:row;align-items:center;justif
 .consumer-form>.form-wide{grid-column:1/-1;margin:0}
 .consumer-form label.consumer-check{flex-direction:row;align-items:center}
 .forward-feed-list>label:not([hidden]){display:flex;align-items:baseline;gap:8px}
-.consumer-disclosure{border:0;padding:8px 0;margin:0;background:transparent}
 .consumer-disclosure>.form-grid{margin-top:12px}
 .consumer-copy-value{display:block;width:100%;resize:vertical;font-family:ui-monospace,monospace}
 #consumer-list{margin:14px 0}
@@ -765,8 +762,6 @@ label.classifier-check{display:flex;flex-direction:row;align-items:center;justif
 .tweet-timestamp a{color:inherit}
 
 /* Shared disclosures, search fields and queue/usage statistics. */
-details>summary,.disclosure-trigger{border-radius:var(--control-radius);padding:7px 9px;background:var(--surface-3)}
-details>summary:hover,.disclosure-trigger:hover{background:var(--surface);color:var(--accent)}
 .disclosure-trigger{width:100%;text-align:left}
 .clearable-search{position:relative;display:block;min-width:0;width:100%;flex:1}
 .clearable-search>input,.clearable-search>textarea{width:100%;padding-right:38px}
@@ -787,8 +782,6 @@ select option:disabled{color:var(--muted)}
   border:0;border-top:1px solid var(--border);border-bottom:1px solid var(--border);
   border-radius:0;background:transparent;padding:14px 0;margin:12px 0
 }
-.consumer-card .consumer-disclosure{padding:6px 0;margin:0;border:0;background:transparent}
-.consumer-card .consumer-disclosure>summary{border:1px solid var(--border)}
 .consumer-card .panel-actions{border-top:1px solid var(--border);padding-top:12px}
 .consumer-card>.panel-stat-section{margin-bottom:8px}
 
@@ -1331,9 +1324,6 @@ time:is([data-relative="compact"],[data-relative="slot"]){white-space:nowrap;fon
 .freshness-recent{gap:4px 18px;color:var(--muted);margin-bottom:10px}
 .freshness-stats{gap:8px 28px;padding:8px 10px;background:var(--surface-2);color:var(--muted)}
 .freshness-stats strong{display:block;color:var(--text);font-size:14px}
-.freshness-progress details{margin:0;border:0;border-top:1px solid var(--border);background:none;padding:0;border-radius:0}
-#dashboard .freshness-progress details>summary{padding:6px 10px;min-height:32px;background:none;font-size:12px;font-weight:500;border:0}
-#dashboard .freshness-progress details>summary:hover{background:var(--surface-2)}
 .freshness-progress summary strong{margin-left:auto}
 .freshness-progress .freshness-source button{border:0;background:none;color:var(--accent)}
 @media(max-width:640px){.freshness-heading .freshness-actions{width:100%;margin:0}.freshness-heading button:first-of-type{margin:0}}

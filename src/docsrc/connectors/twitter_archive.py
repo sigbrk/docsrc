@@ -221,8 +221,6 @@ class TwitterHistory:
                           include_reposts=search_reposts,search_since=search_since,fx_lookup_failed=fx_lookup_failed)
 
     def _page(self, state):
-        if state["pages"]>=self.config.archive_max_pages:
-            raise PollBudgetExceeded(f"Archive page limit reached ({self.config.archive_max_pages}). Increase the maximum archive pages in Connector settings and resume.")
         provider=self._provider(state)
         recovery=state.get("search") or state.get("recovery")
         if recovery and provider!="twexapi":
@@ -234,8 +232,8 @@ class TwitterHistory:
             provider="twitter"
             state["fallback_reason"]=state["fallback_scan"] if isinstance(state["fallback_scan"],str) else "FxTwitter continuation"
         if not current or current.startswith(twex.PREFIX)!=(provider=="twexapi"):
-            # Provider cursors are opaque. Replay under the same anchor and
-            # page cap. The existing identity ledger skips previously saved posts.
+            # Provider cursors are opaque. Replay under the same anchor.
+            # The existing identity ledger skips previously saved posts.
             # Don't discard the original cursor while merely waiting for
             # the other provider. Credits may return before the retry runs.
             current=None if state.get("search_until") else state.get("profile_cursors",{}).get(provider)
@@ -399,8 +397,6 @@ class TwitterHistory:
                 or self.quota_route(self.config,self.account,self.lib.installation.state)!="twexapi"):
             return None
         tail=queue[-1] if queue else state
-        if tail["pages"]>=self.config.archive_max_pages:
-            return None
         if not search and (tail.get("exhausted") or tail.get("empty_probe")
                 or not (tail.get("cursor") or "").startswith(twex.PREFIX)
                 or any(before_target(state,entry) for entry in tail["pending"])

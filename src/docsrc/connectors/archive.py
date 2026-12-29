@@ -652,8 +652,6 @@ class ArchiveManager:
             reason="staging_capacity"
         elif not fields["pending"]:
             reason="processing" if used else "next"
-        elif fields["pages"]+queued-bool(probe)>=config.archive_max_pages:
-            reason="page_limit"
         elif used-int(bool(probe))>=limit:
             reason="full"
         elif not config.can_buffer(publication,used-int(bool(probe)),size or 0,budget):
@@ -793,8 +791,12 @@ class ArchiveManager:
             if isinstance(capacity,str):  # Older checkpoints stored only a flag.
                 blocking["capacity"]=json.loads(capacity)
         self._search_buffer(instance_id,fields,config,account,budget,now,blocking)
+        error=current_http_reference(json.loads(row["last_error"]),now) if row["last_error"] else None
+        if (error and error.get("code")=="budget_exceeded" and
+                (error.get("detail") or "").startswith(("Archive page limit reached (","Historical publication page limit reached."))):
+            error={**error,"code":"legacy_archive_limit","detail":"Resume archive to continue from the saved cursor."}
         return {**fields, "counts":json.loads(row["counts"]),
-                "last_error":current_http_reference(json.loads(row["last_error"]),now) if row["last_error"] else None,
+                "last_error":error,
                 "waiting_for_quota":bool(row["waiting_for_quota"]),
                 "wait":blocking,
                 "can_skip":bool(row["status"]=="paused" and row["last_error"] and pending_id is not None
