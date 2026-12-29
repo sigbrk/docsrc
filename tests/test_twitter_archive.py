@@ -148,6 +148,29 @@ class TwitterHistoryTest(unittest.TestCase):
             self.assertTrue(done["target_reached"],done)
             self.assertEqual(s.list(LOCAL_OWNER)[0]["authors"][0]["last_completed_end"],live["last_completed_end"])
 
+    def test_history_looks_up_quoted_status_with_threads_disabled(self):
+        quote=node(41,author="writer",text=ARTICLE_URL)
+        def get(url,*_):
+            self.calls.append(urlsplit(url).path)
+            if url.endswith("/i/status/41"):
+                return json.dumps({"code":200,"tweet":{**quote,"article":ARTICLE}}).encode()
+            return page(node(42,quote=quote))
+
+        with open_installation(self.root) as (i,db):
+            lib=Library(i,db)
+            s=Scheduler(lib,clock=lambda:self.now,get=get)
+            self.action(s,self.configure(s,thread=False),"archive_start")
+            for _ in range(8):
+                job=self.step(s,5)
+                if job["status"]!="running":
+                    break
+            self.assertEqual(job["status"],"completed",job)
+            self.assertEqual(self.calls,["/2/profile/Fixture/statuses","/i/status/41"])
+            saved,=lib.list(LOCAL_OWNER)
+            self.assertIn(b"> The article body contains details",lib.read_markdown(LOCAL_OWNER,saved["document_id"]))
+            self.assertFalse(db.execute("SELECT 1 FROM stage_candidates").fetchone())
+            self.assertFalse(db.execute("SELECT 1 FROM admission_decisions").fetchone())
+
     def test_history_replays_article_lookup_with_threads_disabled(self):
         self.focal=node(42,text=ARTICLE_URL)
         available=False

@@ -35,6 +35,7 @@ LIVE_TWEET_SETTINGS = {
     'includeCommunityNote': True, 'includeMetrics': False,
     'includeAuthorBio': False, 'metadataAtTop': False,
 }
+MAX_QUOTE_DEPTH = 12
 LIVE_JSON_LIMIT = 32 * 1024 * 1024
 LIVE_MEDIA_LIMIT = 256 * 1024 * 1024
 
@@ -180,6 +181,7 @@ class LiveTweetFetcher:
         self.media: list[dict] = []
         self.focal: dict | None = None
         self.provider_failures: list[str] = []
+        self.quoted_articles: dict[int, tuple[str, dict | None]] = {}
 
     def request_json(self, url, retries=2):
         raw = self.transport(url, retries=retries)
@@ -309,11 +311,18 @@ class LiveTweetFetcher:
         return f'![Embedded Media{suffix}]({sized})'
 
     def render(self, node, depth=0):
-        result = self.escape_text(self.text(node))
+        text = self.text(node)
+        if depth and id(node) in self.quoted_articles:
+            from .x_article import render_quoted_article
+            identifier, article = self.quoted_articles[id(node)]
+            result = render_quoted_article(text, identifier, article,
+                lambda url: self.media_embed(url, "image"))
+        else:
+            result = self.escape_text(text)
         for url in self.media_urls(node):
             result += '\n\n' + self.media_embed(url, self.media_kind(node,url))
         quote = node.get('quote')
-        if isinstance(quote, dict) and depth < 12:
+        if isinstance(quote, dict) and depth < MAX_QUOTE_DEPTH:
             author = quote.get('author') or {}
             who = self.escape_text(str(author.get('screen_name') or author.get('name') or 'Unknown'))
             result += f'\n\n> [!quote] Quoting @{who}\n> ' + self.render(quote, depth+1).replace('\n', '\n> ')
@@ -459,6 +468,11 @@ class LiveTweetFetcher:
             handle = twitter_key_from_url(canonical_url)
         self.focal = focal
         self.thread_nodes_rendered = thread
+        # Finish provider lookups before rendering any media. Historical
+        # replay pauses here to obtain each missing response under quota.
+        from .x_article import focal_article_id, prepare_quoted_articles
+        if not focal_article_id(focal):
+            self.quoted_articles = prepare_quoted_articles(thread, self.transport, self.raw_responses)
         date, iso = live_date_fields(focal.get('created_at'), self.settings['includeTweetDate'])
         return dict(url=canonical_url, author_name=author.get('name') or handle or 'Unknown',
                     author_screen_name=handle, author_url='https://x.com/'+handle if handle else '',

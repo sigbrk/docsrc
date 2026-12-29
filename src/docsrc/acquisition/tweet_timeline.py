@@ -16,7 +16,7 @@ from urllib.error import HTTPError
 from urllib.parse import urlencode
 
 from docsrc.core.models import AcquisitionRequest, Artifact, DocumentMetadata, DocumentIdentity, fingerprint, sha256
-from .tweet_fetch import live_http,LiveTweetFetcher,TweetResponse
+from .tweet_fetch import live_http,LiveTweetFetcher,TweetResponse,MAX_QUOTE_DEPTH
 from .author_urls import TWITTER_HOSTS, TWITTER_TABS, profile_route
 from .network import MAX_TIMELINE_CURSOR_BYTES, ProviderResponseError
 from .provider_read import request_observer
@@ -383,10 +383,10 @@ def _content(node: dict, depth: int=0) -> dict:
     value={k:node[k] for k in keys if k in node}
     author=node.get("author") or {}
     value["author"]={k:author[k] for k in ("id","name","screen_name") if k in author}
-    if depth==0 and isinstance(node.get("article"),dict):
+    if isinstance(node.get("article"),dict):
         article=node["article"]
         value["article"]={k:article[k] for k in ("id","title","content","cover_media","media_entities") if k in article}
-    if isinstance(node.get("quote"),dict) and depth<12:
+    if isinstance(node.get("quote"),dict) and depth<MAX_QUOTE_DEPTH:
         value["quote"]=_content(node["quote"],depth+1)
     return value
 

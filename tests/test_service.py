@@ -3711,6 +3711,46 @@ serve(state,0,authentication="required")
             self.assertEqual(Staging(lib).show(LOCAL_OWNER,manual.candidate_id)["retrieval"],"unacquired")
             self.assertEqual(lib.list(LOCAL_OWNER),[])
 
+    def test_quoted_article_expands_inside_saved_thread_despite_failed_video(self):
+        from test_twitter_timeline import ARTICLE,ARTICLE_URL,PHOTO,IMAGE,VIDEO,node
+        quote=node(41,author="writer",text=ARTICLE_URL)
+        focal=node(42,quote=quote)
+        followup=node(43,quote=node(40,media={"videos":[{"url":VIDEO}]}))
+        thread=json.dumps({"code":200,"status":focal,"thread":[focal,followup]}).encode()
+        status=json.dumps({"code":200,"tweet":{**quote,"article":ARTICLE}},indent=2).encode()
+        calls=[]
+        def transport(url,**kwargs):
+            calls.append(url)
+            if url==VIDEO:
+                raise OSError("video failed")
+            return {"https://api.fxtwitter.com/2/thread/42":thread,
+                    "https://api.fxtwitter.com/i/status/41":status,
+                    PHOTO+"?name=medium":IMAGE}[url]
+        with open_installation(self.state) as (i,db),patch("docsrc.acquisition.tweet.live_http",transport):
+            lib=Library(i,db)
+            actor=Credentials(db).authenticate(self.capture["token"]).actor
+            request=envelope(sensitivity="public",items=[{
+                "item_id":"1","locator":focal["url"],"profile_hint":"tweet","capture_intent":"auto",
+                "acquisition_policy":"server_if_allowed","tweet_snapshot_fallback":True,
+                "handling_intent":"retain","metadata":{"status_id":"42","title":"Visible fixture post"},
+                "snapshot":{"scope":"visible_post","format":"text","extractor":"bounded_semantic_dom",
+                            "extractor_version":"1","content":"Browser focal text"}}])
+            result=submit(lib,actor,json.dumps(request).encode())["items"][0]
+            self.assertEqual(result["accepted_scope"],"retrieved")
+            saved,=lib.list(LOCAL_OWNER)
+            body=lib.read_markdown(LOCAL_OWNER,saved["document_id"]).decode()
+            self.assertIn("> [!quote] Quoting @writer\n> **Quarterly outlook**",body)
+            self.assertIn("> ## Demand outlook",body)
+            self.assertIn("> ![[../assets/",body)
+            self.assertIn("> 📊 [Data](<https://fixture.example/data>)",body)
+            self.assertLess(body.index(ARTICLE_URL),body.index("Synthetic post 43"))
+            self.assertIn("Media archive incomplete",body)
+            self.assertIn("[View source]("+focal["url"]+")",body)
+            self.assertEqual(saved["external_id"],"42")
+            self.assertEqual(lib.read_artifact(LOCAL_OWNER,saved["document_id"],saved["version_id"],
+                "provider_response","response-001.json"),status)
+            self.assertEqual(len(calls),4)
+
     def test_x_post_capture_falls_back_without_replacing_or_caching_as_native(self):
         from docsrc.acquisition.tweet_fetch import LiveTweetFetcher
         from docsrc.server.capture import acquire_pending_capture, capture_status

@@ -234,6 +234,28 @@ class TimelineTest(unittest.TestCase):
                         self.assertTrue(all("infrastructure spending" in doc.read_text()
                                             for doc in self.notes.rglob("*.md")))
 
+    def test_quoted_article_retained_in_timeline_and_verified_on_lookup(self):
+        quote=node(41,author="writer",text=ARTICLE_URL)
+        def request(post):
+            item,=fetch_page("https://x.com/fixture",begin=BEGIN,end=NOW,include_thread=False,media="none",
+                             get=lambda *_:page(node(42,quote=post))).items
+            return item.request
+        attached={**quote,"article":ARTICLE}
+        packet=produce(request(attached),tweet_transport=lambda *_a,**_kw:self.fail("unexpected lookup"))
+        self.assertIn(b"> The article body contains details",packet.markdown)
+        self.assertIn(b"Media not archived",packet.markdown)
+        self.assertEqual(packet.coverage,"partial")
+        for changed in (node(40,author="writer",article=ARTICLE),node(41,author="other",article=ARTICLE),
+                        {**attached,"created_at":NOW.isoformat()},
+                        {**quote,"article":{**ARTICLE,"id":"999"}},quote):
+            with self.subTest(changed=changed):
+                result=produce(request(quote),tweet_transport=lambda *_a,**_kw:json.dumps(
+                    {"code":200,"tweet":changed}).encode())
+                self.assertIn(b"Quoted X Article body unavailable",result.markdown)
+                self.assertIn(ARTICLE_URL.encode(),result.markdown)
+                self.assertNotIn(b"Quarterly outlook",result.markdown)
+                self.assertIn(b"Synthetic post 42",result.markdown)
+
     def test_article_evidence_for_classification_and_attachment_rendering(self):
         from docsrc.core.admission_classifier import _source_text
         focal=node(42,text=ARTICLE_URL,article=ARTICLE)

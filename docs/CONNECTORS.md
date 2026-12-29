@@ -997,6 +997,13 @@ identity. Its title, text and available image references come from the article.
 Media settings and download limits apply, and article links are preserved.
 Classification uses the body when it fits the configured evidence limit.
 
+When a post quotes an X Article, Docsrc includes the title, body, links and
+available images inside the attributed quote. A link-only quote triggers a
+lookup of the quoted status. Docsrc checks the status, author, publication
+time and article ID before using the response. If the body cannot be verified,
+the saved thread keeps the article link and an explicit warning. The original
+post remains the document identity. The usual tweet media policy applies.
+
 Staging offers **Save**, **Forward** and **Save & forward** when it has the verified
 article body. These actions prepare the document from the retained text. If the
 body is unavailable, **Acquire X Article** retries retrieval. Live polling can

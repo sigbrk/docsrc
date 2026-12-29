@@ -685,12 +685,15 @@ class TwitterHistory:
         # Source settings are prospective, even for a retained page. The
         # exact timeline evidence remains immutable, but a user can disable
         # threads or change media preferences and resume this same job.
-        if not self.account.include_thread:
+        # Prune thread-only lookups once when switching modes. Subsequent
+        # focal-only replays may also need the status of a quoted article.
+        if not self.account.include_thread and entry.get("lookup_thread", True):
             focal_url=f"https://{HOST}/i/status/{entry['id']}"
             if entry.get("next_request",{}).get("url")!=focal_url:
                 entry.pop("next_request",None)
             if "responses" in entry:
                 entry["responses"]={url:value for url,value in entry["responses"].items() if url==focal_url}
+        entry["lookup_thread"]=self.account.include_thread
         responses=entry.get("responses",{})
         if need:=entry.get("next_request"):
             if len(responses)>=self.definition.budget.requests:
@@ -782,7 +785,10 @@ class TwitterHistory:
                     # verified timeline evidence. Prefer those exact bytes
                     # to an unverified oEmbed excerpt or a permanently
                     # stalled job. The shared producer labels partial coverage.
-                    packet=produce(replace(request,tweet_thread=False),tweet_transport=transport,tweet_replay=True)
+                    try:
+                        packet=produce(replace(request,tweet_thread=False),tweet_transport=transport,tweet_replay=True)
+                    except TweetRequestNeeded as missing:
+                        return ("need",{"url":missing.url,"limit":missing.limit})
                     packet=replace(packet,provenance=replace(packet.provenance,detail=packet.provenance.detail+FOCAL_SUFFIX))
                     focal_only=True
                 else:

@@ -15,7 +15,7 @@ from .network import clean_url
 from .render import markdown_text
 from .tweet import MEDIA_TYPES, _archive_media, _bounded_transport, browser_image_type, fetch_staged_tweet_image
 from .tweet_identity import live_status_id, normalize_twitter_author_key
-from .tweet_fetch import TweetRequestNeeded
+from .tweet_fetch import MAX_QUOTE_DEPTH, TweetRequestNeeded
 
 EXTRACTOR = "x_article_dom"
 NATIVE_ARTICLE = "native-x-article"
@@ -413,6 +413,55 @@ def _article_lines(article: dict, image_link) -> list[str]:
     # Some provider records omit an entity range for a published image.
     lines.extend(media(media_id) for media_id in images)
     return [line for line in lines if line]
+
+
+def prepare_quoted_articles(thread: list[dict], transport, responses: list[tuple[str, bytes]]
+                            ) -> dict[int, tuple[str, dict | None]]:
+    """Bind each rendered quote to its own evidence, never the enclosing post."""
+    from .tweet_timeline import validate_status
+
+    cached: dict[str, bytes] = {}
+    def get(url: str, limit: int, _host: str) -> bytes:
+        if url not in cached:
+            raw = transport(url, limit=limit, retries=1)
+            cached[url] = raw
+            responses.append((getattr(raw, "origin", url), raw))
+        return cached[url]
+
+    prepared = {}
+    for post in thread:
+        for _ in range(MAX_QUOTE_DEPTH):
+            post = post.get("quote")
+            if not isinstance(post, dict):
+                break
+            identifier = focal_article_id(post)
+            if not identifier:
+                continue
+            try:
+                validate_status(post)
+                article = focal_article(post, identifier)
+                if article is None:
+                    article = focal_article(retrieve_article_status(post, get), identifier)
+            except (ArticleBodyUnavailable, ValueError, TypeError, AttributeError, OverflowError):
+                # Keep the surrounding thread and mark the failed quote inline.
+                article = None
+            prepared[id(post)] = (identifier, article)
+    return prepared
+
+
+def render_quoted_article(text: str, identifier: str, article: dict | None, image_link) -> str:
+    url = f"https://x.com/i/article/{identifier}"
+    lines = []
+    if text.strip() and not re.fullmatch(
+            rf"https://(?:www\.)?(?:x\.com|twitter\.com)/i/article/{identifier}/?(?:[?#]\S*)?", text.strip()):
+        lines.append(markdown_text(text))
+    if article is None:
+        lines.append("Quoted X Article body unavailable. Open the article on X or retry capture.")
+    else:
+        lines.append("**" + markdown_text(" ".join(article["title"].split())) + "**")
+        lines.extend(_article_lines(article, image_link))
+    lines.append(f"[View article]({url})")
+    return "\n\n".join(lines)
 
 
 def native_article_packet(node: dict, article: dict, *, transport, archive_images: bool,
