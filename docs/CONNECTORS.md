@@ -1248,6 +1248,16 @@ On an existing source card, open **Historical archival**. Choose **Archive histo
 **Automatic · Archive everything** saves directly to the Library, even when
 Staging is full. This also applies within the normal processing dates of a
 converted backfill. Items already fetched keep their original processing rules.
+Changing classifier settings does not send queued Archive everything posts to
+review. Manual approval still sends them to the Inbox.
+
+If live polling encounters the exact X post revision already saved by a
+historical archive, Docsrc records a duplicate and skips classification.
+If the archive finishes second, the matching unattended connector item drops
+out of Staging across all sort orders. Its private evidence still counts toward
+storage limits. Changed posts, manual submissions, reviewed items and pending
+delivery work stay separate.
+
 If a page may require review, Set aside or a delivery copy, a full Staging
 queue holds that archive or date recovery. The source card shows **Staging
 full**, the limit reached, retained item counts and a **Space recheck** timer.

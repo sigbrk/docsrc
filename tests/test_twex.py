@@ -2551,10 +2551,10 @@ class TwexTest(unittest.TestCase):
             self.assertEqual(self.archive_slice()["pages"],2)
             self.assertEqual(fetch.call_args.kwargs["json_body"]["next_cursor"],"next")
 
-    def test_full_staging_respects_frozen_page_after_settings_change(self):
+    def test_full_staging_respects_selective_page_after_settings_change(self):
         from docsrc.core import admission_classifier as classifier
         from test_staging import action
-        self.start_range(normal=True,admission="auto_save")
+        self.start_range(normal=True,admission="auto_save",rules={"standard":"all_relevant"})
         self.step(0)
         data=json.dumps({"data":[tweet()],"has_next_page":False}).encode()
         with patch.object(twex.network,"fetch",return_value=data) as fetch:

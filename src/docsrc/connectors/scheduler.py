@@ -41,7 +41,7 @@ from docsrc.core.intake import acquire_steps
 from docsrc.core import admission_classifier as classifier
 from docsrc.core.delivery import WaitingCapacity, protect_waiting_candidate
 from docsrc.core.admission_policy import ClassifierSettings,legacy_override
-from docsrc.core.staging import Staging, EVICTION_ACTOR, StagingCapacityExceeded
+from docsrc.core.staging import Staging, EVICTION_ACTOR, QUEUE_MEMBER, StagingCapacityExceeded, archived_tweet
 from docsrc.core.io_steps import IO, run_inline
 from docsrc.core.library import Library, packet_fingerprint
 from docsrc.core.models import AcquisitionRequest, AdmissionPolicy, DocumentPacket, DocumentIdentity, ResearchPriority, fingerprint
@@ -304,7 +304,8 @@ def _routed_intake(row,accounting: dict,window: tuple[int,int]|None=None) -> tup
         WHERE rr.action='discard' AND rr.status='done'
     ), items AS (
         SELECT x.collection,x.actor,ci.request_id,c.id AS candidate_id,ci.observed_at,ci.disposition,
-            CASE WHEN c.state='filtered' THEN 'set_aside'
+            CASE WHEN c.state IN ('inbox','filtered') AND NOT {QUEUE_MEMBER} THEN 'unaccepted'
+                WHEN c.state='filtered' THEN 'set_aside'
                 WHEN c.state IN ('inbox','promoting','promoted_cleanup','discarding') THEN 'pending_review'
                 WHEN c.state='discarded' OR ci.disposition='discarded' THEN
                     CASE WHEN c.id IN (SELECT candidate_id FROM evicted)
@@ -2366,6 +2367,14 @@ class Scheduler:
         deferred=[]
         def removed(entry):
             return entry["kind"]=="suppressed" or request_revoked(self.db,actor.id,collection,entry["request_id"])
+        def archived(entry):
+            # A historical save has its own receipt, outside connector_items.
+            # Check at admission so this also covers already frozen live pages.
+            if lease.definition.kind!="twitter" or entry["kind"]!="request":
+                return False
+            return any(archived_tweet(self.db,collection,a["sha256"])
+                       for a in entry["request"]["evidence"]
+                       if (a["role"],a["name"])==("tweet_record","timeline-content.json"))
         # Exclude replays and suppressed identities before any hosted egress.
         # Only this page's bounded exact representations are assessed.
         if "classifier" in plan:
@@ -2374,7 +2383,7 @@ class Scheduler:
                 if self.db.execute("SELECT 1 FROM connector_items WHERE instance_id=? AND item_key=?",
                                    (lease.instance_id,entry["item_key"])).fetchone():
                     continue
-                if not removed(entry) and not self._suppressed(collection,entry,load(entry)):
+                if not removed(entry) and not archived(entry) and not self._suppressed(collection,entry,load(entry)):
                     eligible.append(entry)
             yield from classifier.assess_steps(self.library,collection,actor.id,plan,eligible,
                 load=classify_load or load,fence=fence,clock=self.clock,progress=live.classification,
@@ -2396,6 +2405,8 @@ class Scheduler:
             actual_admission=AdmissionPolicy(entry["admission"])
             if removed(entry) or self._suppressed(collection,entry,value:=load(entry)):
                 disposition="suppressed"
+            elif archived(entry):
+                disposition="duplicate"
             else:
                 assessment=classifier.decision(self.db,collection,actor.id,entry,plan)
                 if assessment is not None:

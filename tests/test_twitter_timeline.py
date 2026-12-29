@@ -335,6 +335,57 @@ class TimelineTest(unittest.TestCase):
             fetch_page("https://x.com/fixture",begin=BEGIN,end=NOW,
                        get=lambda *_:page(first,node(42,author="other")))
 
+    def test_archive_and_live_intake_share_only_exact_timeline_revisions(self):
+        from docsrc.core.status import navigation_counts,staging_snapshot
+        from docsrc.core.admission_classifier import classification_candidates
+
+        posts=[node(n) for n in range(42,47)]
+        items=fetch_page("https://x.com/fixture",begin=BEGIN,end=NOW,include_thread=False,
+                         media="none",get=lambda *_:page(*posts)).items
+        worker=Actor("archive-fixture",frozenset({"reference"}),can_save=True)
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            stage=Staging(lib)
+            def save(item):
+                lib.save(worker,IntakeRequest("save-"+item.identity.external_id,"reference",
+                    AdmissionPolicy.AUTO_SAVE,produce(item.request)),delivery_enabled=False)
+            save(items[0])
+            # Archive first, live first, a changed snapshot, and an unrelated post.
+            scheduler=Scheduler(lib,get=lambda *_:page(*posts[:2],node(44,text="Edited"),posts[3]),clock=lambda:NOW)
+            scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="backfill",backfill_days=1,
+                settings={"accounts":[{"author_url":"https://x.com/fixture","media":"none","include_thread":False}]}))
+            result=scheduler.poll(LOCAL_OWNER,"reference-twitter")
+            self.assertIsNone(result["error_code"],result.get("error_detail"))
+            self.assertEqual(result["intake_totals"],{"saved":1,"duplicate":1,"staged":3})
+            self.assertEqual(stage.list(LOCAL_OWNER)["total"],3)
+            # Prepared packets can also arrive through normal recovery.
+            stage.stage(Actor("connector-fixture",frozenset({"reference"}),can_stage=True),
+                IntakeRequest("prepared","reference",AdmissionPolicy.STAGE,produce(items[4].request)))
+            before=staging_snapshot(lib,"reference","inbox")
+            for item in (items[1],items[2],items[4]):
+                save(item)
+            self.assertNotEqual(staging_snapshot(lib,"reference","inbox"),before)
+            self.assertEqual(navigation_counts(lib,LOCAL_OWNER),{"library":4,"staging":2})
+            self.assertEqual(stage.capacity(LOCAL_OWNER)["inbox_items"],2)
+            self.assertEqual(scheduler.list(LOCAL_OWNER)[0]["acceptance"]["pending_review"],2)
+            expected=set(classification_candidates(db,"reference"))
+            self.assertEqual(len(expected),2)
+            pending=navigation_counts(lib,LOCAL_OWNER,pending_discards=[r[0] for r in db.execute("SELECT id FROM stage_candidates")])
+            self.assertEqual(set(pending["pending_inbox"]),expected)
+            self.assertEqual(pending["staging"],2)
+            for query in ("","sort:captured-newest"):
+                first=stage.list(LOCAL_OWNER,query=query,limit=1)
+                second=stage.list(LOCAL_OWNER,query=query,limit=1,offset=1)
+                self.assertEqual(first["total"],2)
+                self.assertEqual(first["unclassified_total"],2)
+                self.assertEqual({r["tweet_preview"]["text"] for r in first["items"]+second["items"]},
+                                 {"Edited","Synthetic post 45"})
+                selected=stage.list(LOCAL_OWNER,query=query,state="all",selection=True)
+                self.assertEqual({r["candidate_id"] for r in selected["items"]},expected)
+            # Explicit owner review of the same packet remains visible.
+            stage.stage(LOCAL_OWNER,IntakeRequest("manual","reference",AdmissionPolicy.STAGE,produce(items[4].request)))
+            self.assertEqual(stage.list(LOCAL_OWNER)["total"],3)
+
     def test_recurring_same_id_distinct_snapshots_are_admitted_once_per_revision(self):
         from docsrc.core import delivery, source_directory, transient
 

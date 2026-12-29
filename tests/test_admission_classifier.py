@@ -680,6 +680,32 @@ class AdmissionIntegrationTest(unittest.TestCase):
         scheduler.run_due(LOCAL_OWNER)
         return scheduler.list(LOCAL_OWNER)[0]["authors"][0]["archive"]
 
+    def test_archive_all_keeps_frozen_posts_out_of_inbox_after_classifier_edit(self):
+        from test_twitter_timeline import NOW,node,page
+        self.now=NOW
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            config=self.configured(lib,archive="all",delivery_enabled=False)
+            reply=node(42,replying_to="other",replying_to_status="40")
+            scheduler=Scheduler(lib,get=lambda *_:page(reply,node(43)),clock=self.clock)
+            self.start_normal_archive(scheduler)
+            self.assertEqual(self.step_archive(scheduler)["pending"],2)
+            classifier.configure(lib,LOCAL_OWNER,"reference",1,config.model_copy(update={"batch_size":1}))
+        with open_installation(self.state) as (i,db),patch.object(classifier,"infer") as infer:
+            lib=Library(i,db)
+            scheduler=Scheduler(lib,get=lambda *_:self.fail("unexpected request"),clock=self.clock)
+            for _ in range(4):
+                job=self.step_archive(scheduler)
+                if job["status"]!="running":
+                    break
+            inbox=Staging(lib).list(LOCAL_OWNER,query="sort:captured-newest")
+            self.assertEqual([a["reason"] for item in inbox["items"] for a in item["classifications"]],[])
+            self.assertEqual(inbox["total"],0)
+            self.assertEqual(job["counts"]["saved"],2)
+            self.assertEqual({r["external_id"] for r in lib.list(LOCAL_OWNER)},{"42","43"})
+            infer.assert_not_called()
+            self.assertFalse(db.execute("SELECT 1 FROM consumer_deliveries").fetchone())
+
     def test_archive_waits_if_inbox_fills_during_classification(self):
         from test_staging import command,packet,action
         from test_twitter_timeline import NOW,node,page

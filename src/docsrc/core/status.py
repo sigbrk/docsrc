@@ -10,7 +10,7 @@ from . import capture_diagnostics
 from .commands import Actor
 from .library import Library
 from .models import fingerprint
-from .staging import Staging
+from .staging import QUEUE_MEMBER, Staging
 
 
 def library_sequence(library: Library, collection: str) -> int:
@@ -21,8 +21,8 @@ def library_sequence(library: Library, collection: str) -> int:
 
 def staging_snapshot(library: Library, collection: str, view: str) -> str:
     """Detect changes to queue membership and revisions without reading payloads."""
-    query = """SELECT id,state,retrieval,revision,updated_at FROM stage_candidates
-               WHERE collection=?"""
+    query = """SELECT id,state,retrieval,revision,updated_at FROM stage_candidates c
+               WHERE collection=? AND """+QUEUE_MEMBER
     args: tuple[str, ...] = (collection,)
     if view != "all":
         query += " AND state=?"
@@ -45,10 +45,10 @@ def navigation_counts(library: Library, actor: Actor, collection: str = "referen
         row=db.execute("""SELECT count(*) AS total,
             json_group_array(c.id) FILTER (WHERE p.value IS NOT NULL) AS pending
             FROM stage_candidates c LEFT JOIN (SELECT DISTINCT value FROM json_each(?)) p ON p.value=c.id
-            WHERE c.collection=? AND c.state='inbox'""",(json.dumps(pending_discards),collection)).fetchone()
+            WHERE c.collection=? AND c.state='inbox' AND """+QUEUE_MEMBER,(json.dumps(pending_discards),collection)).fetchone()
         result={"staging":row["total"],"pending_inbox":json.loads(row["pending"])}
     else:
-        result={"staging":db.execute("SELECT count(*) FROM stage_candidates WHERE collection=? AND state='inbox'",(collection,)).fetchone()[0]}
+        result={"staging":db.execute("SELECT count(*) FROM stage_candidates c WHERE collection=? AND state='inbox' AND "+QUEUE_MEMBER,(collection,)).fetchone()[0]}
     result["library"]=db.execute("""SELECT count(*) FROM documents WHERE collection=? AND visibility='active'
                                    AND current_version_id IS NOT NULL""",(collection,)).fetchone()[0]
     return result

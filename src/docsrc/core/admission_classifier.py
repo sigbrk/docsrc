@@ -1059,12 +1059,14 @@ def assess_steps(library,collection: str,principal: str,plan: dict,entries: list
             if prior["outcome"] is None:
                 settle(entry,policy,reason,"interrupted_inference",stale=True,prior=prior)
             continue
+        # The frozen archive-all policy consumes no classifier result.
+        # Later classifier edits cannot invalidate that decision.
+        if policy.archive=="all":
+            settle(entry,policy,reason,"archive_all_bypasses_classifier")
+            continue
         current,_=settings(db,collection)
         if current!=revision:
             settle(entry,policy,reason,"classifier_configuration_changed",stale=True)
-            continue
-        if policy.archive=="all":
-            settle(entry,policy,reason,"archive_all_bypasses_classifier")
             continue
         if not config.enabled or not config.allow_hosted:
             settle(entry,policy,reason,"classifier_disabled")
@@ -1451,6 +1453,7 @@ def classification_candidates(db, collection: str, candidate: str|None=None) -> 
     actual retry. In-progress/authorized pending acquisition and previously
     approved forwarding are not new classification work.
     """
+    from .staging import QUEUE_MEMBER
     sql="""SELECT c.id,EXISTS (SELECT 1 FROM stage_requests r JOIN admission_decisions d
             ON (d.collection,d.actor,d.request_id)=(r.collection,r.actor,r.id)
             WHERE (r.collection,r.candidate_id)=(c.collection,c.id) AND d.proposed IS NOT NULL) AS assessed
@@ -1466,6 +1469,7 @@ def classification_candidates(db, collection: str, candidate: str|None=None) -> 
             AND r.disposition='delivery' AND r.completed_at IS NOT NULL)
         AND NOT EXISTS (SELECT 1 FROM delivery_ext_intakes i
             WHERE (i.collection,i.candidate_id)=(c.collection,c.id))"""
+    sql+=" AND "+QUEUE_MEMBER
     return {r[0]:bool(r[1]) for r in db.execute(sql+(" AND c.id=?" if candidate else ""),
         (collection,candidate) if candidate else (collection,))}
 
@@ -1682,8 +1686,9 @@ def may_need_staging(db,collection: str,principal: str,entry: dict,plan: dict) -
         # Review, Set aside and delivery copies all consume Staging space.
         return prior["outcome"]!="archive"
     policy,_=_policy(plan,entry)
-    revision,_=settings(db,collection)
-    return disposition(policy,uncertain(),stale=revision!=plan["classifier"]["revision"])!="archive"
+    # An uncertain result already requires review under every selective
+    # policy. Archive-all bypasses classification regardless of revision.
+    return disposition(policy,uncertain())!="archive"
 
 
 def decision(db,collection: str,principal: str,entry: dict,plan: dict) -> dict|None:
