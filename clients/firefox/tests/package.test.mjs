@@ -32,9 +32,9 @@ test('XPI contains all and only built extension files at the archive root',()=>{
     assert.deepEqual(execFileSync('unzip',['-p',xpi,name]),readFileSync(join('dist',name)),name);
   for(const name of ['ui.css','ibm-plex-mono-bold.woff2','ibm-plex-mono-OFL.txt'])
     assert.deepEqual(readFileSync(join('dist',name)),readFileSync(join('../../src/docsrc/server/static/vendor/dardatech-ui/assets',name)),name);
-  const meter=readFileSync(join('dist','meter.css'),'utf8');
-  assert.match(meter,/\.meter-track\[data-indeterminate\]/);
-  assert.ok(readFileSync('../../src/docsrc/server/static/vendor/dardatech-ui/assets/dashboard.css','utf8').includes(meter));
+  assert.ok(!names.includes('meter.css'));
+  for(const name of names.filter(name=>name.endsWith('.html')))
+    assert.doesNotMatch(readFileSync(join('dist',name),'utf8'),/<progress\b|progressbar|meter-track|meter\.css/i);
   const manifest=JSON.parse(execFileSync('unzip',['-p',xpi,'manifest.json'],{encoding:'utf8'}));
   assert.equal(manifest.browser_specific_settings.gecko.id,'capture@docsrc.local');
   assert.match(manifest.content_security_policy.extension_pages,/\bfont-src 'self';/);

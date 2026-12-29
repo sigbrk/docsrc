@@ -47,7 +47,7 @@ with sync_playwright() as pw:
     html = re.sub(r'<script[^>]*src="js/popup.js"[^>]*></script>', '', html)
     page.route('**/*', lambda route: route.abort())
     page.set_content(html)
-    page.add_style_tag(content='\n'.join((root/name).read_text() for name in ('ui.css','meter.css','style.css')))
+    page.add_style_tag(content='\n'.join((root/name).read_text() for name in ('ui.css','style.css')))
     page.evaluate("""() => {
         let onMessage, pending=[];
         globalThis.setPending=entries=>{

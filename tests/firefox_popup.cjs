@@ -284,7 +284,7 @@ serve(state, 0)
   },addonVersion);
   await page.route("https://extension.fixture/**",route=>{
    const name=new URL(route.request().url()).pathname.slice(1);
-   if(!/^(popup\.html|style\.css|ui\.css|meter\.css|icon\.svg|js\/[a-z-]+\.js)$/.test(name))return route.abort();
+   if(!/^(popup\.html|style\.css|ui\.css|icon\.svg|js\/[a-z-]+\.js)$/.test(name))return route.abort();
    const mime=name.endsWith(".js")?"application/javascript":name.endsWith(".css")?"text/css":name.endsWith(".svg")?"image/svg+xml":"text/html";
    return route.fulfill({status:200,contentType:mime,body:fs.readFileSync(path.join(dist,name))});
   });
@@ -525,8 +525,13 @@ serve(state, 0)
   await article.locator('article[data-testid="tweet"] time').first().evaluate(node=>node.remove());
   const chartUrl="https://pbs.twimg.com/media/FIXTUREbody.png";
   const chartBytes=Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aA3sAAAAASUVORK5CYII=","base64");
-  await page.route("https://pbs.twimg.com/media/**",route=>route.request().url()===chartUrl?
-   route.fulfill({contentType:"image/png",headers:{"Access-Control-Allow-Origin":"*"},body:chartBytes}):route.abort());
+  let releaseChart;
+  const chartGate=new Promise(resolve=>{releaseChart=resolve;});
+  await page.route("https://pbs.twimg.com/media/**",async route=>{
+   if(route.request().url()!==chartUrl)return route.abort();
+   await chartGate;
+   await route.fulfill({contentType:"image/png",headers:{"Access-Control-Allow-Origin":"*"},body:chartBytes});
+  });
   await article.locator("figure img").evaluate((img,src)=>{
    const link=document.createElement("a");
    link.href="/alex/article/42/media/101?s=20";
@@ -545,6 +550,10 @@ serve(state, 0)
   await page.locator("#sourceKind").filter({hasText:/^X Article$/}).waitFor();
   assert.equal(await page.locator("#tweetMediaOption").isHidden(),true);
   await page.getByRole("button",{name:"Save to library",exact:true}).click();
+  try{
+   await page.locator("#captureSteps [aria-current=step] strong").filter({hasText:"Collecting X Article images in Firefox"}).waitFor();
+   assert.equal(await page.locator('progress,[role=progressbar],.meter-track').count(),0);
+  }finally{releaseChart();}
   await page.locator("#notice").filter({hasText:"X Article saved to the Library."}).waitFor()
    .catch(async error=>{throw Error(await page.locator("#notice").innerText(),{cause:error});});
   assert.equal(await page.locator(".receipt-label").first().innerText(),"Saved");

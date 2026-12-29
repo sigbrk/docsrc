@@ -3404,6 +3404,11 @@ main(['--installation',str(state),'serve','--port','0','--auth','required'])
                     self.assertEqual(snapshot["phase"],expected)
                     if expected=="transcribing":
                         self.assertEqual(snapshot["phases"][-4:],["captions","media","preparing_audio","transcribing"])
+                        # A transcription worker must leave the writer available.
+                        self.login()
+                        changed=self.owner_call("POST","/api/v2/collections/reference/name",
+                                                {"display_name":"While transcribing","revision":0})
+                        self.assertEqual(changed["display_name"],"While transcribing")
                     self.assertFalse(response.done())
                     self.assertEqual(progress(self.other),{"phase":None,"phases":[]})
                     self.assertEqual(progress(digest="0"*64),{"phase":None,"phases":[]})
