@@ -3261,6 +3261,11 @@ serve(Path(sys.argv[1]),0,authentication="required")
         self.start()
         self.login()
         suggestions=self.owner_call("GET","/api/v2/collections/reference/library/suggestions")
+        from docsrc.core.search_query import parse
+        self.assertEqual(suggestions["platforms"]["youtube"],"youtube.com")
+        for platform, host in suggestions["platforms"].items():
+            self.assertEqual(parse("platform:"+platform)["site"],[host])
+        self.assertEqual(parse("platform:twitter"),parse("platform:x"))
         sites={website["value"]:website for website in suggestions["websites"]}
         self.assertEqual(set(sites),{"youtube.com","substack.com","youtube.com.example.org"})
         self.assertIn("youtu.be",sites["youtube.com"]["aliases"])

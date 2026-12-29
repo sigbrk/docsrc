@@ -275,7 +275,6 @@ const desk=(()=>{
     const sentinel=field(prefix+"-sentinel"),form=field(stage?"filters":"library-filters");
     const heading=el(page,"div","reader-heading");page.prepend(heading);
     heading.append(page.querySelector("h2"),page.querySelector(".dashboard-tabs"));
-    if(stage)page.querySelector(".page-heading").remove();
     page.classList.add("reader-page");
     const content=el(page,"div","workspace-content reader-content");
     content.append(...Array.from(page.children).slice(1,-1));
@@ -286,7 +285,6 @@ const desk=(()=>{
     const toolbar=field(prefix+"-filter-toggle").parentElement;
     const pin=icon(toolbar,"Save search","☆",()=>pinView());
     field(prefix+"-filter-toggle").after(pin);
-    if(!stage)toolbar.append(field("library-match-count").parentElement);
     const search=field(prefix+"-keyword");
     search.title="Tab cycles suggestions or accepts a single match. Enter picks the highlight. Escape closes suggestions. Stack filters with Space. Click to edit. Select all to edit the full query. Use from:, -from:, tag:, type:, source:, sort:"+(stage?"":" site:, indexed:, origin:, has:, is:, since:, until:, added:");
     const container=el(panel.parentElement,"div","desk-split reading-queue");
@@ -339,11 +337,6 @@ const desk=(()=>{
     }
     const sort=field(prefix+"-sort");
     sort.addEventListener("change",()=>rememberOrder(prefix));
-    if(stage){
-      const status=field("staging-capacity");
-      field("stage-filter-options").append(status);
-      form.querySelector(".stage-view-toolbar").remove();
-    }
     form.addEventListener("submit",()=>{q.full=false;});
   }
   function focusFeed(q,event){
@@ -432,7 +425,7 @@ const desk=(()=>{
     if(check){
       box=append(row,"input","");box.type="checkbox";box.setAttribute("aria-label","Select "+title);
       box.className="reader-checkbox";
-      box.onchange=()=>{check.click();box.checked=check.checked;};
+      queueRanges[q.prefix].bind(box,check);
     }
     const seenKey=card.dataset.versionId||card.dataset.candidate||item.request_id;
     const entry={row,card,key,check,box,seenKey,title,byline:byline.join(" · ")};
@@ -660,7 +653,7 @@ const desk=(()=>{
     const route=location.hash,changed=q.route!==route,old=active(q),pos=changed?q.positions.get(route):null;
     const index=pos?.index??q.items.indexOf(old);
     const entries=[...q.panel.children].filter(card=>card.matches(".library-card,.stage-card")&&!card.hasAttribute("data-undo-pending")).map(card=>listEntry(q,card));
-    if(changed){q.resume=null;q.feedRestore=null;q.forwardAdvance=null;q.returnTo=null;q.full=false;q.route=route;}
+    if(changed){queueRanges[q.prefix].reset();q.resume=null;q.feedRestore=null;q.forwardAdvance=null;q.returnTo=null;q.full=false;q.route=route;}
     const restored=q.returnTo?.confirmed&&entries.find(entry=>entry.key===q.returnTo.key&&(!q.stage||entry.card.documentItem?.state===q.returnTo.state));
     if(restored){
       if(!old&&q.returnTo.focus)q.full=true;

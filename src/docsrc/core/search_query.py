@@ -11,6 +11,7 @@ from urllib.parse import urlsplit
 from .commands import Actor
 
 ALIASES = {"author":"from", "website":"site", "after":"since", "before":"until", "to":"until", "kind":"type"}
+PLATFORM_SITES = {"x":"x.com", "substack":"substack.com", "youtube":"youtube.com", "reddit":"reddit.com"}
 FIELDS = {"from","tag","type","site","platform","source","origin","is","has","indexed","sort","since","until","added"}
 TOKEN = re.compile(r'(-?)(?:([a-zA-Z]+):(?!//))?("(?:\\.|[^"\\])*"|[^\s"]+)(?=\s|$)')
 
@@ -44,8 +45,8 @@ def parse(query: str, *, stage: bool = False) -> dict[str, list[str]]:
                 raise ValueError("Use an explicit value for "+name)
             fields[name].clear()
         if name in {"site","platform"}:
-            value = {"x":"x.com","twitter":"x.com","youtube":"youtube.com","reddit":"reddit.com",
-                     "substack":"substack.com"}.get(value.lower(),value)
+            platform = value.lower()
+            value = PLATFORM_SITES.get("x" if platform == "twitter" else platform, value)
             value = urlsplit(value if "://" in value else "//"+value).hostname or ""
             if not re.fullmatch(r"[a-zA-Z0-9.:-]{1,253}", value):
                 raise ValueError("Use a valid website host")

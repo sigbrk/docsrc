@@ -833,10 +833,10 @@ class Catalog:
                 sites[site].add(alias)
         websites=[{"value":site,"label":WEBSITE_LABELS.get(site,site),"aliases":sorted(sites[site])}
                   for site in sorted(sites,key=lambda key:WEBSITE_LABELS.get(key,key).casefold())]
-        from .search_query import sources
+        from .search_query import PLATFORM_SITES, sources
         options=sources(self.db,actor,collection)
         return {**({"sources":options} if options else {}),"authors":authors,"tags":sorted(tags,key=str.casefold),"kinds":list(KINDS),"file_types":list(FILE_TYPES),
-                "available_kinds":available_kinds,"available_file_types":available_files,"websites":websites,
+                "available_kinds":available_kinds,"available_file_types":available_files,"websites":websites,"platforms":PLATFORM_SITES,
                 **({"author_aliases":aliases} if aliases else {}),**({"author_values":values} if values else {})}
 
     def tags(self, actor: Actor, collection: str = "reference", *, tag_origin: str = "all",

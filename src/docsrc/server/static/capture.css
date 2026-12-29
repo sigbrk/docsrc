@@ -479,10 +479,6 @@ button.connector-error-control[data-tone=neutral]{--danger:var(--muted);--danger
 .capture-receipt .disclosure{margin:8px 0 0}
 .receipt-actions:empty{display:none}
 .receipt-actions button{margin:0}
-.staging-toolbar{display:grid;gap:9px;margin:0 0 10px}
-.stage-view-toolbar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;min-width:0}
-#staging-capacity{flex:1 1 200px;min-width:0;overflow-wrap:anywhere}
-#staging-capacity:empty{display:none}
 .staging-bulk{position:sticky;top:var(--dashboard-inset-top);z-index:2;background:var(--surface);border:1px solid var(--border);border-radius:8px;padding:10px 12px;margin-bottom:10px}
 .staging-rows>.stage-card{padding:0;overflow:clip}
 .stage-card-header{display:grid;grid-template-columns:26px minmax(0,1fr);align-items:start;gap:12px;padding:16px 18px 0}
@@ -1081,12 +1077,10 @@ select option:disabled{color:var(--muted)}
   display:flex;flex-direction:column;min-height:0;min-width:0;flex:1;
 }
 .dashboard-page[data-reading]:not([data-reading=feed]){height:calc(100dvh - var(--desk-offset,0px))}
-#dashboard .dashboard-page[data-reading] :is(.staging-toolbar,.queue-toolbar){padding:9px 18px;border-bottom:1px solid var(--border);margin:0;gap:6px;max-width:100%;min-width:0}
+#dashboard .dashboard-page[data-reading] .queue-toolbar{padding:9px 18px;border-bottom:1px solid var(--border);margin:0;gap:6px;max-width:100%;min-width:0}
 #dashboard .queue-search{align-items:center;gap:6px}
-#dashboard .queue-search>.search-suggestions-field{max-width:440px}
 .queue-search label[for]{position:absolute;clip-path:inset(100%);width:1px;height:1px;overflow:hidden}
 #dashboard .queue-search :is(input,button:not(.search-clear)){min-block-size:33px;font-size:12.5px}
-#dashboard .queue-search>.queue-summary{margin:0 0 0 auto}
 #dashboard .queue-search .queue-summary .muted{font-size:12px}
 #dashboard .queue-search>button[type=submit]{background:var(--surface-2);color:var(--text);border:1px solid var(--border-strong);font-weight:400}
 #dashboard .queue-search .queue-filter-toggle{padding:6px 10px}
@@ -1152,7 +1146,7 @@ select option:disabled{color:var(--muted)}
 @media(max-width:600px){#dashboard .reading-queue[data-layout=feed] .reader-selection{padding-inline:16px}}
 #dashboard .reading-queue[data-layout=feed] .rows>section.current-item{border-color:var(--border-strong)}
 #dashboard .reading-queue[data-layout=feed] .rows{max-width:980px;margin:14px auto}
-#dashboard .dashboard-page[data-reading=feed] :is(.queue-toolbar,.staging-toolbar){padding-inline:0}
+#dashboard .dashboard-page[data-reading=feed] .queue-toolbar{padding-inline:0}
 #dashboard .reading-queue .staged-tweet-text{font:400 var(--dashboard-reading-size)/1.55 var(--desk-prose)}
 #dashboard .reading-queue .rendered-markdown{font:400 var(--dashboard-reading-size)/1.56 var(--desk-prose)}
 #dashboard .desk-reader .stage-card-actions:empty{display:none}
@@ -1377,11 +1371,9 @@ time:is([data-relative="compact"],[data-relative="slot"]){white-space:nowrap;fon
   #dashboard .reader-heading .dashboard-tabs>button{padding-inline:7px}
   #dashboard .reader-heading .desk-tools>*{min-height:40px}
   #dashboard .reader-heading select{max-width:84px}
-  #dashboard .dashboard-page[data-reading] :is(.queue-toolbar,.staging-toolbar){padding:6px 10px}
+  #dashboard .dashboard-page[data-reading] .queue-toolbar{padding:6px 10px}
   #dashboard .queue-search{flex-wrap:wrap;gap:4px}
-  #dashboard .queue-search>.queue-summary{flex:1 1 90px}
   #dashboard .queue-search :is(#stage-classify,#stage-reclassify){font-size:11.5px}
-  #dashboard .queue-search>.search-suggestions-field{flex-basis:calc(100% - 176px)}
   #dashboard .queue-search :is(button:not(.search-clear),input){min-height:42px}
   #dashboard .queue-search input[type=search]{font-size:16px}
   #dashboard .queue-filter-options{max-height:40dvh;overflow-y:auto}
@@ -1407,7 +1399,7 @@ time:is([data-relative="compact"],[data-relative="slot"]){white-space:nowrap;fon
   #dashboard .reading-queue .desk-bar button{min-width:42px}
   #dashboard .reading-queue .reader-count{font-size:11px;word-spacing:-.35em}
 }
-#dashboard [data-reading=focus] :is(.reader-heading,.queue-toolbar,.staging-toolbar,#bulk,.reader-selection,#library-bulk,#stage-view-description,#stage-classification-progress){display:none}
+#dashboard [data-reading=focus] :is(.reader-heading,.queue-toolbar,#bulk,.reader-selection,#library-bulk,#stage-view-description,#stage-classification-progress){display:none}
 #dashboard [data-reading=focus] .source-card-footer{flex-wrap:wrap}
 
 
@@ -1598,7 +1590,7 @@ time:is([data-relative="compact"],[data-relative="slot"]){white-space:nowrap;fon
   & #dashboard .reading-queue .desk-bar, & #dashboard .reader-heading .desk-tools>*{min-height:var(--console-control)}
   & #dashboard :is(.reading-queue .desk-bar,.reader-heading .desk-tools) :is(select,button),
   & #dashboard .reader-heading .dashboard-tabs button{min-height:var(--console-control);padding-block:0;border-block:0}
-  & #dashboard .dashboard-page[data-reading] :is(.staging-toolbar,.queue-toolbar){padding:0 1ch;border:0;gap:0 1ch}
+  & #dashboard .dashboard-page[data-reading] .queue-toolbar{padding:0 1ch;border:0;gap:0 1ch}
   & #dashboard .queue-search{gap:0 1ch}
   & #dashboard .queue-search :is(input[type=search],button:not(.search-clear)){
     min-block-size:var(--console-control);height:var(--console-control);padding-block:0;border-block:0;
@@ -1629,8 +1621,6 @@ time:is([data-relative="compact"],[data-relative="slot"]){white-space:nowrap;fon
   }
   @media(max-width:780px){
     & #dashboard .overview-jumps{grid-template-columns:repeat(3,minmax(0,round(down,calc((100% - 2ch)/3),1ch)))}
-    & #dashboard .queue-search:has(>.queue-summary){display:grid;grid-template-columns:minmax(0,1fr) auto auto}
-    & #dashboard .queue-search>.queue-summary{grid-column:1/-1;justify-self:start;margin:0}
     /* The title opens the whole two-line row. Metadata links keep their own hit area. */
     & .reading-queue .desk-row .desk-fill{display:grid;grid-template-rows:repeat(2,var(--console-line))}
     & #dashboard .reading-queue .desk-row .open-item{grid-area:1/1/3/2;align-content:start;width:100%}

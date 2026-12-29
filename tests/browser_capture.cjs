@@ -31,8 +31,7 @@ async function openQueueFilters(page,prefix) {
   await page.locator(`#${prefix}-filter-options`).waitFor({state:"visible"});
   assert.deepEqual(await layout(),closed);
   assert.equal(closed[0][1],closed[1][1]);
-  if(prefix==="stage")assert.ok(closed[2][1]>=closed[0][1]+closed[0][3]);
-  else assert.equal(closed[0][1],closed[2][1]);
+  assert.ok(closed[2][1]>=closed[0][1]+closed[0][3]);
   assert.equal(closed[0][3],closed[2][3]);
   return trigger;
 }
@@ -265,7 +264,8 @@ async function assertDashboardCardGrids(page){
 
 async function assertLibraryWebsiteFilters(page) {
   const suggestions="**/collections/reference/library/suggestions";
-  await page.route(suggestions,route=>route.fulfill({json:{authors:["Fixture Writer"],tags:["economics/credit"],
+  await page.route(suggestions,route=>route.fulfill({json:{authors:["Fixture Writer","Other Writer"],author_aliases:{"Fixture Writer":["Example byline"]},
+    platforms:{youtube:"youtube.com",substack:"substack.com"},tags:["economics","economics/credit"],
     websites:[{value:"youtube.com",label:"YouTube",aliases:["youtu.be"]},
       {value:"substack.com",label:"Substack",aliases:["letters.example.net"]}]}}));
   const search=page.getByRole("combobox",{name:"Search library",exact:true});
@@ -280,6 +280,12 @@ async function assertLibraryWebsiteFilters(page) {
     await options.getByRole("option",{name:"Fixture Writer Author",exact:true}).waitFor();
     await search.press("Tab");
     await page.getByRole("button",{name:"Remove author filter: Fixture Writer",exact:true}).waitFor();
+    for(const text of ["from:Writer","-author:Writer","Writer"]){
+      await search.fill(text);
+      assert.deepEqual(await options.getByRole("option").allTextContents(),["Other WriterAuthor"]);
+    }
+    await search.fill("Example byline");
+    assert.equal(await options.isVisible(),false);
     await search.fill("credit");
     await options.getByRole("option",{name:"economics/credit Tag",exact:true}).click();
     await page.getByRole("button",{name:"Remove tag filter: economics/credit",exact:true}).waitFor();
@@ -291,8 +297,17 @@ async function assertLibraryWebsiteFilters(page) {
     const combined=(await request).postDataJSON();
     assert.equal(combined.query,'from:"Fixture Writer" tag:economics/credit site:youtube.com');
     await chip("YouTube").waitFor();
+    for(const text of ["site:youtu.be","-site:youtube","platform:you","-tag:credit","in:staging"]){
+      await search.fill(text);
+      assert.equal(await options.isVisible(),false,text);
+    }
+    await search.fill("-tag:econ");
+    assert.equal(await options.isVisible(),false);
+    await search.fill("");
     await openQueueFilters(page,"library");
     assert.equal(await advanced.inputValue(),"YouTube");
+    await advanced.fill("youtu.be");
+    assert.equal(await page.locator("#library-website-suggestions").isVisible(),false);
 
     await advanced.fill("letters.example.net");
     await page.getByRole("listbox",{name:"Website suggestions"}).getByRole("option",{name:/Substack/}).waitFor();
@@ -342,9 +357,20 @@ async function assertLibraryWebsiteFilters(page) {
     page.off("request",track);
     const applied=page.waitForResponse(r=>r.url().endsWith("/library/search")&&
       r.request().postDataJSON().query==='from:"Fixture Writer" -from:other indexed:false sort:oldest');
+    for(const text of ["until:2y since:","since:today until:yesterday","from:\"Fixture Writer\" from:Fixt"]){
+      await search.fill(text);
+      assert.equal(await options.isVisible(),false,text);
+    }
     await search.fill('from:"Fixture Writer" -from:other indexed:false sort:oldest ');
     assert.equal((await applied).status(),200);
+    for(const text of ["indexed:","sort:","-indexed:","sor","from:Fixt","-from:Fixt"]){
+      await search.fill(text);
+      assert.equal(await options.isVisible(),false,text);
+    }
+    await search.fill("");
     await page.getByRole("button",{name:"Edit indexed:false",exact:true}).click();
+    await search.fill("indexed:");
+    assert.deepEqual(await options.getByRole("option").allTextContents(),["trueindexed"]);
     await search.fill("indexed:true");
     const edited=page.waitForResponse(r=>r.url().endsWith("/library/search")&&
       r.request().postDataJSON().query?.includes("indexed:true"));
@@ -375,6 +401,10 @@ async function assertLibraryWebsiteFilters(page) {
     await page.getByRole("button",{name:"Edit tag:news",exact:true}).waitFor();
     await page.locator("#stage-clear-filters").click();
     const stageInput=page.locator("#stage-keyword");
+    for(const text of ["-sort:","indexed:","-sor","since:"]){
+      await stageInput.fill(text);
+      assert.equal(await page.locator("#stage-suggestions").isVisible(),false,text);
+    }
     await stageInput.fill("sort:");
     await stageInput.press("Tab");
     await stageInput.press("Tab");
@@ -684,7 +714,11 @@ async function assertIndependentStagingActions(page) {
     }
     await page.setViewportSize(desktop);
     const filters=await openQueueFilters(page,"stage");
-    await page.locator("#staging-capacity").filter({hasText:/2 \/ 1,000 retained items.*Collection storage limit reached/}).waitFor();
+    const capacity=page.locator("#staging-capacity");
+    await capacity.getByText("Collection storage limit reached").waitFor();
+    assert.equal(await capacity.locator("dd").first.innerText(),"2 / 1,000");
+    const apply=await page.locator("#stage-filter-options button[type=submit]").boundingBox();
+    assert.ok((await capacity.boundingBox()).y>=apply.y+apply.height);
     await filters.click();
     await row(second).getByRole("checkbox").check();
     await page.getByRole("button",{name:"Reclassify selected",exact:true}).click();

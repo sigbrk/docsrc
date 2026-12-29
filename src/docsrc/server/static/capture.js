@@ -1129,6 +1129,22 @@ function retainedCapacityBreakdown(capacity){
     [capacity.transient_items,"delivery copies"],[capacity.other_candidate_items,"in progress"]]
     .filter(([count])=>count>0).map(([count,label])=>formatNumber(count)+" "+label).join(" · ");
 }
+function renderStagingCapacity(capacity){
+  const panel=field("staging-capacity");
+  panel.replaceChildren();
+  const stats=append(panel,"dl","");
+  const metric=(label,value)=>{
+    const group=append(stats,"div","");
+    append(group,"dt",label);append(group,"dd",value);
+  };
+  metric("Retained items",formatNumber(capacity.items)+" / "+formatNumber(capacity.max_items));
+  metric("Storage",formatBytes(capacity.bytes)+" / "+formatBytes(capacity.max_bytes));
+  metric("Overflow",capacity.overflow_policy==="oldest-first"?"Evict Set aside first, then Inbox":"Reject overflow");
+  if(capacity.evicted_count)metric("Evicted",formatNumber(capacity.evicted_count));
+  const breakdown=retainedCapacityBreakdown(capacity),reason=stagingCapacityReasons(capacity);
+  if(breakdown)append(panel,"div",breakdown);
+  if(reason)append(panel,"div",reason).className="warning-text";
+}
 function stagingCapacityReasons(capacity){
   const labels={
     items:"Retained item limit reached",
@@ -3227,14 +3243,18 @@ async function waitingForConsumer(feeds,offset=0){
       const selectAll=append(selectionLabel,"input","");selectAll.type="checkbox";selectAll.className="reader-checkbox";
       selectionLabel.append("Select shown forwards");
       const boxes=[];
-      selectAll.onchange=()=>{for(const box of boxes)box.checked=selectAll.checked;update();};
+      const selection=DardaUI.createRangeSelection(
+        ()=>boxes.filter(box=>!undoPending("waiting:"+box.value)),
+        (range,checked)=>{for(const box of range)box.checked=checked;update();},
+      );
+      selectAll.onchange=()=>{selection.reset();for(const box of boxes)box.checked=selectAll.checked;update();};
       tableRows(panel,"Waiting forwards",["Document","Approved","Reason held"],data.items.map(row=>{
         const title=row.title||row.source_url||row.version_id;
         const label=document.createElement("label");
         label.dataset.undoKey="waiting:"+row.event_id;
         const checkbox=append(label,"input","");
         checkbox.type="checkbox";checkbox.className="reader-checkbox";checkbox.value=row.event_id;checkbox.checked=previousItems.has(row.event_id);
-        checkbox.onchange=update;boxes.push(checkbox);
+        selection.bind(checkbox);boxes.push(checkbox);
         append(label,"span",title);
         return [label,dateStamp(row.approved_at),row.reason==="no_subscription"?"No subscription":"No matching subscription"];
       }));
@@ -10027,19 +10047,23 @@ function matchCount(id,total){
   const label=Number.isSafeInteger(total)?formatNumber(total)+" matching "+(total===1?"result":"results"):"";
   if(field(id).textContent!==label)field(id).textContent=label;
 }
-function appliedQueueFilters(prefix,values,hasActiveChip=false){
-  const row=field(prefix+"-applied"),text=values.filter(Boolean).join(" · ");
-  row.hidden=!text&&!hasActiveChip;
-  if(row.firstElementChild.textContent!==text)row.firstElementChild.textContent=text;
-}
 function selectedOption(id,value=field(id).value){
   return [...field(id).options].find(option=>option.value===value)?.textContent||humanLabel(value.replace(/^file:/,""));
 }
-const queueFilterDisclosure={
-  stage:DardaUI.bindDisclosure(field("stage-filter-toggle"),field("stage-filter-options")),
-  library:DardaUI.bindDisclosure(field("library-filter-toggle"),field("library-filter-options")),
+function mountQueueSearch(prefix,scope,placeholder){
+  const panel=field(prefix+"-filter-options");
+  const controls=DardaUI.mountQueueSearch(panel,{
+    prefix,scope,label:"Search "+scope.toLowerCase(),placeholder,maxLength:4096,
+    actions:panel.parentElement.querySelector(".queue-actions"),
+  });
+  clearableSearch(controls.input);
+  return {controls,placeholder,choices:[],chips:[]};
+}
+const queueSearches={
+  stage:mountQueueSearch("stage","Staging","Keyword, author, tag or type"),
+  library:mountQueueSearch("library","Library","Keyword, author, tag, type or website"),
 };
-function closeQueueFilters(prefix){queueFilterDisclosure[prefix](false);}
+function closeQueueFilters(prefix){queueSearches[prefix].controls.setExpanded(false);}
 function syncStagePagination(){
   const sentinel=field("stage-sentinel"),status=field("stage-pagination-status");
   sentinel.hidden=stageNext===null;
@@ -10074,6 +10098,24 @@ function selectableStage(item){
   return ["inbox","filtered"].includes(item.state)&&!awaitingAcquisition(item)&&!stageItemBusy(item.candidate_id)&&!undoPending("stage:"+item.candidate_id)
     &&!card?.row.querySelector(".stage-action-feedback[role=alert]");
 }
+// Feed cards and list rows share one range in the current display order.
+function queueRange(panel,selector,apply){
+  return DardaUI.createRangeSelection(
+    ()=>[...field(panel).querySelectorAll(selector)].filter(box=>!box.closest("[data-undo-pending]")),
+    (boxes,checked,event)=>report(()=>apply(boxes.map(box=>box.closest("section").documentItem),checked))(event),
+  );
+}
+const queueRanges={
+  stage:queueRange("results",".stage-select input",(items,checked)=>{
+    for(const item of items){
+      if(!selectableStage(item))continue;
+      if(checked)selectedStage.set(item.candidate_id,item);
+      else selectedStage.delete(item.candidate_id);
+    }
+    syncStageSelection();
+  }),
+  library:queueRange("library-results",".library-select input",setLibrarySelected),
+};
 function syncStageSelection(){
   desk.queueChanged();
   let selectable=false,unselected=false;
@@ -10101,7 +10143,7 @@ function syncStageSelection(){
   updateBulk();
   if(!stageListBusy)requestAnimationFrame(maybeLoadMoreStage);
 }
-function clearStageSelection(){stageMatchingSelection=null;selectedStage.clear();syncStageSelection();}
+function clearStageSelection(){queueRanges.stage.reset();stageMatchingSelection=null;selectedStage.clear();syncStageSelection();}
 async function allMatchingStage(){
   const scope=undoScope(),generation=stageGeneration;
   const data=await call("/api/v2/staging?"+stageQuery({state:stageView,selection:"1"}));
@@ -10115,6 +10157,7 @@ async function selectAllStage(){
   stageSelecting=true;syncStageSelection();
   try{
     const items=await allMatchingStage();
+    queueRanges.stage.reset();
     selectedStage.clear();
     for(const item of items)selectedStage.set(item.candidate_id,item);
     stageMatchingSelection={snapshot:stageSnapshot,ids:items.map(item=>item.candidate_id)};
@@ -10146,7 +10189,7 @@ function setStageView(view,{navigate=true}={}){
   }[view];
   field("classifier-audit-window").hidden=view!=="audit";
   field("classifier-audit-outcome-field").hidden=view!=="audit";
-  field("stage-keyword").placeholder=view==="audit"?"Keyword, author or type":"Keyword, author, tag or type";
+  queueSearches.stage.controls.input.placeholder=view==="audit"?"Keyword, author or type":queueSearches.stage.placeholder;
   field("stage-selection").hidden=view==="audit";
   if(changed&&navigate){
     const state=queueSearches.stage;
@@ -10160,7 +10203,6 @@ function setStageView(view,{navigate=true}={}){
     stageGeneration++;stagePending=false;stageOffset=0;
     stageFooterResize.disconnect();stageCards.clear();clearStageSelection();
     field("results").replaceChildren();resetStagePagination();field("staging-capacity").textContent="";
-    field("stage-clear-filters").hidden=true;
   }
 }
 function awaitingAcquisition(item){
@@ -10616,7 +10658,7 @@ function stageCard(item){
   if(["inbox","filtered"].includes(item.state)&&!awaitingAcquisition(item)){
     const selection=append(head,"label","");selection.className="stage-select";
     const check=append(selection,"input","");check.type="checkbox";check.className="reader-checkbox";check.checked=selectedStage.has(item.candidate_id);
-    check.onchange=()=>{if(check.checked)selectedStage.set(item.candidate_id,item);else selectedStage.delete(item.candidate_id);syncStageSelection();};
+    queueRanges.stage.bind(check);
   }else head.classList.add("no-selection");
   const main=append(head,"div","");main.className="stage-card-heading";
   const tweet=item.tweet_preview;
@@ -10852,7 +10894,6 @@ async function list(offset=0,refresh=false,{background=false}={}){
       stageUnclassified=!audit&&view==="inbox"&&Number.isSafeInteger(data.unclassified_total)?data.unclassified_total:null;
       stageReclassifiable=view==="inbox"?data.reclassifiable_total||0:0;
       matchCount("stage-match-count",data.total);
-      field("stage-clear-filters").hidden=!queueSearches.stage.text&&!queueSearches.stage.chips.length;
       if(audit){
         if(!appendPage)panel.replaceChildren();
         const existing=new Set([...panel.children].map(row=>row.dataset.scrollKey));
@@ -10867,12 +10908,7 @@ async function list(offset=0,refresh=false,{background=false}={}){
       }else{
         field("queue-aside").hidden=!data.capacity.set_aside_items;
         field("queue-aside").textContent=formatNumber(data.capacity.set_aside_items||0);
-        const breakdown=retainedCapacityBreakdown(data.capacity),reason=stagingCapacityReasons(data.capacity);
-        field("staging-capacity").textContent=formatNumber(data.capacity.items)+" / "+formatNumber(data.capacity.max_items)+" retained items"+
-          (breakdown?" ("+breakdown+")":"")+" · "+formatBytes(data.capacity.bytes)+" / "+formatBytes(data.capacity.max_bytes)+
-          (data.capacity.overflow_policy==="oldest-first"?" · Evict Set aside first, then Inbox":" · Reject overflow")+
-          (data.capacity.evicted_count?" · "+formatNumber(data.capacity.evicted_count)+" evicted":"")+
-          (reason?" · "+reason:"");
+        renderStagingCapacity(data.capacity);
         const previous=new Map(stageCards),rows=[];
         if(!appendPage)stageCards.clear();
         for(const item of items){
@@ -12003,17 +12039,20 @@ function syncLibrarySelectionContent(){
   if(!locked)requestAnimationFrame(maybeLoadMoreLibrary);
 }
 function clearLibrarySelection(){
+  queueRanges.library.reset();
   librarySelection.clear();syncLibrarySelection();
 }
-function setLibrarySelected(row,checked,{sync=true}={}){
-  if(librarySelectionLocked()||undoPending("library:"+row.source_id))return;
-  if(checked){
-    if(!librarySelection.has(row.source_id)&&librarySelection.size>=MAX_LIBRARY_SELECTION){
-      syncLibrarySelection();throw Error("Select at most 100 documents per batch.");
-    }
-    librarySelection.set(row.source_id,{source_id:row.source_id,version_id:row.version_id,title:row.metadata.title});
-  }else librarySelection.delete(row.source_id);
-  if(sync)syncLibrarySelection();
+function setLibrarySelected(rows,checked){
+  if(librarySelectionLocked())return;
+  const available=rows.filter(row=>!undoPending("library:"+row.source_id));
+  if(checked&&librarySelection.size+available.filter(row=>!librarySelection.has(row.source_id)).length>MAX_LIBRARY_SELECTION){
+    syncLibrarySelection();throw Error("Select at most "+MAX_LIBRARY_SELECTION+" documents per batch.");
+  }
+  for(const row of available){
+    if(checked)librarySelection.set(row.source_id,{source_id:row.source_id,version_id:row.version_id,title:row.metadata.title});
+    else librarySelection.delete(row.source_id);
+  }
+  syncLibrarySelection();
 }
 function libraryForwardingKey(scope,item){
   return scope+"|"+item.source_id;
@@ -12087,13 +12126,8 @@ async function forwardLibrary(items){
 }
 field("library-forward-selected").onclick=report(()=>forwardLibrary([...librarySelection.values()]));
 field("library-select-page").onchange=report(()=>{
-  if(librarySelectionLocked())return;
-  const checked=field("library-select-page").checked;
-  if(checked&&librarySelection.size+libraryRows.filter(r=>!undoPending("library:"+r.source_id)&&!librarySelection.has(r.source_id)).length>MAX_LIBRARY_SELECTION){
-    syncLibrarySelection();throw Error("Select at most 100 documents per batch.");
-  }
-  for(const row of libraryRows)setLibrarySelected(row,checked,{sync:false});
-  syncLibrarySelection();
+  queueRanges.library.reset();
+  setLibrarySelected(libraryRows,field("library-select-page").checked);
 });
 field("library-clear-selection").onclick=report(()=>{
   clearLibrarySelection();field("library-select-page").focus({preventScroll:true});
@@ -12281,19 +12315,24 @@ function tagBranchState(path){
 function setTagSelection(paths){
   if(libraryBatchBusy||undoPending("tag-edit")){syncTagBranchSelection();return;}
   if(paths.size>128){syncTagBranchSelection();throw Error("Select at most 128 separate branches.");}
-  if(!libraryTagBranches.size&&paths.size){librarySelection.clear();closeLibraryAction();}
+  if(!libraryTagBranches.size&&paths.size){queueRanges.library.reset();librarySelection.clear();closeLibraryAction();}
   libraryTagBranches=paths;
   syncLibrarySelection();
 }
-function setTagBranch(path,checked){
-  if(tagBranchState(path).inherited)return;
-  const paths=new Set(libraryTagBranches);
-  if(checked){
-    for(const root of paths)if(tagBranchContains(path,root))paths.delete(root);
-    paths.add(path);
-  }else paths.delete(path);
-  setTagSelection(paths);
-}
+const tagRange=DardaUI.createRangeSelection(
+  ()=>field("library-tag-tree").querySelectorAll("[data-tag-branch]"),
+  (boxes,checked,event)=>report(()=>{
+    const paths=new Set(libraryTagBranches);
+    for(const box of boxes){
+      const path=box.dataset.tagBranch;
+      if(!checked){paths.delete(path);continue;}
+      if([...paths].some(root=>tagBranchContains(root,path)))continue;
+      for(const root of paths)if(tagBranchContains(path,root))paths.delete(root);
+      paths.add(path);
+    }
+    setTagSelection(paths);
+  })(event),
+);
 function syncTagBranchSelection(){
   const n=libraryTagBranches.size,locked=libraryBatchBusy||undoPending("tag-edit");
   field("library-layout").dataset.selecting=String(n>0);
@@ -12348,7 +12387,7 @@ function renderLibraryTagNodes(parent,nodes){
     const row=append(item,"div","");row.className="library-tag-row";
     const check=append(row,"input","");check.type="checkbox";check.className="reader-checkbox";check.dataset.tagBranch=node.path;
     check.setAttribute("aria-label","Select branch "+node.path);
-    check.onchange=report(()=>setTagBranch(node.path,check.checked));
+    tagRange.bind(check);
     const choice=button(row,"",()=>selectLibraryTag(node.path),"quiet library-tag-choice");
     append(choice,"span",node.label).className="library-tag-label";
     renderLibraryTagCount(choice,node.sources,true);
@@ -12367,6 +12406,7 @@ function renderLibraryTagsContent(){
   // highest matching paths, so a search never selects unrelated siblings.
   const matchingRoots=branches=>branches.flatMap(node=>node.path.toLowerCase().includes(needle)?[node.path]:matchingRoots(node.children));
   libraryTagMatchingPaths=matchingRoots(nodes);
+  tagRange.reset();
   const panel=field("library-tag-tree");panel.replaceChildren();
   if(nodes.length)renderLibraryTagNodes(panel,nodes);
   field("library-tag-status").textContent=nodes.length?"":query?"No matching tags.":"No assigned tags yet.";
@@ -12386,10 +12426,12 @@ field("library-tag-origin").onchange=report(async()=>{
   resetTagSelection();clearLibraryRowsForTagNavigation();rememberNavigation();await library();
 });
 field("library-all-tags").onclick=report(()=>selectLibraryTag(""));
-field("library-select-tag-branches").onchange=report(()=>setTagSelection(new Set(
-  field("library-select-tag-branches").checked?libraryTagMatchingPaths:[])));
+field("library-select-tag-branches").onchange=report(()=>{
+  tagRange.reset();
+  setTagSelection(new Set(field("library-select-tag-branches").checked?libraryTagMatchingPaths:[]));
+});
 field("library-clear-tags").onclick=report(()=>{
-  setTagSelection(new Set());field("library-select-tag-branches").focus({preventScroll:true});
+  tagRange.reset();setTagSelection(new Set());field("library-select-tag-branches").focus({preventScroll:true});
 });
 field("library-refresh-tags").onclick=report(async()=>{
   resetTagSelection();await library();
@@ -12535,9 +12577,14 @@ function searchAuthor(id,value=field(id).value,{knownOnly=false}={}){
 }
 
 const queueFacetNames={author:"Author",tag:"Tag",kind:"Type",website:"Website"};
-const queueSearches={};
 const queueSearchKey=value=>value.normalize("NFKC").trim().toLowerCase().replace(/^[@#]/,"");
-function queueSearchMatches(prefix,term,facet=null){
+function resolveQueueValue(prefix,facet,value){
+  const state=queueSearches[prefix],match=state.aliases?.get(facet+":"+queueSearchKey(value));
+  if(match!==null)return match??value;
+  // A shared alias is ambiguous unless the user supplied an exact identity.
+  return state.choices.some(c=>c.facet===facet&&c.value===value)?value:null;
+}
+function queueSearchMatches(prefix,term,facet=null,allowed=suggestionFilter(prefix)){
   const key=queueSearchKey(term);
   const choices=queueSearches[prefix].choices;
   const ranked=[];
@@ -12547,7 +12594,7 @@ function queueSearchMatches(prefix,term,facet=null){
       const i=queueSearchKey(value).indexOf(key);
       return i<0?Infinity:i;
     }));
-    if(Number.isFinite(position)){
+    if(Number.isFinite(position)&&allowed(choice)){
       const alias=queueSearchKey(choice.label).includes(key)?null:choice.aliases.find(value=>queueSearchKey(value).includes(key));
       ranked.push({choice:alias?{...choice,label:choice.label+" · "+alias}:choice,position});
     }
@@ -12570,31 +12617,96 @@ function queueOptions(prefix){
     options.outcome=[...field("classifier-audit-outcome").options].map(o=>o.value);
   }
   if(prefix==="library")Object.assign(options,{origin:["manual","automated","semantic"],indexed:["true","false"],
-    is:["repost","bookmarked"],has:["video","image","audio"],platform:["x","substack","youtube","reddit"],
+    is:["repost","bookmarked"],has:["video","image","audio"],platform:Object.keys(queueSearches.library.platforms||{}),
     since:["7d","30d","1y"],until:["today","yesterday"],added:["today","yesterday","7d","30d"]});
   return options;
 }
+const singleQueueFacets=new Set(["in","period","outcome","sort","since","until","origin","added","indexed"]);
+const stageFacets=["author","kind","tag","sort","source"];
+function queueSupports(prefix,facet,audit=prefix==="stage"&&stageView==="audit"){
+  if(facet==="in")return true;
+  if(prefix==="library")return facet!=="period"&&facet!=="outcome";
+  return (audit?["author","kind","sort","period","outcome"]:stageFacets).includes(facet);
+}
+function queryDay(value){
+  const relative=value.match(/^(\d+)([dwmy])$/);
+  const days=relative?Number(relative[1])*({d:1,w:7,m:30,y:365})[relative[2]]:
+    value==="yesterday"?1:value==="today"?0:null;
+  return days===null?value:new Date(Date.now()-days*86400000).toISOString().slice(0,10);
+}
+function suggestionFilter(prefix,query="",negative=false){
+  const state=queueSearches[prefix],audit=prefix==="stage"&&stageView==="audit";
+  let chips=state.editing==="all"?[]:state.chips.filter(c=>c!==state.editing);
+  if(query){
+    try{chips=splitQuery(prefix,query,chips).chips;}
+    catch{return ()=>false;}
+  }
+  const destination=chips.find(c=>c.facet==="in")?.value;
+  const current=prefix==="library"?(activeLibraryTab==="sources"?"library":activeLibraryTab):
+    stageView==="all"?"staging":stageView;
+  const key=(facet,value)=>{
+    if(facet==="platform"||facet==="website"){
+      const host=queueSearchKey(value).replace(/^www\./,"");
+      return "website:"+(state.platforms?.[host]||host);
+    }
+    return facet+":"+queueSearchKey(value);
+  };
+  // The same value with the opposite sign would veto the selected value.
+  const identity=chip=>key(chip.facet,resolveQueueValue(prefix,chip.facet,chip.value)??chip.value);
+  const used=new Set(chips.map(identity));
+  if(state.editing&&state.editing!=="all")used.add(identity(state.editing));
+  const scope=prefix==="stage"?stageSourceScope:librarySourceScope;
+  if(scope)used.add(key("source",scope.id));
+  if((destination||current)==="bookmarks")used.add(key("is","bookmarked"));
+  const fitsView=(view,filters)=>{
+    const target=["library","bookmarks","notes"].includes(view)?"library":"stage";
+    return filters.every(c=>queueSupports(target,c.facet,false)&&
+      (c.facet!=="sort"||queueOptions(target).sort.includes(c.value))&&
+      !(view==="bookmarks"&&c.facet==="is"&&c.value==="bookmarked"&&c.negative));
+  };
+  return ({facet,value})=>{
+    if(!queueSupports(prefix,facet)||negative&&(audit||singleQueueFacets.has(facet)))return false;
+    if((audit||singleQueueFacets.has(facet))&&chips.some(c=>c.facet===facet))return false;
+    if(destination&&!fitsView(destination,[{facet,value,negative}]))return false;
+    if(!value)return true;
+    if(used.has(key(facet,value)))return false;
+    if(prefix==="library"&&facet==="tag"&&chips.some(c=>c.facet==="tag"&&
+      (negative&&!c.negative&&c.value.startsWith(value+"/")||!negative&&c.negative&&value.startsWith(c.value+"/"))))return false;
+    if(facet==="in")return value!==current&&fitsView(value,chips);
+    if(facet==="since")return !chips.some(c=>c.facet==="until"&&queryDay(c.value)<queryDay(value));
+    if(facet==="until")return !chips.some(c=>c.facet==="since"&&queryDay(c.value)>queryDay(value));
+    return true;
+  };
+}
 function querySuggestions(prefix,term){
   const match=term.match(/(?:^|\s)(-?)([a-z]+):"?((?:(?!\s-?[a-z]+:)[^"])*)$/i);
+  const options=queueOptions(prefix);
   if(!match){
-    const options=queueSearchMatches(prefix,term).filter(c=>prefix!=="stage"||stageView!=="audit"||["author","kind"].includes(c.facet));
+    const choices=queueSearchMatches(prefix,term);
     const last=term.match(/(?:^|\s)(-?)([a-z]+)$/i);
-    if(last)for(const facet of ["author","kind",...(prefix==="stage"&&stageView==="audit"?[]:["tag","source"]),...(prefix==="library"?["website"]:[]),...Object.keys(queueOptions(prefix))]){
+    if(!last)return choices;
+    const allowed=suggestionFilter(prefix,term.slice(0,last.index).trim(),!!last[1]);
+    for(const facet of ["author","kind","tag","source","website",...Object.keys(options)]){
       const name=operatorNames[facet];
-      if(name.startsWith(last[2].toLowerCase()))options.push({label:last[1]+name+":",detail:"Filter",start:last.index});
+      if(!name.startsWith(last[2].toLowerCase())||!allowed({facet}))continue;
+      if(options[facet]&&!options[facet].some(value=>allowed({facet,value})))continue;
+      choices.push({label:last[1]+name+":",detail:"Filter",start:last.index});
     }
-    return options;
+    return choices;
   }
-  const facet=facetFor(match[2].toLowerCase()),key=match[3].toLowerCase();
-  if(!facet||prefix==="stage"&&stageView==="audit"&&["source","tag"].includes(facet))return [];
-  const values=queueOptions(prefix)[facet];
-  const choices=values?values.filter(v=>v.startsWith(key)).map(value=>({facet,value,label:value,detail:operatorNames[facet]})):
-    queueSearchMatches(prefix,match[3],facet);
-  return choices.map(choice=>({...choice,negative:!!match[1],query:term.slice(0,match.index).trim()}));
+  const facet=facetFor(match[2].toLowerCase()),query=term.slice(0,match.index).trim();
+  if(!facet)return [];
+  const negative=!!match[1]||facet==="author"&&match[3].startsWith("-");
+  const key=negative&&facet==="author"?match[3].replace(/^-/,""):match[3];
+  const allowed=suggestionFilter(prefix,query,negative),values=options[facet];
+  const choices=values?values.filter(v=>v.startsWith(key.toLowerCase())&&allowed({facet,value:v}))
+    .map(value=>({facet,value,label:value,detail:operatorNames[facet]})):
+    queueSearchMatches(prefix,key,facet,allowed);
+  return choices.map(choice=>({...choice,negative,query}));
 }
 function putChip(chips,chip){
   const {facet,value,negative=false}=chip;
-  if(["in","period","outcome","sort","since","until","origin","added","indexed"].includes(facet))
+  if(singleQueueFacets.has(facet))
     chips=chips.filter(c=>c.facet!==facet);
   if(value&&!chips.some(c=>c.facet===facet&&c.value===value&&c.negative===negative))
     chips.push({facet,value,negative});
@@ -12613,19 +12725,16 @@ function splitQuery(prefix,text,initial=[],restore=false){
       words.push(match[0].trim());continue;
     }
     const facet=facetFor(match[2].toLowerCase());
-    if(!facet||facet!=="in"&&stage&&!(audit?["author","kind","sort","period","outcome"]:["author","kind","tag","sort","source"]).includes(facet))
+    if(!facet||!queueSupports(prefix,facet))
       throw Error("Unknown filter in this view: "+match[2]);
     let value=match[3].startsWith('"')?JSON.parse(match[3]):match[3],negative=!!match[1];
     if(facet==="author"&&value.startsWith("-")){value=value.slice(1);negative=true;}
     if(!value.trim())throw Error("Supply a filter value.");
-    if(negative&&(["in","sort","origin","since","until","added","indexed"].includes(facet)||audit))
+    if(negative&&(singleQueueFacets.has(facet)||audit))
       throw Error("Choose a positive value for "+match[2]+".");
     if(!restore){
-      const choices=queueSearches[prefix].choices.filter(c=>c.facet===facet);
-      const exact=choices.find(c=>c.value===value);
-      const matches=choices.filter(c=>[c.value,c.label,...c.aliases].some(v=>queueSearchKey(v)===queueSearchKey(value)));
-      if(!exact&&matches.length>1)throw Error("Choose a specific "+match[2]+" from suggestions.");
-      value=exact?.value||matches[0]?.value||value;
+      value=resolveQueueValue(prefix,facet,value);
+      if(value===null)throw Error("Choose a specific "+match[2]+" from suggestions.");
     }
     if(["in","period","outcome","sort","indexed","origin","is","has"].includes(facet)&&!options[facet]?.includes(value))
       throw Error("Choose a valid "+match[2]+" value.");
@@ -12699,7 +12808,7 @@ function commitQueue(prefix){
     route.set(target+"-sort",libraryView?"":"newest");
     const order=parsed.chips.find(c=>c.facet==="sort");
     if(order&&!queueOptions(target).sort.includes(order.value))throw Error("Remove the current sort before switching views.");
-    if(!libraryView&&parsed.chips.some(c=>!["author","kind","tag","sort","source"].includes(c.facet)))
+    if(!libraryView&&parsed.chips.some(c=>!queueSupports(target,c.facet,false)))
       throw Error("Staging supports from:, type:, tag:, source: and sort:.");
     input.value=state.text||"";state.editing=null;state.suggestions.close();
     location.hash=route.toString();
@@ -12719,7 +12828,7 @@ function queueControl(prefix,facet,value){
   field(prefix+"-keyword").form.requestSubmit();
 }
 function renderQueueFacets(prefix){
-  const state=queueSearches[prefix],container=field(prefix+"-facets"),input=field(prefix+"-keyword");
+  const state=queueSearches[prefix],{facets:container,input,clear}=state.controls;
   container.replaceChildren();
   for(const chip of state.chips){
     const {facet,value}=chip,token=operatorToken(chip);
@@ -12740,11 +12849,11 @@ function renderQueueFacets(prefix){
     remove.setAttribute("aria-label","Remove "+(chip.negative?"excluded ":"")+(queueFacetNames[facet]||facet).toLowerCase()+" filter: "+label);
   }
   container.hidden=!state.chips.length;
+  clear.hidden=!state.text&&!state.chips.length;
 }
-for(const prefix of ["stage","library"]){
-  const input=field(prefix+"-keyword"),state={choices:[],chips:[]};
-  queueSearches[prefix]=state;
-  state.suggestions=DardaUI.bindSearchSuggestions(input,field(prefix+"-suggestions"),{
+for(const [prefix,state] of Object.entries(queueSearches)){
+  const {input,suggestions,facets}=state.controls;
+  state.suggestions=DardaUI.bindSearchSuggestions(input,suggestions,{
     tabComplete:true,
     suggest:term=>querySuggestions(prefix,term),
     choose:choice=>{
@@ -12766,7 +12875,7 @@ for(const prefix of ["stage","library"]){
     if(event.key==="Escape"&&state.editing){
       event.preventDefault();input.value=state.draft;state.editing=null;state.suggestions.close();
     }else if(event.key==="Backspace"&&!input.value&&!state.editing&&state.chips.length){
-      event.preventDefault();field(prefix+"-facets").lastElementChild.firstElementChild.click();
+      event.preventDefault();facets.lastElementChild.firstElementChild.click();
     }else if((event.metaKey||event.ctrlKey)&&event.key==="a"&&state.chips.length&&!state.editing){
       event.preventDefault();state.draft=input.value;state.editing="all";
       input.value=[...state.chips.map(operatorToken),input.value].join(" ").trim();input.select();
@@ -12790,9 +12899,7 @@ function readLibraryWebsite(){
   const current=chipValue("library","website"),term=queueSearchKey(libraryWebsiteInput.value);
   if(field("library-filter-options").hidden||term===queueSearchKey(libraryWebsiteLabel(current)))return current;
   if(!term)return "";
-  const matches=queueSearches.library.choices.filter(choice=>choice.facet==="website"&&
-    [choice.label,choice.value,...choice.aliases].some(value=>queueSearchKey(value)===term));
-  return matches.find(choice=>choice.value===term)?.value||(matches.length===1?matches[0].value:term);
+  return resolveQueueValue("library","website",term)??term;
 }
 function restoreQueueSearch(prefix,filters){
   const state=queueSearches[prefix],input=field(prefix+"-keyword");
@@ -12827,7 +12934,16 @@ function updateQueueSuggestions(prefix,data){
     choices.push({facet:"website",detail:"Website",value,label,aliases});
   for(const source of data.sources||[])choices.push({...source,facet:"source",detail:"Source"});
   state.choices=choices;
+  state.aliases=new Map();
+  for(const choice of choices){
+    for(const alias of [choice.value,choice.label,...choice.aliases]){
+      const name=choice.facet+":"+queueSearchKey(alias);
+      if(state.aliases.has(name)&&state.aliases.get(name)!==choice.value)state.aliases.set(name,null);
+      else state.aliases.set(name,choice.value);
+    }
+  }
   if(prefix==="library"){
+    state.platforms=data.platforms;
     if(syncWebsite)syncLibraryWebsite();
     libraryWebsiteSuggestions.refresh();
   }
@@ -12841,7 +12957,7 @@ async function refreshSearchSuggestions(prefix,collection){
   const state=queueSearches[prefix];
   const key=staging?JSON.stringify([scope,stageView,field("classifier-audit-days").value,field("classifier-audit-outcome").value]):scope;
   if(state&&state.key!==key){
-    state.key=key;state.choices=[];state.suggestions.close();
+    state.key=key;state.choices=[];state.aliases=null;state.suggestions.close();
     if(prefix==="library"){libraryWebsiteSuggestions.close();syncLibraryWebsite();}
   }
   try{
@@ -12974,7 +13090,7 @@ async function library(offset=0,keepSelection=false,refreshTags=true) {
       const panel=field("library-results");
       panel.replaceChildren();emptyState(panel,"Loading documents…").setAttribute("role","status");
     }
-    if(!keepSelection||signature!==libraryFilterSignature)librarySelection.clear();
+    if(!keepSelection||signature!==libraryFilterSignature){queueRanges.library.reset();librarySelection.clear();}
     resetLibraryPagination();libraryFilterSignature=signature;
   }
   syncLibraryTabs();
@@ -12992,8 +13108,6 @@ async function library(offset=0,keepSelection=false,refreshTags=true) {
     preserveViewport(()=>{
     matchCount("library-match-count",data.total);
     showLibrarySource(filters,data);
-    if(!appendPage)appliedQueueFilters("library",tagMode?[]:[queueSearches.library.text&&"Keyword: "+queueSearches.library.text],
-      !!filters.query||!!queueSearches.library.chips.length);
     if(!appendPage){
       closeLibraryAction();panel.replaceChildren();libraryRows=[];
     }
@@ -13082,7 +13196,7 @@ function renderLibraryCard(row,origin,historical=false){
     const label=append(heading,"label","");label.className="library-select";
     const check=append(label,"input","");check.type="checkbox";check.className="reader-checkbox";check.dataset.source=row.source_id;
     check.setAttribute("aria-label","Select "+row.metadata.title);
-    check.onchange=report(()=>setLibrarySelected(row,check.checked));
+    queueRanges.library.bind(check);
   }
   if(historical)heading.classList.add("no-selection");
   const title=sourceTitle(heading,row.metadata.title,[...(row.kind==="book"?["Book"]:[]),...(historical?["Historical capture"]:[])]);
@@ -14445,6 +14559,16 @@ async function reviewPanel(offset=0) {
   matchCount("semantic-review-match-count",data.total);
   reviewSelected.clear();updateReviewBulk();
   panel.replaceChildren();reviewPreviews=[];
+  const documents=new Map();
+  const selection=DardaUI.createRangeSelection(()=>documents.keys(),(range,checked)=>{
+    for(const box of range){
+      const draft=documents.get(box);
+      box.checked=checked;
+      if(checked)reviewSelected.set(draft.item.source_id,draft);
+      else reviewSelected.delete(draft.item.source_id);
+    }
+    updateReviewBulk();
+  });
   for(const item of data.items){
     const row=append(panel,"section",""),tags=new Set(item.reindex?item.pending:[...item.approved,...item.pending]);row.className="review-document";
     const summaryDraft=item.reindex?{selected:"proposed",before:item.reindex.before_summary,proposed:item.reindex.proposed_summary}:null;
@@ -14456,8 +14580,8 @@ async function reviewPanel(offset=0) {
     const controls=append(heading,"div","");controls.className="document-quick-actions";
     documentCopyControl(controls,item.title,()=>savedDocumentText(version));
     const selectLabel=append(controls,"label","Select document "),check=append(selectLabel,"input","");check.type="checkbox";
-    check.onchange=()=>{if(check.checked)reviewSelected.set(item.source_id,{item,tags,summaryDraft});
-      else reviewSelected.delete(item.source_id);updateReviewBulk();};
+    documents.set(check,{item,tags,summaryDraft});
+    selection.bind(check);
     if(!item.reindex&&item.mode==="review-all")badge(title,"Review all assignments","warn");
     documentMetaLine(row,"review",item.authors,item.date_key);
     if(!item.reindex)quietText(row,"Indexed with "+reviewModelLabel(item.model)).classList.add("review-model");
@@ -14777,7 +14901,7 @@ window.addEventListener("focus",()=>{
 });
 window.addEventListener("online",()=>{void checkBrowserSession(true);});
 // Search clears submit the existing search form or reapply the live filter.
-for(const id of ["stage-keyword","library-keyword","library-website","library-since","library-until",
+for(const id of ["library-website","library-since","library-until",
   "research-query","research-author","research-topic","research-since","research-until","author-review-query","semantic-review-query"])
   clearableSearch(field(id));
 for(const id of ["library-tag-search","index-topic-filter"])clearableSearch(field(id),()=>{});

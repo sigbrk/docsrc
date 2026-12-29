@@ -584,6 +584,66 @@ def check(page):
     assert not errors, errors
 
 
+def check_queue_ranges(page, origin):
+    for name, prefix in (("staging", "stage"), ("library", "library")):
+        page.goto(f"{origin}/#collection=reference&page={name}-page")
+        root = page.locator(f"#{name}-page")
+        layout = root.locator(".reader-heading select")
+        rows = root.locator(".desk-row .reader-checkbox")
+        cards = root.locator(f".{prefix}-select input")
+        count = root.locator("#bulk strong" if prefix == "stage" else "#library-selected-count")
+        clear = root.locator(f"#{prefix}-clear-selection")
+        for mode in ("split", "list", "feed"):
+            layout.select_option(mode)
+            boxes = cards if mode == "feed" else rows
+            boxes.nth(3).click()
+            boxes.first.click(modifiers=["Shift"])
+            expect(count).to_have_text("4 selected")
+            expect(root.locator(f".{prefix}-select input:checked")).to_have_count(4)
+            expect(root.locator(".desk-row .reader-checkbox:checked")).to_have_count(4)
+            boxes.nth(1).click()
+            boxes.nth(3).click(modifiers=["Shift"])
+            expect(count).to_have_text("1 selected")
+            expect(boxes.first).to_be_checked()
+            clear.click()
+            boxes.nth(4).click(modifiers=["Shift"])
+            expect(count).to_have_text("1 selected")
+            clear.click()
+
+
+def check_queue_search(page, origin):
+    for name, prefix in (("staging", "stage"), ("library", "library")):
+        page.set_viewport_size({"width": 1280, "height": 850})
+        page.goto(f"{origin}/#collection=reference&page={name}-page")
+        root = page.locator(f"#{name}-page")
+        search = root.get_by_role("combobox", name=f"Search {name}", exact=True)
+        facets = root.locator(f"#{prefix}-facets")
+        clear = root.locator(f"#{prefix}-clear-filters")
+        token = "sort:captured-newest"
+        search.fill(token)
+        search.press("Enter")
+        expect(facets).to_contain_text(token)
+        expect(root.locator(f"#{prefix}-sort")).to_have_value("captured-newest")
+        expect(clear).to_be_visible()
+        chips, field = facets.bounding_box(), search.bounding_box()
+        assert chips["x"] + chips["width"] <= field["x"] and abs(chips["y"] - field["y"]) < 1, name
+        tools = root.locator(".queue-tools")
+        expect(tools.locator(f"#{prefix}-match-count")).to_contain_text("matching")
+        assert tools.bounding_box()["y"] >= field["y"] + field["height"]
+        search.press("Backspace")
+        expect(search).to_have_value(token)
+        search.press("Escape")
+        expect(search).to_have_value("")
+        page.set_viewport_size({"width": 320, "height": 760})
+        chips = facets.bounding_box()
+        assert chips["y"] + chips["height"] <= search.bounding_box()["y"], name
+        assert root.locator(".queue-search").evaluate("row => row.scrollWidth <= row.clientWidth")
+        clear.click()
+        expect(facets).to_be_hidden()
+        expect(clear).to_be_hidden()
+        expect(root.locator(f"#{prefix}-sort")).not_to_have_value("captured-newest")
+
+
 def check_reader_swipes(page, origin):
     session = page.context.new_cdp_session(page)
     for name, selector, tab in (("staging", "#results", "stage=inbox"), ("library", "#library-results", "library=sources")):
@@ -644,6 +704,12 @@ def check_library_selection(page, origin):
     root, match, sibling = [page.get_by_role("checkbox", name="Select branch "+path, exact=True)
                            for path in ("fixture", "fixture/europe", "fixture/asia")]
     expect(match).to_be_visible()
+    branches = find('#library-tag-tree [data-tag-branch^="fixture/"]')
+    branches.first.click()
+    branches.last.click(modifiers=["Shift"])
+    expect(find("#library-tag-selected-count")).to_contain_text("3 branches selected")
+    expect(root).not_to_be_checked()
+    find("#library-clear-tags").click()
     search.fill("europe")
     master.check()
     expect(match).to_be_checked()
@@ -1435,6 +1501,8 @@ with tempfile.TemporaryDirectory() as tmp:
             if i in (1,2):
                 doc = replace(doc,metadata=replace(doc.metadata,authors=(*doc.metadata.authors,"Fixture Byline")))
                 doc = replace(doc,metadata=replace(doc.metadata,tags=("fixture/europe" if i==1 else "fixture/asia",)))
+            if i == 3:
+                doc = replace(doc,metadata=replace(doc.metadata,tags=("fixture/africa",)))
             if i in (0,34):
                 doc = replace(doc,metadata=replace(doc.metadata,source_url=f"https://reader.example.org/post/{i}"))
             if i < 5:
@@ -1477,6 +1545,10 @@ with tempfile.TemporaryDirectory() as tmp:
             browser = (pw.firefox.launch(executable_path=os.environ["CAPTURE_TEST_FIREFOX"])
                        if os.environ.get("CAPTURE_TEST_FIREFOX") else
                        pw.chromium.launch(executable_path=os.environ.get("CAPTURE_TEST_CHROMIUM")))
+            search_page = browser.new_page()
+            check_queue_ranges(search_page, origin)
+            check_queue_search(search_page, origin)
+            search_page.close()
             overview_page = browser.new_page(viewport={"width":1280,"height":850})
             check_overview_cache(overview_page,origin)
             overview_page.close()

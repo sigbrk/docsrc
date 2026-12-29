@@ -929,7 +929,10 @@ with sync_playwright() as pw:
         "Not classified · Admission classifier was disabled for this collection",
     }
     assert page.locator("#stage-match-count").inner_text()=="31 matching results"
-    assert "51 / 100 retained items (31 Inbox · 13 set aside · 7 delivery copies)" in page.locator("#staging-capacity").inner_text()
+    capacity=page.locator("#staging-capacity")
+    assert capacity.locator("dt").first.inner_text()=="Retained items"
+    assert capacity.locator("dd").first.inner_text()=="51 / 100"
+    assert "31 Inbox · 13 set aside · 7 delivery copies" in capacity.inner_text()
     assert "Evict Set aside first, then Inbox" in page.locator("#staging-capacity").inner_text()
     assert "sort=confidence_asc" in page.evaluate("stagePageRequests.at(-1)")
     if page.locator("#stage-filter-toggle[aria-expanded=false]").count():
@@ -1131,8 +1134,9 @@ with sync_playwright() as pw:
     search=staging.get_by_role("combobox",name="Search staging")
     search.fill("@fixturea")
     staging.get_by_role("option",name="@fixturea Author").click()
-    search.fill("pdf")
-    assert not staging.get_by_role("listbox",name="Staging search suggestions").is_visible()
+    for term in ("pdf","@fixturea","from:fixturea","-from:fixturea","from:-fixturea"):
+        search.fill(term)
+        assert not staging.get_by_role("listbox",name="Staging search suggestions").is_visible(), term
     search.fill("tweet")
     staging.get_by_role("option",name="Tweets Document type").click()
     assert staging.locator("#stage-match-count").inner_text()=="3 matching results"
@@ -1145,6 +1149,9 @@ with sync_playwright() as pw:
     staging.get_by_role("button",name="Remove author filter: @fixturea",exact=True).click()
     staging.wait_for_function("stageApplied.author===''")
     assert search.input_value()==""
+    search.fill("from:fixturea")
+    assert staging.get_by_role("option",name="@fixturea Author").is_visible()
+    search.fill("")
     assert staging.locator("#staging-page .reader-heading").get_by_role("button",name="Select",exact=True).count()==0
     assert all_matching.evaluate("""el=>{
       const first=document.querySelector('#results .stage-select input').getBoundingClientRect();
