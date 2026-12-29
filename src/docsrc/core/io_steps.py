@@ -23,15 +23,14 @@ class IO:
 
 
 def run_inline(steps, *, provider_reads: bool = False):
-    """Drive the same workflow for offline or service-routed CLI commands."""
+    """Drive the same workflow for offline commands."""
     try:
         pending=next(steps)
         while True:
             if not isinstance(pending,IO):
                 raise TypeError("expected an I/O step")
             try:
-                # A connected CLI poll owns the service writer for the
-                # command. Its reads must also expire without writer ticks.
+                # Offline polls must expire without service writer ticks.
                 result=ProviderReads(pending.deadline).run(pending.work) if provider_reads else pending.work()
             except Exception as exc:
                 pending=steps.throw(exc)

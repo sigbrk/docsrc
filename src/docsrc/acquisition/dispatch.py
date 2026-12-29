@@ -219,6 +219,11 @@ def request_fingerprint(request: AcquisitionRequest, profile: str) -> str:
     })
 
 
+def uses_model_cache(request: AcquisitionRequest, profile: str) -> bool:
+    """Whether computing the cache key may read or provision model weights."""
+    return profile in {"audio","video"} or (profile=="youtube" and request.youtube_audio_fallback)
+
+
 def acquisition_cache_key(request: AcquisitionRequest, profile: str) -> str | None:
     """Reuse exact inputs and native IDs; observation-only metadata is not a processor input."""
     if profile == "tweet":

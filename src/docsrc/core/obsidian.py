@@ -9,8 +9,9 @@ import re
 
 from docsrc.acquisition.tweet import tweet
 from docsrc.acquisition.tweet_identity import live_status_id
+from .io_steps import IO, run_inline
 from docsrc.core.commands import Actor, Conflict, CoreError, IntakeRequest, Receipt, StageReceipt
-from docsrc.core.intake import acquire
+from docsrc.core.intake import acquire_steps
 from docsrc.core.models import AcquisitionRequest, AdmissionPolicy
 from docsrc.core.links import restore_asset_links, resolve_asset_links
 from docsrc.export.corpus import strip_markdown_frontmatter
@@ -31,15 +32,19 @@ def public_preview(locator: str, *, media: str = "all") -> dict:
             "markdown":packet.markdown.decode("utf-8")}
 
 
-def local_embed(library, actor: Actor, collection: str, locator: str, *,
+def local_embed(library, actor: Actor, collection: str, locator: str, **options) -> dict:
+    return run_inline(local_embed_steps(library,actor,collection,locator,**options))
+
+
+def local_embed_steps(library, actor: Actor, collection: str, locator: str, *,
                 action: str, request_id: str | None, expected_installation: str | None,
-                media: str, vault: Path | None = None, note: str | None = None) -> dict:
+                media: str, vault: Path | None = None, note: str | None = None):
     actor.require(collection,save=action=="save")
     if expected_installation is not None and library.installation.id!=expected_installation:
         raise Conflict("selected installation changed; resolve pending plugin capture")
     sid=live_status_id(locator)
     if action=="preview":
-        return public_preview(locator,media=media)
+        return (yield IO(lambda:public_preview(locator,media=media)))
     if action not in {"save","stage"} or not request_id or not expected_installation:
         raise ValueError("save/stage require a request ID and expected installation")
     if media not in {"none","images","all"}:
@@ -62,7 +67,7 @@ def local_embed(library, actor: Actor, collection: str, locator: str, *,
     # Native status identity and the standard intake lifecycle, with no local
     # plugin-owned archive or direct SQLite modifications.
     request=AcquisitionRequest(locator,profile="tweet",tweet_media=media)
-    result=acquire(library,actor,IntakeRequest(request_id,collection,
+    result=yield from acquire_steps(library,actor,IntakeRequest(request_id,collection,
                    AdmissionPolicy.AUTO_SAVE if action=="save" else AdmissionPolicy.STAGE,request))
     if isinstance(result,StageReceipt):
         return {"schema":"DocsrcTweetEmbed/v1","status":result.status,"status_id":sid,

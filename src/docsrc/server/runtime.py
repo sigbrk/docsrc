@@ -7,14 +7,13 @@ from datetime import datetime,timezone
 from concurrent.futures import Future,ThreadPoolExecutor
 from contextvars import copy_context
 from queue import Queue,Empty
-from threading import Thread,Lock,get_ident
+from threading import Thread,Lock,Event,get_ident
 from types import GeneratorType
 import json
 import logging
 import os
 from pathlib import Path
 import secrets
-import selectors
 import shutil
 import signal
 import sqlite3
@@ -79,9 +78,20 @@ class WriterDispatch:
     the writer; reservations and continuations use the same SQLite connection.
     """
     def __init__(self,db=None):
+        self.ready=Event()
         self.queue=Queue()
         services=backend_lanes()
-        self.network_queues={lane:Queue() for lane in ("interactive","manual-media","poll","backfill","classification","recurring","capture","reply")}
+        self.network_queues={lane:Queue() for lane in ("interactive","manual-media","poll","backfill","classification","recurring","capture","cli")}
+        # Workers share a FIFO within each class. A busy worker never owns
+        # the next item, and an idle one can take it immediately.
+        width=os.environ.get("DOCSRC_CAPTURE_WORKERS","4")
+        if width not in {str(n) for n in range(1,9)}:
+            raise ValueError("DOCSRC_CAPTURE_WORKERS must be between 1 and 8")
+        self.capture_width=int(width)
+        for lane in ("interactive","manual-media","cli","capture"):
+            for index in range(1,self.capture_width):
+                # Pending captures claim distinct staged rows on the writer.
+                self.network_queues[f"{lane}:{index}"]=Queue() if lane=="capture" else self.network_queues[lane]
         self.network_queues.update({backend_lane(b,i):Queue() for b in services for i in backend_workers(b)})
         # Manual sweeps submit one request per service. Let the next free
         # slot take the next poll, with the same bounded input queue.
@@ -113,6 +123,7 @@ class WriterDispatch:
             if queue.qsize()>=8:
                 raise Conflict("writer queue busy")
             queue.put_nowait((work,future))
+            self.ready.set()
         return future
 
     def call(self,work,*,network=False,lane="interactive"):
@@ -127,6 +138,7 @@ class WriterDispatch:
             if self.closed:
                 raise Conflict("service stopping")
             self.bookkeeping.put_nowait((work,future))
+            self.ready.set()
         return future.result()
 
     def _advance(self,steps,reply,*,lane,completed=None):
@@ -153,6 +165,7 @@ class WriterDispatch:
                 future=self.executor.submit(context.run,reads.run,pending.work)
             else:
                 future=self.executor.submit(context.run,pending.work)
+            future.add_done_callback(lambda _:self.ready.set())
             self.active[lane]=(steps,reply,future,reads,pending.connector_generation)
             if pending.archive_checkpoint:
                 self.checkpoints.add(lane)
@@ -408,7 +421,7 @@ def serve(state: Path,port: int=8765, *, lan: str | None=None, authentication: s
         transfer_cleanup=ThreadPoolExecutor(max_workers=1,thread_name_prefix="docsrc-transfer-expiry")
         try:
             http=HttpServer((bind,port),app,dispatch=dispatch)
-            local=LocalServer(socket_path,app)
+            local=LocalServer(socket_path,app,dispatch)
             info={"protocol":1,"service_id":app.service_id,"installation_id":installation.id,
                   "http_origin":http.origin,"socket":SOCKET,"nonce":app.nonce}
             write_new(descriptor,json.dumps(info,sort_keys=True).encode())
@@ -494,8 +507,7 @@ def serve(state: Path,port: int=8765, *, lan: str | None=None, authentication: s
                         report_lane("connector "+backend,None)
                     app.connector_heartbeat.finish(failed,lane)
 
-            with selectors.DefaultSelector() as selector:
-                selector.register(local,selectors.EVENT_READ)
+            with local.listening():
                 next_semantic=0.0
                 # One outstanding job per lane. Browser retrieval can wait
                 # on an unrelated provider without delaying the next poll.
@@ -503,6 +515,8 @@ def serve(state: Path,port: int=8765, *, lan: str | None=None, authentication: s
                       "backfill":lambda:scheduler.backfill_steps(local_installation_actor(db),mutate=dispatch.mutate),
                       "capture":lambda:acquire_pending_capture_steps(lib),
                       "classification":inbox_classifications.tick}
+                for index in range(1,dispatch.capture_width):
+                    jobs[f"capture:{index}"]=jobs["capture"]
                 backend_slots={}
                 for service,kind in scheduler.lanes.items():
                     for index in backend_workers(service):
@@ -515,18 +529,11 @@ def serve(state: Path,port: int=8765, *, lan: str | None=None, authentication: s
                 next_transfer_cleanup=0.0
                 transfer_cleanup_job=None
                 while not stop:
-                    worked=dispatch.run_one()
-                    # The existing local CLI command adapter uses process-wide
-                    # cwd and output redirection. Do not run it concurrently
-                    # with a producer; its committed metadata reads still use
-                    # the independent read-snapshot path.
-                    if not dispatch.active and dispatch.draining is None:
-                        for key,_ in selector.select(0 if worked else 0.05):
-                            if stop:
-                                break
-                            key.fileobj.handle_request()
-                    elif not worked:
-                        time.sleep(0.05)
+                    # Wake on submission or I/O completion. The timeout also
+                    # drives periodic checks when every worker is idle.
+                    dispatch.ready.clear()
+                    if not dispatch.run_one():
+                        dispatch.ready.wait(0.05)
                     if stop:
                         break
                     now=time.monotonic()
@@ -561,6 +568,9 @@ def serve(state: Path,port: int=8765, *, lan: str | None=None, authentication: s
                                 if not backend_ready(service,index,rate["concurrency"],dispatch.active):
                                     app.connector_heartbeat.inactive(lane)
                                     continue
+                            if lane.startswith("capture:") and not any(
+                                    key=="capture" or key.startswith("capture:") for key in dispatch.active):
+                                continue
                             if lane=="classification" and not inbox_classifications.has_work():
                                 continue
                             try:

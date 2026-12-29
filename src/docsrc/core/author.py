@@ -9,8 +9,9 @@ from uuid import uuid4
 
 from docsrc.acquisition.tweet_timeline import canonical_author, provider_author_url, cursor_value, bound_date, fetch_page
 from docsrc.acquisition.network import failure_detail
+from .io_steps import IO, run_inline
 from .commands import Actor, CoreError, IntegrityError, IntakeRequest
-from .intake import acquire
+from .intake import acquire_steps
 from .library import Library
 from .models import AdmissionPolicy, fingerprint
 
@@ -19,11 +20,15 @@ MAX_PAGES = 20
 MAX_RUN_SECONDS = 600
 
 
-def save_authors(library: Library,actor: Actor,collection: str,authors: tuple[str,...],*,
+def save_authors(library: Library, actor: Actor, collection: str, authors: tuple[str,...], **options) -> dict:
+    return run_inline(save_authors_steps(library,actor,collection,authors,**options))
+
+
+def save_authors_steps(library: Library,actor: Actor,collection: str,authors: tuple[str,...],*,
                  since: str | None=None,until: str | None=None,page_size: int=20,max_pages: int=1,
                  cursor: str | None=None,include_replies: bool=False,include_thread: bool=True,media: str="images",
                  image_max_bytes: int=8*1024**2,video_max_bytes: int=25*1024**2,
-                 admission: AdmissionPolicy=AdmissionPolicy.AUTO_SAVE,reprocess: bool=False,tags: tuple[str,...]=()) -> dict:
+                 admission: AdmissionPolicy=AdmissionPolicy.AUTO_SAVE,reprocess: bool=False,tags: tuple[str,...]=()):
     if not 1<=len(authors)<=MAX_AUTHORS:
         raise ValueError("select 1–16 author profile URLs")
     # Deduplicate logical accounts without discarding the provider spelling.
@@ -73,9 +78,9 @@ def save_authors(library: Library,actor: Actor,collection: str,authors: tuple[st
                 break
             visited.add(current)
             try:
-                page=fetch_page(url,begin=begin,end=end,count=page_size,cursor=current,
+                page=yield IO(lambda:fetch_page(url,begin=begin,end=end,count=page_size,cursor=current,
                     include_replies=include_replies,include_thread=include_thread,media=media,image_max_bytes=image_max_bytes,
-                    video_max_bytes=video_max_bytes)
+                    video_max_bytes=video_max_bytes))
                 if page.next_cursor is not None and page.next_cursor in visited:
                     page=page.finish_at_repeated_cursor()
             except (OSError,ValueError,CoreError) as exc:
@@ -94,7 +99,7 @@ def save_authors(library: Library,actor: Actor,collection: str,authors: tuple[st
                     break
                 request_id="author-"+fingerprint([run_id,collection,url,item.identity.external_id,item.revision])
                 try:
-                    receipt=acquire(library,actor,IntakeRequest(request_id,collection,admission,
+                    receipt=yield from acquire_steps(library,actor,IntakeRequest(request_id,collection,admission,
                         replace(item.request,reprocess=reprocess,tags=tags)))
                     report["items"].append({"status_id":item.identity.external_id,"url":item.metadata.source_url,**asdict(receipt)})
                 except (IntegrityError,OSError,sqlite3.Error):

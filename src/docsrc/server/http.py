@@ -632,15 +632,17 @@ class Handler(BaseHTTPRequestHandler):
         if self.command!="POST":
             return False
         route=unscoped_route(self.path)
-        if route is None:
-            return False
-        if route in ("/api/v2/connectors/twitter/poll-tier","/api/v2/settings/credentials"):
+        # Finish socket I/O on the request thread before any mutation
+        # reaches the writer. Route-specific limits still apply to cached bytes.
+        if route=="/api/v2/images":
+            self._buffered_body=self._body(MAX_IMAGE_REQUEST)
+        else:
             self._buffered_body=self._body()
+        if route is None:
             return False
         if route=="/api/v2/connectors/configure":
             # Only URL resolution can suspend a configuration command. Keep
             # canonical-ID and ordinary policy changes on the mutation lane.
-            self._buffered_body=self._body()
             try:
                 definition=ConnectorConfigInput.model_validate_json(self._buffered_body).definition
                 if definition.kind=="youtube":
@@ -650,17 +652,16 @@ class Handler(BaseHTTPRequestHandler):
             except (ValueError,TypeError):
                 pass  # The writer returns the usual authorization/validation error.
             return False
-        if route=="/api/v2/settings/twexapi/balance":
-            self._buffered_body=self._body()
+        if route in {"/api/v2/settings/twexapi/balance","/api/v2/staging/classifier-audit/correct"}:
             return True
         if route in {"/api/v2/captures","/api/v2/images"}:
-            # Receive bounded request bytes on the request thread.
-            self._buffered_body=self._body(MAX_IMAGE_REQUEST if route.endswith("/images") else MAX_REQUEST)
             # Stage-only submissions never invoke a producer.
             try:
                 model=json.loads(self._buffered_body)
                 if route=="/api/v2/captures":
                     item=model["items"][0]
+                    if item.get("youtube_audio_fallback") or (item.get("large_media_override") and item.get("profile_hint")=="youtube"):
+                        return True
                     if ((item.get("snapshot") or {}).get("extractor")=="x_article_dom"
                             and item.get("acquisition_policy")=="server_if_allowed"):
                         return True
@@ -679,22 +680,17 @@ class Handler(BaseHTTPRequestHandler):
             except (ValueError,KeyError,IndexError,TypeError,AttributeError):
                 pass
             return True
-        if route in ("/api/v2/staging/classification","/api/v2/staging/classification/actions"):
-            self._buffered_body=self._body()
-            return False
         if re.fullmatch(r"/api/v2/staging/"+HEX+r"/image",route):
-            self._buffered_body=self._body()
             return True
         if (re.fullmatch(r"/api/v2/connectors/[A-Za-z0-9_-][A-Za-z0-9_.:-]{0,127}/actions",route) or
                 re.fullmatch(r"/api/v2/staging/"+HEX+r"/actions",route)):
-            self._buffered_body=self._body()
             try:
                 action=json.loads(self._buffered_body).get("action")
             except (ValueError,AttributeError):
                 return False
             # Forward can prepare an unacquired retained timeline before
             # admission. Its I/O suspension must use the same lane as Save.
-            return action in ("poll","acquire","acquire_article","save_tweet","deliver","archive_only","save_and_forward")
+            return action in ("poll","acquire","acquire_article","promote","save_tweet","deliver","archive_only","save_and_forward")
         return False
 
     def _network_lane(self) -> str:

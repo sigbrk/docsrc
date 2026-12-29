@@ -18,7 +18,7 @@ import tempfile
 from typing import Any, TYPE_CHECKING
 from uuid import uuid4
 
-from docsrc.acquisition.dispatch import acquisition_cache_key, produce, validate_request
+from docsrc.acquisition.dispatch import acquisition_cache_key, uses_model_cache, produce, validate_request
 from docsrc.acquisition.tweet import (BROWSER_IMAGES, TweetMediaCache, browser_image_type,
                                      fetch_staged_tweet_image, staged_tweet_image_url)
 from .acquisition_group import create_group, finish_group, group_row
@@ -729,6 +729,11 @@ class Staging:
 
     def stage(self, actor: Actor, command: IntakeRequest,*,initial_filtered: bool=False,
               reject_saved: bool=False, allow_eviction: bool=True) -> StageReceipt:
+        return run_inline(self.stage_steps(actor,command,initial_filtered=initial_filtered,
+                                           reject_saved=reject_saved,allow_eviction=allow_eviction))
+
+    def stage_steps(self, actor: Actor, command: IntakeRequest,*,initial_filtered: bool=False,
+                    reject_saved: bool=False, allow_eviction: bool=True):
         actor.require(command.collection)
         require_collection_writable(self.db,command.collection)
         if not (actor.can_stage or actor.can_save):
@@ -743,7 +748,12 @@ class Staging:
         if isinstance(request, AcquisitionRequest):
             profile=validate_request(request)
             if profile not in {"audio","video"}:
-                require_cache(self.db,command.collection,acquisition_cache_key(request,profile))
+                if uses_model_cache(request,profile):
+                    key = yield IO(lambda: acquisition_cache_key(request,profile))
+                    require_collection_writable(self.db,command.collection)
+                else:
+                    key = acquisition_cache_key(request,profile)
+                require_cache(self.db,command.collection,key)
             from docsrc.acquisition.identity_hint import acquisition_identity
             hint = acquisition_identity(request)
             if hint is not None:
@@ -1861,8 +1871,10 @@ class Staging:
             media_cache=self._tweet_media_cache(row) if profile=="tweet" else {}
             if request.vision_model and not (actor.can_use_hosted_vision and command.allow_hosted_vision):
                 raise CoreError("hosted vision requires explicit authorized reviewer approval")
-            cache_key = acquisition_cache_key(request,profile)
-            require_cache(self.db,collection,cache_key)
+            model_bound = uses_model_cache(request,profile)
+            if not model_bound:
+                cache_key = acquisition_cache_key(request,profile)
+                require_cache(self.db,collection,cache_key)
         if action in {"refresh","promote"}:
             packets = self._packets(row)
             if action=="promote" and timeline_media=="none":
@@ -1913,6 +1925,17 @@ class Staging:
             self.library.active_review_acquisitions.add(row["id"])
             try:
                 try:
+                    # Claim the candidate before leaving the writer, including
+                    # during model preparation, so another worker can take the next row.
+                    if model_bound:
+                        cache_key = yield IO(lambda: acquisition_cache_key(request,profile),connector_generation=connector_generation)
+                        require_collection_writable(self.db,collection)
+                        require_request(self.db,*args)
+                        require_cache(self.db,collection,cache_key)
+                        current=self._row(collection,row["id"])
+                        if (current["revision"]!=row["revision"]+1 or current["state"]!="inbox" or
+                                current["retrieval"]!="acquiring"):
+                            raise Conflict("candidate changed during model preparation")
                     if reacquire_media:
                         from docsrc.acquisition.tweet import complete_tweet_media
                         result=yield IO(lambda:tuple(complete_tweet_media(p,image_max_bytes=request.tweet_image_max_bytes,
@@ -1925,6 +1948,8 @@ class Staging:
                             **({"tweet_media_cache":media_cache} if media_cache else {}),
                             **({"tweet_transport":tweet_transport} if profile=="tweet" and tweet_transport is not None else {})),
                             connector_generation=connector_generation)
+                    if model_bound:
+                        final_key = yield IO(lambda: acquisition_cache_key(request,profile),connector_generation=connector_generation)
                 finally:
                     self.library.active_review_acquisitions.discard(row["id"])
                 if before_commit is not None:
@@ -1937,10 +1962,9 @@ class Staging:
                     raise Conflict("candidate changed during acquisition")
                 require_cache(self.db,collection,cache_key)
                 packets = result if isinstance(result,tuple) else (result,)
-                if profile in {"audio","video"} and acquisition_cache_key(request,profile)!=cache_key:
+                if profile in {"audio","video"} and final_key!=cache_key:
                     raise CoreError("configured acquisition model changed")
                 if profile == "youtube" and request.youtube_audio_fallback:
-                    final_key = acquisition_cache_key(request, profile)
                     if cache_key is not None and final_key != cache_key:
                         raise CoreError("configured acquisition model changed")
                     require_cache(self.db, collection, final_key)
@@ -1974,13 +1998,16 @@ class Staging:
 
     def bulk(self, actor: Actor, commands: tuple[ReviewCommand,...],
              collection: str = "reference") -> list[dict[str, Any]]:
+        return run_inline(self.bulk_steps(actor,commands,collection))
+
+    def bulk_steps(self, actor: Actor, commands: tuple[ReviewCommand,...], collection: str = "reference"):
         self._review_permission(actor, collection)
         if not 1 <= len(commands) <= 100 or len({c.candidate_id for c in commands})!=len(commands) or len({c.request_id for c in commands})!=len(commands):
             raise ValueError("bulk review requires 1–100 distinct candidate and request IDs")
         results = []
         for command in commands:
             try:
-                results.append(asdict(self.review(actor,command,collection)))
+                results.append(asdict((yield from self.review_steps(actor,command,collection))))
             except (CoreError,ValueError,OSError,sqlite3.Error) as exc:
                 results.append({"candidate_id":command.candidate_id,"request_id":command.request_id,
                                 "status":"uncertain" if isinstance(exc,(IntegrityError,OSError,sqlite3.Error)) else "failed","error":str(exc)})

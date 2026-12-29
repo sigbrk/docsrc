@@ -16,7 +16,8 @@ from uuid import uuid4
 from .acquisition.batch import discover, file_request, load_url_lists
 from .acquisition.dispatch import IMPLEMENTED, UnsupportedProfile, produce, url_profile
 from . import completion
-from .core.intake import acquire
+from .core.intake import acquire_steps
+from .core.io_steps import IO, run_inline
 from .core.collections import (
     collection_names, create_collection, local_collection_actor, local_installation_actor,
     rename_collection, select_collection,
@@ -49,8 +50,8 @@ def selection(args: argparse.Namespace) -> Selection:
                      tuple(getattr(args,"topic",())))
 
 
-def parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="doc")
+def parser(parser_type=argparse.ArgumentParser) -> argparse.ArgumentParser:
+    p = parser_type(prog="doc")
     from .version import PrintVersion
     p.add_argument("-V", "--version", action=PrintVersion, default=argparse.SUPPRESS,
                    help="show installed package version and exact Git revision when available")
@@ -505,11 +506,11 @@ def parser() -> argparse.ArgumentParser:
     return p
 
 
-def emit(value: object) -> None:
-    print(json.dumps(wire_document_fields(value), ensure_ascii=True, indent=2))
+def emit(value: object, *, stream=None) -> None:
+    print(json.dumps(wire_document_fields(value), ensure_ascii=True, indent=2),file=stream)
 
 
-def save_inputs(library: Library, args: argparse.Namespace, actor: Actor) -> int:
+def save_input_steps(library: Library, args: argparse.Namespace, actor: Actor, emit):
     from .core.source_preferences import load
     prefs=load(library,args.collection)
     for name in args.root:
@@ -546,8 +547,8 @@ def save_inputs(library: Library, args: argparse.Namespace, actor: Actor) -> int
                       "youtube_audio_fallback","download_model")
         if any(getattr(args,name,None) for name in incompatible) or args.root:
             raise ValueError("incompatible author timeline option; use date bounds and cursor to resume an author batch")
-        from .core.author import save_authors
-        result=save_authors(library,actor,args.collection,tuple(author_inputs),
+        from .core.author import save_authors_steps
+        result=yield from save_authors_steps(library,actor,args.collection,tuple(author_inputs),
             since=args.since,until=args.until,page_size=20 if args.page_size is None else args.page_size,
             max_pages=1 if args.max_pages is None else args.max_pages,cursor=args.cursor,
             include_replies=args.include_replies,include_thread=not args.focal_only,
@@ -568,13 +569,13 @@ def save_inputs(library: Library, args: argparse.Namespace, actor: Actor) -> int
     if not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.:-]{0,127}", root_id):
         raise ValueError("invalid request ID")
     excluded = (library.installation.state, library.installation.library)
-    batch = len(args.inputs) > 1 or any(
-        not value.lower().startswith(("https://", "http://"))
-        and Path(value).expanduser().is_dir() for value in args.inputs
-    )
+    paths=[value for value in args.inputs if not value.lower().startswith(("https://","http://"))]
+    batch = len(args.inputs)>1
+    if paths and not batch:
+        batch = yield IO(lambda:Path(paths[0]).expanduser().is_dir())
     if args.resave_deleted and (batch or admission!=AdmissionPolicy.AUTO_SAVE):
         raise ValueError("--resave-deleted requires one explicit Save input")
-    roots = explicit_import_roots([value for value in args.inputs if not value.lower().startswith(("https://","http://"))])
+    roots = (yield IO(lambda:explicit_import_roots(paths))) if paths else ()
     trie,depth,_ = build_path_tag_trie(Catalog(library).vocabulary(actor,args.collection)) if args.tags_from_path else ({},1,0)
     def local_request(path: Path) -> AcquisitionRequest:
         relative=source_relpath_for_import(path,roots)
@@ -608,13 +609,13 @@ def save_inputs(library: Library, args: argparse.Namespace, actor: Actor) -> int
                 if suffix not in {".xml", ".rss", ".atom"}:
                     raise ValueError("expected feed XML")
                 supplied += (Artifact("feed_response", "feed.xml", "application/xml",
-                                      read_external(args.record_file, 1024*1024)),)
+                                      (yield IO(lambda:read_external(args.record_file, 1024*1024)))),)
             else:
                 if suffix not in {".xml", ".json"}:
                     raise ValueError("expected XML or JSON provider record")
                 supplied += (Artifact("provider_record", "record"+suffix,
                                       "application/xml" if suffix == ".xml" else "application/json",
-                                      read_external(args.record_file, 2*1024*1024)),)
+                                      (yield IO(lambda:read_external(args.record_file, 2*1024*1024)))),)
         if args.transcript_file is not None:
             suffix = args.transcript_file.suffix.lower()
             if selected_profile != "podcast" or suffix not in {".txt", ".vtt"}:
@@ -623,32 +624,33 @@ def save_inputs(library: Library, args: argparse.Namespace, actor: Actor) -> int
                 raise ValueError("select supplied or published transcript, not both")
             supplied += (Artifact("transcript", "episode"+suffix,
                                   "text/vtt" if suffix == ".vtt" else "text/plain",
-                                  read_external(args.transcript_file, 2*1024*1024)),)
+                                  (yield IO(lambda:read_external(args.transcript_file, 2*1024*1024)))),)
     if args.caption_file is not None:
         if len(args.inputs) != 1 or not args.inputs[0].lower().startswith(("https://", "http://")):
             raise ValueError("a supplied caption file requires one YouTube URL")
         if args.caption_kind is None or args.language is None:
             raise ValueError("a supplied caption requires --caption-kind and --language")
         path = args.caption_file.expanduser().absolute()
-        if path.suffix.lower() != ".vtt" or path.resolve() != path or any(path == root or root in path.parents for root in excluded):
-            raise ValueError("select a regular external WebVTT file, not a managed path or symlink")
-        supplied += (Artifact("caption", args.caption_kind + ".vtt", "text/vtt",
-                             read_regular(path, MAX_CAPTION_BYTES)),)
+        def read_caption():
+            if path.suffix.lower() != ".vtt" or path.resolve() != path or any(path == root or root in path.parents for root in excluded):
+                raise ValueError("select a regular external WebVTT file, not a managed path or symlink")
+            return read_regular(path, MAX_CAPTION_BYTES)
+        supplied += (Artifact("caption", args.caption_kind + ".vtt", "text/vtt", (yield IO(read_caption))),)
     elif args.caption_kind is not None:
         raise ValueError("--caption-kind requires --caption-file")
 
     def input_request_id(label: str) -> str:
         return ("batch-" + fingerprint({"batch": root_id, "input": label})) if batch else root_id
 
-    def submit(label: str, request: AcquisitionRequest) -> None:
+    def submit(label: str, request: AcquisitionRequest):
         request_id = input_request_id(label)
-        result = acquire(library, actor, IntakeRequest(
+        result = yield from acquire_steps(library, actor, IntakeRequest(
             request_id, args.collection, admission, request,args.resave_deleted))
         outcomes.append({"input": label, **asdict(result)})
 
-    def attempt(label: str, make_request) -> None:
+    def attempt(label: str, make_request):
         try:
-            request = make_request()
+            request = yield IO(make_request)
         except UnsupportedProfile as exc:
             outcomes.append({"input": label, "status": "unsupported", "error": str(exc)})
             return
@@ -656,7 +658,7 @@ def save_inputs(library: Library, args: argparse.Namespace, actor: Actor) -> int
             outcomes.append({"input": label, "status": "failed", "error": str(exc)})
             return
         try:
-            submit(label, request)
+            yield from submit(label, request)
         except UnsupportedProfile as exc:
             outcomes.append({"input": label, "status": "unsupported", "error": str(exc)})
         except (IntegrityError, OSError, sqlite3.Error) as exc:
@@ -679,18 +681,19 @@ def save_inputs(library: Library, args: argparse.Namespace, actor: Actor) -> int
     try:
         for value in args.inputs:
             if value.lower().startswith(("https://", "http://")):
-                attempt(value, lambda: AcquisitionRequest(value, profile, evidence=supplied, tags=tags, reprocess=args.reprocess,
+                yield from attempt(value, lambda: AcquisitionRequest(value, profile, evidence=supplied, tags=tags, reprocess=args.reprocess,
                     preserve_layout=args.preserve_layout, page_markers=args.page_markers, sections=args.sections,
                     vision_model=args.vision_model, language=args.language,
                     transcription_model=args.transcription_model, continuous_context=args.continuous_context,
                     episode=args.episode, podcast_transcript=args.podcast_transcript,
                     youtube_audio_fallback=args.youtube_audio_fallback))
                 continue
-            for item in discover(Path(value), excluded):
+            entries=yield IO(lambda:list(discover(Path(value), excluded)))
+            for item in entries:
                 if item.error:
                     outcomes.append({"input": item.label, "status": "failed", "error": item.error})
                 else:
-                    attempt(item.label, lambda: local_request(item.path))
+                    yield from attempt(item.label, lambda: local_request(item.path))
     except (CoreError, OSError) as exc:
         outcomes.append({"status": "failed", "error": str(exc)})
     if not outcomes:
@@ -705,7 +708,7 @@ def save_inputs(library: Library, args: argparse.Namespace, actor: Actor) -> int
     return 0 if all(o["status"] in good for o in outcomes) else 1
 
 
-def review_command(library: Library, args: argparse.Namespace, actor: Actor) -> int:
+def review_steps(library: Library, args: argparse.Namespace, actor: Actor, emit):
     staging = Staging(library)
     action = args.review_action
     if action not in {"list","show","examples","capacity"}:
@@ -720,15 +723,17 @@ def review_command(library: Library, args: argparse.Namespace, actor: Actor) -> 
         emit(staging.capacity(actor,args.collection))
     elif action in ("deliver","archive-only","save-and-forward"):
         from .core import transient
-        labels=json.loads(args.labels.read_text()) if args.labels else None
+        labels=json.loads((yield IO(args.labels.read_text))) if args.labels else None
         context=getattr(args,"user_context",None)
         if context:
-            with context.open(encoding="utf-8") as stream:
-                context=stream.read(16001)
-        emit(transient.review(library,actor,args.collection,args.candidate_id,args.revision,
+            def read_context():
+                with context.open(encoding="utf-8") as stream:
+                    return stream.read(16001)
+            context=yield IO(read_context)
+        emit((yield from transient.review_steps(library,actor,args.collection,args.candidate_id,args.revision,
                               args.request_id or uuid4().hex,
                               disposition={"deliver":"delivery","archive-only":"archive_only","save-and-forward":"save_and_forward"}[action],
-                              labels=labels,media=getattr(args,"media",None),user_context=context))
+                              labels=labels,media=getattr(args,"media",None),user_context=context)))
     elif action == "limits":
         emit(staging.configure_limits(actor,args.collection,max_items=args.max_items,max_bytes=args.max_bytes,overflow=args.overflow_policy))
     else:
@@ -752,22 +757,22 @@ def review_command(library: Library, args: argparse.Namespace, actor: Actor) -> 
         media=getattr(args,"media",None)
         if media is not None:
             def save(command):
-                return asdict(staging.save_timeline(actor,command.request_id,command.candidate_id,
-                    command.expected_revision,args.collection,media=media))
+                return asdict((yield from staging.save_timeline_steps(actor,command.request_id,command.candidate_id,
+                    command.expected_revision,args.collection,media=media)))
             if len(commands)==1:
-                emit(save(commands[0]))
+                emit((yield from save(commands[0])))
             else:
                 results=[]
                 for command in commands:
-                    try:results.append(save(command))
+                    try:results.append((yield from save(command)))
                     except (CoreError,ValueError,OSError) as exc:
                         results.append({"candidate_id":command.candidate_id,"status":"failed","error":str(exc)})
                 emit({"batch_id":root_id,"items":results})
                 return int(any(r["status"]=="failed" for r in results))
         elif len(commands)==1:
-            emit(asdict(staging.review(actor,commands[0],args.collection)))
+            emit(asdict((yield from staging.review_steps(actor,commands[0],args.collection))))
         else:
-            results=staging.bulk(actor,tuple(commands),args.collection)
+            results=yield from staging.bulk_steps(actor,tuple(commands),args.collection)
             emit({"batch_id":root_id,"items":results})
             return int(any(r["status"] in {"failed","uncertain"} for r in results))
     return 0
@@ -810,7 +815,7 @@ def execute_metadata_read(library: Library, args: argparse.Namespace) -> int:
         from .core.source_directory import list_sources
         emit(list_sources(library.db,actor,args.collection))
     elif args.command=="review":
-        return review_command(library,args,actor)
+        return run_inline(review_steps(library,args,actor,emit))
     elif args.command=="search":
         # Exact registered Markdown verification still fails closed if a
         # concurrent version replacement makes a snapshot path unavailable.
@@ -838,6 +843,15 @@ def execute_metadata_read(library: Library, args: argparse.Namespace) -> int:
 
 
 def execute(library: Library, args: argparse.Namespace, *, live_polls=None) -> int:
+    return run_inline(execute_steps(library,args,cwd=Path.cwd(),stdout=sys.stdout,stderr=sys.stderr,
+                                    live_polls=live_polls),provider_reads=args.command in {"poll","connectors"})
+
+
+def execute_steps(library: Library, args: argparse.Namespace, *, cwd: Path, stdout, stderr,
+                  live_polls=None, mutate=lambda work:work(), write_result=emit):
+    """Use invocation-local paths and output, including across I/O suspension."""
+    from functools import partial
+    emit=partial(write_result,stream=stdout)
     installation, db = library.installation,library.db
     if args.command not in {"migrate-legacy", "status", "doctor"}:
         from .core.installation import require_migration_ready
@@ -853,7 +867,7 @@ def execute(library: Library, args: argparse.Namespace, *, live_polls=None) -> i
             raise CoreError("collection administration is local only")
         owner = local_installation_actor(db)
         if args.collection_action == "rename":
-            collection = select_collection(owner.collections, args.collection, library=installation.library, cwd=Path.cwd(), db=db)
+            collection = select_collection(owner.collections, args.collection, library=installation.library, cwd=cwd, db=db)
             emit(rename_collection(db, owner, collection, args.display_name))
         elif args.collection is not None:
             raise CoreError("collections is an installation-wide command")
@@ -868,7 +882,7 @@ def execute(library: Library, args: argparse.Namespace, *, live_polls=None) -> i
     owner = local_installation_actor(db)
     if args.command == "transfer":
         from .core.collection_transfer import plan_transfer,export_transfer,commit_transfer,activate_transfer,abort_transfer
-        collection=select_collection(owner.collections,args.collection,library=installation.library,cwd=Path.cwd(),db=db)
+        collection=select_collection(owner.collections,args.collection,library=installation.library,cwd=cwd,db=db)
         action=args.transfer_action
         if action=="plan":
             plan=plan_transfer(library,collection)
@@ -903,7 +917,7 @@ def execute(library: Library, args: argparse.Namespace, *, live_polls=None) -> i
         contextual = args.collection
         if contextual is None:
             try:
-                contextual = select_collection(owner.collections,library=installation.library,cwd=Path.cwd(),db=db)
+                contextual = select_collection(owner.collections,library=installation.library,cwd=cwd,db=db)
             except CoreError:
                 pass
         actor = local_collection_actor(db,contextual) if contextual is not None else owner
@@ -911,7 +925,10 @@ def execute(library: Library, args: argparse.Namespace, *, live_polls=None) -> i
         from .connectors.base import ScheduleDefinition
         scheduler=Scheduler(library,live_polls=live_polls)
         if args.command=="poll":
-            items=[scheduler.poll(actor,args.connector_id)] if args.connector_id else scheduler.run_due(actor,limit=10)
+            if args.connector_id:
+                items=[(yield from scheduler.poll_steps(actor,args.connector_id,mutate=mutate))]
+            else:
+                items=yield from scheduler.run_due_steps(actor,limit=10,mutate=mutate)
             emit({"items":items})
             return int(any(item["error_code"] for item in items))
         action=args.connector_action
@@ -928,7 +945,7 @@ def execute(library: Library, args: argparse.Namespace, *, live_polls=None) -> i
         elif action in {"classifier","configure-classifier","classifier-audit","correct-classifier"}:
             from .core import admission_classifier
             from .core.admission_policy import ClassifierSettings
-            destination=select_collection(owner.collections,args.collection,library=installation.library,cwd=Path.cwd(),db=db)
+            destination=select_collection(owner.collections,args.collection,library=installation.library,cwd=cwd,db=db)
             scoped=local_collection_actor(db,destination)
             if action=="classifier":
                 emit(admission_classifier.status(library,scoped,destination))
@@ -936,10 +953,9 @@ def execute(library: Library, args: argparse.Namespace, *, live_polls=None) -> i
                 emit(admission_classifier.audit(library,scoped,destination,days=args.days,limit=args.limit,offset=args.offset,outcome=args.outcome))
             elif action=="correct-classifier":
                 from .core.admission_corrections import correct_steps
-                from .core.io_steps import run_inline
-                emit(run_inline(correct_steps(library,scoped,destination,args.actor,args.request_id,args.action,args.binding)))
+                emit((yield from correct_steps(library,scoped,destination,args.actor,args.request_id,args.action,args.binding)))
             else:
-                raw=read_regular(args.file,admission_classifier.MAX_SETTINGS_BYTES)
+                raw=yield IO(lambda:read_regular(args.file,admission_classifier.MAX_SETTINGS_BYTES))
                 if args.file.suffix.lower()==".toml":
                     import tomllib
                     value=ClassifierSettings.model_validate(tomllib.loads(raw.decode()))
@@ -947,18 +963,18 @@ def execute(library: Library, args: argparse.Namespace, *, live_polls=None) -> i
                     value=ClassifierSettings.model_validate_json(raw)
                 emit(admission_classifier.configure(library,scoped,destination,args.revision,value))
         elif action=="configure":
-            raw=read_regular(args.file,MAX_CONFIG_BYTES)
+            raw=yield IO(lambda:read_regular(args.file,MAX_CONFIG_BYTES))
             if args.file.suffix.lower()==".toml":
                 import tomllib
                 definition=ScheduleDefinition.model_validate(tomllib.loads(raw.decode()))
             else:
                 definition=ScheduleDefinition.model_validate_json(raw)
             destination = (definition.collection if "collection" in definition.model_fields_set else
-                           select_collection(owner.collections,args.collection,library=installation.library,cwd=Path.cwd(),db=db))
+                           select_collection(owner.collections,args.collection,library=installation.library,cwd=cwd,db=db))
             if args.collection is not None and args.collection != destination:
                 raise CoreError("connector definition conflicts with --collection")
             definition=definition.model_copy(update={"collection":destination})
-            emit(scheduler.configure(local_collection_actor(db,destination),definition,expected_revision=args.revision))
+            emit((yield from scheduler.configure_steps(local_collection_actor(db,destination),definition,expected_revision=args.revision)))
         elif action=="discard-pending":
             emit(scheduler.discard_pending(actor,args.connector_id,args.revision,args.confirm))
         elif action=="delete":
@@ -973,14 +989,14 @@ def execute(library: Library, args: argparse.Namespace, *, live_polls=None) -> i
             raise CoreError("--collection applies only to capture or reader credential creation")
         if args.auth_action=="create":
             emit(credentials.create(args.role,args.label,collection=(
-                select_collection(owner.collections,args.collection,library=installation.library,cwd=Path.cwd(),db=db)
+                select_collection(owner.collections,args.collection,library=installation.library,cwd=cwd,db=db)
                 if args.role in {"capture","reader"} else None),rebind_principal=args.rebind_principal))
         elif args.auth_action=="list":
             emit(credentials.list())
         elif args.auth_action=="revoke":
             emit(credentials.revoke(args.credential_id))
         return 0
-    args.collection = select_collection(owner.collections,args.collection,library=installation.library,cwd=Path.cwd(),db=db)
+    args.collection = select_collection(owner.collections,args.collection,library=installation.library,cwd=cwd,db=db)
     actor = local_collection_actor(db,args.collection)
     if args.command=="sources":
         from .core import source_directory as directory
@@ -1032,10 +1048,10 @@ def execute(library: Library, args: argparse.Namespace, *, live_polls=None) -> i
         emit(report)
         return int(not report["can_apply"])
     if args.command=="tweet-embed":
-        from .core.obsidian import local_embed
-        emit(local_embed(library,actor,args.collection,args.url,action=args.action,
+        from .core.obsidian import local_embed_steps
+        emit((yield from local_embed_steps(library,actor,args.collection,args.url,action=args.action,
                          request_id=args.request_id,expected_installation=args.expect_installation,
-                         media=args.media,vault=args.vault,note=args.note))
+                         media=args.media,vault=args.vault,note=args.note)))
         return 0
     if args.command=="config":
         from .core import source_preferences as prefs
@@ -1130,30 +1146,35 @@ def execute(library: Library, args: argparse.Namespace, *, live_polls=None) -> i
     if not metadata_read_command(args):
         library.recover()
     if args.command in {"add","stage"}:
-        return save_inputs(library, args, actor)
+        return (yield from save_input_steps(library,args,actor,emit))
     elif args.command == "review":
-        return review_command(library,args,actor)
+        return (yield from review_steps(library,args,actor,emit))
     elif args.command == "get":
-        output=None
-        if args.output is not None:
-            output=args.output.expanduser().absolute()
-            if output.resolve()!=output or not output.parent.is_dir():
-                raise CoreError("export needs a new nonsymlink file in an existing directory")
-            if any(output==p or p in output.parents for p in (library.installation.state,library.installation.library)):
-                raise CoreError("export output must be outside managed state and library")
-            if os.path.lexists(output):
-                raise CoreError("export output already exists")
-        result,update=prepare_export(library,actor,ExportOptions(
-            selection(args),args.timeline,args.query,args.tokens,args.raw,args.no_citations,args.new_since,args.checkpoint,output),args.collection)
-        if output is None:
-            sys.stdout.write(result.markdown)
-            sys.stdout.flush()
-        else:
-            from .core.filesystem import write_new
-            write_new(output,result.markdown.encode("utf-8"))
+        output=args.output.expanduser().absolute() if args.output is not None else None
+        options=ExportOptions(selection(args),args.timeline,args.query,args.tokens,args.raw,
+                              args.no_citations,args.new_since,args.checkpoint,output)
+        def export_snapshot():
+            if output is not None:
+                if output.resolve()!=output or not output.parent.is_dir():
+                    raise CoreError("export needs a new nonsymlink file in an existing directory")
+                if any(output==p or p in output.parents for p in (installation.state,installation.library)):
+                    raise CoreError("export output must be outside managed state and library")
+                if os.path.lexists(output):
+                    raise CoreError("export output already exists")
+            with open_read_snapshot(installation.state) as (source,reader):
+                result,update=prepare_export(Library(source,reader),actor,options,args.collection)
+            if output is None:
+                stdout.write(result.markdown)
+                stdout.flush()
+            else:
+                from .core.filesystem import write_new
+                write_new(output,result.markdown.encode("utf-8"))
+            return result,update
+        # Only the conditional checkpoint update requires writer authority.
+        result,update=yield IO(export_snapshot)
         if update is not None:
             commit_checkpoint(library,actor,update,args.collection)
-        print(json.dumps({k:v for k,v in asdict(result).items() if k!="markdown"}),file=sys.stderr)
+        print(json.dumps({k:v for k,v in asdict(result).items() if k!="markdown"}),file=stderr)
     elif args.command == "search":
         emit(Catalog(library).search(actor,selection(args),args.collection,query=args.query,limit=args.limit,offset=args.offset))
     elif args.action == "list":
@@ -1198,9 +1219,9 @@ def execute(library: Library, args: argparse.Namespace, *, live_polls=None) -> i
         else:
             emit({"tags":catalog.vocabulary(actor,args.collection)})
     elif args.action == "resolve-author":
-        from .core.author_resolution import suggest_author
-        emit(suggest_author(library,actor,args.collection,args.document_id,args.version,
-                            model=args.model,candidate=args.candidate))
+        from .core.author_resolution import suggest_author_steps
+        emit((yield from suggest_author_steps(library,actor,args.collection,args.document_id,args.version,
+                            model=args.model,candidate=args.candidate)))
     elif args.action == "metadata":
         edit=MetadataEdit(args.document_id,args.version,args.request_id or uuid4().hex,title=args.title,
             authors=() if args.clear_authors else tuple(args.author) if args.author is not None else None,
@@ -1208,7 +1229,7 @@ def execute(library: Library, args: argparse.Namespace, *, live_polls=None) -> i
             published_at=args.published_at,clear_date=args.clear_date)
         emit(asdict(correct_metadata(library,actor,edit,args.collection)))
     elif args.action == "show":
-        sys.stdout.buffer.write(library.read_markdown(actor, args.document_id, args.collection, version_id=args.version))
+        stdout.buffer.write(library.read_markdown(actor, args.document_id, args.collection, version_id=args.version))
     elif args.action == "versions":
         emit(library.versions(actor, args.document_id, args.collection))
     elif args.action == "alias":

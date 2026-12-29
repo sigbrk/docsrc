@@ -1094,6 +1094,129 @@ serve(state,0,authentication="required")
         finally:
             release.touch()
 
+    def test_independent_http_cli_and_staged_acquisitions_overlap(self):
+        from concurrent.futures import ThreadPoolExecutor
+        launcher="""
+import json,os,sys,time
+from pathlib import Path
+from docsrc.acquisition import tweet
+from docsrc.server.runtime import serve
+state=Path(sys.argv[1])
+os.environ["DOCSRC_CAPTURE_WORKERS"]="2"
+def transport(url,**kwargs):
+    sid=url.split("/thread/")[1]
+    if sid in {"41","43","45"}:
+        (state/sid).touch()
+        deadline=time.monotonic()+15
+        while not (state/"release").exists():
+            if time.monotonic()>deadline:
+                raise AssertionError("unrelated work blocked on fixture")
+            time.sleep(.02)
+    node={"id":sid,"url":"https://x.com/fixture/status/"+sid,"text":"Fixture "+sid,
+          "author":{"screen_name":"fixture"},"lang":"en"}
+    return json.dumps({"code":200,"status":node,"thread":[node]}).encode()
+tweet.live_http=transport
+serve(state,0,authentication="required")
+"""
+        self.start(launcher=launcher)
+        self.login()
+        def capture(sid,handling="retain"):
+            return self.capture_call(envelope(sensitivity="public",items=[{
+                "item_id":"1","locator":"https://x.com/fixture/status/"+sid,"profile_hint":"tweet",
+                "capture_intent":"link_only","acquisition_policy":"server_if_allowed",
+                "handling_intent":handling,"metadata":{"status_id":sid,"tweet_media":"none"}}]))
+        def wait_until(check):
+            deadline=time.monotonic()+5
+            while not check():
+                self.assertLess(time.monotonic(),deadline,"unrelated operation blocked")
+                time.sleep(.03)
+        with ThreadPoolExecutor(4) as pool:
+            try:
+                browser=pool.submit(capture,"41")
+                wait_until((self.state/"41").exists)
+                cli=pool.submit(self.cli,"add","https://x.com/fixture/status/43")
+                wait_until((self.state/"43").exists)
+                capture("45","stage")
+                wait_until((self.state/"45").exists)
+                fast=pool.submit(capture,"42")
+                self.assertEqual(fast.result(timeout=4)["items"][0]["processing_state"],"registered")
+                (self.root/"parallel.txt").write_text("Separate CLI fixture")
+                other=pool.submit(self.cli,"add","parallel.txt",cwd=self.root).result(timeout=4)
+                self.assertEqual(other.returncode,0,other.stderr)
+                self.assertEqual(json.loads(other.stdout)["status"],"saved")
+                capture("46","stage")
+                def staged():
+                    return sorted(item["retrieval"] for item in self.owner_call("GET","/api/v2/staging")["items"])
+                wait_until(lambda:staged()==["acquiring","ready"])
+                self.assertFalse(browser.done())
+                self.assertFalse(cli.done())
+            finally:
+                (self.state/"release").touch()
+            self.assertEqual(browser.result(timeout=4)["items"][0]["processing_state"],"registered")
+            result=cli.result(timeout=4)
+            self.assertEqual(result.returncode,0,result.stderr)
+            self.assertEqual(json.loads(result.stdout)["status"],"saved")
+            wait_until(lambda:staged()==["ready","ready"])
+
+    def test_model_preparation_leaves_writer_available(self):
+        from concurrent.futures import ThreadPoolExecutor
+        self.start(launcher="""
+import sys,time
+from pathlib import Path
+from docsrc.acquisition import dispatch
+from docsrc.core.commands import CoreError
+from docsrc.server.runtime import serve
+state=Path(sys.argv[1])
+def model(*args):
+    (state/"checking").touch()
+    deadline=time.monotonic()+12
+    while not (state/"release").exists() and time.monotonic()<deadline:
+        time.sleep(.02)
+    raise CoreError("fixture model unavailable")
+dispatch.local_model=model
+serve(state,0,authentication="required")
+""")
+        (self.root/"input.wav").write_bytes(b"synthetic audio")
+        (self.root/"other.txt").write_text("Independent document")
+        with ThreadPoolExecutor(2) as pool:
+            slow=pool.submit(self.cli,"add","--profile","audio","input.wav",cwd=self.root)
+            try:
+                deadline=time.monotonic()+5
+                while not (self.state/"checking").exists():
+                    if slow.done():
+                        self.fail(slow.result())
+                    self.assertLess(time.monotonic(),deadline)
+                    time.sleep(.03)
+                result=pool.submit(self.cli,"add","other.txt",cwd=self.root).result(timeout=4)
+                self.assertEqual(result.returncode,0,result.stderr)
+                self.assertEqual(json.loads(result.stdout)["status"],"saved")
+                self.assertFalse(slow.done())
+            finally:
+                (self.state/"release").touch()
+            self.assertIn(b"fixture model unavailable",slow.result(timeout=4).stdout)
+
+    def test_incomplete_http_and_local_frames_do_not_occupy_writer(self):
+        self.start()
+        headers=self.login()
+        body=json.dumps({"display_name":"Later rename","revision":0}).encode()
+        headers.update({"Content-Type":"application/json","Content-Length":str(len(body))})
+        with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as local:
+            local.connect(str(self.state/"service.sock"))
+            local.sendall(b"\x00")
+            pending=http.client.HTTPConnection(self.host,self.port,timeout=5)
+            try:
+                pending.request("POST","/api/v2/collections/reference/name",body[:-1],headers)
+                time.sleep(.2)
+                started=time.monotonic()
+                self.assertEqual(self.capture_call(envelope())["items"][0]["processing_state"],"registered")
+                created=self.cli("collections","create","parallel")
+                self.assertEqual(created.returncode,0,created.stderr)
+                self.assertLess(time.monotonic()-started,4)
+                pending.send(body[-1:])
+                self.assertEqual(pending.getresponse().status,200)
+            finally:
+                pending.close()
+
     def test_real_service_cli_parity_and_writer_fence(self):
         before=self.root/"before.txt"
         before.write_bytes(b"Offline fixture")

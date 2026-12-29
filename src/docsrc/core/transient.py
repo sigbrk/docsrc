@@ -513,8 +513,8 @@ def review_steps(library,actor,collection,candidate_id,revision,request_id,*,dis
                 revision+=1
     from .delivery import WaitingCapacity
     try:
-        return _review_ready(library,actor,collection,candidate_id,revision,request_id,
-                             disposition=disposition,labels=labels,media=media,record_feedback=record_feedback,user_context=user_context)
+        return (yield from _review_ready(library,actor,collection,candidate_id,revision,request_id,
+                             disposition=disposition,labels=labels,media=media,record_feedback=record_feedback,user_context=user_context))
     except (WaitingCapacity,StagingCapacityExceeded):
         with db:
             db.execute("""DELETE FROM delivery_ext_reviews WHERE (collection,actor,request_id)=(?,?,?)
@@ -654,9 +654,8 @@ def _review_ready(library,actor,collection,candidate_id,revision,request_id,*,di
     staging=Staging(library)
     row=staging._row(collection,candidate_id)
     if disposition in ("archive_only","save_and_forward"):
-        from .io_steps import run_inline
-        receipt=run_inline(staging.review_steps(actor,ReviewCommand("archive-only-"+fingerprint(request_id),
-            candidate_id,revision,"promote"),collection,timeline_media=media,record_feedback=record_feedback))
+        receipt=yield from staging.review_steps(actor,ReviewCommand("archive-only-"+fingerprint(request_id),
+            candidate_id,revision,"promote"),collection,timeline_media=media,record_feedback=record_feedback)
         result=asdict(receipt)
         result["outputs"]=staging._summary(staging._row(collection,candidate_id)).get("outputs",[])
         if disposition=="save_and_forward":

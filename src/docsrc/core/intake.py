@@ -7,7 +7,7 @@ from .io_steps import IO, run_inline
 from .models import AcquisitionRequest, AdmissionPolicy, DocumentPacket, DocumentIdentity, fingerprint
 from .retention import require_request, require_cache, require_identity, require_active
 from subprocess import TimeoutExpired
-from docsrc.acquisition.dispatch import MULTI_PROFILES, acquisition_cache_key, produce, request_fingerprint, validate_request
+from docsrc.acquisition.dispatch import MULTI_PROFILES, uses_model_cache, acquisition_cache_key, produce, request_fingerprint, validate_request
 from .acquisition_group import cached_plan, create_group, finish_group, group_row
 from docsrc.acquisition.network import failure_detail
 from docsrc.acquisition.progress import with_progress
@@ -24,8 +24,8 @@ def acquire_steps(library: Library, actor: Actor, command: IntakeRequest, *, bef
     """Reserve on the writer, produce outside it, and revalidate before admission."""
     if command.admission in {AdmissionPolicy.STAGE, AdmissionPolicy.CLASSIFY}:
         from .staging import Staging
-        return Staging(library).stage(actor,command,allow_eviction=allow_stage_eviction,
-            reject_saved=command.admission==AdmissionPolicy.STAGE and not allow_staged_revisions)
+        return (yield from Staging(library).stage_steps(actor,command,allow_eviction=allow_stage_eviction,
+            reject_saved=command.admission==AdmissionPolicy.STAGE and not allow_staged_revisions))
     if isinstance(command.input,DocumentPacket):
         return library.save(actor,command,capture_at=capture_at,archive_forward=archive_forward)
     actor.require(command.collection, save=True)
@@ -50,42 +50,55 @@ def acquire_steps(library: Library, actor: Actor, command: IntakeRequest, *, bef
                            "resave_of": command.resave_of})
     args = (actor.id, command.collection, command.request_id)
     db = library.db
-    require_request(db,*args)
-    if db.execute("SELECT 1 FROM stage_requests WHERE actor=? AND collection=? AND id=?", args).fetchone() or db.execute(
-        "SELECT 1 FROM review_requests WHERE actor=? AND collection=? AND id=?", args
-    ).fetchone():
-        raise Conflict("request ID belongs to a staged or review action")
-    prior = db.execute(
-        "SELECT * FROM acquisition_requests WHERE actor=? AND collection=? AND id=?", args
-    ).fetchone()
-    result = db.execute(
-        "SELECT version_id FROM requests WHERE actor=? AND collection=? AND id=?", args
-    ).fetchone()
-    if prior:
-        if prior["parent_id"] is not None:
-            raise Conflict("request ID is reserved for an acquisition output")
-        if prior["binding"] != binding:
-            raise Conflict("request ID already binds different acquisition input")
-        if result:
-            return library.receipt(actor, command.collection, command.request_id)
-        if group_row(library, actor, command) is not None:
-            return finish_group(library, actor, command)
-        if prior["vision_attempted"]:
-            raise CoreError("prior hosted vision attempt has no prepared result; use a new request ID to explicitly authorize another call")
-    elif result:
-        raise Conflict("request ID already binds a supplied packet")
-    from docsrc.acquisition.identity_hint import acquisition_identity
-    hint = acquisition_identity(request)
-    existing = None
-    resaving = False
-    if command.resave_of is not None and (multiple or hint is None):
-        raise CoreError("explicit re-save requires a single known identity or finalized packet")
-    if hint is not None:
-        resaving=require_identity(db,command.collection,hint,resave_of=command.resave_of,capture_at=capture_at) is not None
-        existing = library._document(command.collection,hint)
-        if existing is not None:
-            require_active(db,existing["id"],command.collection)
-    cache_key = acquisition_cache_key(request, profile)
+    # Model discovery may provision or hash gigabytes of weights. Check
+    # replay and suppression before that work, then repeat the checks on
+    # resumption because another intake may have committed in the meantime.
+    model_bound = uses_model_cache(request,profile)
+    prepared = False
+    while True:
+        require_request(db,*args)
+        if db.execute("SELECT 1 FROM stage_requests WHERE actor=? AND collection=? AND id=?", args).fetchone() or db.execute(
+            "SELECT 1 FROM review_requests WHERE actor=? AND collection=? AND id=?", args
+        ).fetchone():
+            raise Conflict("request ID belongs to a staged or review action")
+        prior = db.execute(
+            "SELECT * FROM acquisition_requests WHERE actor=? AND collection=? AND id=?", args
+        ).fetchone()
+        result = db.execute(
+            "SELECT version_id FROM requests WHERE actor=? AND collection=? AND id=?", args
+        ).fetchone()
+        if prior:
+            if prior["parent_id"] is not None:
+                raise Conflict("request ID is reserved for an acquisition output")
+            if prior["binding"] != binding:
+                raise Conflict("request ID already binds different acquisition input")
+            if result:
+                return library.receipt(actor, command.collection, command.request_id)
+            if group_row(library, actor, command) is not None:
+                return finish_group(library, actor, command)
+            if prior["vision_attempted"]:
+                raise CoreError("prior hosted vision attempt has no prepared result; use a new request ID to explicitly authorize another call")
+        elif result:
+            raise Conflict("request ID already binds a supplied packet")
+        from docsrc.acquisition.identity_hint import acquisition_identity
+        hint = acquisition_identity(request)
+        existing = None
+        resaving = False
+        if command.resave_of is not None and (multiple or hint is None):
+            raise CoreError("explicit re-save requires a single known identity or finalized packet")
+        if hint is not None:
+            resaving=require_identity(db,command.collection,hint,resave_of=command.resave_of,capture_at=capture_at) is not None
+            existing = library._document(command.collection,hint)
+            if existing is not None:
+                require_active(db,existing["id"],command.collection)
+        if prepared:
+            break
+        if not model_bound:
+            cache_key = acquisition_cache_key(request, profile)
+            break
+        cache_key = yield IO(lambda: acquisition_cache_key(request,profile),connector_generation=connector_generation)
+        prepared = True
+        library.require_promotion_fence(command.collection)
     deleted_cache=require_cache(db,command.collection,cache_key,resave_of=command.resave_of,capture_at=capture_at)
     if prior and prior["cache_key"] != cache_key:
         raise Conflict("configured acquisition processor changed; use a new request ID")
@@ -141,6 +154,8 @@ def acquire_steps(library: Library, actor: Actor, command: IntakeRequest, *, bef
                        **({"tweet_transport":tweet_transport} if profile=="tweet" and tweet_transport is not None else {}))
     try:
         packet = yield IO(lambda: with_progress(retrieve, progress),connector_generation=connector_generation)
+        if model_bound:
+            final_cache_key = yield IO(lambda: acquisition_cache_key(request,profile),connector_generation=connector_generation)
     except (OSError, TimeoutExpired) as exc:
         # Reservation exists, but no save command has started. Retrying the
         # identical request is safe; this is an acquisition failure, not an
@@ -171,10 +186,9 @@ def acquire_steps(library: Library, actor: Actor, command: IntakeRequest, *, bef
     if multiple and group_row(library,actor,command) is not None:
         library.recover()
         return finish_group(library,actor,command)
-    if profile in {"audio", "video"} and acquisition_cache_key(request, profile) != cache_key:
+    if profile in {"audio", "video"} and final_cache_key != cache_key:
         raise CoreError("configured transcription processor changed before save")
     if profile == "youtube" and request.youtube_audio_fallback:
-        final_cache_key = acquisition_cache_key(request, profile)
         if cache_key is not None and final_cache_key != cache_key:
             raise CoreError("configured transcription processor changed before save")
         if cache_key is None and final_cache_key is not None:

@@ -1045,7 +1045,7 @@ class TimelineTest(unittest.TestCase):
                     "include_thread":False} for name in ("first","second")]}))
             scheduler.control(LOCAL_OWNER,item["id"],item["revision"],enabled=True)
             now+=timedelta(minutes=10)
-            with patch.object(Staging,"stage",side_effect=CoreError("sensitive failure")):
+            with patch.object(Staging,"stage_steps",side_effect=CoreError("sensitive failure")):
                 blocked=scheduler.run_due(LOCAL_OWNER)[0]
             self.assertEqual(blocked["error_code"],"admission_blocked")
             self.assertNotIn("sensitive failure",json.dumps(blocked))
@@ -1083,7 +1083,7 @@ class TimelineTest(unittest.TestCase):
             scheduler=Scheduler(lib,get=lambda *_:page(node(42)),clock=lambda:current[0])
             original=scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="backfill",backfill_days=1,
                 settings={"default_media":"none","accounts":[{"author_url":"https://x.com/fixture","include_thread":False}]}))
-            with patch.object(Staging,"stage",side_effect=CoreError("synthetic stalled intake")):
+            with patch.object(Staging,"stage_steps",side_effect=CoreError("synthetic stalled intake")):
                 failed=scheduler.poll(LOCAL_OWNER,original["id"])
             self.assertTrue(failed["pending_batch"],failed)
             frozen=db.execute("SELECT plan,work_id FROM connector_batches WHERE instance_id=?",(original["id"],)).fetchone()

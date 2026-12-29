@@ -1,7 +1,9 @@
 """Private same-user command routing, never reachable from the HTTP listener."""
 from __future__ import annotations
 
-from contextlib import chdir, redirect_stdout, redirect_stderr
+import argparse
+from contextlib import contextmanager
+from threading import BoundedSemaphore, Thread
 import base64
 import io
 import json
@@ -96,9 +98,29 @@ def route_cli(state: Path, argv: list[str], *, listed_urls: list[str] | None = N
     return result["status"]
 
 
+class LocalParser(argparse.ArgumentParser):
+    # The invoking CLI already handles help and syntax errors. Never print
+    # malformed socket input to the service's process-wide output streams.
+    def _print_message(self, message, file=None):
+        pass
+
+
+def local_arguments(argv, cwd: Path):
+    from docsrc.cli import parser
+    args=parser(LocalParser).parse_args(argv)
+    # Resolve paths against the caller without changing any worker's cwd.
+    for key,value in vars(args).items():
+        if isinstance(value,Path):
+            setattr(args,key,cwd/value.expanduser())
+    if args.command in {"add","stage"}:
+        args.inputs=[value if value.lower().startswith(("https://","http://","pmid:","doi:"))
+                     else str(cwd/Path(value).expanduser()) for value in args.inputs]
+    return args
+
+
 class LocalHandler(socketserver.BaseRequestHandler):
     def handle(self) -> None:
-        from docsrc.cli import parser, execute
+        from docsrc.cli import execute_steps
         app=self.server.app
         self.request.settimeout(5)
         try:
@@ -118,27 +140,35 @@ class LocalHandler(socketserver.BaseRequestHandler):
         out,err=io.BytesIO(),io.BytesIO()
         stdout=io.TextIOWrapper(out,encoding="utf-8",write_through=True)
         stderr=io.TextIOWrapper(err,encoding="utf-8",write_through=True)
-        with redirect_stdout(stdout),redirect_stderr(stderr),chdir(cwd):
-            try:
-                args=parser().parse_args(argv)
-                if args.command not in LOCAL_COMMANDS or normalized_root(args.installation)!=app.library.installation.state:
-                    raise CoreError("command not available through this installation service")
-                if "listed_urls" in request:
-                    from docsrc.acquisition.batch import validate_url_list
-                    if args.command not in {"add", "stage"} or not args.from_file or args.destination is not None:
-                        raise CoreError("unexpected URL-list snapshot")
-                    args.inputs.extend(validate_url_list(request["listed_urls"]))
-                elif args.command in {"add", "stage"} and args.from_file:
-                    raise CoreError("URL-list inputs must be expanded by the invoking CLI")
-                status=execute(app.library,args,live_polls=app.live_polls)
-            except SystemExit:
-                status=2
-            except (CoreError,ValueError,OSError) as exc:
-                print(f"doc: {exc}",file=sys.stderr)
-                status=1
-            except Exception:
-                print("doc: service command failed; inspect operation state before retry",file=sys.stderr)
-                status=1
+        try:
+            args=local_arguments(argv,cwd)
+            if args.command not in LOCAL_COMMANDS or normalized_root(args.installation)!=app.library.installation.state:
+                raise CoreError("command not available through this installation service")
+            if "listed_urls" in request:
+                from docsrc.acquisition.batch import validate_url_list
+                if args.command not in {"add", "stage"} or not args.from_file or args.destination is not None:
+                    raise CoreError("unexpected URL-list snapshot")
+                args.inputs.extend(validate_url_list(request["listed_urls"]))
+            elif args.command in {"add", "stage"} and args.from_file:
+                raise CoreError("URL-list inputs must be expanded by the invoking CLI")
+            dispatch=self.server.dispatch
+            def command():
+                return execute_steps(app.library,args,live_polls=app.live_polls,mutate=dispatch.mutate,
+                                     cwd=cwd,stdout=stdout,stderr=stderr)
+            # Keep ordinary mutations available even when all CLI acquisition
+            # workers are busy. Only commands with suspension points need one.
+            slow=(args.command in {"add","stage","review","tweet-embed","poll","get"}
+                  or args.command=="connectors" and args.connector_action in {"configure","configure-classifier","correct-classifier"}
+                  or args.command=="library" and args.action=="resolve-author")
+            status=dispatch.call(command,network=slow,lane="poll" if args.command=="poll" else "cli")
+        except SystemExit:
+            status=2
+        except (CoreError,ValueError,OSError) as exc:
+            print(f"doc: {exc}",file=stderr)
+            status=1
+        except Exception:
+            print("doc: service command failed; inspect operation state before retry",file=stderr)
+            status=1
         stdout.flush()
         stderr.flush()
         try:
@@ -151,13 +181,43 @@ class LocalHandler(socketserver.BaseRequestHandler):
             return
 
 
-class LocalServer(socketserver.UnixStreamServer):
+class LocalServer(socketserver.ThreadingMixIn,socketserver.UnixStreamServer):
     request_queue_size=8
 
-    def __init__(self,path: Path,app):
+    def __init__(self,path: Path,app,dispatch):
         self.app=app
+        self.dispatch=dispatch
+        self.slots=BoundedSemaphore(self.request_queue_size+dispatch.capture_width)
         super().__init__(str(path),LocalHandler)
         os.chmod(path,0o600)
+
+    @contextmanager
+    def listening(self):
+        listener=Thread(target=self.serve_forever,kwargs={"poll_interval":0.1},name="docsrc-cli-listener")
+        listener.start()
+        try:
+            yield
+        finally:
+            # Stop accepting before closing dispatch. server_close joins the
+            # handlers once their outstanding writer futures have settled.
+            self.shutdown()
+            listener.join()
+
+    def process_request(self,request,client_address):
+        if not self.slots.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request,client_address)
+        except BaseException:
+            self.slots.release()
+            raise
+
+    def process_request_thread(self,request,client_address):
+        try:
+            super().process_request_thread(request,client_address)
+        finally:
+            self.slots.release()
 
     def handle_error(self,request,client_address):
         # No request envelopes, credentials or exception bodies in service logs.
