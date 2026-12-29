@@ -23,6 +23,7 @@ with sync_playwright() as pw:
     browser = pw.chromium.launch(executable_path=os.environ.get('CAPTURE_TEST_CHROMIUM','/usr/bin/chromium'), headless=True, args=['--no-sandbox'])
     page = browser.new_page()
     messages = []
+    rejection = 'YouTube caption download failed (HTTP 429). Retry later.'
     def send(message):
         messages.append(message['type'])
         if message['type'] == 'target':
@@ -35,6 +36,10 @@ with sync_playwright() as pw:
             assert draft['note']=='Draft survives refresh' and draft['tags']==['research/ai','finance']
             assert draft['confidence']=='unassessed' and draft['rationale']=='' and draft['handling']=='stage'
             assert draft['bookmarkOnSave'] is True
+            if messages.count('submit') == 1:
+                failed = {**entry, 'id':draft['clientKey'], 'rejected':True, 'stale':False,
+                          'items':[], 'outcome':{'label':'Failed','detail':'Stage · '+rejection}}
+                return {'ok':True,'value':{**state,'last':failed,'recent':[failed],'submissionError':rejection}}
             return {'ok':True,'value':{**state,'completedCapture':draft['clientKey']}}
         if message['type'] == 'refresh':
             entry.update(outcome={'label': 'Saved', 'detail': 'Bookmark committed; no source retrieval.'})
@@ -149,6 +154,11 @@ with sync_playwright() as pw:
     expect(page.locator('#tags')).to_have_value('research/ai, finance, ')
     assert messages.count('captureTags')==1
     expect(page.locator('#stageSubmit')).to_have_text('Send to staging')
+    page.locator('#stageSubmit').click()
+    expect(page.locator('#notice')).to_have_text(rejection)
+    expect(page.locator('#captureProgress')).to_be_hidden()
+    assert page.locator('body').inner_text().count('HTTP 429') == 1
+    expect(page.locator('#note')).to_have_value('Draft survives refresh')
     page.locator('#stageSubmit').click()
     expect(page.locator('#notice')).to_have_text('Capture submitted.')
     expect(page.locator('#note')).to_have_value('')

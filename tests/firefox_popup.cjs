@@ -612,7 +612,8 @@ serve(state, 0)
    if(overrideMedia){
     await pick(mode,"url");
     await override.check();
-    await page.locator("#largeMediaHint").filter({hasText:"YouTube audio up to 248 MiB"}).waitFor();
+    await page.locator("#largeMediaHint").filter({hasText:"YouTube media up to 248 MiB"}).waitFor();
+    assert.match(await page.locator("#largeMediaHint").innerText(),/full video/);
    }
    const count=biologyCaptures.length;
    await page.locator(stage?"#stageSubmit":"#submit").click();
@@ -662,9 +663,10 @@ serve(state, 0)
   const failedTrack=await captureAutomatic("https://x.com/example/status/47",`<article data-testid="tweet">
    <a href="/example/status/47"><time>Dec 1</time></a><div data-testid="tweetText">Video fixture</div></article>`,{notice:"Nothing saved or forwarded."});
   assert.equal(failedTrack.tweet_caption_language,"en");
-  await page.locator("#captureSteps [data-tone=warn]").filter({hasText:"HTTP 403"}).waitFor();
-  assert.match(await page.locator("#captureSteps").innerText(),/Video 1 was not downloaded/);
-  assert.doesNotMatch(await page.locator("#notice").innerText(),/Pending submissions/);
+  assert.equal(await page.locator("#captureProgress").isHidden(),true);
+  assert.match(await page.locator("#notice").innerText(),/Video 1 was not downloaded/);
+  assert.doesNotMatch(await page.locator("#notice").innerText(),/Pending submissions|Not confirmed/);
+  assert.equal((await page.locator("body").innerText()).match(/HTTP 403/g)?.length,1);
   await page.getByRole("button",{name:"Save to library",exact:true}).waitFor();
   assert.equal(await page.locator("#recentReceipts .receipt-detail").filter({hasText:"HTTP 403"}).count(),1);
   // Close the popup while the background owns a second video submission.
@@ -683,6 +685,7 @@ serve(state, 0)
   await page.locator("#recentReceipts .receipt-label").first().filter({hasText:"Failed"}).waitFor();
   const failedRow=page.locator("#recentReceipts li").first();
   assert.equal(await failedRow.locator("[title]").getAttribute("title"),pendingVideo);
+  await failedRow.locator("summary").click();
   assert.match(await failedRow.innerText(),/HTTP 403/);
   assert.equal(await page.locator("#receiptDetails").isVisible(),false);
   const visiblePost=await captureAutomatic("https://x.com/example/status/46",`<article data-testid="tweet">

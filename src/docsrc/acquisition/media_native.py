@@ -207,24 +207,33 @@ def download_caption(url: str, caption: tuple[str, str], directory: Path,
          str(directory / "%(id)s.%(ext)s"), "--", canonical_video_url(url)], capture=True)
     tracks = list(directory.glob("*.vtt"))
     expected = directory / f"{video_id(url)}.{language}.vtt"
-    if completed_only and not tracks:
+    if not tracks:
         raise NoCaptionTrack("no matching YouTube captions downloaded")
     if tracks != [expected] or expected.is_symlink() or not expected.is_file():
         raise ValueError("no unique matching subtitle track downloaded")
     return expected
 
 
-def download_audio(url: str, directory: Path, max_bytes: int, *, runner: Callable = run) -> Path:
-    """Explicit fallback: acquire one audio-only stream without video or transcoding."""
+def download_audio(url: str, directory: Path, max_bytes: int, *, runner: Callable = run,
+                   allow_video: bool = False) -> Path:
+    """Prefer one full audio stream. Larger manual captures may use a combined MP4."""
     flags = [arg for arg in YTDLP if arg != "--skip-download"]
-    runner([*flags, "--format", "bestaudio[ext=m4a]/bestaudio[ext=webm]",
+    formats = ["bestaudio[ext=m4a]", "bestaudio[ext=webm]"]
+    sid = video_id(url)
+    names = {sid + ".m4a", sid + ".webm"}
+    if allow_video:
+        formats.append("best[ext=mp4]")
+        names.add(sid + ".mp4")
+    # Prefer a smaller encoding over skipping the download when size is
+    # known. The subprocess file budget also covers unknown stream sizes.
+    selector = "/".join(f"{fmt}[filesize<=?{max_bytes}]" for fmt in formats)
+    runner([*flags, "--format", selector,
             "--max-filesize", str(max_bytes), "--no-part", "--no-progress",
             "--output", str(directory / "%(id)s.%(ext)s"), "--", canonical_video_url(url)],
            capture=True)
-    sid = video_id(url)
-    files = [p for p in directory.iterdir() if p.name in {sid + ".m4a", sid + ".webm"}]
+    files = [p for p in directory.iterdir() if p.name in names]
     if len(files) != 1 or files[0].is_symlink() or not files[0].is_file():
-        raise CoreError(f"no unique YouTube audio stream downloaded within the {max_bytes / 1024**2:g} MiB limit")
+        raise YouTubeAcquisitionError(f"No usable YouTube media downloaded within the {max_bytes / 1024**2:g} MiB limit.")
     return files[0]
 
 

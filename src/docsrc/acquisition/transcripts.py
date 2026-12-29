@@ -111,6 +111,18 @@ def _youtube_auth_blocked(diagnostic: str) -> bool:
     return "sign in to confirm" in diagnostic or "not a bot" in diagnostic
 
 
+class _CaptionDownloadFailed(YouTubeAcquisitionError):
+    """A failed subtitle transfer after a successful video identity check."""
+
+    def __init__(self, issue: str):
+        self.issue = issue
+        super().__init__(f"{issue} Retry later.")
+
+
+def _youtube_rate_limited(diagnostic: str) -> bool:
+    return "http error 429" in diagnostic or "too many requests" in diagnostic
+
+
 def _youtube_auth_error(authenticated: bool, completed_only: bool) -> YouTubeAcquisitionError:
     if authenticated:
         detail = "YouTube rejected the configured session or requires additional verification. Refresh the local YouTube cookie file and retry."
@@ -235,8 +247,11 @@ def youtube(request: AcquisitionRequest, *, installation_state: Path | None = No
                     last_diagnostic = _youtube_diagnostic(diagnostic)
                     # With ignore-no-formats-error, a blocked subtitle request
                     # can return zero without having downloaded any captions.
-                    if not fetching_metadata and _youtube_auth_blocked(last_diagnostic) and not any(scratch.glob("*.vtt")):
-                        raise _youtube_auth_error(cookies is not None, request.youtube_completed_only)
+                    if not fetching_metadata and not any(scratch.glob("*.vtt")):
+                        if _youtube_auth_blocked(last_diagnostic):
+                            raise _youtube_auth_error(cookies is not None, request.youtube_completed_only)
+                        if _youtube_rate_limited(last_diagnostic):
+                            raise _CaptionDownloadFailed("YouTube caption download failed (HTTP 429).")
                 except NativeOutputLimit as exc:
                     size = exc.limit_bytes
                     limit = f"{size // 1024**2} MiB" if size >= 1024**2 else f"{size // 1024} KiB"
@@ -256,18 +271,24 @@ def youtube(request: AcquisitionRequest, *, installation_state: Path | None = No
                         "private video", "this video has been removed", "this video is no longer available"))
                     if unavailable:
                         reason = "The video is private or has been removed."
-                    elif "http error 429" in stderr or "too many requests" in stderr:
-                        reason = "YouTube rate limited caption retrieval (HTTP 429). Retry later."
                     elif _youtube_auth_blocked(stderr):
                         raise _youtube_auth_error(cookies is not None, request.youtube_completed_only) from exc
                     elif "no such option" in stderr or "unrecognized arguments" in stderr:
                         reason = "The installed yt-dlp does not support the required options. Update yt-dlp."
+                    elif _youtube_rate_limited(stderr):
+                        if fetching_metadata:
+                            raise YouTubeAcquisitionError("YouTube video metadata failed (HTTP 429). Retry later.") from exc
+                        raise _CaptionDownloadFailed("YouTube caption download failed (HTTP 429).") from exc
+                    elif not fetching_metadata and "unable to download video subtitles" in stderr:
+                        raise _CaptionDownloadFailed("YouTube caption download failed.") from exc
                     else:
                         reason = f"yt-dlp exited with status {exc.exit_status}. Check that it is current and retry."
                     raise YouTubeAcquisitionError(f"YouTube {phase} failed. {reason}",
                                                   item_unavailable=unavailable) from exc
                 except TimeoutError as exc:
-                    raise YouTubeAcquisitionError(f"YouTube {phase} timed out. Retry later.") from exc
+                    if fetching_metadata:
+                        raise YouTubeAcquisitionError("YouTube video metadata timed out. Retry later.") from exc
+                    raise _CaptionDownloadFailed("YouTube caption download timed out.") from exc
                 finally:
                     diagnostic.unlink(missing_ok=True)
                 return subprocess.CompletedProcess(argv, 0, data.decode("utf-8") if capture else None, "")
@@ -287,16 +308,40 @@ def youtube(request: AcquisitionRequest, *, installation_state: Path | None = No
                 # retrieval was blocked, not for private or paid content.
                 raise YouTubeAcquisitionError("Authenticated YouTube retrieval requires confirmed public video availability.",
                                               item_unavailable=metadata.get("availability") in ("private", "premium_only", "subscriber_only", "needs_auth", "unlisted"))
+            # Only manual, opted-in captures may move from subtitles to media.
+            # Never retry a failed metadata, authentication or integrity check as audio.
+            fallback = (request.youtube_audio_fallback and not request.youtube_completed_only
+                        and metadata.get("availability") in (None, "public")
+                        and metadata.get("live_status") in (None, "not_live", "was_live")
+                        and not metadata.get("is_live"))
+            caption_issue = None
             if selected is not None:
                 kind, actual_language = selected
-                path = download_caption(origin, selected, scratch, runner=runner, completed_only=request.youtube_completed_only,
-                                        public_only=cookies is not None)
-                raw = read_regular(path, MAX_CAPTION_BYTES)
+                try:
+                    path = download_caption(origin, selected, scratch, runner=runner, completed_only=request.youtube_completed_only,
+                                            public_only=cookies is not None)
+                    raw = read_regular(path, MAX_CAPTION_BYTES)
+                    if not raw.strip():
+                        raise _CaptionDownloadFailed("YouTube returned empty captions.")
+                except (_CaptionDownloadFailed, NoCaptionTrack) as exc:
+                    if not fallback:
+                        raise
+                    caption_issue = exc.issue if isinstance(exc, _CaptionDownloadFailed) else "YouTube returned no captions."
+                    selected = None
         if selected is None:
-            if request.youtube_audio_fallback:
-                return _youtube_audio(request, metadata)
+            if fallback:
+                report("caption_warning")
+                try:
+                    return _youtube_audio(request, metadata, caption_issue)
+                except (YouTubeAcquisitionError, TranscriptionFailure) as exc:
+                    if isinstance(exc, YouTubeAcquisitionError) and exc.authentication_required:
+                        raise
+                    detail = exc.diagnostic() if isinstance(exc, TranscriptionFailure) else str(exc)
+                    raise YouTubeAcquisitionError(f"{caption_issue or 'No matching captions.'} {detail}") from exc
             if request.youtube_completed_only:
                 raise NoCaptionTrack("no matching YouTube captions are available yet")
+            if request.youtube_audio_fallback:
+                raise YouTubeAcquisitionError("Local transcription requires a public, finished YouTube video.")
             raise NoCaptionTrack("no matching YouTube captions; audio was not downloaded (enable --youtube-audio-fallback explicitly)")
         track = Artifact("caption", "creator.vtt" if kind == "manual" else "automatic.vtt", "text/vtt", raw)
         tracks = (track,)
@@ -328,51 +373,64 @@ def youtube(request: AcquisitionRequest, *, installation_state: Path | None = No
                                      f"{provenance}; {kind_label}; language={actual_language}"))
 
 
-def _youtube_audio(request: AcquisitionRequest, metadata: dict) -> DocumentPacket:
-    """Use the original local Whisper path only after definitive missing captions."""
+def _youtube_audio(request: AcquisitionRequest, metadata: dict, caption_issue: str | None) -> DocumentPacket:
+    """Use a fresh media budget after the caption worker and scratch directory close."""
     assert request.locator is not None
     origin = canonical_video_url(request.locator)
     sid = video_id(origin)
     duration = metadata.get("duration")
     max_seconds = manual_audio_seconds() if request.large_media_override else MAX_AUDIO_SECONDS
+    hint = ("Check Settings → Acquisition." if request.large_media_override
+            else "Enable “Allow larger media for this capture” and retry.")
     if isinstance(duration, (int, float)) and duration > max_seconds:
-        raise CoreError(f"YouTube audio exceeds the {max_seconds // 60}-minute transcription limit")
+        raise YouTubeAcquisitionError(f"Audio exceeds the {max_seconds // 60}-minute transcription limit. {hint}")
     try:
         require("mlx_whisper", "Install mlx-whisper for local YouTube audio fallback.")
         require("ffmpeg", "Install FFmpeg for local YouTube audio fallback.")
         require("ffprobe", "Install FFmpeg for local YouTube audio fallback.")
     except CoreError as exc:
-        raise YouTubeAcquisitionError(str(exc)) from exc
-    # Provision only after the absence of a matching track is established.
-    report("preparing_audio")
-    local_model(request.transcription_model)
+        raise YouTubeAcquisitionError("Local transcription requires MLX Whisper, FFmpeg and FFprobe on the server.") from exc
+    with _transcription_step("model_failed"):
+        local_model(request.transcription_model)
     max_bytes = MAX_ARTIFACT_BYTES
     if request.large_media_override:
         max_bytes = manual_media().effective()["download_bytes"]
     with tempfile.TemporaryDirectory(prefix="docsrc-youtube-audio-") as folder, conversion_budget(900):
         scratch = Path(folder)
+        diagnostic = scratch / "yt-dlp.stderr"
         def runner(argv: list[str], *, capture: bool = False):
             data = bounded_stdout(argv, timeout=900, limit=MAX_CAPTION_BYTES,
                                   env=dict(os.environ, YTDLP_NO_PLUGINS="1"),
-                                  cwd=scratch, watch_directory=scratch, file_budget=max_bytes)
+                                  cwd=scratch, watch_directory=scratch, file_budget=max_bytes, stderr_path=diagnostic)
             return subprocess.CompletedProcess(argv, 0, data.decode("utf-8", "replace") if capture else None, "")
         try:
             report("media")
-            path = download_audio(origin, scratch, max_bytes, runner=runner)
+            path = download_audio(origin, scratch, max_bytes, runner=runner, allow_video=request.large_media_override)
         except NativeOutputLimit as exc:
-            if exc.output != "scratch" or not request.large_media_override:
-                raise
-            raise YouTubeAcquisitionError(
-                f"YouTube audio exceeded the {max_bytes // 1024**2} MiB download budget. "
-                "Check Settings → Acquisition and the server storage limits."
-            ) from exc
-        media = "audio/mp4" if path.suffix == ".m4a" else "audio/webm"
-        audio = Artifact("original", path.name, media, read_regular(path, max_bytes))
-    local = AcquisitionRequest(profile="audio", file=audio,
+            if exc.output != "scratch":
+                raise YouTubeAcquisitionError("YouTube media retrieval exceeded the tool output limit.") from exc
+            raise YouTubeAcquisitionError(f"Media exceeded the {max_bytes // 1024**2} MiB download limit. {hint}") from exc
+        except YouTubeAcquisitionError as exc:
+            raise YouTubeAcquisitionError(f"{exc} {hint}") from exc
+        except TimeoutError as exc:
+            raise YouTubeAcquisitionError("Media download timed out. Retry later.") from exc
+        except NativeProcessError as exc:
+            stderr = _youtube_diagnostic(diagnostic)
+            if _youtube_auth_blocked(stderr):
+                raise _youtube_auth_error(False, False) from exc
+            if "requested format is not available" in stderr:
+                raise YouTubeAcquisitionError(
+                    f"No compatible stream found within {max_bytes // 1024**2} MiB. {hint}"
+                ) from exc
+            raise YouTubeAcquisitionError("The media download failed. Retry later.") from exc
+        media = {".m4a": "audio/mp4", ".webm": "audio/webm", ".mp4": "video/mp4"}[path.suffix]
+        original = Artifact("original", path.name, media, read_regular(path, max_bytes))
+    profile = media.split("/")[0]
+    local = AcquisitionRequest(profile=profile, file=original,
                                language=caption_language(request).split("-")[0],
                                transcription_model=request.transcription_model,
                                continuous_context=request.continuous_context)
-    packet = transcribe(local, "audio", **({"max_seconds": max_seconds} if request.large_media_override else {}))
+    packet = transcribe(local, profile, max_seconds=max_seconds)
     title = _safe_metadata(metadata.get("title"), 4096) or f"YouTube video {sid}"
     channel = _safe_metadata(metadata.get("channel") or metadata.get("uploader"), 512)
     upload_date = metadata.get("upload_date")
@@ -380,11 +438,14 @@ def _youtube_audio(request: AcquisitionRequest, metadata: dict) -> DocumentPacke
         published = datetime.strptime(upload_date, "%Y%m%d").date().isoformat() if isinstance(upload_date, str) else None
     except ValueError:
         published = None
-    header = (f"**YouTube audio fallback:** No matching {markdown_text(caption_language(request))} caption track. "
-              f"Audio-only stream transcribed locally; no visual analysis. [View source]({origin})\n\n")
+    caption_status = caption_issue or f"No matching {markdown_text(caption_language(request))} caption track."
+    stream = "Audio from the downloaded video" if profile == "video" else "Audio-only stream"
+    header = (f"**YouTube audio fallback:** {caption_status} "
+              f"{stream} transcribed locally. No visual analysis. [View source]({origin})\n\n")
     info = _json_artifact("youtube-audio-info.json", "provenance", {
-        "video_id": sid, "source_url": origin, "reason": "no_matching_caption_track",
-        "requested_caption_language": caption_language(request), "audio_sha256": audio.digest,
+        "video_id": sid, "source_url": origin,
+        "reason": "caption_download_failed" if caption_issue else "no_matching_caption_track",
+        "requested_caption_language": caption_language(request), f"{profile}_sha256": original.digest,
         "title": title, "channel": channel, "published_at": published,
     })
     return replace(packet, identity=DocumentIdentity("youtube_video", sid),

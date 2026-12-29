@@ -330,7 +330,7 @@ def parser(parser_type=argparse.ArgumentParser) -> argparse.ArgumentParser:
     save.add_argument("--language", help="YouTube caption language or local Whisper language (auto by default)")
     save.add_argument("--transcription-model", help="name of the locally configured Whisper model")
     save.add_argument("--download-model", action="store_true", help="authorize first-use default Whisper model download without prompting")
-    save.add_argument("--youtube-audio-fallback", action=argparse.BooleanOptionalAction, default=None, help="if no matching YouTube captions exist, download audio only and transcribe locally")
+    save.add_argument("--youtube-audio-fallback", action=argparse.BooleanOptionalAction, default=None, help="download audio and transcribe locally if matching YouTube captions are missing or fail to download")
     save.add_argument("--continuous-context", action="store_true", help="condition Whisper windows on previous text")
     save.add_argument("--caption-file", type=Path, help="explicitly supplied WebVTT for one YouTube URL; no retrieval").completer = completion.files
     save.add_argument("--caption-kind", choices=("creator", "automatic"), help="provenance of a supplied WebVTT track")

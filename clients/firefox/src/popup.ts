@@ -93,7 +93,6 @@ const pendingFeedback=new Map<string,string>();
 let pendingSignature='';
 let pendingRefresh=0;
 let completedId:string|undefined;
-let rejectedCapture:string|undefined;
 let localCapture: {id:string;operation:string;message:string;progress:CaptureProgress} | undefined;
 let elapsedSince: number | undefined;
 let elapsedTimer: ReturnType<typeof setInterval> | undefined;
@@ -110,7 +109,7 @@ browser.runtime.onMessage?.addListener((message,sender)=>{
         void call<ViewState>('popupState').then(s=>{
             if(s.activeProfile!==state.activeProfile||s.viewBinding!==state.viewBinding)return;
             completedId=s.last?.id;
-            rejectedCapture=undefined;
+            if(s.last?.rejected&&!s.last.stale&&s.last.id!==state.last?.id)notice(s.last.outcome.detail,true);
             state={...state,recent:s.recent,last:s.last};
             renderProgress();
             renderReceipts(state);
@@ -131,7 +130,7 @@ async function updatePending(id:string,kind:PendingAction) {
     renderPending();
     try{
         const s=await call<ViewState>(kind,{id,confirmed:kind==='discard'});
-        const feedback=s.submissionError?failure(label,s.submissionError,item):s.statusMessage??
+        const feedback=s.submissionError??s.statusMessage??
             (kind==='discard'?'Local submission discarded.':'Durable receipt received.');
         if(s.pendingCaptures?.some(p=>p.id===id))pendingFeedback.set(id,feedback);
         else{pendingFeedback.delete(id);notice(feedback,!!s.submissionError);}
@@ -270,12 +269,7 @@ function renderProgress(entries=state.pendingCaptures??[]) {
     const aggregate=count>1&&!foreground;
     const receipt=!current&&completedId&&state.last?.id===completedId&&!state.last.stale?state.last:undefined;
     const results=videoSteps(receipt?.items[0]?.video_results);
-    const rejection=receipt?.rejected?receipt.outcome.detail:rejectedCapture;
-    if(!current&&rejection){
-        text('capturePhase','Capture failed');
-        results.push({text:rejection,tone:'warn'});
-    }
-    if(receipt&&!receipt.rejected&&results.length)text('capturePhase',receipt.outcome.label+' · Video and captions');
+    if(receipt&&results.length)text('capturePhase',receipt.outcome.label+' · Video and captions');
     const inLadder=renderCaptureSteps(aggregate?[]:current?.progress?.phases??[],
         aggregate?undefined:current?.progress?.phase,results,
         aggregate?undefined:current?.message);
@@ -322,7 +316,13 @@ function renderReceipts(s: ViewState) {
         detail.className = 'receipt-detail';
         detail.textContent = (entry.stale ? 'Last known: ' + entry.outcome.label + '. ' : '') + entry.outcome.detail;
         row.append(heading, meta);
-        if (detail.textContent && (index === 0 || entry.rejected)) row.append(detail);
+        if (detail.textContent && entry.rejected) {
+            const details=document.createElement('details');
+            const summary=document.createElement('summary');
+            summary.textContent='Why it failed';
+            details.append(summary,detail);
+            row.append(details);
+        } else if (detail.textContent && index === 0) row.append(detail);
         else row.title = detail.textContent;
         rows.append(row);
     }
@@ -490,10 +490,12 @@ function updateConstraints() {
     if(largeMedia.checked){
         const limits=state.capabilities?.manualMedia;
         const budget=limits?limits.packetMiB+' MiB per capture · '+limits.minutes+' min per track. '+
-            (canRetrieveYoutube?'YouTube audio up to '+limits.downloadMiB+' MiB.':
+            (canRetrieveYoutube?'YouTube media up to '+limits.downloadMiB+' MiB.':
                 'Up to '+limits.downloadMiB+' MiB per X attachment. Broadcast replays up to '+limits.fileMiB+' MiB.'):
             'This server does not report its limits. Update Docsrc to see them here.';
-        text('largeMediaHint',budget+' Tries captions first, then local Whisper if no track matches.');
+        text('largeMediaHint',budget+(canRetrieveYoutube
+            ? ' If captions fail, local Whisper uses audio first, then a full video if needed.'
+            : ' Tries captions first, then local Whisper if no track matches.'));
     }
     text('tweetCaptionHint',largeMedia.checked?'Leave blank to look for English captions.':'Leave blank to skip captions.');
     const canRequestCaptions=canRetrieveTweet&&field('tweetMedia').checked&&!!state.capabilities?.tweetCaptions;
@@ -602,7 +604,6 @@ async function submitCapture(handling:Handling) {
         handling==='save_and_forward'?'Save & forward':bookmarkOnSave?'Save and bookmark':'Save';
     const subject=captureSubject();
     completedId=undefined;
-    rejectedCapture=undefined;
     localCapture={id:clientKey,operation,message:'Preparing capture in Firefox…',progress:{startedAt:Date.now()}};
     notice('');
     renderProgress();
@@ -643,7 +644,6 @@ async function submitCapture(handling:Handling) {
         const completed=result.completedCapture===clientKey;
         const receipt=completed&&result.last?.id===clientKey?result.last:undefined;
         completedId=receipt?.id;
-        rejectedCapture=result.submissionError;
         if(completed||result.pendingCaptures?.some(p=>p.id===clientKey)){
             await forgetDraft();
             field('bookmarkOnSave').checked=false;
@@ -655,7 +655,9 @@ async function submitCapture(handling:Handling) {
         show(result);
         const feedback=completed ? result.statusMessage??'Capture submitted.' :
             (result.statusMessage?result.statusMessage+' ':'')+'Check this capture under Pending submissions.';
-        notice(completed?feedback:failure(operation,result.submissionError??feedback,subject),!completed);
+        // A definitive rejection already has a safe server explanation. Reserve
+        // the reconciliation instructions for submissions without a final result.
+        notice(result.submissionError??(completed?feedback:failure(operation,feedback,subject)),!completed);
     } finally {
         localCapture=undefined;
         renderProgress();

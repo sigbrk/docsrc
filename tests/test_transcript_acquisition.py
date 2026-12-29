@@ -15,7 +15,7 @@ from unittest.mock import patch
 import wave
 
 from docsrc.acquisition import media_native, transcripts
-from docsrc.acquisition.native_io import bounded_stdout
+from docsrc.acquisition.native_io import NativeOutputLimit, NativeProcessError, bounded_stdout
 from docsrc.core.commands import Conflict, CoreError, IntakeRequest, LOCAL_OWNER
 from docsrc.core.installation import initialize, open_installation
 from docsrc.core.intake import acquire
@@ -312,6 +312,133 @@ class TranscriptIntakeTest(unittest.TestCase):
             self.assertEqual(lib.read_artifact(LOCAL_OWNER, result.document_id, result.version_id,
                                               "original", VIDEO+".m4a"), raw)
             self.assertIn(b"Audio-only stream transcribed locally", lib.read_markdown(LOCAL_OWNER, result.document_id))
+
+    @unittest.skipUnless(MEDIA_TOOLS, "FFmpeg not installed")
+    def test_caption_429_transcribes_audio_or_opted_in_combined_video(self):
+        wav = self.root / "voice.wav"
+        wav.write_bytes(wav_bytes())
+        for large, ext in ((False, "m4a"), (True, "mp4")):
+            source = self.root / ("fixture." + ext)
+            video = ["-f", "lavfi", "-i", "color=s=32x32:d=1"] if large else []
+            subprocess.run(["ffmpeg", "-nostdin", "-v", "error", *video, "-i", str(wav),
+                            "-t", "1", "-c:a", "aac", str(source)], check=True)
+            calls, phases = [], []
+            transcribe = self.mock_whisper(calls)
+
+            def command(argv, **kwargs):
+                if argv[0] != "yt-dlp":
+                    return transcribe(argv, **kwargs)
+                self.assertIn("--no-cookies", argv)
+                self.assertEqual(argv[-1], URL)
+                if "--dump-single-json" in argv:
+                    return json.dumps({"id": VIDEO, "title": "Fixture", "automatic_captions": {"en": []},
+                                       "availability": "public", "live_status": "was_live"}).encode()
+                if "--write-auto-subs" in argv:
+                    kwargs["stderr_path"].write_text("ERROR: HTTP Error 429: Too Many Requests (private-token)")
+                    raise NativeProcessError("yt-dlp", 1)
+                selector = argv[argv.index("--format") + 1]
+                self.assertTrue(selector.startswith("bestaudio"))
+                self.assertEqual("/best[ext=mp4]" in selector, large)
+                self.assertEqual(int(argv[argv.index("--max-filesize")+1]), kwargs["file_budget"])
+                (kwargs["cwd"] / f"{VIDEO}.{ext}").write_bytes(source.read_bytes())
+                return b""
+
+            with (self.subTest(large=large), open_installation(self.state) as (installation, db),
+                  patch.object(transcripts, "require"), patch.object(transcripts, "bounded_stdout", side_effect=command),
+                  patch.object(transcripts, "report", side_effect=phases.append)):
+                lib = Library(installation, db)
+                receipt = acquire(lib, LOCAL_OWNER, self.command("limited-" + ext, locator=URL,
+                    youtube_audio_fallback=True, large_media_override=large))
+                info = self.info(lib, receipt, "youtube-audio-info.json")
+                self.assertEqual(info["reason"], "caption_download_failed")
+                self.assertEqual(info["video_sha256" if large else "audio_sha256"], sha256(source.read_bytes()))
+                self.assertEqual(lib.read_artifact(LOCAL_OWNER, receipt.document_id, receipt.version_id,
+                                                  "original", f"{VIDEO}.{ext}"), source.read_bytes())
+                note = lib.read_markdown(LOCAL_OWNER, receipt.document_id)
+                self.assertIn(b"caption download failed (HTTP 429)", note)
+                self.assertIn(b"Local fixture speech", note)
+                self.assertNotIn(b"private-token", note)
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(phases, ["captions", "caption_warning", "media", "preparing_audio", "transcribing"])
+
+    def test_caption_fallback_only_retries_eligible_transfer_failures(self):
+        request = AcquisitionRequest(locator=URL, youtube_audio_fallback=True)
+        limited = "ERROR: HTTP Error 429: Too Many Requests (private-token)"
+        def command(argv, **kwargs):
+            if "--dump-single-json" in argv and case != "metadata":
+                return json.dumps({"id": VIDEO, "subtitles": {"en": []}, "live_status": "not_live",
+                                   "availability": "private" if case == "private" else "public"}).encode()
+            if case == "timeout":
+                raise TimeoutError()
+            if case == "limit":
+                raise NativeOutputLimit("scratch", 1024)
+            if case == "wrong-file":
+                (kwargs["cwd"] / "wrong.vtt").write_bytes(VTT)
+                return b""
+            if case == "missing":
+                return b""
+            if case == "empty":
+                (kwargs["cwd"] / f"{VIDEO}.en.vtt").write_bytes(b"")
+                return b""
+            kwargs["stderr_path"].write_text({
+                "auth": limited + "\nERROR: Sign in to confirm you're not a bot",
+                "removed": "ERROR: This video has been removed",
+                "options": "ERROR: no such option",
+                "warning": "WARNING: HTTP Error 429: Too Many Requests",
+                "transfer": "ERROR: Unable to download video subtitles for 'en'",
+            }.get(case, limited))
+            if case == "warning":
+                return b""
+            raise NativeProcessError("yt-dlp", 1)
+
+        with (patch.object(transcripts, "require"), patch.object(transcripts, "bounded_stdout", side_effect=command),
+              patch.object(transcripts, "_youtube_audio") as audio):
+            for case in ("metadata", "auth", "removed", "private", "options", "limit", "wrong-file",
+                         "captions-only", "connector"):
+                with self.subTest(case=case):
+                    capture = (replace(request, youtube_audio_fallback=False, youtube_completed_only=case=="connector")
+                               if case in ("captions-only", "connector") else request)
+                    with self.assertRaises((media_native.YouTubeAcquisitionError, ValueError)) as error:
+                        transcripts.youtube(capture)
+                    self.assertNotIn("private-token", str(error.exception))
+                    audio.assert_not_called()
+            for case in ("timeout", "warning", "transfer", "missing", "empty"):
+                with self.subTest(case=case):
+                    self.assertIs(transcripts.youtube(request), audio.return_value)
+                    audio.assert_called_once()
+                    audio.reset_mock()
+
+    def test_caption_429_reports_the_actual_fallback_failure_without_native_output(self):
+        request = AcquisitionRequest(locator=URL, youtube_audio_fallback=True)
+        media_error = "ERROR: Transfer failed (private-token)"
+        def command(argv, **kwargs):
+            if "--dump-single-json" in argv:
+                return json.dumps({"id": VIDEO, "subtitles": {"en": []}, "duration": duration}).encode()
+            if "--write-subs" in argv:
+                kwargs["stderr_path"].write_text("ERROR: HTTP Error 429: Too Many Requests (private-token)")
+            else:
+                kwargs["stderr_path"].write_text(media_error)
+            raise NativeProcessError("yt-dlp", 1, b"private-token")
+
+        with (patch.object(transcripts, "require"), patch.object(transcripts, "bounded_stdout", side_effect=command),
+              patch.object(transcripts, "local_model") as model):
+            duration = 3700
+            with self.assertRaisesRegex(media_native.YouTubeAcquisitionError, "HTTP 429.*60-minute.*Allow larger media"):
+                transcripts.youtube(request)
+            model.assert_not_called()
+            duration = 100
+            model.side_effect = CoreError("private-token")
+            with self.assertRaisesRegex(media_native.YouTubeAcquisitionError, "HTTP 429.*Whisper model") as error:
+                transcripts.youtube(request)
+            self.assertNotIn("private-token", str(error.exception))
+            model.side_effect = None
+            with self.assertRaisesRegex(media_native.YouTubeAcquisitionError, "HTTP 429.*media download failed") as error:
+                transcripts.youtube(request)
+            self.assertNotIn("private-token", str(error.exception))
+            media_error = "ERROR: Requested format is not available. (private-token)"
+            with self.assertRaisesRegex(media_native.YouTubeAcquisitionError, "HTTP 429.*25 MiB.*Allow larger media") as error:
+                transcripts.youtube(request)
+            self.assertNotIn("private-token", str(error.exception))
 
     def test_default_model_download_is_consent_gated_and_reusable(self):
         from docsrc.acquisition import model_download

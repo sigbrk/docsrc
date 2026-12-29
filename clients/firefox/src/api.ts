@@ -26,7 +26,7 @@ export const CAPTURE_PHASES = {
     media: 'Downloading media…',
     video_detected: 'Video detected',
     caption_track: 'Captions detected · downloading…',
-    caption_warning: 'Captions unavailable · checking final result…',
+    caption_warning: 'Captions unavailable',
     captions: 'Looking for captions…',
     preparing_audio: 'Preparing audio for Whisper…',
     transcribing: 'Transcribing with Whisper…',
