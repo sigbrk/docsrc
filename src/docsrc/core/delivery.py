@@ -841,7 +841,7 @@ def _offer_header(db,row,*,include_video_projection=True):
     return {**header,"event_digest":fingerprint(header)}
 
 
-def _verified_manifest(library,row,*,new_projection=None):
+def _verified_manifest(library,row,*,new_projection=None,prepare_reads=None):
     if row["kind"]!="accepted":
         return []
     db=library.db
@@ -880,17 +880,27 @@ def _verified_manifest(library,row,*,new_projection=None):
         if len(selected) != len(manifest):
             new_projection.update(limit=limit, manifest_digest=fingerprint(selected),
                                   omitted=len(manifest) - len(selected), variant=row["variant"])
+    if prepare_reads is not None:
+        from .file_work import version_files, payload_files
+        if row["variant"] == "transient":
+            directory = transient._directory(library, row["version_id"])
+            reads = payload_files(directory, json.loads(record["plan"]))
+        else:
+            reads = version_files(library, row["version_id"])
+        excluded = {a["sha256"] for a in manifest} - {a["sha256"] for a in selected}
+        prepare_reads.extend(file for file in reads if file[1] not in excluded)
+        return selected
     if row["variant"] == "transient":
         omitted = {entry["sha256"] for entry in manifest} - {entry["sha256"] for entry in selected}
         transient.verified_manifest(library,record,omitted=omitted)
     elif len(selected) == len(manifest):
         library._verify_version(row["version_id"])
     else:
-        from .filesystem import verify
+        from .file_work import check
         keys = {(entry["role"], entry["name"]) for entry in selected}
         for artifact in library._artifacts(row["version_id"]):
             if (artifact["role"], artifact["name"]) in keys:
-                verify(library._path(artifact["path"]), artifact["sha256"], artifact["size"])
+                check(library._path(artifact["path"]), artifact["sha256"], artifact["size"])
     if context and row["variant"] in context["digests"]:
         _context_data(context)
     return selected
@@ -938,6 +948,14 @@ def _leased_view(db,row,manifest):
 
 
 def pull(library: Library, subscription: str, *, now: datetime | None=None) -> dict:
+    from .io_steps import run_inline
+    return run_inline(pull_steps(library, subscription, now=now))
+
+
+def pull_steps(library, subscription, *, now=None, authorize=None):
+    from . import file_work
+    if authorize:
+        authorize()
     sub=_active(library,subscription)
     # Finish a crashed publication before reading its historical paths.
     library.recover()
@@ -962,6 +980,13 @@ def pull(library: Library, subscription: str, *, now: datetime | None=None) -> d
             return {"schema":CONTRACT,"event":None,
                     "next_due_at":next_row["due_at"] if next_row else None}
         leased = _delivery(db,subscription,next_row["event_id"])
+    if file_work.current.get() is not None:
+        reads = []
+        _verified_manifest(library, leased, new_projection={}, prepare_reads=reads)
+        if (yield from file_work.prove(reads)):
+            # Revocation, expiry, another pull or a new projection may have
+            # changed the head. Start selection again with a fresh clock.
+            return (yield from pull_steps(library, subscription, now=now, authorize=authorize))
     projection = {}
     manifest = _verified_manifest(library,leased,new_projection=projection)
     if row and not projection:
@@ -1023,6 +1048,14 @@ def read_artifact(library: Library, subscription: str, event: str, lease: str, i
 
 def acknowledge(library: Library, subscription: str, event: str, lease: str, ack: str,
                 digest: str, manifest_digest: str, *, now: datetime | None=None) -> dict:
+    from .io_steps import run_inline
+    return run_inline(acknowledge_steps(library, subscription, event, lease, ack, digest, manifest_digest, now=now))
+
+
+def acknowledge_steps(library, subscription, event, lease, ack, digest, manifest_digest, *, now=None, authorize=None):
+    from . import file_work
+    if authorize:
+        authorize()
     _active(library,subscription)
     library.recover()
     if not isinstance(ack,str) or not HEX.fullmatch(ack):
@@ -1038,6 +1071,12 @@ def acknowledge(library: Library, subscription: str, event: str, lease: str, ack
             raise Conflict("event already acknowledged with a different receipt")
         return {"event_id":event,"ack_id":ack,"acked_at":row["acked_at"],"status":"acked"}
     _require_lease(row,lease,instant)
+    if file_work.current.get() is not None:
+        reads = []
+        _verified_manifest(library, row, prepare_reads=reads)
+        if (yield from file_work.prove(reads)):
+            return (yield from acknowledge_steps(library, subscription, event, lease, ack,
+                                                 digest, manifest_digest, now=now, authorize=authorize))
     _verified_manifest(library,row)
     if db.execute("SELECT 1 FROM consumer_deliveries WHERE subscription_id=? AND ack_id=?",
                   (subscription,ack)).fetchone():

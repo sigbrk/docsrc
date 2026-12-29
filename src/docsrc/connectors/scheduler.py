@@ -6,6 +6,8 @@ ordinary Save/Stage lifecycle owns accepted content, not this scheduler.
 """
 from __future__ import annotations
 
+from docsrc.core import file_work
+
 from contextlib import contextmanager
 from collections import Counter
 from collections.abc import Mapping
@@ -2409,6 +2411,12 @@ class Scheduler:
                     command=replace(command,admission=AdmissionPolicy.STAGE)
                     actual_admission=AdmissionPolicy.STAGE
                 auto_delivery=not article_missing and classifier.automatic_delivery(assessment)
+                if actual_admission != AdmissionPolicy.AUTO_SAVE or auto_delivery:
+                    yield from file_work.prepare(self.library, value)
+                    fence()
+                    require_no_deletion(self.db, collection)
+                    if removed(entry):
+                        raise Conflict("connector request revoked during file preparation")
                 action=("stage" if article_missing else "delivery" if auto_delivery
                         else "filter" if assessment and assessment["outcome"]=="filter"
                         else "save" if actual_admission==AdmissionPolicy.AUTO_SAVE else "stage")
@@ -2452,7 +2460,13 @@ class Scheduler:
                                 except CoreError:
                                     pass
                             row=staging._row(collection,candidate_id)
-                            packets=staging._packets(row) if row["retrieval"]=="ready" else ()
+                            if row["retrieval"]=="ready":
+                                yield from file_work.prepare_review(staging, collection, candidate_id, destination="delivery")
+                                fence()
+                                row=staging._row(collection,candidate_id)
+                                packets=staging._packets(row) if staging.connector_owned(row) else ()
+                            else:
+                                packets=()
                     if removed(entry):
                         disposition="suppressed"
                     elif packets:
@@ -2614,6 +2628,8 @@ class Scheduler:
                     limits,get,lease.definition.resolve_policy(classification[1].defaults,lease.research_priority),previous_pages=tuple(previous))
                 result=yield self._backfill_io(ahead,adapter,config,context,mutate)
                 self._record_timeline_outcome(ahead,success=True)
+                yield from file_work.prepare(self.library, tuple(item.input for item in result.items))
+                self._fence(ahead)
                 self._freeze(ahead,result,classification=classification,after=tail,queued=queued)
                 run.finish("complete",buffered=True)
             except TimelineReplay as replay:
@@ -2652,6 +2668,15 @@ class Scheduler:
         def load(entry):
             return decode_packet(work,entry["packet"]) if entry["kind"]=="packet" else decode_request(work,entry["request"])
         work_id=batch["work_id"]
+        if file_work.current.get() is not None:
+            reads = []
+            for entry in plan["items"]:
+                if entry["kind"] == "suppressed":
+                    continue
+                payload = {"kind":"packets","packets":[entry["packet"]]} if entry["kind"]=="packet" else entry
+                reads.extend(file_work.payload_files(work, payload))
+            if (yield from file_work.prepare(self.library, reads=reads, roles=())):
+                self._fence(lease)
         if lease.definition.kind=="twitter" and lease.usage_lane=="history" and not lease.reconcile:
             config=ws.settings(lease.definition)
             account=config.accounts[0]
@@ -3536,6 +3561,8 @@ class Scheduler:
                             (lease.instance_id,rss_receipt_key(lease.author_key,
                                 fingerprint([item.provider_item_id,subscriber_revision(item.revision_key)])))).fetchone()
                         else item for item in result.items))
+                yield from file_work.prepare(self.library, tuple(item.input for item in result.items))
+                self._fence(lease)
                 self._freeze(lease,result,classification=classification)
             return (yield from self._admit_steps(lease,mutate,resumed=resumed))
         except rate_limits.Deferred as wait:

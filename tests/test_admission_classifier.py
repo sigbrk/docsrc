@@ -155,6 +155,10 @@ class PolicyTest(unittest.TestCase):
                 self.assertEqual(disposition(policy.model_copy(update={"admission":"review"}),effective),"review")
         negative=BatchJudgments.model_validate({"results":[assessment(relevance="irrelevant",confidence=.94)]}).ordered(1)[0]
         self.assertEqual(negative.effective(Thresholds())["relevance"]["label"],"uncertain")
+        trial=Thresholds(relevance_negative=.90)
+        self.assertEqual(negative.effective(trial)["relevance"]["label"],"irrelevant")
+        undecided=BatchJudgments.model_validate({"results":[assessment(relevance="uncertain",confidence=.94)]}).ordered(1)[0]
+        self.assertEqual(undecided.effective(trial)["relevance"]["label"],"uncertain")
         with self.assertRaises(ValueError):
             BatchJudgments.model_validate({"results":[assessment(),assessment()]}).ordered(2)
         with self.assertRaises(ValidationError):
@@ -365,6 +369,31 @@ class AdmissionIntegrationTest(unittest.TestCase):
             self.assertEqual([d["outcome"] for d in entry["classifications"]],["filter","review"])
             self.assertEqual(classifier.status(lib,LOCAL_OWNER,"reference")["outcomes"],{"filter":1})
 
+    def test_prompt_change_allows_one_voluntary_inbox_reassessment(self):
+        from docsrc.core.io_steps import run_inline
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            self.configured(lib,delivery_enabled=False)
+            scheduler=self.scheduler(lib,self.adapter(("one",)))
+            scheduler.configure(LOCAL_OWNER,self.fixture())
+            first=assessment(confidence=.1)
+            del first["time_sensitivity"]
+            with patch.object(classifier,"infer",return_value=result(first)):
+                scheduler.poll(LOCAL_OWNER,"reference-fixture")
+            def retry(provider):
+                [row]=Staging(lib).list(LOCAL_OWNER,selection=True)["items"]
+                return run_inline(classifier.classify_staged_steps(lib,LOCAL_OWNER,"reference",
+                    [(row["candidate_id"],row["revision"])],reclassify=True,provider=provider))
+            with patch.object(classifier,"infer",return_value=result(first)) as infer:
+                with db:
+                    db.execute("UPDATE admission_decisions SET rubric_digest=substr(rubric_digest,1,64)")
+                self.assertEqual(retry(infer)["classified"],1)
+                self.assertEqual(retry(infer)["reasons"],{"classifier_criteria_unchanged":1})
+                with patch.object(classifier,"SYSTEM",classifier.SYSTEM+"\nRevised fixture"):
+                    self.assertEqual(retry(infer)["classified"],1)
+                    self.assertEqual(retry(infer)["reasons"],{"classifier_criteria_unchanged":1})
+                self.assertEqual(infer.call_count,2)
+
     def test_frozen_inference_receives_all_three_rubric_scopes(self):
         with open_installation(self.state) as (i,db):
             lib=Library(i,db)
@@ -510,7 +539,11 @@ class AdmissionIntegrationTest(unittest.TestCase):
             self.assertEqual(db.execute("SELECT count(*) FROM admission_audit WHERE acted_at IS NOT NULL").fetchone()[0],3)
             decisions=db.execute("SELECT outcome,input_digest,rubric_digest FROM admission_decisions").fetchall()
             self.assertEqual({d["outcome"] for d in decisions},{"archive","filter","delivery_pending"})
-            self.assertTrue(all(len(d["input_digest"])==64 and len(d["rubric_digest"])==64 for d in decisions))
+            for decision in decisions:
+                self.assertEqual(len(decision["input_digest"]),64)
+                criteria, prompt = decision["rubric_digest"].split(".")
+                self.assertEqual(len(criteria),64)
+                self.assertEqual(prompt,classifier.fingerprint(classifier.SYSTEM))
             self.assertEqual(db.execute("SELECT count(*) FROM admission_runs").fetchone()[0],1)
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(),[])
 

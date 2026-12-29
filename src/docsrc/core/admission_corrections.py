@@ -152,7 +152,7 @@ def correct_steps(library,actor: Actor,collection: str,principal: str,request: s
             candidate=target["stage"]
             yield from stage.review_steps(actor,ReviewCommand(key+"-discard",candidate["id"],candidate["revision"],"discard"),collection,record_feedback=False)
     elif action=="archive_transient":
-        transient.promote(library,actor,collection,target["version_id"],key)
+        yield from transient.promote_steps(library,actor,collection,target["version_id"],key)
     elif action in {"save","forward","save_and_forward"}:
         candidate,revision=target["id"],target["revision"]
         if target["state"]=="filtered":

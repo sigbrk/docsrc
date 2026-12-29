@@ -24,7 +24,7 @@ from .core.collections import (
 )
 from .core.commands import Actor, CoreError, IntegrityError, IntakeRequest, ReviewCommand, WriterActive, wire_document_fields
 from .core.staging import Staging
-from .core.deletion import plan_delete, delete, withdraw, withdrawn
+from .core.deletion import plan_delete, delete_steps, prepare_delete, withdraw, withdrawn
 from .core.installation import RegistryVersionMismatch, default_state, initialize, open_installation, open_read_snapshot
 from .core.library import Library
 from .core.models import AcquisitionRequest, AdmissionPolicy, Artifact, DocumentIdentity, fingerprint
@@ -33,7 +33,7 @@ from .acquisition.transcripts import MAX_CAPTION_BYTES
 from .acquisition.providers import canonical_publication_url
 from .core.catalog import Catalog, Selection, FILTER_KINDS
 from .core.metadata import parse_cli_tags, explicit_import_roots, source_relpath_for_import, effective_source_tags, build_path_tag_trie, tags_from_relpath
-from .core.metadata_edit import MetadataEdit, correct_metadata
+from .core.metadata_edit import MetadataEdit, correct_metadata_steps
 from .export.service import ExportOptions, prepare_export, commit_checkpoint
 
 
@@ -671,12 +671,17 @@ def save_input_steps(library: Library, args: argparse.Namespace, actor: Actor, e
             # questionable write or a retention/authorization conflict.
             if args.keep_failed and admission==AdmissionPolicy.AUTO_SAVE and not args.resave_deleted:
                 try:
+                    from .core.file_work import prepare
+                    yield from prepare(library, request)
                     candidate=Staging(library).retain_failed(actor,args.collection,input_request_id(label),request)
                     if candidate is not None:
                         outcome["retry_candidate"]=asdict(candidate)
                 except (CoreError,ValueError,OSError,sqlite3.Error):
                     outcome["retry_candidate_error"]="failed input could not be retained safely"
             outcomes.append(outcome)
+        finally:
+            from .core.file_work import release
+            release()
 
     try:
         for value in args.inputs:
@@ -1097,7 +1102,7 @@ def execute_steps(library: Library, args: argparse.Namespace, *, cwd: Path, stdo
                 transient.maintain(library,args.collection)
                 result=Staging(library).capacity(actor,args.collection)
             elif action=="archive-transient":
-                result=asdict(transient.promote(library,actor,args.collection,args.version_id,args.request_id or uuid4().hex))
+                result=asdict((yield from transient.promote_steps(library,actor,args.collection,args.version_id,args.request_id or uuid4().hex)))
             else:
                 result=transient.revoke(library,actor,args.collection,args.version_id)
         elif action=="token":
@@ -1113,10 +1118,11 @@ def execute_steps(library: Library, args: argparse.Namespace, *, cwd: Path, stdo
     # Planning must not execute existing recovery or modify the registry.
     if args.command == "delete":
         if args.plan:
+            yield from prepare_delete(library,actor,[args.document_id],args.collection)
             result=plan_delete(library,actor,args.document_id,args.collection)
             emit(result)
             return int(not result["can_delete"])
-        emit(delete(library,actor,args.document_id,args.confirm,args.collection))
+        emit((yield from delete_steps(library,actor,args.document_id,args.confirm,args.collection)))
         return 0
     if args.command == "withdraw":
         emit(withdraw(library,actor,args.document_id,args.version,args.collection))
@@ -1227,7 +1233,7 @@ def execute_steps(library: Library, args: argparse.Namespace, *, cwd: Path, stdo
             authors=() if args.clear_authors else tuple(args.author) if args.author is not None else None,
             tags=() if args.clear_tags else tuple(parse_cli_tags(args.tag)) if args.tag is not None else None,
             published_at=args.published_at,clear_date=args.clear_date)
-        emit(asdict(correct_metadata(library,actor,edit,args.collection)))
+        emit(asdict((yield from correct_metadata_steps(library,actor,edit,args.collection))))
     elif args.action == "show":
         stdout.buffer.write(library.read_markdown(actor, args.document_id, args.collection, version_id=args.version))
     elif args.action == "versions":

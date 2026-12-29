@@ -9,7 +9,7 @@ from .author_views import check_inventory, invalidate_topic_memberships, refresh
 from .commands import wire_document_fields, Actor, Conflict, CoreError
 from .catalog import TAG_ORIGINS
 from .metadata import normalize_user_tag, normalize_path_tag_component
-from .metadata_edit import MetadataEdit, correct_metadata, preview_tag_revision
+from .metadata_edit import MetadataEdit, correct_metadata_steps, preview_tag_revision
 from .models import fingerprint
 from .semantic import Taxonomy
 from .semantic_registry import SemanticRegistry
@@ -42,6 +42,12 @@ def _roots(paths: list[str]) -> tuple[str,...]:
 
 def edit_branches(library, actor: Actor, collection: str, paths: list[str], *,
                   destination: str | None=None, confirm: str | None=None, tag_origin: str="all") -> dict:
+    from .io_steps import run_inline
+    return run_inline(edit_branch_steps(library,actor,collection,paths,destination=destination,
+                                        confirm=confirm,tag_origin=tag_origin))
+
+
+def edit_branch_steps(library, actor, collection, paths, *, destination=None, confirm=None, tag_origin="all"):
     """Preview exact manual/semantic membership changes, then apply once.
 
     Manual metadata uses ordinary durable Save revisions. A semantic-only edit
@@ -207,11 +213,15 @@ def edit_branches(library, actor: Actor, collection: str, paths: list[str], *,
         # Do not delete unrelated generated pages just to rebuild them later.
         # Defer only regeneration until the batch is complete.
         for item in manual:
-            receipt=correct_metadata(library,actor,edits[item["document_id"]],collection,defer_views=True)
+            receipt=yield from correct_metadata_steps(library,actor,edits[item["document_id"]],collection,defer_views=True)
+            from .file_work import release
+            release()
             current=db.execute("SELECT current_version_id FROM documents WHERE id=?",(item["document_id"],)).fetchone()
             if current is None or current[0]!=receipt.version_id or receipt.document_id!=item["document_id"]:
                 raise Conflict("tag correction did not publish the expected current source")
             completed.append(item["document_id"])
+        if reg.taxonomy(actor,collection,include_provisional=True)[0] != revision:
+            raise Conflict("taxonomy changed during metadata publication")
         if ids:
             invalidate_topic_memberships(library,collection,None)
         with db:

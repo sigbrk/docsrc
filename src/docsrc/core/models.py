@@ -15,6 +15,11 @@ from .metadata import normalize_user_tag
 
 
 def sha256(data: bytes) -> str:
+    from .file_work import current, BULK
+    if len(data) >= BULK and (batch := current.get()) is not None:
+        known = batch.digests.get(id(data))
+        if known is not None:
+            return known[1]
     return hashlib.sha256(data).hexdigest()
 
 

@@ -45,7 +45,11 @@ def exists(fd: int, name: str) -> bool:
     return True
 
 
-def verify_at(fd: int, name: str, digest: str, size: int, *, exclusive: bool = False) -> None:
+def signature(s):
+    return s.st_dev,s.st_ino,s.st_size,s.st_mtime_ns,s.st_ctime_ns,s.st_nlink
+
+
+def verify_at(fd: int, name: str, digest: str, size: int, *, exclusive: bool = False):
     if type(size) is not int or size < 0:
         raise IntegrityError("invalid deletion manifest size")
     handle = os.open(name,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK,dir_fd=fd)
@@ -53,6 +57,18 @@ def verify_at(fd: int, name: str, digest: str, size: int, *, exclusive: bool = F
         before = os.fstat(stream.fileno())
         if not stat.S_ISREG(before.st_mode) or before.st_size!=size or (exclusive and before.st_nlink!=1):
             raise IntegrityError("not a regular exclusively owned file of the registered size")
+        from .file_work import current, BULK
+        batch = current.get()
+        if size >= BULK and batch is not None:
+            # Inspect the very same descriptor and name, even when the
+            # expensive content verification completed on a worker.
+            expected = batch.deletion_proofs.get((before.st_dev, before.st_ino, digest))
+            if expected is None:
+                raise IntegrityError("deletion file changed after verification")
+            named = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            if any(signature(s) != expected for s in (before, named)):
+                raise IntegrityError("deletion file changed after verification")
+            return
         checksum = hashlib.sha256()
         count = 0
         while data:=stream.read(65536):
@@ -62,15 +78,15 @@ def verify_at(fd: int, name: str, digest: str, size: int, *, exclusive: bool = F
             checksum.update(data)
         after=os.fstat(stream.fileno())
         named=os.stat(name,dir_fd=fd,follow_symlinks=False)
-        signature=lambda s:(s.st_dev,s.st_ino,s.st_size,s.st_mtime_ns,s.st_ctime_ns,s.st_nlink)
         if signature(before)!=signature(after) or signature(after)!=signature(named) or count!=size or checksum.hexdigest()!=digest:
             raise IntegrityError("file differs from registered deletion manifest")
+        return signature(after)
 
 
-def inspect_file(root: Path, entry: dict, *, exclusive: bool) -> None:
+def inspect_file(root: Path, entry: dict, *, exclusive: bool):
     parts=path_parts(entry["path"])
     with directory(root,parts[:-1]) as parent:
-        verify_at(parent,parts[-1],entry["sha256"],entry["size"],exclusive=exclusive)
+        return verify_at(parent,parts[-1],entry["sha256"],entry["size"],exclusive=exclusive)
 
 
 def quarantine(root: Path, parts: tuple[str,...], operation: str) -> tuple[str,...]:

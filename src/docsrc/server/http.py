@@ -33,12 +33,12 @@ from docsrc.core.collections import (
     COLLECTION_NAME_LIMIT, CollectionDeleteBlocked, collection_inventory, collection_name, collection_names,
     create_named_collection, delete_empty_collection, rename_collection, select_collection,
 )
-from docsrc.core.deletion import plan_delete,delete,withdraw,withdrawn,plan_batch_delete,delete_batch,MAX_BATCH_SOURCES
+from docsrc.core.deletion import plan_delete,delete_steps,withdraw,withdrawn,plan_batch_delete,delete_batch_steps,MAX_BATCH_SOURCES
 from docsrc.core.staging import AlreadySavedForStaging, StagedAcquisitionFailed, Staging, StagingCapacityExceeded
 from docsrc.core.status import status,operations,recover_operations,navigation_counts,library_sequence,staging_snapshot,connector_http_failure
 from docsrc.core import delivery,server_transfer,manual_media,video_retention
 from docsrc.core.models import TEMPORARY_VIDEO_ROLE
-from docsrc.core.metadata_edit import MetadataEdit,correct_metadata
+from docsrc.core.metadata_edit import MetadataEdit,correct_metadata_steps
 from docsrc.connectors.scheduler import Scheduler,MAX_CONFIG_BYTES,PollTierConflict
 from docsrc.connectors.base import ArchiveOptions, ScheduleDefinition
 from docsrc.connectors.twitter import PollTier
@@ -579,7 +579,7 @@ class Handler(BaseHTTPRequestHandler):
             raise AuthorizationError("owner access required")
         return principal
 
-    def _delivery_route(self, subscription: str, action: str, post: bool) -> None:
+    def _delivery_route(self, subscription: str, action: str, post: bool):
         app=self.app
         lib=app.library
         # Separate consumer authority: capture/owner tokens cannot be used as
@@ -593,7 +593,9 @@ class Handler(BaseHTTPRequestHandler):
         token=headers[0][7:] if headers else None
         if token is None and self.headers.get_all("X-Docsrc-Client")!=["1"]:
             raise AuthenticationError("explicit trusted client header required")
-        delivery.authorize_consumer(lib.db,subscription,trusted=app.authentication=="trusted",token=token)
+        def authorize():
+            delivery.authorize_consumer(lib.db,subscription,trusted=app.authentication=="trusted",token=token)
+        authorize()
         if action=="capabilities" and not post:
             self._json(200,{**delivery.capabilities(lib,subscription),"authentication":app.authentication})
             return
@@ -601,7 +603,7 @@ class Handler(BaseHTTPRequestHandler):
             raise Conflict("consumer installation identity changed or missing")
         if action=="pull" and post:
             self._model(EmptyInput)
-            self._json(200,delivery.pull(lib,subscription))
+            self._json(200,(yield from delivery.pull_steps(lib,subscription,authorize=authorize)))
             return
         status_match=re.fullmatch(r"events/("+HEX+r")",action)
         if status_match and not post:
@@ -612,7 +614,8 @@ class Handler(BaseHTTPRequestHandler):
             event,operation=match.groups()
             if operation=="ack":
                 m=self._model(DeliveryAckInput)
-                result=delivery.acknowledge(lib,subscription,event,m.lease_id,m.ack_id,m.event_digest,m.manifest_digest)
+                result=yield from delivery.acknowledge_steps(lib,subscription,event,m.lease_id,m.ack_id,
+                    m.event_digest,m.manifest_digest,authorize=authorize)
             else:
                 m=self._model(DeliveryLeaseInput)
                 result=delivery.retry(lib,subscription,event,m.lease_id)
@@ -767,7 +770,7 @@ class Handler(BaseHTTPRequestHandler):
         if consumer_route:
             if parsed.query:
                 raise HttpError(404,"unknown delivery route")
-            self._delivery_route(consumer_route[1],consumer_route[2],post)
+            yield from self._delivery_route(consumer_route[1],consumer_route[2],post)
             return
         principal=self._auth()
         actor=principal.actor
@@ -1552,18 +1555,19 @@ class Handler(BaseHTTPRequestHandler):
                               authors=tuple(m.authors) if m.authors is not None else None,
                               tags=tuple(m.tags) if m.tags is not None else None,
                               published_at=m.published_at,clear_date=m.clear_date)
-            self._json(200,asdict(correct_metadata(lib,actor,edit,collection)))
+            self._json(200,asdict((yield from correct_metadata_steps(lib,actor,edit,collection))))
             return
         if path in {"/api/v2/library/tags/plan","/api/v2/library/tags/apply"} and post:
             if parsed.query:
                 raise ValueError("invalid tag edit query")
-            from docsrc.core.tag_edit import edit_branches
+            from docsrc.core.tag_edit import edit_branches, edit_branch_steps
             if path.endswith("/plan"):
                 m=self._model(TagEditPlanInput)
                 self._json(200,edit_branches(lib,actor,collection,m.paths,destination=m.destination,tag_origin=m.tag_origin))
             else:
                 m=self._model(TagEditInput)
-                self._json(200,edit_branches(lib,actor,collection,m.paths,destination=m.destination,confirm=m.digest,tag_origin=m.tag_origin))
+                self._json(200,(yield from edit_branch_steps(lib,actor,collection,m.paths,
+                    destination=m.destination,confirm=m.digest,tag_origin=m.tag_origin)))
             return
         if path=="/api/v2/library/suggestions" and not post:
             if parsed.query:raise ValueError("invalid library suggestions query")
@@ -1612,7 +1616,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path=="/api/v2/library/batch-delete" and post:
             m=self._model(BatchDeleteInput)
-            self._json(200,delete_batch(lib,actor,tuple((i.document_id,i.version_id) for i in m.items),m.digest,collection))
+            self._json(200,(yield from delete_batch_steps(lib,actor,tuple((i.document_id,i.version_id) for i in m.items),m.digest,collection)))
             return
         if path=="/api/v2/library/withdrawn" and not post:
             self._json(200,{"items":withdrawn(lib,actor,collection)})
@@ -1691,7 +1695,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(200,withdraw(lib,actor,source,self._model(WithdrawInput).version_id,collection))
                 return
             if action=="delete" and post:
-                self._json(200,delete(lib,actor,source,self._model(DeleteInput).digest,collection))
+                self._json(200,(yield from delete_steps(lib,actor,source,self._model(DeleteInput).digest,collection)))
                 return
         staging=Staging(lib)
         if path=="/api/v2/staging/classification" or (post and path=="/api/v2/staging/classification/actions"):

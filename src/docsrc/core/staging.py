@@ -21,8 +21,9 @@ from uuid import uuid4
 from docsrc.acquisition.dispatch import acquisition_cache_key, uses_model_cache, produce, validate_request
 from docsrc.acquisition.tweet import (BROWSER_IMAGES, TweetMediaCache, browser_image_type,
                                      fetch_staged_tweet_image, staged_tweet_image_url)
-from .acquisition_group import create_group, finish_group, group_row
+from .acquisition_group import create_group_steps, finish_group_steps, group_row
 from .io_steps import IO, run_inline
+from . import file_work
 from .commands import ActionConflict, Actor, Conflict, CoreError, IntegrityError, IntakeRequest, ReviewCommand, StageReceipt
 from .collections import require_collection_writable, validate_collection_id
 from .catalog import FILTER_KINDS, KINDS, FILE_TYPES, classify_metadata
@@ -431,12 +432,12 @@ class Staging:
         return self.capacity(actor, collection)
 
     def _capacity_plan(self, collection: str, candidate_id: str, size: int,
-                       new_candidate: bool, *, allow_eviction: bool = True,
+                       new_candidate: bool, *, prepared: int = 0, allow_eviction: bool = True,
                        initial_filtered: bool = False) -> list:
         require_collection_writable(self.db,collection)
         usage=self._usage(collection)
         # The new scratch bytes must fit before we discard anything.
-        if usage["free_bytes"] < size+FREE_RESERVE:
+        if usage["free_bytes"] < size-prepared+FREE_RESERVE:
             raise StagingCapacityExceeded("Private staging capacity exceeded. Free disk space on the installation volume.")
         count_needed=max(0,usage["items"]+int(new_candidate)-usage["max_items"]) if new_candidate else 0
         bytes_needed=max(0,usage["bytes"]+size-usage["max_bytes"],
@@ -511,7 +512,7 @@ class Staging:
                        blobs: dict[str, bytes], *, new_candidate: bool = False,
                        allow_eviction: bool = True, initial_filtered: bool = False) -> tuple[str,list]:
         size = sum(map(len, blobs.values()))
-        victims=self._capacity_plan(collection,candidate_id,size,new_candidate,
+        victims=self._capacity_plan(collection,candidate_id,size,new_candidate,prepared=file_work.prepared_bytes(blobs),
                                     allow_eviction=allow_eviction,initial_filtered=initial_filtered)
         payload_id = uuid4().hex
         directory = self.root / payload_id
@@ -744,6 +745,8 @@ class Staging:
         if not self.db.execute("SELECT 1 FROM collections WHERE id=?", (command.collection,)).fetchone():
             raise CoreError("unknown collection")
         request = command.input
+        yield from file_work.prepare(self.library, request)
+        require_collection_writable(self.db, command.collection)
         existing_source=None
         if isinstance(request, AcquisitionRequest):
             profile=validate_request(request)
@@ -1678,6 +1681,7 @@ class Staging:
         if storage_limit is not None:
             limit=min(limit,storage_limit)
         requested_url,media_type,data=yield IO(lambda:fetch_staged_tweet_image(image.url,limit))
+        yield from file_work.prepare(self.library, data)
         require_collection_writable(self.db,collection)
         _,current=self._current_image(collection,candidate_id,revision,image_id)
         if current.entry is None:
@@ -1715,9 +1719,9 @@ class Staging:
         if reservation is None:
             raise IntegrityError("missing promotion reservation")
         if group_row(self.library,actor,internal) is None:
-            create_group(self.library,actor,internal,reservation["binding"],packets=packets)
+            yield from create_group_steps(self.library,actor,internal,reservation["binding"],packets=packets)
         else:
-            finish_group(self.library,actor,internal)
+            yield from finish_group_steps(self.library,actor,internal)
         with self.db:
             if record_feedback:
                 from .admission_classifier import record_manual_feedback
@@ -1797,6 +1801,12 @@ class Staging:
         self._review_permission(actor, collection)
         require_collection_writable(self.db,collection)
         self.recover()
+        if command.action in {"acquire","acquire_article","refresh","promote"}:
+            yield from file_work.prepare_review(self, collection, command.candidate_id,
+                destination="archive" if command.action=="promote" else None)
+            require_collection_writable(self.db, collection)
+            if before_commit is not None:
+                before_commit()
         args = (actor.id,collection,command.request_id)
         require_request(self.db,*args)
         binding = fingerprint(asdict(command) if timeline_media is None else {**asdict(command),"timeline_media":timeline_media})
@@ -1810,7 +1820,7 @@ class Staging:
             if prior["status"] == "done":
                 return self._receipt(row,command.request_id)
             if prior["status"] == "pending" and prior["action"] == "promote" and row["state"] == "promoting":
-                return self._promote(actor,row,command,timeline_media=timeline_media,record_feedback=record_feedback)
+                return (yield from self._promote(actor,row,command,timeline_media=timeline_media,record_feedback=record_feedback))
             raise CoreError("review attempt did not complete; inspect the candidate and use a new request ID")
         if self._other_request(args,review=True):
             raise ActionConflict("This request was already used for another intake. Refresh the item in Staging and choose the action again.")
@@ -1825,6 +1835,7 @@ class Staging:
                 acquired=yield from self.review_steps(actor,acquisition,collection,timeline_media=timeline_media,
                                                       tweet_transport=tweet_transport,approved_thread=True)
                 expected_revision+=1
+                yield from file_work.prepare_review(self, collection, command.candidate_id, destination="archive")
                 row=self._row(collection,command.candidate_id)
                 if acquired.revision!=expected_revision or row["state"]!="inbox" or row["retrieval"]!="ready":
                     raise Conflict("candidate changed during thread acquisition")
@@ -1920,7 +1931,7 @@ class Staging:
         if action == "discard":
             self._cleanup()
         elif action == "promote":
-            return self._promote(actor,self._row(collection,row["id"]),command,timeline_media=timeline_media,record_feedback=record_feedback)
+            return (yield from self._promote(actor,self._row(collection,row["id"]),command,timeline_media=timeline_media,record_feedback=record_feedback))
         elif action == "acquire":
             self.library.active_review_acquisitions.add(row["id"])
             try:
@@ -1948,6 +1959,7 @@ class Staging:
                             **({"tweet_media_cache":media_cache} if media_cache else {}),
                             **({"tweet_transport":tweet_transport} if profile=="tweet" and tweet_transport is not None else {})),
                             connector_generation=connector_generation)
+                    yield from file_work.prepare(self.library, result)
                     if model_bound:
                         final_key = yield IO(lambda: acquisition_cache_key(request,profile),connector_generation=connector_generation)
                 finally:
@@ -2011,4 +2023,6 @@ class Staging:
             except (CoreError,ValueError,OSError,sqlite3.Error) as exc:
                 results.append({"candidate_id":command.candidate_id,"request_id":command.request_id,
                                 "status":"uncertain" if isinstance(exc,(IntegrityError,OSError,sqlite3.Error)) else "failed","error":str(exc)})
+            finally:
+                file_work.release()
         return results

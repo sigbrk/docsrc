@@ -6,6 +6,9 @@ candidates. Files are moved to an operation-owned quarantine before unlink.
 """
 from __future__ import annotations
 
+from . import file_work
+from .io_steps import run_inline
+
 from datetime import datetime, timezone
 import json
 from pathlib import PurePosixPath
@@ -276,7 +279,7 @@ def _linked_connector_inputs(library: Library, collection: str, identities: set[
     return matches
 
 
-def plan_delete(library: Library, actor: Actor, document_id: str, collection: str="reference") -> dict:
+def plan_delete(library: Library, actor: Actor, document_id: str, collection: str="reference", *, _inventory=None) -> dict:
     """Read only: no recovery, cleanup, new directories, reservations or fences."""
     _authorize(actor,collection)
     db=library.db
@@ -418,6 +421,9 @@ def plan_delete(library: Library, actor: Actor, document_id: str, collection: st
         for hash,size in sorted(blobs.items()):
             files.append({"root":"state","path":relative+"/"+hash,"sha256":hash,"size":size,
                           "owners":[["transient",record["version_id"]]],"action":"delete"})
+    if _inventory is not None:
+        _inventory.extend(entry for entry in files[:MAX_FILES] if entry["size"] >= file_work.BULK)
+        return {}
     # All files are verified, even shared paths that will be preserved.
     if len(files)>MAX_FILES:
         blockers.append("deletion exceeds file count limit")
@@ -464,6 +470,36 @@ def _summary(plan: dict) -> dict:
 
 
 def delete(library: Library, actor: Actor, document_id: str, digest: str, collection: str="reference") -> dict:
+    return run_inline(delete_steps(library,actor,document_id,digest,collection))
+
+
+def _verify_files(installation, entries):
+    proofs = {}
+    for entry in entries:
+        root = installation.library if entry["root"]=="library" else installation.state
+        stamp = inspect_file(root, entry, exclusive=entry["action"]=="delete")
+        proofs[stamp[0],stamp[1],entry["sha256"]] = stamp
+    return proofs
+
+
+def prepare_delete(library, actor, sources, collection):
+    batch = file_work.current.get()
+    if batch is None:
+        return
+    _authorize(actor,collection)
+    entries = []
+    for source in sources:
+        if not library.db.execute("SELECT 1 FROM deletion_operations WHERE collection=? AND document_id=?",
+                                  (collection,source)).fetchone():
+            plan_delete(library,actor,source,collection,_inventory=entries)
+    if entries:
+        installation = library.installation
+        batch.deletion_proofs.update((yield file_work.FileIO(lambda: _verify_files(installation, entries))))
+
+
+def delete_steps(library,actor,document_id,digest,collection="reference",*,prepared=False):
+    if not prepared:
+        yield from prepare_delete(library, actor, [document_id], collection)
     _authorize(actor,collection)
     from .collections import require_collection_writable
     require_collection_writable(library.db,collection)
@@ -474,7 +510,7 @@ def delete(library: Library, actor: Actor, document_id: str, digest: str, collec
         if previous["digest"]!=digest:
             raise Conflict("deletion confirmation differs from recorded operation")
         if previous["status"]!="completed":
-            _finish(library,previous)
+            yield from _finish_steps(library,previous)
         row=db.execute("SELECT * FROM deletion_operations WHERE id=?",(previous["id"],)).fetchone()
         return {"operation_id":row["id"],"status":row["status"],**read_document_fields(json.loads(row["summary"]))}
     plan=plan_delete(library,actor,document_id,collection)
@@ -524,7 +560,7 @@ def delete(library: Library, actor: Actor, document_id: str, digest: str, collec
                 db.execute("INSERT INTO deletion_files VALUES (?,?,?,?,?,?,'pending')",
                            (operation,ordinal,entry["root"],entry["path"],entry["sha256"],entry["size"]))
     row=db.execute("SELECT * FROM deletion_operations WHERE id=?",(operation,)).fetchone()
-    _finish(library,row)
+    yield from _finish_steps(library,row)
     return {"operation_id":operation,"status":"completed",**_summary(plan)}
 
 
@@ -651,12 +687,19 @@ def _within_batch_plan(approved: dict, current: dict, exclusive_files: set[tuple
 
 def delete_batch(library: Library, actor: Actor, selection: tuple[tuple[str,str],...],
                  digest: str, collection: str="reference") -> dict:
+    return run_inline(delete_batch_steps(library,actor,selection,digest,collection))
+
+
+def delete_batch_steps(library,actor,selection,digest,collection="reference"):
     """One owner confirmation, serialized ordinary deletion intents.
 
     Verify every target before starting. A runtime failure stops the batch;
     completed operations remain committed, and unfinished intents retain
     the existing recovery fence. Never silently retry unconfirmed work.
     """
+    if not 1 <= len(selection) <= MAX_BATCH_SOURCES:
+        raise ValueError("invalid batch deletion count")
+    yield from prepare_delete(library,actor,[source for source,_ in selection],collection)
     preview,plans=_batch_plans(library,actor,selection,collection)
     if preview["digest"]!=digest:
         raise Conflict("batch deletion plan is stale; inspect a new plan")
@@ -674,7 +717,10 @@ def delete_batch(library: Library, actor: Actor, selection: tuple[tuple[str,str]
             current=plan_delete(library,actor,source,collection) if results else approved
             if not current["can_delete"] or not _within_batch_plan(approved,current,exclusive_files):
                 raise Conflict("deletion target changed or became blocked; inspect a new plan")
-            results.append(delete(library,actor,source,current["digest"],collection))
+            if file_work.current.get() is None:
+                results.append(delete(library,actor,source,current["digest"],collection))
+            else:
+                results.append((yield from delete_steps(library,actor,source,current["digest"],collection,prepared=True)))
         except (CoreError,OSError,ValueError) as exc:
             operation=library.db.execute(
                 "SELECT * FROM deletion_operations WHERE collection=? AND document_id=?",(collection,source)).fetchone()
@@ -696,6 +742,15 @@ def _remove_file(library: Library, operation: str, row, qparts: tuple[str,...]) 
     name=parts[-1]
     target=f"{row['ordinal']:08d}"
     phase=row["phase"]
+    batch = file_work.current.get()
+    if batch is not None and row["size"] >= file_work.BULK and phase != "done":
+        # A resumed operation may own either the original or quarantine.
+        if os.path.lexists(root.joinpath(*parts)) and phase in ("pending","moving"):
+            entry = {**dict(row), "action":"delete"}
+            installation = library.installation
+            original = root.joinpath(*parts).lstat()
+            if (original.st_dev, original.st_ino, row["sha256"]) not in batch.deletion_proofs:
+                batch.deletion_proofs.update((yield file_work.FileIO(lambda: _verify_files(installation, [entry]))))
     def transition(value):
         with db:
             db.execute("UPDATE deletion_files SET phase=? WHERE operation_id=? AND ordinal=?",
@@ -727,6 +782,13 @@ def _remove_file(library: Library, operation: str, row, qparts: tuple[str,...]) 
                 os.fsync(qfd)
             elif source_present or not held:
                 raise IntegrityError("ambiguous deletion move; original and quarantine require reconciliation")
+        if (batch is not None and row["size"] >= file_work.BULK and phase in ("moving","quarantined")
+                and exists(qfd,target)):
+            # A rename changes ctime. Always hash again after quarantine.
+            entry = {**dict(row), "action":"delete", "path":"/".join((*qparts,target))}
+            installation = library.installation
+            batch.deletion_proofs.update((yield file_work.FileIO(lambda: _verify_files(installation, [entry]))))
+        if phase=="moving":
             verify_at(qfd,target,row["sha256"],row["size"],exclusive=True)
             transition("quarantined")
             phase="quarantined"
@@ -811,7 +873,18 @@ def _purge_registry(library: Library, operation, plan: dict) -> None:
                    (_now(),operation["id"]))
 
 
-def _finish(library: Library, operation) -> None:
+def _finish_steps(library, operation):
+    key = operation["id"]
+    if key in library.active_deletions:
+        raise Conflict("deletion is already in progress")
+    library.active_deletions.add(key)
+    try:
+        yield from _finish(library, operation)
+    finally:
+        library.active_deletions.remove(key)
+
+
+def _finish(library: Library, operation):
     if operation["status"]=="completed":
         return
     plan=read_document_fields(json.loads(operation["plan"]))
@@ -829,7 +902,7 @@ def _finish(library: Library, operation) -> None:
             root=roots[row["root"]]
             if row["root"] not in qdirs:
                 qdirs[row["root"]]=quarantine(root,locations[row["root"]],op)
-            _remove_file(library,op,row,qdirs[row["root"]])
+            yield from _remove_file(library,op,row,qdirs[row["root"]])
         for kind,parts in qdirs.items():
             remove_empty(roots[kind],parts)
         # Preserve unrelated/untracked library files and directories. Only
@@ -849,4 +922,5 @@ def _finish(library: Library, operation) -> None:
 
 def recover_deletions(library: Library) -> None:
     for row in library.db.execute("SELECT * FROM deletion_operations WHERE status='pending' ORDER BY id").fetchall():
-        _finish(library,row)
+        if row["id"] not in library.active_deletions:
+            run_inline(_finish_steps(library,row))

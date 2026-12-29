@@ -1515,6 +1515,9 @@ class ArchiveManager:
                             if provider_failure and self.matches(row,background=slot!=pipeline.HEAD):
                                 rate_limits.observe(self.db,provider,self.clock(),row["instance_id"],error)
                             raise
+                        if result[0] in ("packet", "focal_packet"):
+                            from docsrc.core.file_work import prepare_save
+                            yield from prepare_save(self.library, scope, result[1])
                         if not self.matches(row,background=slot!=pipeline.HEAD):
                             return None
                         self.scheduler._owner(actor, scope)

@@ -115,6 +115,11 @@ def purge(library: Library, *, confirm: str | None = None) -> dict:
 
 
 def maintain(library: Library, *, now: datetime) -> bool:
+    from .io_steps import run_inline
+    return run_inline(maintain_steps(library, now=now))
+
+
+def maintain_steps(library: Library, *, now: datetime):
     """Release one expired or explicitly queued observation using Save recovery."""
     days = settings(library.installation.state)["days"]
     cutoff = (now.astimezone(timezone.utc) - timedelta(days=days)).isoformat() if days is not None else None
@@ -130,6 +135,10 @@ def maintain(library: Library, *, now: datetime) -> bool:
     require_collection_writable(db, row["collection"])
     if not native_asset_path(storage_key(db,row["collection"]),row["path"],row["sha256"]):
         raise IntegrityError("invalid temporary video path")
+    from .file_work import prove
+    if (yield from prove([(library._path(row["path"]), row["sha256"], row["size"])])):
+        # Recheck retention settings, references and deletion fences.
+        return (yield from maintain_steps(library, now=now))
     # Settle outstanding saves first. A pending manifest may acquire this file.
     library.recover()
     request = (row["actor"], row["collection"], row["request_id"])

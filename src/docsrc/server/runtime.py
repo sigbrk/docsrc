@@ -27,7 +27,7 @@ from docsrc.connectors import archive, rate_limits
 from docsrc.acquisition.backend_rates import MAX_WORKERS
 from docsrc.acquisition.provider_read import ProviderReads
 from docsrc.core.collections import local_installation_actor
-from docsrc.connectors.scheduler import Scheduler,LeaseLost,recover_batches,recover_interrupted_polls
+from docsrc.connectors.scheduler import Scheduler,LeaseLost,recover_interrupted_polls
 from docsrc.connectors.live import LivePolls
 from docsrc.connectors.http_diagnostics import expire_connector_diagnostics
 from docsrc.core.filesystem import fsync_dir,write_new
@@ -98,6 +98,10 @@ class WriterDispatch:
         width=max(list(services.values()).count(kind) for kind in set(services.values()))
         for index in range(1,width):
             self.network_queues[f"poll:{index}"]=self.network_queues["poll"]
+        # Even a local command can yield for bulk file preparation. Give it
+        # a bounded slot without tying up the short mutation queue.
+        self.disk_lanes = [f"disk:{i}" for i in range(self.capture_width)]
+        self.network_queues.update({lane: Queue() for lane in self.disk_lanes})
         self.bookkeeping=Queue()
         # Give every ready continuation a turn even under continuous
         # dashboard traffic. Short worker bookkeeping still goes first.
@@ -142,19 +146,25 @@ class WriterDispatch:
         return future.result()
 
     def _advance(self,steps,reply,*,lane,completed=None):
+        from docsrc.core.file_work import current, FileWork, FileIO
+        if completed is None:
+            reply.files = FileWork()
+            reply.add_done_callback(lambda future: future.files.close())
         try:
-            if completed is None:
-                pending=next(steps)
-            else:
-                try:
-                    value=completed.result()
-                except BaseException as exc:
-                    pending=steps.throw(exc)
-                else:
-                    pending=steps.send(value)
+            token = current.set(reply.files)
+            try:
+                pending = self._resume(steps, completed)
+            finally:
+                current.reset(token)
             if self.stopping:
                 raise Conflict("service stopping")
-            if lane is None or lane in self.active or not isinstance(pending,IO):
+            if (lane is None or lane in self.disk_lanes) and not isinstance(pending, FileIO):
+                raise RuntimeError("unexpected I/O suspension")
+            if lane is None:
+                lane = next((key for key in self.disk_lanes if key not in self.active), None)
+                if lane is None:
+                    raise Conflict("file workers busy")
+            if lane in self.active or not isinstance(pending,IO):
                 raise RuntimeError("unexpected I/O suspension")
             if self.db is not None and self.db.in_transaction:
                 raise RuntimeError("cannot suspend an open mutation transaction")
@@ -174,6 +184,16 @@ class WriterDispatch:
         except BaseException as exc:
             steps.close()
             reply.set_exception(exc)
+
+    @staticmethod
+    def _resume(steps, completed):
+        if completed is None:
+            return next(steps)
+        try:
+            value = completed.result()
+        except BaseException as exc:
+            return steps.throw(exc)
+        return steps.send(value)
 
     def _start(self,work,reply,*,lane=None):
         try:
@@ -278,16 +298,16 @@ class WriterDispatch:
                     except Empty:
                         break
                     future.set_exception(Conflict("service stopping"))
-        for steps,reply,_,reads,_ in self.active.values():
+        for _,_,_,reads,_ in self.active.values():
             if reads is not None:
                 reads.cancelled.set()
+        # File workers must finish before their workflow releases scratch.
+        self.executor.shutdown(wait=True,cancel_futures=True)
+        for steps,reply,_,_,_ in self.active.values():
             steps.close()
             reply.set_exception(Conflict("service stopping; inspect interrupted operation"))
         self.active.clear()
         self.checkpoints.clear()
-        # Do not release the installation lock while a producer is still
-        # running. Workers cannot commit after the writer closes its queue.
-        self.executor.shutdown(wait=True,cancel_futures=True)
 
 
 class SchedulerHeartbeat:
@@ -370,6 +390,8 @@ def serve(state: Path,port: int=8765, *, lan: str | None=None, authentication: s
 
     with model_download_consent(approve_model), open_installation(state) as (installation,db):
         require_migration_ready(installation)
+        from docsrc.core.file_work import recover_scratch
+        recover_scratch(installation)
         lib=Library(installation,db)
         # An interrupted provider attempt is uncertain, never requeued.
         if (db.execute("SELECT 1 FROM stage_candidates WHERE retrieval='acquiring' LIMIT 1").fetchone()
@@ -384,7 +406,9 @@ def serve(state: Path,port: int=8765, *, lan: str | None=None, authentication: s
         # Recover interrupted deletions and adopt settled queued edits before
         # publishing the first connector view.
         try:
-            recover_batches(lib)
+            # Finish any interrupted publication before opening the writer
+            # queue. Recovery can need bytes from a previous process.
+            lib.recover()
             scheduler.settle_pending_configurations(local_installation_actor(db))
         except (CoreError, OSError, ValueError, sqlite3.Error) as exc:
             logger.warning("Pending connector work needs recovery (exception=%s)",type(exc).__name__)
@@ -447,7 +471,7 @@ def serve(state: Path,port: int=8765, *, lan: str | None=None, authentication: s
             def recurring():
                 nonlocal next_maintenance
                 if time.monotonic()>=next_maintenance:
-                    from docsrc.core.transient import maintain
+                    from docsrc.core.transient import maintain_steps
                     try:
                         expire_connector_diagnostics(db,scheduler.clock())
                         scheduler.live_polls.expire()
@@ -455,16 +479,16 @@ def serve(state: Path,port: int=8765, *, lan: str | None=None, authentication: s
                         pass  # Reads enforce expiry even if maintenance must retry.
                     for row in db.execute("SELECT id FROM collections").fetchall():
                         try:
-                            maintain(lib,row[0])
+                            yield from maintain_steps(lib,row[0])
                         except (CoreError,OSError,ValueError,sqlite3.Error):
                             pass
                     next_maintenance=time.monotonic()+60
                 if time.monotonic()>=app.next_video_cleanup:
-                    from docsrc.core.video_retention import maintain as maintain_videos
+                    from docsrc.core.video_retention import maintain_steps as maintain_videos
                     app.next_video_cleanup=time.monotonic()+60
                     try:
                         # At most one copy per scheduler turn, yielding to user requests.
-                        if maintain_videos(lib,now=scheduler.clock()):
+                        if (yield from maintain_videos(lib,now=scheduler.clock())):
                             app.next_video_cleanup=0
                         app.video_cleanup_error=None
                         report_lane("video retention",None)

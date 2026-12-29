@@ -122,6 +122,13 @@ def read_regular(path: Path, limit: int | None = MAX_MANAGED_BYTES) -> bytes:
 def verify(path: Path, digest: str, size: int) -> bytes:
     if type(size) is not int or size < 0:
         raise IntegrityError("invalid registered file size")
+    from .file_work import current, BULK
+    if size >= BULK and (batch := current.get()) is not None:
+        cached = batch.read(path, digest, size)
+        if cached is not None:
+            return cached
+        if size > MAX_MANAGED_BYTES:
+            raise IntegrityError("large file was not verified before publication")
     # Existing registered bytes must remain readable after lowering the policy.
     data = read_regular(path, size)
     if len(data) != size or hashlib.sha256(data).hexdigest() != digest:
@@ -131,6 +138,12 @@ def verify(path: Path, digest: str, size: int) -> bytes:
 
 def write_new(path: Path, data: bytes) -> None:
     """Publish flushed bytes without ever replacing an existing path."""
+    from .file_work import current, BULK
+    if len(data) >= BULK and (batch := current.get()) is not None:
+        if batch.publish(path, data):
+            return
+        if len(data) > MAX_MANAGED_BYTES:
+            raise IntegrityError("large file was not prepared before publication")
     fd, name = tempfile.mkstemp(prefix=".docsrc-", dir=path.parent)
     tmp = Path(name)
     try:

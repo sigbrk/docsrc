@@ -152,14 +152,22 @@ def _carry_tag_link_acknowledgements(library: Library, actor: Actor, collection:
 
 def correct_metadata(library: Library, actor: Actor, edit: MetadataEdit,
                      collection: str = "reference", *, defer_views: bool=False) -> Receipt:
+    from .io_steps import run_inline
+    return run_inline(correct_metadata_steps(library,actor,edit,collection,defer_views=defer_views))
+
+
+def correct_metadata_steps(library,actor,edit,collection,*,defer_views=False):
+    from .file_work import prepare_version
     actor.require(collection,save=True)
     if not actor.can_manage_identity:
         raise CoreError("metadata management is not authorized")
+    library.require_promotion_fence(collection)
+    yield from prepare_version(library, edit.expected_version)
     library.recover()
     packet,tag_only=prepare_metadata_edit(library,actor,edit,collection)
     # The same request binds the exact base version, fields and artifact
     # digests, and is replayable even after later accepted revisions.
-    receipt=library.save(actor,IntakeRequest(edit.request_id,collection,AdmissionPolicy.AUTO_SAVE,packet),
+    receipt=yield from library.save_steps(actor,IntakeRequest(edit.request_id,collection,AdmissionPolicy.AUTO_SAVE,packet),
                          tag_only=tag_only,defer_views=defer_views)
     if tag_only:
         _carry_tag_link_acknowledgements(library,actor,collection,edit,receipt)

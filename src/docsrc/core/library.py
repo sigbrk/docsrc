@@ -1,6 +1,8 @@
 """Source-independent registration, exact version access and durable recovery."""
 from __future__ import annotations
 
+from . import file_work
+
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 import json
@@ -124,6 +126,7 @@ class Library:
         self.db = db
         # Writer-local live acquisitions are not interrupted crash recovery.
         # Reader snapshots never share or mutate this set.
+        self.active_deletions: set[str] = set()
         self.active_review_acquisitions: set[str] = set()
         self.active_stage_classifications: dict[str,set[str]] = {}
 
@@ -161,7 +164,7 @@ class Library:
         if not any(row["role"] == MARKDOWN_ROLE for row in rows):
             raise IntegrityError("accepted version has no canonical Markdown")
         for row in rows:
-            verify(self._path(row["path"]), row["sha256"], row["size"])
+            file_work.check(self._path(row["path"]), row["sha256"], row["size"])
 
     def _document(self, collection: str, identity: DocumentIdentity) -> sqlite3.Row | None:
         args = (collection, identity.namespace, identity.external_id)
@@ -395,11 +398,21 @@ class Library:
             raise IntakeBlocked("A file at the attachment location belongs to no Library record. Check the vault for a sync conflict.")
         return path, False
 
-    def save(self, actor: Actor, request: IntakeRequest, *, acquisition_binding: str | None = None,
+    def save(self, actor: Actor, request: IntakeRequest, **options) -> Receipt:
+        from .io_steps import run_inline
+        return run_inline(self._save_steps(actor, request, **options))
+
+    def save_steps(self, actor: Actor, request: IntakeRequest, *, before_commit=None, **options):
+        if file_work.current.get() is None:
+            return self.save(actor, request, **options)
+        return (yield from self._save_steps(actor, request, _suspend=True,
+                                            _fence=before_commit, **options))
+
+    def _save_steps(self, actor: Actor, request: IntakeRequest, *, acquisition_binding: str | None = None,
              adoption: AdoptedPaths | None = None, tag_only: bool = False,
              defer_views: bool = False, delivery_enabled: bool = True, capture_at: str | None = None,
              archive_forward: tuple[str,str | None] | None=None,
-             notice_cleanup_from: str | None = None) -> Receipt:
+             notice_cleanup_from: str | None = None, _suspend=False, _fence=None, _rendered=None):
         actor.require(request.collection, save=True)
         if request.resave_of is not None and not actor.can_delete:
             raise CoreError("explicit re-save is not authorized")
@@ -473,7 +486,8 @@ class Library:
             raise Conflict("explicit re-save requires a new canonical source; existing match needs reconciliation")
         promote_from = None
         alias_to_add = None
-        version_id, op = uuid4().hex, uuid4().hex
+        version_id = _rendered[1] if _rendered else uuid4().hex
+        op = uuid4().hex
         previous = None
         duplicate = False
         markdown_path = None
@@ -555,7 +569,7 @@ class Library:
                         raise IntakeBlocked("The Library version history location is occupied. Check the vault for a sync conflict.")
         else:
             reserved=reserved_source(self.db,request.collection,packet.identity) if resave_of is None else None
-            document_id = reserved[0] if reserved else uuid4().hex
+            document_id = reserved[0] if reserved else (_rendered[0] if _rendered else uuid4().hex)
             canonical = packet.identity
             kind = classify_packet(packet, canonical.namespace)
             markdown_path = self._new_note_path(request.collection, kind, packet, document_id) if adoption is None else adoption.markdown_path
@@ -609,6 +623,25 @@ class Library:
         if not duplicate:
             prepare(packet.assets, manifest)
             markdown = adoption.markdown if adoption is not None else _note(packet, canonical, document_id, version_id, manifest)
+            if _rendered:
+                if (document_id, version_id, markdown) != _rendered:
+                    raise Conflict("document changed during note preparation")
+                markdown = _rendered[2]
+            elif _suspend and (len(markdown) >= file_work.BULK or previous and previous["size"] >= file_work.BULK):
+                # Only now are the final document IDs and relative links
+                # known. Re-plan after the worker returns, before any intent.
+                # A replacement must keep its numbered recovery copy until
+                # the intent is committed, even after the new note is visible.
+                yield from file_work.prepare(self, markdown, roles=("private", "library"))
+                if previous and previous["size"] >= file_work.BULK:
+                    yield from file_work.prepare(self, roles=("library",), reads=[
+                        (self._path(previous["path"]), previous["sha256"], previous["size"])])
+                if _fence is not None:
+                    _fence()
+                return (yield from self._save_steps(actor, request, acquisition_binding=acquisition_binding,
+                    adoption=adoption, tag_only=tag_only, defer_views=defer_views, delivery_enabled=delivery_enabled,
+                    capture_at=capture_at, archive_forward=archive_forward, notice_cleanup_from=notice_cleanup_from,
+                    _rendered=(document_id, version_id, markdown)))
             manifest.append({"role": MARKDOWN_ROLE, "name": "document.md", "media_type": "text/markdown",
                              "path": markdown_path, "sha256": sha256(markdown),
                              "size": len(markdown), **({"adopt_existing":True} if adoption is not None else {})})
@@ -664,6 +697,7 @@ class Library:
             # Move the original inode aside instead of overwriting it. If an
             # external edit races this transition, preserve the moved bytes.
             os.rename(current, displaced)
+            file_work.moved(current, displaced)
             fsync_dir(current.parent)
         try:
             verify(displaced, digest, size)
@@ -693,7 +727,10 @@ class Library:
             elif not os.path.lexists(target):
                 prepared = verify(work / str(index), entry["sha256"], entry["size"])
                 try:
-                    write_new(target, prepared)
+                    batch = file_work.current.get()
+                    if (entry["role"] == MARKDOWN_ROLE or batch is None or
+                            not batch.publish_work(work / str(index), target, prepared)):
+                        write_new(target, prepared)
                 except FileExistsError:
                     pass
             verified = verify(target, entry["sha256"], entry["size"])
@@ -857,7 +894,7 @@ class Library:
             displaced = self._path(row["path"])
             if os.path.lexists(displaced):
                 try:
-                    verify(displaced, row["sha256"], row["size"])
+                    file_work.check(displaced, row["sha256"], row["size"])
                 except IntegrityError as exc:
                     raise IntegrityError(f"edited replacement bytes preserved at {row['path']}") from exc
                 displaced.unlink()

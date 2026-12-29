@@ -866,13 +866,19 @@ def _criteria_digest(config: ClassifierSettings, policy: SourcePolicy, rubric: s
                         config.max_output_tokens,config.use_recent_feedback,policy.archive,policy.delivery_enabled])
 
 
+def _assessment_criteria(config: ClassifierSettings, policy: SourcePolicy, rubric: str) -> str:
+    # The frozen connector binding must survive upgrades. A voluntary Inbox
+    # reassessment also needs to know which instructions the model received.
+    return _criteria_digest(config,policy,rubric)+"."+fingerprint(SYSTEM)
+
+
 def _claim(db,collection,principal,entry,policy,reason,revision,config,now,run_id=None):
     rubric=rubric_digest(policy,reason,entry.get("reply_criteria"),discovery_context=entry.get("discovery_context"))
     db.execute("""INSERT INTO admission_decisions
         (collection,actor,request_id,author_key,input_digest,rubric_digest,config_revision,policy,model,run_id,created_at)
         VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
         (collection,principal,entry["request_id"],entry.get("author_key"),_identity(entry),
-         _criteria_digest(config,policy,rubric),revision,_json(policy.model_dump(exclude={"classifier"})),
+         _assessment_criteria(config,policy,rubric),revision,_json(policy.model_dump(exclude={"classifier"})),
          config.model,run_id,_stamp(now)))
     from .capture_history import remember, seen_keys
     remember(db, collection, principal, entry["request_id"], _stamp(now),
@@ -896,7 +902,10 @@ def _finish(db,collection,principal,entry,policy,config,now,judgment=None,reason
 
 def _check_binding(row,entry,policy,reason,revision,config):
     rubric=rubric_digest(policy,reason,entry.get("reply_criteria"),discovery_context=entry.get("discovery_context"))
-    if (row["input_digest"]!=_identity(entry) or row["rubric_digest"] not in {rubric,_criteria_digest(config,policy,rubric)}
+    saved,separator,prompt=row["rubric_digest"].partition(".")
+    valid=(saved==_criteria_digest(config,policy,rubric) and
+           (not separator or re.fullmatch("[0-9a-f]{64}",prompt)))
+    if (row["input_digest"]!=_identity(entry) or not (valid or row["rubric_digest"]==rubric)
         or row["config_revision"]!=revision or json.loads(row["policy"])!=policy.model_dump(exclude={"classifier"})):
         raise Conflict("frozen classifier decision binding changed")
 
@@ -1537,21 +1546,13 @@ def classify_staged_steps(library,actor: Actor,collection: str,items: list[tuple
                     reply=reply_criteria if evidence and evidence.get("tweet_preview",{}).get("is_reply") else None
                     if reclassify:
                         rubric=rubric_digest(policy,reason,reply,discovery_context=discovery_context)
-                        latest=db.execute("""SELECT d.rubric_digest,d.config_revision,d.policy FROM admission_decisions d
+                        latest=db.execute("""SELECT d.rubric_digest FROM admission_decisions d
                             JOIN stage_requests r ON (r.collection,r.actor,r.id)=(d.collection,d.actor,d.request_id)
                             WHERE r.collection=? AND r.candidate_id=? AND d.proposed IS NOT NULL
                             ORDER BY """+CANDIDATE_ASSESSMENT_ORDER+" LIMIT 1",(collection,candidate)).fetchone()
-                        if latest is not None:
-                            prior_policy=json.loads(latest["policy"])
-                            legacy={rubric}
-                            if identity.namespace=="tweet_status" and reply is None:
-                                legacy.update(rubric_digest(policy,reason,mode,discovery_context=discovery_context)
-                                              for mode in ("selective","normal"))
-                            if (latest["rubric_digest"]==_criteria_digest(config,policy,rubric) or
-                                latest["rubric_digest"] in legacy and latest["config_revision"]==revision and
-                                prior_policy["archive"]==policy.archive and prior_policy["delivery_enabled"]==policy.delivery_enabled):
-                                reasons["classifier_criteria_unchanged"]+=1
-                                continue
+                        if latest is not None and latest["rubric_digest"]==_assessment_criteria(config,policy,rubric):
+                            reasons["classifier_criteria_unchanged"]+=1
+                            continue
                         resolved_policies[candidate]=resolved
                     require_identity(db,collection,identity)
                     found=library._document(collection,identity)
@@ -1642,6 +1643,11 @@ def classify_staged_steps(library,actor: Actor,collection: str,items: list[tuple
                                 "retry-promote-"+fingerprint(request),candidate,row["revision"],"promote"),collection)
                             actual=receipt.status
                         else:
+                            from .file_work import prepare_review
+                            yield from prepare_review(staging, collection, candidate, destination="delivery")
+                            if reclassify and (settings(db,collection)[0]!=revision or
+                                    _staged_policy(db,collection,candidate,config)!=resolved_policies[candidate]):
+                                raise Conflict("classifier criteria changed during file preparation")
                             admit_automatic_delivery(library,reviewer,collection,request,dict(decision),
                                 staging._packets(row),candidate)
                             if outcome!="review":
@@ -1732,7 +1738,8 @@ def candidate_assessments(db,collection: str,candidate: str) -> list[dict]:
         ON (d.actor,d.collection,d.request_id)=(r.actor,r.collection,r.id)
         WHERE r.collection=? AND r.candidate_id=? AND d.outcome IS NOT NULL
         ORDER BY """+CANDIDATE_ASSESSMENT_ORDER+" LIMIT 10",(collection,candidate))
-    return [{**{k:row[k] for k in ("author_key","model","config_revision","input_digest","rubric_digest",
+    return [{"rubric_digest":row["rubric_digest"].partition(".")[0],
+             **{k:row[k] for k in ("author_key","model","config_revision","input_digest",
                  "finished_at","rationale","outcome","reason")},
              "policy":json.loads(row["policy"]),"proposed":json.loads(row["proposed"]) if row["proposed"] else None,
              "effective":json.loads(row["effective"])} for row in rows]

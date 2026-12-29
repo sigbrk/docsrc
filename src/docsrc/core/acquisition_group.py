@@ -15,6 +15,7 @@ from uuid import uuid4
 from .commands import Actor, CoreError, IntegrityError, IntakeRequest, MultiReceipt
 from .filesystem import checked_dir, fsync_dir, write_new
 from .library import Library
+from .io_steps import run_inline
 from .prepared import encode_packets, decode_packet
 from .retention import require_identity, require_request, require_active
 from .tweet_reconciliation import choose_source
@@ -69,6 +70,10 @@ def cached_plan(library: Library, collection: str, cache_key: str) -> list[dict]
 def create_group(library: Library, actor: Actor, command: IntakeRequest, binding: str,
                  *, packets: tuple[DocumentPacket, ...] | None = None,
                  cached: list[dict] | None = None) -> MultiReceipt:
+    return run_inline(create_group_steps(library,actor,command,binding,packets=packets,cached=cached))
+
+
+def create_group_steps(library, actor, command, binding, *, packets=None, cached=None):
     from .collections import require_collection_writable
     require_collection_writable(library.db,command.collection)
     if (packets is None) == (cached is None):
@@ -102,10 +107,14 @@ def create_group(library: Library, actor: Actor, command: IntakeRequest, binding
                    VALUES (?, ?, ?, ?, NULL, ?, ?)""",
                 (actor.id, command.collection, child, child_binding, command.request_id, ordinal),
             )
-    return finish_group(library, actor, command)
+    return (yield from finish_group_steps(library, actor, command))
 
 
 def finish_group(library: Library, actor: Actor, command: IntakeRequest) -> MultiReceipt:
+    return run_inline(finish_group_steps(library, actor, command))
+
+
+def finish_group_steps(library,actor,command):
     actor.require(command.collection, save=True)
     from .collections import require_collection_writable
     require_collection_writable(library.db,command.collection)
@@ -122,6 +131,15 @@ def finish_group(library: Library, actor: Actor, command: IntakeRequest) -> Mult
     if not plan or len(plan) != len(children):
         raise IntegrityError("acquisition group output plan mismatch")
     work = library.installation.work / group["work_id"] if group["work_id"] else None
+    from . import file_work
+    if file_work.current.get() is not None and work is not None and group["completed_at"] is None:
+        # May be a resumed promotion from an earlier service process.
+        reads = file_work.payload_files(work, {"kind":"packets","packets":plan})
+        if (yield from file_work.prepare(library, reads=reads, roles=())):
+            packets = tuple(decode_packet(work, entry) for entry in plan)
+            yield from file_work.prepare_save(library, command.collection, packets)
+            require_collection_writable(library.db,command.collection)
+            require_request(library.db,*args)
     results = []
     try:
         for child, entry in zip(children, plan, strict=True):
@@ -140,8 +158,9 @@ def finish_group(library: Library, actor: Actor, command: IntakeRequest) -> Mult
                 if work is None:
                     raise IntegrityError("missing prepared acquisition bytes")
                 packet = decode_packet(work, entry)
-                receipt = library.save(actor, IntakeRequest(child["id"], command.collection, command.admission, packet),
-                                       acquisition_binding=child["binding"])
+                receipt = yield from library.save_steps(actor,
+                    IntakeRequest(child["id"], command.collection, command.admission, packet),
+                    acquisition_binding=child["binding"])
             results.append(receipt)
     except Exception as exc:
         raise IntegrityError(f"acquisition group incomplete ({len(results)}/{len(children)} outputs); retry the same request ID") from exc

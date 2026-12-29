@@ -23,7 +23,7 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, Validation
 
 from docsrc.acquisition.dispatch import produce, resolve_profile, validate_request
 from docsrc.acquisition.progress import CaptureReport, with_progress
-from docsrc.core import capture_diagnostics
+from docsrc.core import capture_diagnostics, file_work
 from docsrc.acquisition.images import validate_image
 from docsrc.core.capture_history import lookup_keys
 from docsrc.acquisition.network import clean_url, failure_detail
@@ -813,6 +813,7 @@ def _forward_steps(library: Library, actor: Actor, command: IntakeRequest, captu
             raise CoreError(f"retrieval failed before forwarding: {failure_detail(exc)}") from exc
     if not isinstance(packet,DocumentPacket):
         raise IntegrityError("capture forwarding requires one document")
+    yield from file_work.prepare(library, packet)
     # A parallel retry can finish while the current attempt is acquiring.
     if _capture_row(library,actor,capture_id,collection)["delivery_event_id"]:
         return
@@ -865,6 +866,7 @@ def submit_steps(library: Library,actor: Actor,raw: bytes,*,image: bool=False,pr
     if forwarding or combined:
         actor.require(collection,save=True)
     if row is not None:
+        yield from file_work.prepare_receipt(library, actor.id, collection, command.request_id)
         status=capture_status(library,actor,meta["capture_id"],collection)
         if status["items"][0]["processing_state"] in {"registered","needs_review","dismissed"}:
             if status["items"][0]["retention"]=="available":

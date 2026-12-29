@@ -3,12 +3,13 @@ from __future__ import annotations
 
 from .commands import Actor, Conflict, CoreError, IntakeRequest, Receipt, MultiReceipt, StageReceipt
 from .library import Library
+from . import file_work
 from .io_steps import IO, run_inline
 from .models import AcquisitionRequest, AdmissionPolicy, DocumentPacket, DocumentIdentity, fingerprint
 from .retention import require_request, require_cache, require_identity, require_active
 from subprocess import TimeoutExpired
 from docsrc.acquisition.dispatch import MULTI_PROFILES, uses_model_cache, acquisition_cache_key, produce, request_fingerprint, validate_request
-from .acquisition_group import cached_plan, create_group, finish_group, group_row
+from .acquisition_group import cached_plan, create_group_steps, finish_group_steps, group_row
 from docsrc.acquisition.network import failure_detail
 from docsrc.acquisition.progress import with_progress
 
@@ -27,7 +28,14 @@ def acquire_steps(library: Library, actor: Actor, command: IntakeRequest, *, bef
         return (yield from Staging(library).stage_steps(actor,command,allow_eviction=allow_stage_eviction,
             reject_saved=command.admission==AdmissionPolicy.STAGE and not allow_staged_revisions))
     if isinstance(command.input,DocumentPacket):
-        return library.save(actor,command,capture_at=capture_at,archive_forward=archive_forward)
+        actor.require(command.collection, save=True)
+        library.require_promotion_fence(command.collection, actor_id=actor.id, request_id=command.request_id)
+        yield from file_work.prepare_save(library, command.collection, command.input)
+        yield from file_work.prepare_receipt(library, actor.id, command.collection, command.request_id)
+        if before_commit is not None:
+            before_commit()
+        return (yield from library.save_steps(actor,command,capture_at=capture_at,
+            archive_forward=archive_forward,before_commit=before_commit))
     actor.require(command.collection, save=True)
     if command.resave_of is not None and not actor.can_delete:
         raise CoreError("explicit re-save is not authorized")
@@ -38,6 +46,7 @@ def acquire_steps(library: Library, actor: Actor, command: IntakeRequest, *, bef
     request = command.input
     if request.vision_model is not None and not actor.can_use_hosted_vision:
         raise CoreError("hosted vision is not authorized for this actor")
+    yield from file_work.prepare(library, request, roles=())
     profile = validate_request(request)
     multiple = profile in MULTI_PROFILES
     if archive_forward and multiple:
@@ -73,9 +82,11 @@ def acquire_steps(library: Library, actor: Actor, command: IntakeRequest, *, bef
             if prior["binding"] != binding:
                 raise Conflict("request ID already binds different acquisition input")
             if result:
+                yield from file_work.prepare_receipt(library, *args)
                 return library.receipt(actor, command.collection, command.request_id)
             if group_row(library, actor, command) is not None:
-                return finish_group(library, actor, command)
+                yield from file_work.prepare_receipt(library, *args)
+                return (yield from finish_group_steps(library, actor, command))
             if prior["vision_attempted"]:
                 raise CoreError("prior hosted vision attempt has no prepared result; use a new request ID to explicitly authorize another call")
         elif result:
@@ -113,7 +124,11 @@ def acquire_steps(library: Library, actor: Actor, command: IntakeRequest, *, bef
     if multiple and cache_key is not None and not request.reprocess:
         group_cache = cached_plan(library, command.collection, cache_key)
         if group_cache is not None:
-            return create_group(library, actor, command, binding, cached=group_cache)
+            for item in group_cache:
+                yield from file_work.prepare_version(library, item["cached_version"])
+            if before_commit is not None:
+                before_commit()
+            return (yield from create_group_steps(library, actor, command, binding, cached=group_cache))
     if not multiple and cache_key is not None and not request.reprocess and not (resaving or deleted_cache):
         cached = db.execute(
             """SELECT r.version_id,o.observed_namespace,o.observed_external_id
@@ -126,6 +141,10 @@ def acquire_steps(library: Library, actor: Actor, command: IntakeRequest, *, bef
                ORDER BY v.accepted_at DESC, v.id LIMIT 1""", (command.collection, cache_key,request.tweet_caption_language),
         ).fetchone()
         if cached:
+            yield from file_work.prepare_version(library, cached["version_id"])
+            yield from file_work.prepare_save(library, command.collection, tuple(a.data for a in request.observation_assets))
+            if before_commit is not None:
+                before_commit()
             return library.reuse_acquisition(actor, command.collection, command.request_id, binding,
                                              cached["version_id"], DocumentIdentity(cached["observed_namespace"],
                                                                                 cached["observed_external_id"]),
@@ -141,6 +160,9 @@ def acquire_steps(library: Library, actor: Actor, command: IntakeRequest, *, bef
             and request.tweet_video_max_bytes==25*1024*1024 and request.vision_model is None
             and db.execute("SELECT 1 FROM artifacts WHERE version_id=? AND role='legacy_representation'",
                            (existing["current_version_id"],)).fetchone()):
+        yield from file_work.prepare_version(library, existing["current_version_id"])
+        if before_commit is not None:
+            before_commit()
         return library.reuse_acquisition(actor,command.collection,command.request_id,binding,
                                          existing["current_version_id"],hint,observation_assets=request.observation_assets,
                                          archive_forward=archive_forward)
@@ -163,6 +185,8 @@ def acquire_steps(library: Library, actor: Actor, command: IntakeRequest, *, bef
         raise CoreError(f"retrieval or extraction I/O failed before save: {failure_detail(exc)}") from exc
     # The producer has no registry access. Other local writes may have
     # committed during retrieval, so never rely on its pre-I/O snapshot.
+    yield from file_work.prepare_save(library, command.collection, packet, group=multiple)
+    yield from file_work.prepare_receipt(library, *args)
     if progress:
         progress("saving")
     if before_commit is not None:
@@ -185,7 +209,7 @@ def acquire_steps(library: Library, actor: Actor, command: IntakeRequest, *, bef
         return library.receipt(actor,command.collection,command.request_id)
     if multiple and group_row(library,actor,command) is not None:
         library.recover()
-        return finish_group(library,actor,command)
+        return (yield from finish_group_steps(library,actor,command))
     if profile in {"audio", "video"} and final_cache_key != cache_key:
         raise CoreError("configured transcription processor changed before save")
     if profile == "youtube" and request.youtube_audio_fallback:
@@ -201,8 +225,9 @@ def acquire_steps(library: Library, actor: Actor, command: IntakeRequest, *, bef
     if isinstance(packet, tuple):
         if not multiple:
             raise CoreError("unexpected multi-document result")
-        return create_group(library, actor, command, binding, packets=packet)
+        return (yield from create_group_steps(library, actor, command, binding, packets=packet))
     if multiple:
         raise CoreError("expected multi-document acquisition result")
-    return library.save(actor, IntakeRequest(command.request_id, command.collection, command.admission, packet,command.resave_of),
-                        acquisition_binding=binding,capture_at=capture_at,archive_forward=archive_forward)
+    return (yield from library.save_steps(actor,
+        IntakeRequest(command.request_id, command.collection, command.admission, packet,command.resave_of),
+        acquisition_binding=binding,capture_at=capture_at,archive_forward=archive_forward,before_commit=before_commit))

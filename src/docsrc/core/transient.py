@@ -1,6 +1,8 @@
 """Private transient custody. No paths or payloads enter the library tree."""
 from __future__ import annotations
 
+from . import file_work
+
 from datetime import datetime, timedelta, timezone
 from dataclasses import dataclass, replace
 import json
@@ -76,7 +78,7 @@ def verified_manifest(library,row,*,omitted=frozenset()):
         raise IntegrityError("transient payload inventory differs from registered custody")
     for digest,size in expected.items():
         if digest not in omitted:
-            verify(directory/digest,digest,size)
+            file_work.check(directory/digest,digest,size)
     return manifest(row)
 
 
@@ -93,6 +95,13 @@ def reserved_source(db,collection,identity):
 
 
 def recover(library,collection):
+    from .io_steps import run_inline
+    # Opportunistic recovery during a new intake must never wait for a
+    # previous delivery's cleanup. The recurring task drains large payloads.
+    run_inline(recover_steps(library, collection, defer_bulk=True))
+
+
+def recover_steps(library, collection, *, defer_bulk=False):
     """Writing/cleanup intents own only a generated private state directory."""
     require_collection_writable(library.db,collection)
     for row in library.db.execute("""SELECT * FROM delivery_ext_transients
@@ -105,8 +114,22 @@ def recover(library,collection):
                 expected=_stage_entries(json.loads(row["plan"]))
                 if not set(os.listdir(directory))<=set(expected):
                     raise IntegrityError("unregistered transient payload files")
+                batch = file_work.current.get()
+                if batch is not None:
+                    reads = [(directory/name,name,expected[name]) for name in os.listdir(directory)]
+                    if defer_bulk and any(size >= file_work.BULK for _,_,size in reads):
+                        continue
+                    if (yield from file_work.prove(reads)):
+                        require_collection_writable(library.db,collection)
+                        if not library.db.execute("""SELECT 1 FROM delivery_ext_transients
+                                WHERE version_id=? AND collection=? AND state='cleanup' AND plan=?""",
+                                (row["version_id"],collection,row["plan"])).fetchone():
+                            continue
+                        checked_dir(directory)
+                        if not set(os.listdir(directory))<=set(expected):
+                            raise IntegrityError("transient inventory changed during cleanup")
                 for name in os.listdir(directory):
-                    verify(directory/name,name,expected[name])
+                    file_work.check(directory/name,name,expected[name])
                 for name in os.listdir(directory):
                     (directory/name).unlink()
                 fsync_dir(directory)
@@ -287,7 +310,8 @@ def _admit_packets(library,actor,collection,items,*,now=None,candidate_id=None,r
             free=shutil.disk_usage(root if root.exists() else root.parent).free
         else:
             free=usage["free_bytes"]
-        if free<size+FREE_RESERVE:
+        prepared = sum(file_work.prepared_bytes(copy.blobs) for copy in copies)
+        if free<size-prepared+FREE_RESERVE:
             raise StagingCapacityExceeded("Forwarding needs more free disk space on the installation volume.")
         if usage is not None:
             added=size-bytes_released
@@ -381,12 +405,17 @@ def configure(library,actor,collection,revision,grace_seconds,recovery_seconds):
 
 
 def maintain(library,collection,*,now=None):
+    from .io_steps import run_inline
+    return run_inline(maintain_steps(library, collection, now=now))
+
+
+def maintain_steps(library,collection,*,now=None):
     """Only terminal deliveries can lose their transient payloads."""
     from .delivery import expire_due
     require_collection_writable(library.db,collection)
     if library.db.execute("SELECT 1 FROM deletion_operations WHERE collection=? AND status='pending'",(collection,)).fetchone():
         return
-    recover(library,collection)
+    yield from recover_steps(library,collection)
     db=library.db
     instant=now or _now()
     from .admission_classifier import prune_audit
@@ -411,7 +440,7 @@ def maintain(library,collection,*,now=None):
              ON (o.subscription_id,o.event_id)=(d.subscription_id,d.event_id)
              WHERE d.event_id=delivery_ext_transients.event_id AND o.variant='transient'
              AND d.state IN ('pending','leased'))""",(collection,cutoff))
-    recover(library,collection)
+    yield from recover_steps(library,collection)
     if policy["recovery_seconds"] is not None:
         from .staging import Staging
         from .commands import ReviewCommand
@@ -481,6 +510,7 @@ def review_steps(library,actor,collection,candidate_id,revision,request_id,*,dis
         raise ValueError("invalid manual classification override")
     db=library.db
     stage=Staging(library)
+    yield from file_work.prepare_review(stage, collection, candidate_id)
     acquire=ReviewCommand("forward-acquire-"+fingerprint(request_id),candidate_id,revision,"acquire")
     prior=db.execute("SELECT 1 FROM review_requests WHERE actor=? AND collection=? AND id=?",
                      (actor.id,collection,acquire.request_id)).fetchone()
@@ -511,6 +541,14 @@ def review_steps(library,actor,collection,candidate_id,revision,request_id,*,dis
             if reacquire or (timeline and row["retrieval"] in ("unacquired","failed","uncertain")):
                 yield from stage.review_steps(actor,acquire,collection,timeline_media=media,approved_thread=True)
                 revision+=1
+    if disposition=="delivery":
+        row=stage._row(collection,candidate_id)
+        if row["state"]=="promoted":
+            for output in stage._summary(row).get("outputs",[]):
+                yield from file_work.prepare_version(library, output["version_id"])
+        yield from file_work.prepare_review(stage, collection, candidate_id, destination="delivery")
+    require_no_deletion(library.db,collection)
+    require_request(library.db,actor.id,collection,request_id)
     from .delivery import WaitingCapacity
     try:
         return (yield from _review_ready(library,actor,collection,candidate_id,revision,request_id,
@@ -783,6 +821,20 @@ def _review_ready(library,actor,collection,candidate_id,revision,request_id,*,di
             WHERE collection=? AND actor=? AND request_id=?""",
             (_stamp(_now()),json.dumps(wire_document_fields(result),sort_keys=True),json.dumps(effective,sort_keys=True),collection,actor.id,request_id))
     return result
+
+
+def promote_steps(library,actor,collection,version,request_id):
+    from .prepared import decode_packet
+    actor.require(collection,save=True)
+    if not actor.can_review:
+        raise CoreError("transient archival requires owner review")
+    row=library.db.execute("SELECT plan FROM delivery_ext_transients WHERE collection=? AND version_id=? AND state='owned'",
+                           (collection,version)).fetchone()
+    if row and file_work.current.get() is not None:
+        directory = _directory(library, version)
+        yield from file_work.prepare(library, reads=file_work.payload_files(directory,json.loads(row["plan"])), roles=())
+        yield from file_work.prepare_save(library, collection, decode_packet(directory, _packet(row["plan"])))
+    return promote(library,actor,collection,version,request_id)
 
 
 def promote(library,actor,collection,version,request_id):
