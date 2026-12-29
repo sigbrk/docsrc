@@ -6,7 +6,6 @@ writer has merged the response, so an interrupted claim needs no recovery.
 from datetime import datetime
 
 from .base import history_request_id
-from docsrc.acquisition.backend_rates import MAX_WORKERS
 
 HEAD = "head"
 PAGE = "page"
@@ -29,48 +28,64 @@ def at_target(state):
     return bool(newest and before_target(state,{"date":newest}))
 
 
+def entries(state):
+    for page in (state,*state.get("prefetched",())):
+        for entry in page["pending"]:
+            if before_target(state,entry):
+                return
+            yield page,entry
+
+
 def choose_lookup(adapter, state, active, backend, width):
-    """An adapter may prepare an independent read, never a Save or cursor change."""
-    if not hasattr(adapter, "prepare_lookup") or width < 2:
+    """Bound active workers separately from the durable page buffer."""
+    if width < 2 or not hasattr(adapter,"prepare_lookup"):
         return None
-    # Limit retained evidence as well as simultaneous requests. Do not
-    # speculate past another occurrence of an identity on the same page.
-    seen = set()
-    for index, entry in enumerate(state["pending"][:min(width, MAX_WORKERS)]):
-        key = history_request_id(entry)
-        if before_target(state,entry):
-            break
+    seen=set()
+    for index,(page,entry) in enumerate(entries(state)):
         if entry["id"] in seen:
             continue
         seen.add(entry["id"])
+        key=history_request_id(entry)
         if not index or key in active or entry.get("lookup_done"):
             continue
-        task = adapter.prepare_lookup(state, entry, backend)
+        task=adapter.prepare_lookup(state,entry,backend)
         if task:
-            return key, task
+            return key,task
     return None
 
 
-def merge_head(state, latest, original):
-    """Only the head may settle an item. Siblings own their independent bytes."""
-    updates = {history_request_id(e): e for e in latest["pending"]}
-    state["pending"] = [e if history_request_id(e) == original else updates[history_request_id(e)]
-                        for e in state["pending"]]
-    # A lookahead may have paused the job while the head was in flight.
+def merge_head(state, latest, original, baseline):
+    # Preserve siblings that finished while the head was suspended, including
+    # removals. Only the ordered head owns the cursor and the date frontier.
+    head=[e for e in state["pending"] if history_request_id(e)==original]
+    state["pending"]=head+[e for e in latest["pending"] if history_request_id(e)!=original]
+    for key,value in latest["counts"].items():
+        state["counts"][key]=state["counts"].get(key,0)+value-baseline.get(key,0)
     for field in ("prefetched", "prefetch_failed", "recent_pages", "replay_pause", "replay_page", "paused_at",
-                  "pagination_pause"):
+                  "pagination_pause","settled_oldest"):
         if field in latest:
-            state[field] = latest[field]
+            state[field]=latest[field]
 
 
-def accept_lookup(adapter, state, key, result, failure):
-    """Re-find a moving queue entry by durable occurrence, never by index."""
-    entry = next((e for e in state["pending"] if history_request_id(e) == key), None)
-    if entry is None:
+def accept_lookup(adapter,state,key,result,failure,settled=None):
+    for page,entry in entries(state):
+        if history_request_id(entry)!=key:
+            continue
+        if settled:
+            page["pending"].remove(entry)
+            for outcome,count in settled["counts"].items():
+                state["counts"][outcome]=state["counts"].get(outcome,0)+count
+            if settled.get("focal_only"):
+                state["focal_only"]=state.get("focal_only",0)+1
+            page["settled_oldest"]=min(entry["date"],page.get("settled_oldest",entry["date"]),
+                                       key=datetime.fromisoformat)
+        elif result is None:
+            entry["lookup_done"]=True
+        else:
+            adapter.accept_lookup(state,entry,result,failure)
         return
-    if result is None:
-        # The ordinary head path handles retries, pause and skip for this
-        # item. A speculative failure must never skip a different item.
-        entry["lookup_done"] = True
-    else:
-        adapter.accept_lookup(state, entry, result, failure)
+
+
+def advance_frontier(state):
+    if not state["pending"] and (oldest:=state.pop("settled_oldest",None)):
+        state["oldest_at"]=min(oldest,state.get("oldest_at") or oldest,key=datetime.fromisoformat)

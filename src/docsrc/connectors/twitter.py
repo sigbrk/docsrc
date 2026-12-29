@@ -106,7 +106,7 @@ class TwitterSettings(Config):
     # Preserve the billing policy of installations that already store a
     # default verification delay, even when all live sources use FxTwitter.
     verification_scope: Literal["adaptive","all"] = "adaptive"
-    archive_buffer_pages: int = Field(default=3,ge=1,le=3,strict=True)
+    archive_buffer_pages: int = Field(default=5,ge=1,le=10,strict=True)
 
     accounts: list[TwitterAccount] = Field(min_length=1,max_length=100)
     adaptive_polling: bool = True

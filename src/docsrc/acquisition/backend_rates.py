@@ -7,7 +7,7 @@ from uuid import uuid4
 from docsrc.core.commands import IntegrityError
 from docsrc.core.filesystem import fsync_dir, read_regular, write_new
 
-MAX_WORKERS = 4
+MAX_WORKERS = 8
 MAX_HOURLY = 72_000
 _FILE = "backend-rates.json"
 _lock = RLock()

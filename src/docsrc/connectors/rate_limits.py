@@ -35,7 +35,7 @@ class Policy:
 
 DEFAULT = Policy()
 POLICIES = {
-    "twitter": Policy(7200, 10, interval=.5, concurrency=4, initial_retry=300, max_retry=1800,
+    "twitter": Policy(7200, 50, interval=.5, concurrency=4, initial_retry=300, max_retry=1800,
                       legacy_hourly=120),
     "twexapi": Policy(3600 // twex.STARTER_GAP, 10, detect=twex.detected_rates, endpoint_group=twex.endpoint_group),
     "substack": Policy(120, 10, initial_retry=300, max_retry=1800),
@@ -111,6 +111,11 @@ def quota(db, provider, now, *, config=None):
     if defaults.detect or defaults.legacy_hourly:
         config = config or configuration(db, provider, stored=data["requests_per_hour"])
         _convert(data, config["requests_per_hour"])
+        if (provider=="twitter" and data["share_percent"]==10 and
+                not backend_rates.overrides(state_path(db),provider)):
+            # Explicit rate-editor saves always write an override record.
+            repace(data,data["requests_per_hour"]//10,data["requests_per_hour"]//2)
+            data["share_percent"]=50
     if data["window_hour"] < hour:
         data.update(window_hour=hour, archive_attempts=0, live_attempts=0)
     return data
@@ -163,6 +168,12 @@ def _record(db, provider, instance_id, state):
         WHERE instance_id=?""", ('$.rate_limits."' + provider + '"',json.dumps(state),instance_id))
 
 
+def _turn_increment(provider,share):
+    # Fx's high lookup allowance must not take half the scarce live
+    # profile turns. At saturation retain the original 9:1 priority.
+    return min(share,10 if provider=="twitter" else 50)
+
+
 def archive_turn(db, provider, now, *, data=None):
     """An earned turn changes ordering only. Normal reservations still apply."""
     if data is None:
@@ -172,7 +183,7 @@ def archive_turn(db, provider, now, *, data=None):
         return False
     state = _state(db, provider)
     return (state.get("archive_share") == share and
-            state.get("archive_weight", 0) >= 100 - min(share, 50))
+            state.get("archive_weight", 0) >= 100 - _turn_increment(provider,share))
 
 
 def note_start(db, provider, instance_id, now, endpoint, *, archive=False, share=0):
@@ -188,7 +199,7 @@ def note_start(db, provider, instance_id, now, endpoint, *, archive=False, share
             state["archive_share"] = share
             # A high hourly allowance can use idle capacity, but history
             # never preempts two live requests in a row under contention.
-            increment = min(share, 50)
+            increment = _turn_increment(provider,share)
             cost = 100 - increment
             if archive:
                 weight = max(0, weight - cost)

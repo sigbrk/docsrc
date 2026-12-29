@@ -524,7 +524,11 @@ def regular_budget(db,now: datetime,pacing: ProviderPacing,provider: str="twitte
         AND NOT EXISTS (SELECT 1 FROM collection_transfers t WHERE t.collection=i.collection) LIMIT 1""",(provider,)).fetchone()
     if active:
         settings=quota(db,provider,now)
-        capacity=min(settings["requests_per_hour"],int(pacing.page_budget))
+        # Fx lookup traffic shares the hourly allowance, not the much
+        # smaller profile-page budget. Reserve against the correct pool.
+        capacity=settings["requests_per_hour"]
+        if provider!="twitter":
+            capacity=min(capacity,int(pacing.page_budget))
         reserved=capacity*settings["share_percent"]//100
         if reserved:
             return min(pacing.regular_budget,capacity-reserved)

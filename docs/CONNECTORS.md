@@ -3,7 +3,7 @@ Normative adapter contract. See [design](DESIGN.md).
 
 ## 1. Connector scheduling and optional adapters
 
-Each backend gets its own pool of up to four recurring poll workers. A backend supporting archive lookahead also has one worker restricted to listing evidence while the poll workers are occupied. All workers share the backend’s request slots. A watch-list adapter with several services declares `backends` (stable service IDs and display names), `backend_hosts` (request hosts mapped to service IDs), and `backend_selector(config, installation)` (returns a function of account and schedule state). Use `backend_aliases` for settings whose public values differ from service IDs. Archive steps specify their actual service in `quota_provider`. A dynamic backend registers a `Policy.detect` callback returning hourly capacity, concurrency and optional endpoint ceilings. Map live request URLs with `Policy.endpoint_group` and use the same group in `HistoricalStep.endpoint`. Each backend schedules live and historical work independently. Live polling gets the first turn and history gets regular turns during sustained catch-up. Requests can overlap across backends, including within a single watch list. One SQLite writer serializes reservations, receipts and checkpoints.
+Each backend gets its own pool of up to four recurring poll workers, or up to eight for FxTwitter. A backend supporting archive lookahead also has one worker restricted to listing evidence while the poll workers are occupied. All workers share the backend’s request slots. A watch-list adapter with several services declares `backends` (stable service IDs and display names), `backend_hosts` (request hosts mapped to service IDs), and `backend_selector(config, installation)` (returns a function of account and schedule state). Use `backend_aliases` for settings whose public values differ from service IDs. Archive steps specify their actual service in `quota_provider`. A dynamic backend registers a `Policy.detect` callback returning hourly capacity, concurrency and optional endpoint ceilings. Map live request URLs with `Policy.endpoint_group` and use the same group in `HistoricalStep.endpoint`. Each backend schedules live and historical work independently. Live polling gets the first turn and history gets regular turns during sustained catch-up. Requests can overlap across backends, including within a single watch list. One SQLite writer serializes reservations, receipts and checkpoints.
 
 History adapters can opt into same-source concurrency with `prepare_lookup(state, entry, backend)` and `accept_lookup(state, entry, result, failure)`. Prepare an independent read using a private copy of the entry. The writer matches the result to the original listing occurrence by request ID. Only ordered processing at the front of the queue can settle an item, advance the active page, or perform admission and Save. An adapter with page lookahead also declares `prefetch_backend` and supplies `prefetch(state)`. Only one continuation request can own the page cursor at a time.
 
@@ -489,10 +489,16 @@ The service can fetch threads and statuses for different posts from the same
 author concurrently. Each post follows its own chain of parent requests in order.
 **Telemetry → Edit request limit → Concurrent requests** bounds the work across
 all authors on that backend. Setting it to one serializes that backend.
+FxTwitter defaults to four workers and a 50% hourly archive allocation.
+Under contention at least nine out of ten FxTwitter turns go to live polls.
+Explicit quota overrides remain in effect. On the author card, **Historical
+archive** shows posts settled and provider requests reserved over the last
+60 seconds, active workers and current work or wait reason. These live
+counters reset on service restart. Cumulative archive counts persist.
 During timeline or dated search archival, Docsrc can use spare TwexAPI slots to
-buffer two more pages behind the active page. Each page respects the connector byte
+buffer upcoming pages behind the active page. Each page respects the connector byte
 budget. **Hybrid page buffer** (`archive_buffer_pages`) sets the total
-from 1 to 3 pages, including the active page. Choose 1 to disable lookahead
+from 1 to 10 pages, including the active page. New configurations default to five pages. Existing values remain in effect. Choose 1 to disable lookahead
 while keeping free lookups. In **Archive checkpoints**, **Pages buffered** counts
 extra timeline pages. **TwexAPI search** counts the active and buffered pages
 together and reports its own availability separately from thread lookup waits.
@@ -504,8 +510,12 @@ and **Page buffered** when a page is checkpointed. Archive saves and classificat
 wait for the live batch to finish. Lookahead stops when buffered data reaches
 8 MiB or the connector byte budget, whichever is smaller. Fetching ahead spends
 credits before documents are saved. Pause and restart retain this private
-queue. Normal processing freezes each page’s admission rules. The next
-page is processed only after the current page settles. Live polls and date
+queue. Normal processing freezes each page’s admission rules. Independent
+posts across buffered pages can finish before a slow thread. Their receipts
+and remaining work survive restart. Coverage advances in listing order.
+An interrupted request whose response never reached the checkpoint may
+be charged again by the provider. Historical post lookups use the per-post
+byte budget and shared rate limits without a per-poll request count cutoff. Live polls and date
 recovery do not fetch ahead. Saving connector settings does not require a
 restart.
 
@@ -593,9 +603,9 @@ The failed page and the new query can both cost credits. See **Timeline
 coverage → Archive checkpoints → Last automatic retry** for the exact range
 with an exclusive end. Coverage advances only after the window settles.
 
-Only one automatic narrowing is allowed per original window. This prevents
-a cursor loop from repeatedly authorizing new searches. If the accepted page
-does not establish a safe, smaller range or the new search loops again, the
+Automatic narrowing can repeat while each retry moves the exclusive end
+strictly earlier. If the accepted page does not establish a safe, smaller
+range, the
 archive stays paused after processing its buffer. **Resume archive** retries
 the saved position with duplicate detection still active. A repeated page
 alone does not prove the cursor is corrupt.
@@ -1298,7 +1308,7 @@ Open an error from **Live polling**, **Recent polls**, the activity chart or a s
 
 The poll timeline links to the existing owner-only HTTP record. The service keeps at most 256 HTTP records per connector for up to 24 hours. An unresolved archive failure remains visible after its response expires. Error previews are limited to 16 KiB each, with request secrets, cursors and credential fields redacted. The inspector supports JSON and plain-text FxTwitter errors. It reports when the body is empty, too large or unsuitable for preview. No additional provider request is made when opening a failure.
 
-- Live polling takes the first slot. When both queues stay busy, each backend uses its archive share to give history regular turns. With the default 10% share, nine live requests earn one historical request. At 25% it takes three live requests. At 50% and above the queues alternate while both are ready. Higher shares still raise the hourly archive allowance. An earned turn cannot override provider pacing, cooldowns, hourly limits or a busy source. If history is blocked, other eligible live work continues. The default 10% historical share allocates 12 requests/hour for Substack and 720 for FxTwitter. TwexAPI has a separate plan-based cutoff and 10% historical share. Each archive listing, public preview verification and subscriber-body request consumes one reservation, including failed attempts. Request counts and spacing survive restarts. Live requests can continue after history exhausts its share until the combined hourly limit is reached. Substack archive listing requests use the provider’s default page size. Docsrc keeps the remaining rows from each page until the configured item budget allows processing them. A zero share suspends historical network requests. HTTP 429 (including FxTwitter's embedded JSON rate-limit response) applies a shared cooldown to both lanes. Transient archive failures retry with bounded backoff independently of the live interval; quota edits preserve attempts, update spacing and re-evaluate quota-dependent retries.
+- Live polling takes the first slot. When both queues stay busy, each backend uses its archive share to give history regular turns. FxTwitter caps contested archive turns at 10% so nine live requests earn one historical request at the default allocation. For other providers, at 25% it takes three live requests. At 50% and above the queues alternate while both are ready. Higher shares still raise the hourly archive allowance. An earned turn cannot override provider pacing, cooldowns, hourly limits or a busy source. If history is blocked, other eligible live work continues. The default historical share allocates 12 requests/hour for Substack (10%) and 3,600 for FxTwitter (50%). TwexAPI has a separate plan-based cutoff and 10% historical share. Each archive listing, public preview verification and subscriber-body request consumes one reservation, including failed attempts. Request counts and spacing survive restarts. Live requests can continue after history exhausts its share until the combined hourly limit is reached. Substack archive listing requests use the provider’s default page size. Docsrc keeps the remaining rows from each page until the configured item budget allows processing them. A zero share suspends historical network requests. HTTP 429 (including FxTwitter's embedded JSON rate-limit response) applies a shared cooldown to both lanes. Transient archive failures retry with bounded backoff independently of the live interval; quota edits preserve attempts, update spacing and re-evaluate quota-dependent retries.
 - Listing uses the publication's unofficial archive API, with the scoped session only when Subscriber retrieval is enabled; article retrieval uses the existing same-publication validation, byte/item/time limits and subscriber cookie rules. Only full-body-corroborated articles are admitted, with truthful partial coverage. Enable Subscriber retrieval for gated posts; otherwise those entries are skipped, not saved as previews. An invalid or unverified subscriber response pauses the job; update the cookie or check the browser, then resume. No separate credentials or cookie configuration.
 - Substack pagination follows the cursor returned by the archive API. Earlier page limits are ignored. Resume a paused archive to continue from the saved cursor. If the archive pauses because pagination stops advancing or the checkpoint is from the older offset API, cancel the job and start **Archive history** again. The new job reuses verified articles already in the library. Completion means the archive traversed the provider’s available article listing.
 - Archive-only imports use the normal local Save path without admission classification, staging or downstream offers (including later subscription backfill). Matching existing saved RSS previews are upgraded via verified publication URL and feed-record evidence. Verified previously acquired article bodies are reused, not downgraded. Existing clips with unrelated identities are not merged automatically. Verified archived article aliases appear in the publication’s Library source filter even without a live receipt. Unchanged articles are not re-delivered merely because a public preview changes; verified body and provider-metadata revisions can enter normal live monitoring after checking their native ID. Public-only Substack RSS revalidates changed previously acquired articles anonymously (within the live request budget); gated responses are skipped without cookies or replacing the saved full body. Existing staged material is not silently consumed. No delivery already offered by live monitoring is retracted.

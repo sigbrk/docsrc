@@ -77,7 +77,7 @@ def remote_media_link(url: str, *, preview: bool = False) -> str:
 
 
 def _bounded_transport(remaining_bytes: int = MAX_PACKET_BYTES - 8 * 1024 * 1024, *,
-                       media_limit: int = MAX_ARTIFACT_BYTES, request_transport=None,
+                       media_limit: int = MAX_ARTIFACT_BYTES, request_transport=None, replay=False,
                        media_cache: TweetMediaCache | None = None):
     started = time.monotonic()
     remaining = remaining_bytes
@@ -95,9 +95,10 @@ def _bounded_transport(remaining_bytes: int = MAX_PACKET_BYTES - 8 * 1024 * 1024
         else:
             if rate_limit is not None:
                 raise rate_limit
-            if requests >= MAX_REQUESTS or time.monotonic() - started > 120:
+            if (requests >= MAX_REQUESTS and (media or not replay)) or time.monotonic() - started > 120:
                 raise CoreError("tweet acquisition budget exhausted")
-            requests += 1
+            if media or not replay:
+                requests += 1
             try:
                 report("media" if media else "acquiring")
                 data=(request_transport or live_http)(url,media=media,retries=retries,limit=cap)
@@ -132,7 +133,8 @@ def tweet(locator: str, *, record: Artifact | None = None, include_thread: bool 
         transport = _bounded_transport(attachment_budget(packet_cap), media_limit=video_max_bytes,
                                        request_transport=request_transport,media_cache=media_cache)
     else:
-        transport = _bounded_transport(request_transport=request_transport,media_cache=media_cache)
+        transport = _bounded_transport(request_transport=request_transport,media_cache=media_cache,
+                                       replay=paced_replay and request_transport is not None)
     media: dict[str,Artifact]={}
 
     def archive(data: bytes, extension: str) -> str:

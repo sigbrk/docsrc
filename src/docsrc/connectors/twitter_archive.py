@@ -129,8 +129,8 @@ def _retry_until(state):
             or page.get("next_cursor_id")!=fingerprint(cursor)[:16]):
         return None
     begin,end=(datetime.fromisoformat(run.get("window_"+k,run[k])) for k in ("begin","end"))
-    if (state.get("narrowed_search",{}).get("begin")==begin.isoformat()
-            or page.get("window_begin")!=begin.isoformat() or page.get("window_end")!=end.isoformat()):
+    # Every retry must move the exclusive end strictly backwards.
+    if (page.get("window_begin")!=begin.isoformat() or page.get("window_end")!=end.isoformat()):
         return None
     # Older paused jobs may have lost the rejection details during a concurrent
     # lookup. The retained page still binds the cursor to the original query.
@@ -147,7 +147,8 @@ def _retry_until(state):
 
 def settle_pagination(state,now):
     """Stop new listings on a loop. Keep the intake lane alive until the paid queue settles."""
-    if "pagination_pause" not in state:
+    if "pagination_pause" not in state or (state.get("narrowed_search") and
+            not state["pagination_pause"].get("retry_until") and _retry_until(state)):
         state["pagination_pause"]={"at":state.get("paused_at") or now,"retry_until":_retry_until(state)}
     if state["pending"] or state.get("prefetched"):
         return "running"
@@ -461,8 +462,14 @@ class TwitterHistory:
 
     def prepare_lookup(self,state,entry,backend):
         # Reuse the producer to discover the exact next URL and request budget.
-        # A probe cannot acquire media, save a post or mutate the main queue.
+        # Render off the writer. Only the writer can admit a finished packet.
         if entry.get("repost") and not self.account.include_reposts:
+            return None
+        if state.get("check_profile") or entry.get("lookup_fallback"):
+            return None
+        if not self.account.include_thread and (entry.get("next_request") or entry.get("responses")):
+            # The ordered worker owns changes to retained thread evidence
+            # when the operator switches a running archive to focal-only.
             return None
         isolated={**state,"pending":[entry.copy()],"counts":state["counts"].copy()}
         for key in ("retry_fx","fallback_reason","quota_route"):
@@ -473,7 +480,7 @@ class TwitterHistory:
         if not entry.get("next_request") and backend!=provider:
             return None
         try:
-            task=self.prepare(isolated,probe=True)
+            task=self.prepare(isolated)
         except (PollBudgetExceeded,TwitterArchiveError,ValueError):
             # Let ordered processing expose this item's repair or skip action.
             return None
@@ -581,7 +588,7 @@ class TwitterHistory:
         search_window(state,datetime.fromisoformat(end))
         return None
 
-    def prepare(self,state,*,probe=False):
+    def prepare(self,state):
         if state.get("check_profile"):
             # A separate reserved step keeps one request per history slice.
             def check():
@@ -598,7 +605,7 @@ class TwitterHistory:
             if not page.get("search"):
                 _link_listing(state.get("last_page"),page.get("last_page"))
             state["last_page"]=page.get("last_page")
-            for key in ("pending","cursor","seen","pages","exhausted","admission_plan","empty_probe"):
+            for key in ("pending","cursor","seen","pages","exhausted","admission_plan","empty_probe","settled_oldest"):
                 if key in page:
                     state[key]=page[key]
             if run:=page.get("search"):
@@ -716,8 +723,6 @@ class TwitterHistory:
         entry["lookup_thread"]=self.account.include_thread
         responses=entry.get("responses",{})
         if need:=entry.get("next_request"):
-            if len(responses)>=self.definition.budget.requests:
-                raise PollBudgetExceeded("Historical tweet request limit reached. Increase the connector request budget and resume.")
             used=sum(r.get("size",0) for r in responses.values())
             cap=min(need["limit"],self.definition.budget.bytes-used,artifact_limit() or need["limit"])
             if cap<1:
@@ -783,8 +788,6 @@ class TwitterHistory:
             # No media/CDN or caption request spends an FxTwitter API slot.
             def transport(url,*,media=False,retries=2,limit=None):
                 if media:
-                    if probe:
-                        raise TweetRequestNeeded("",0)
                     return live_http(url,media=True,retries=retries,limit=limit)
                 live_check_http_url(url)
                 response=responses.get(url)
@@ -797,8 +800,6 @@ class TwitterHistory:
             try:
                 packet=produce(request,tweet_transport=transport,tweet_replay=True)
             except TweetRequestNeeded as need:
-                if probe and (not need.url or urlsplit(need.url).hostname=="publish.twitter.com"):
-                    return ("ready",None)
                 if request.tweet_thread and urlsplit(need.url).hostname=="publish.twitter.com":
                     # FxTwitter could not supply the focal/thread response.
                     # Unlike arbitrary URL acquisition, history already has
@@ -822,8 +823,6 @@ class TwitterHistory:
                     or packet.metadata.published_at is None
                     or datetime.fromisoformat(packet.metadata.published_at)!=datetime.fromisoformat(entry["date"]).replace(microsecond=0)):
                 return ("invalid",None)
-            if probe:
-                return ("ready",None)
             return ("focal_packet" if focal_only else "packet",packet)
         # The render that discovers the first URL must be runnable even if
         # TwexAPI is occupied with the next page.

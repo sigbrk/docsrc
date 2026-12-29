@@ -55,7 +55,8 @@ def backend_workers(service):
     # One listing-only worker can use a free provider slot while the live
     # worker is doing intake on another provider. Network concurrency is
     # still enforced at the shared request slot, including paid fallbacks.
-    return range(MAX_WORKERS + int(service in archive.PREFETCH_PROVIDERS))
+    width=MAX_WORKERS if service=="twitter" else 4
+    return (*range(width),MAX_WORKERS) if service in archive.PREFETCH_PROVIDERS else range(width)
 
 
 def backend_ready(service, index, width, active):
@@ -517,6 +518,10 @@ def serve(state: Path,port: int=8765, *, lan: str | None=None, authentication: s
                     # work due. Wake at that deadline instead of rounding to 1s.
                     instant=scheduler.clock()
                     gate=rate_limits.live_gate(db,backend,instant)
+                    if backend=="twitter" and scheduler.archives.flights:
+                        slot=archive.quota_view(db,backend,instant,endpoint="lookup")["available_at"]
+                        if gate<=instant.isoformat() and slot>instant.isoformat():
+                            gate=slot
                     delay=(datetime.fromisoformat(gate)-instant).total_seconds()
                     return min(1,delay) if delay>0 else 1
                 except LeaseLost:
@@ -585,6 +590,11 @@ def serve(state: Path,port: int=8765, *, lan: str | None=None, authentication: s
                                 next_run[lane]=now+1
                                 if lane in backend_slots and not error and job.result() is not None:
                                     next_run[lane]=now+job.result()
+                                    if job.result()==0 and backend_slots[lane][0] in ("twitter","twexapi"):
+                                        # A new page or settled post may unblock either hybrid lane.
+                                        for peer,(service,_) in backend_slots.items():
+                                            if service in ("twitter","twexapi") and peer not in running:
+                                                next_run[peer]=now
                         elif now>=next_run[lane]:
                             if lane in backend_slots:
                                 service,index=backend_slots[lane]

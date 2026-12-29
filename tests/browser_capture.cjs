@@ -1557,7 +1557,11 @@ async function assertArchiveHttpInspector(page,publication){
       assert.equal(await catchup.getAttribute("aria-valuetext"),"2 extra pages");
       await catchup.press("End");
       await defaults.getByLabel("Custom catch-up pages").fill("37");
-      await card.getByRole("slider",{name:/Hybrid page buffer/}).press("ArrowLeft");
+      const pageBuffer=card.getByRole("slider",{name:/Hybrid page buffer/});
+      await pageBuffer.press("End");
+      assert.equal(await pageBuffer.getAttribute("aria-valuetext"),"10 pages");
+      await pageBuffer.press("Home");
+      await pageBuffer.press("ArrowRight");
       const queued=await page.evaluate(()=>{
         const at="2026-01-01T07:00:18Z";
         return livePollView({enabled:true,definition:{kind:"twitter"},status_at:at},

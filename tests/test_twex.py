@@ -1251,7 +1251,7 @@ class TwexTest(unittest.TestCase):
 
     def dated_archive_during_live(self,*,hybrid):
         item=self.s.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",settings={
-            "backend":"fxtwitter","hybrid_threads":hybrid,"accounts":[{"author_url":"https://x.com/Fixture",
+            "backend":"fxtwitter","hybrid_threads":hybrid,"archive_buffer_pages":3,"accounts":[{"author_url":"https://x.com/Fixture",
             "include_thread":hybrid,"initial_archive":{"begin":archive.stamp(NOW-timedelta(days=1))}}]}))
         self.s.control(LOCAL_OWNER,item["id"],item["revision"],enabled=True)
         self.now+=timedelta(minutes=30)
@@ -1443,18 +1443,18 @@ class TwexTest(unittest.TestCase):
             self.assertEqual(job["search"]["estimated_credits"],105)
             self.assertEqual(job["searched_to"],archive.stamp(NOW-timedelta(days=2)))
 
-    def test_dated_buffer_looping_cursor_retains_new_posts_and_narrows_only_once(self):
+    def test_dated_buffer_looping_cursor_retains_new_posts_and_narrows_while_progressing(self):
         self.start_buffered_search(days=1)
         requests=[]
         def read(url,*args,**kw):
             self.assertEqual(url,twex.SEARCH)
             requests.append(kw["json_body"])
             i=len(requests)
-            row=dict(tweet(str(80+i)),created_at=(NOW-timedelta(hours=i)).isoformat())
+            row=dict(tweet(str(80+i)),created_at=(NOW-timedelta(hours=min(i,5))).isoformat())
             return json.dumps({"data":[row],"has_next_page":True,"next_cursor":"same"}).encode()
         def thread(url,*_):
             sid=url.split("/")[-1].split("?")[0]
-            post=node(sid,date=NOW-timedelta(hours=int(sid)-80))
+            post=node(sid,date=NOW-timedelta(hours=min(int(sid)-80,5)))
             return json.dumps({"code":200,"status":post,"thread":[post]}).encode()
         self.s.get=thread
         with patch.object(twex.network,"fetch",read):
@@ -1466,9 +1466,9 @@ class TwexTest(unittest.TestCase):
                 job=self.archive_slice()
                 if job["status"]=="paused":break
             self.assertEqual(job["status"],"paused")
-            self.assertEqual(job["counts"]["saved"],4)
-            self.assertEqual(job["search"]["estimated_credits"],60)
-            self.assertEqual([r.get("next_cursor") for r in requests],[None,"same",None,"same"])
+            self.assertEqual(job["counts"]["saved"],8)
+            self.assertEqual(job["search"]["estimated_credits"],120)
+            self.assertEqual([r.get("next_cursor") for r in requests],[None,"same"]*4)
             self.assertEqual(job["replay_pause"],"cursor_loop")
             self.assertIsNone(job["pagination_pause"]["retry_until"])
             self.assertIsNone(job["searched_to"])
@@ -1524,6 +1524,13 @@ class TwexTest(unittest.TestCase):
                 self.assertEqual(state()["cursor"],"twexapi:first-day")
                 self.assertTrue(all(p["pending"][0]["admission"] for p in state()["prefetched"]))
                 self.assertEqual(state()["prefetched"][1]["search_until"],state()["search_since"])
+                for _ in range(6):
+                    job=self.archive_slice("twitter")
+                self.assertEqual(job["counts"]["staged"],2)
+                self.assertEqual(job["throughput"]["workers"],1)
+                self.assertGreater(job["throughput"]["posts"],0)
+                self.assertIsNone(job["searched_to"])
+                self.assertIsNone(job["oldest_at"])
                 with self.assertRaises(StopIteration):
                     active.send(request.work())
             finally:
@@ -1539,7 +1546,7 @@ class TwexTest(unittest.TestCase):
                     break
             self.assertEqual(job["status"],"completed",job)
             self.assertEqual(job["counts"]["staged"],4)
-            self.assertEqual(lookups,list(dates))
+            self.assertEqual(lookups,["81","82","80","83"])
             self.assertEqual(len(requests),4)
             self.assertEqual(job["search"]["estimated_credits"],60)
             self.assertEqual(job["searched_to"],archive.stamp(NOW-timedelta(days=3)))
@@ -2263,7 +2270,7 @@ class TwexTest(unittest.TestCase):
         for t in (0,5,6,7,11,18):
             job=self.step(t)
         self.assertEqual(job["last_backend"],"twexapi")
-        self.assertEqual(job["wait"],{"backend":"fxtwitter","reason":"archive_pacing",
+        self.assertEqual(job["wait"],{"backend":"fxtwitter","reason":"archive_pacing","endpoint":"lookup",
                                       "until":archive.stamp(self.now+timedelta(seconds=18))})
         run=self.s.live_polls.view("reference",item["generation"])[0]
         self.assertEqual(run["quota_provider"],"twitter")
@@ -2702,7 +2709,9 @@ class TwexTest(unittest.TestCase):
             raise HTTPError(url,403,"Unavailable",{},None)
         self.s.get=denied
         paid=self.poll()["authors"][0]
-        self.assertEqual(self.calls,[twex.BALANCE,twex.PAGE])
+        # The denied profile already triggered a privacy recheck. The
+        # immediate fallback spends only the timeline request.
+        self.assertEqual(self.calls,[twex.PAGE])
         self.assertEqual(paid["routing"]["fallbacks"],1)
         self.assertEqual(paid["effective_backend"],"twexapi")
         self.assertIsNone(paid["verify_since"])
@@ -4119,6 +4128,16 @@ class TwexTest(unittest.TestCase):
                 self.assertEqual(state()["last_page"]["number"],1)
                 self.assertEqual([p["last_page"]["number"] for p in state()["prefetched"]],[2,3])
                 self.assertTrue(state()["pending"][1]["responses"])
+                # Finish the second item and both buffered pages while the
+                # first thread is blocked. The listing frontier must not move.
+                for _ in range(7):
+                    other=launch("twitter","twitter:1")
+                    pump(other.done)
+                    other.result()
+                self.assertEqual(state()["counts"]["saved"],3)
+                self.assertEqual(state()["pages"],1)
+                self.assertEqual([len(p["pending"]) for p in state()["prefetched"]],[0,0])
+                self.assertEqual(len(state()["pending"]),1)
             finally:
                 release.set()
                 # Close without another ordinary scheduler turn.
@@ -4196,7 +4215,7 @@ class TwexTest(unittest.TestCase):
         self.assertTrue(job["has_cursor"])
 
     def test_hybrid_queue_survives_restart_and_preserves_both_cursors(self):
-        item=self.s.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",settings={"backend":"twexapi",
+        item=self.s.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",settings={"backend":"twexapi","archive_buffer_pages":3,
             "hybrid_threads":True,"accounts":[{"author_url":"https://x.com/Fixture","enabled":False,"media":"none"}]}))
         item=self.s.control(LOCAL_OWNER,item["id"],item["revision"],enabled=True)
         self.s.archives.control(LOCAL_OWNER,item["id"],"https://x.com/Fixture","archive_start",

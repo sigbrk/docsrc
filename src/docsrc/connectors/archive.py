@@ -6,6 +6,7 @@ Credentials are never persisted there.
 """
 from __future__ import annotations
 
+from collections import Counter, deque
 from datetime import datetime, timedelta, timezone
 import json
 import time
@@ -158,6 +159,7 @@ def prune_checkpoint(state, kind, source_key, excluded):
     oldest = min((entry["date"] for entry in removed), key=datetime.fromisoformat)
     if not state.get("oldest_at") or datetime.fromisoformat(oldest) < datetime.fromisoformat(state["oldest_at"]):
         state["oldest_at"] = oldest
+    pipeline.advance_frontier(state)
     return True, focal_removed
 
 
@@ -372,7 +374,7 @@ def set_quota(db, provider, now, requests_per_hour, share_percent, *, concurrenc
         return value is None or type(value) is int and 1 <= value <= maximum
     if (provider not in backend_lanes() or (provider not in QUOTA_PROVIDERS and share_percent)
             or not valid(requests_per_hour, backend_rates.MAX_HOURLY)
-            or not valid(concurrency, backend_rates.MAX_WORKERS)
+            or not valid(concurrency, backend_rates.MAX_WORKERS if provider=='twitter' else 4)
             or type(share_percent) is not int or not 0 <= share_percent <= 100):
         raise ValueError("Invalid request capacity, concurrency or archive share.")
     old = quota_view(db, provider, now)
@@ -430,6 +432,25 @@ class ArchiveManager:
         self.clock = scheduler.clock
         self.flights = {}  # writer-only claims, never persisted as progress
         self.active_rows = {}  # borrowed by the writer to extend a running scan
+
+        self.activity=deque()
+        self.rates=Counter()
+
+    def _activity(self,job,now,event=None):
+        # Rolling minute of work in this service process. No post data retained.
+        while self.activity and self.activity[0][0]<=now-timedelta(minutes=1):
+            _,key=self.activity.popleft()
+            self.rates[key]-=1
+            if not self.rates[key]:
+                del self.rates[key]
+        if event:
+            key=(job,event)
+            self.activity.append((now,key))
+            self.rates[key]+=1
+            return
+        slots=next((slots for k,slots in self.flights.items() if k[0]==job),{})
+        return dict(posts=self.rates[job,"post"],requests=self.rates[job,"request"],
+                    workers=len(slots),listing=pipeline.PAGE in slots)
 
     def row(self, instance_id, source_key):
         return self.db.execute("SELECT * FROM connector_archives WHERE instance_id=? AND source_key=?",
@@ -796,10 +817,14 @@ class ArchiveManager:
             if isinstance(capacity,str):  # Older checkpoints stored only a flag.
                 blocking["capacity"]=json.loads(capacity)
         self._search_buffer(instance_id,fields,config,account,budget,now,blocking)
+        if instance_id.endswith("-twitter"):
+            fields["throughput"]=self._activity(row["job_id"],now)
         error=current_http_reference(json.loads(row["last_error"]),now) if row["last_error"] else None
         if (error and error.get("code")=="budget_exceeded" and
                 (error.get("detail") or "").startswith(("Archive page limit reached (","Historical publication page limit reached."))):
             error={**error,"code":"legacy_archive_limit","detail":"Resume archive to continue from the saved cursor."}
+        if error and error.get("code")=="budget_exceeded" and (error.get("detail") or "").startswith("Historical tweet request limit reached."):
+            error={**error,"code":"legacy_lookup_limit","detail":"Resume archive to continue with the saved responses."}
         return {**fields, "counts":json.loads(row["counts"]),
                 "last_error":error,
                 "waiting_for_quota":bool(row["waiting_for_quota"]),
@@ -1092,16 +1117,19 @@ class ArchiveManager:
                         state["recent_pages"]=[s for s in state.get("recent_pages",[]) if not s.endswith(":"+signature)]
                     for field in ("balance_checked","retry_fx","fallback_scan","cursor_restarted"):
                         state.pop(field,None)
-                if action in {"archive_skip","archive_cancel"} and state.get("admission_plan"):
-                    affected=state["pending"][:1] if action=="archive_skip" else state["pending"]
-                    classifier.cancel_pending(self.db,definition.collection,"connector-"+generation,self.clock(),
-                        request_ids=[entry["admission"]["request_id"] for entry in affected if entry.get("admission")])
+                if action in {"archive_skip","archive_cancel"}:
+                    affected=state["pending"][:1] if action=="archive_skip" else [
+                        e for p in (state,*state.get("prefetched",())) for e in p["pending"]]
+                    ids=[entry["admission"]["request_id"] for entry in affected if entry.get("admission")]
+                    if ids:
+                        classifier.cancel_pending(self.db,definition.collection,"connector-"+generation,self.clock(),request_ids=ids)
                 if action=="archive_skip":
                     if not state["pending"] or not state.get("last_error"):
                         raise Conflict("Only a failed pending post can be skipped.")
                     if self._has_intake(instance_id,row["job_id"],state["pending"][0]):
                         raise Conflict("This post has a saved or pending intake. Resolve the intake or identity conflict and resume instead of skipping it.")
                     entry=state["pending"].pop(0)
+                    pipeline.advance_frontier(state)
                     state["counts"]["skipped"]+=1
                     state["skipped_failed"]=state.get("skipped_failed",0)+1
                     oldest=state.get("oldest_at")
@@ -1173,7 +1201,7 @@ class ArchiveManager:
         twitter_freshness.add_history(member.setdefault("freshness",{}),adapter.sample_times)
         self.db.execute("UPDATE connector_runtime SET counts=? WHERE instance_id=?",(encoded(root),row["instance_id"]))
 
-    def _background(self, row, adapter, slot, result, live, error=None):
+    def _background(self, row, adapter, slot, result, live, error=None, settled=None):
         # No writer suspension between re-reading the checkpoint and committing.
         current=self.row(row["instance_id"],row["source_key"])
         latest=json.loads(current["state"])
@@ -1183,7 +1211,9 @@ class ArchiveManager:
             else:
                 adapter.accept(latest,result)
         else:
-            pipeline.accept_lookup(adapter,latest,slot,result,live.last_failure)
+            pipeline.accept_lookup(adapter,latest,slot,result,live.last_failure,settled)
+            if settled:
+                self._activity(row["job_id"],self.clock(),"post")
         latest["last_step_at"]=stamp(self.clock())
         status=current["status"]
         prior_retry=latest.get("narrowed_search")
@@ -1312,7 +1342,9 @@ class ArchiveManager:
             publication=archive_account(publication,json.loads(candidate["options"] or "{}"))
             lookahead=(definition.kind=="twitter" and backend=="twexapi" and config.hybrid(publication)
                        and candidate["quota_provider"]=="twitter")
-            if candidate["status"]=="running" and candidate["due_at"]>current and not lookahead:
+            free_work=(definition.kind=="twitter" and backend=="twitter" and config.hybrid(publication)
+                       and candidate["quota_provider"]=="twexapi" and candidate["quota_wait"])
+            if candidate["status"]=="running" and candidate["due_at"]>current and not (lookahead or free_work):
                 if not candidate["quota_wait"]:
                     continue
                 provider=candidate["quota_provider"]
@@ -1364,6 +1396,8 @@ class ArchiveManager:
             prior_credits=paid_run["estimated_credits"] if paid_run else 0
             parallel=hasattr(HISTORY_ADAPTERS[definition.kind],"prepare_lookup")
             original=history_request_id(state["pending"][0]) if parallel and state["pending"] else None
+            baseline=state["counts"].copy()
+            prior_focal=state.get("focal_only",0)
             if active and (not backend or not original):
                 continue
             if not active and definition.kind=="twitter" and not state.get("joined") and not state.get("search_until"):
@@ -1425,11 +1459,18 @@ class ArchiveManager:
                             continue
                     if ahead:
                         key,task=pipeline.PAGE,ahead
-                    elif pipeline.HEAD in active or original in active:
+                    elif pipeline.HEAD in active or original in active or (
+                            free_work and original and candidate["due_at"]>current
+                            and state["pending"][0].get("next_request",{}).get("paid_retry")):
                         choice=pipeline.choose_lookup(adapter,state,active,backend,width)
                         if not choice:
                             continue
                         key,task=choice
+                        page,entry=next((p,e) for p,e in pipeline.entries(state) if history_request_id(e)==key)
+                        if (entry.get("admission") and not check_capacity and
+                                needs_staging(self.db,row,{**page,"pending":[entry]},definition,publication)
+                                and Staging(self.library).capacity(actor,scope)["backpressure"]):
+                            continue
                     else:
                         phase="preparation"
                         key,task=pipeline.HEAD,adapter.prepare(state)
@@ -1476,6 +1517,7 @@ class ArchiveManager:
                                         fallback_reason=state.get("fallback_reason"),fallback_error=fallback)
                             continue
                         if task.provider_request and definition.kind=="twitter":
+                            self._activity(row["job_id"],at,"request")
                             state["last_backend"]="twexapi" if provider=="twexapi" else "fxtwitter"
                             state["quota_provider"]=provider
                         # Bounded provider requests or shared producer rendering
@@ -1536,7 +1578,18 @@ class ArchiveManager:
                             state["options"]=row["updated_options"]
                         live.step("archive_process")
                         if slot!=pipeline.HEAD:
-                            return self._background(row,adapter,slot,result,live)
+                            settled=None
+                            if slot!=pipeline.PAGE and result[0] in ("packet","focal_packet"):
+                                settled={**page,"pending":[entry],"counts":{},"focal_only":0}
+                                phase="request"  # failures retry in order, never skip a sibling
+                                if entry.get("admission"):
+                                    yield from self.scheduler.admit_recovered(row,settled,adapter,result,live,mutate)
+                                else:
+                                    adapter.accept(settled,result)
+                                if not self.matches(row,background=True):
+                                    return None
+                                phase="archive_process"
+                            return self._background(row,adapter,slot,result,live,settled=settled)
                         if paid_run and task.provider_request and provider=="twexapi" and result[0]=="response":
                             paid_run["estimated_credits"]+=5
                         if (result[0] in ("packet","focal_packet") and state["pending"]
@@ -1643,11 +1696,16 @@ class ArchiveManager:
                         state["options"]=row["updated_options"]
                     if original:
                         latest=json.loads(self.row(row["instance_id"],row["source_key"])["state"])
-                        pipeline.merge_head(state,latest,original)
+                        if state["counts"]!=baseline:
+                            self._activity(row["job_id"],self.clock(),"post")
+                        pipeline.merge_head(state,latest,original,baseline)
+                        if "focal_only" in latest:
+                            state["focal_only"]=state.get("focal_only",0)+latest["focal_only"]-prior_focal
                         if paid_run:
                             paid_run["estimated_credits"]+=(latest.get("recovery") or latest["search"])["estimated_credits"]-prior_credits
                             if state.get("search"):
                                 paid_run["scanned"]=latest["search"]["scanned"]
+                    pipeline.advance_frontier(state)
                     state["last_step_at"]=stamp(self.clock())
                     pagination={}
                     if state.get("replay_pause") and not failure:

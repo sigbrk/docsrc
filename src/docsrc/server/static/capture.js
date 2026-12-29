@@ -3412,6 +3412,7 @@ function connectorError(code){
     rate_limited:"Provider rate limited the request (HTTP 429).",credential_required:"Provider denied access (HTTP 401 or 403).",
     invalid_or_incomplete_provider_result:"Provider returned an invalid or incomplete page.",
     timeline_pagination_stalled:"Timeline pagination stalled; collection window incomplete.",
+    legacy_lookup_limit:"The previous post lookup limit has been removed.",
     legacy_archive_limit:"The previous archive page limit has been removed.",
     budget_exceeded:"Safety budget reached; the current cursor has not advanced.",
     scheduler_configuration:"Could not apply the queued settings. Review and save the connector configuration.",
@@ -3525,7 +3526,7 @@ function editArchiveQuota(q,label,pollOnly=false){
   dialog.setAttribute("aria-label",title);
   append(dialog,"h3",title);
   const twitter=q.provider==="twitter"||q.provider==="twexapi";
-  quietText(dialog,(pollOnly?"The hourly limit applies across all collections.":"Live and archive requests share this hourly limit across all collections. The archive share sets how often history gets a turn when both queues are busy.")+
+  quietText(dialog,(pollOnly?"The hourly limit applies across all collections.":"Live and archive requests share this hourly limit across all collections. The archive share sets the hourly allocation. FxTwitter gives live polling at least nine of every ten contested turns.")+
     (twitter?" X history can also use unused live request slots.":""));
   const form=append(dialog,"form","");form.className="form-grid";
   const auto=q.rate.automatic,manual=q.rate.overrides;
@@ -3557,7 +3558,7 @@ function editArchiveQuota(q,label,pollOnly=false){
   const rateSlider=(label,current,defaultValue)=>limitSlider(label,rates,current,
     v=>v==null?"Auto · "+rateText(defaultValue):rateText(v));
   const capacity=rateSlider("Hourly request limit",manual.requests_per_hour,auto.requests_per_hour);
-  const parallel=limitSlider("Concurrent requests",[1,2,3,4],manual.concurrency,
+  const parallel=limitSlider("Concurrent requests",q.provider==="twitter"?[1,2,3,4,5,6,7,8]:[1,2,3,4],manual.concurrency,
     v=>v==null?"Auto · "+auto.concurrency:String(v));
   const endpoints=Object.entries(auto.endpoints||{}).map(([name,value])=>
     [name,rateSlider(humanLabel(name)+" request limit",manual.endpoints?.[name],value)]);
@@ -7700,6 +7701,14 @@ function inspectXAuthor(panel,card,item,source,{poll,pause,remove,tier,status,in
     segments.className="buffer-slots";segments.setAttribute("aria-hidden","true");
     for(let i=0;i<b.limit;i++)append(segments,"i","").className=i<b.used?"filled":"";
   }
+  if(running&&job.throughput){
+    const t=job.throughput;
+    const activity=source.protected?"Private account":held||job.wait||job.last_error||job.pagination_pause?archiveProgressStatus(item,job):
+      t.listing?"Fetching page":t.workers?"Processing posts":b?.state==="waiting"?archiveBufferState(job):"Awaiting dispatch";
+    const line=quietText(archive,formatNumber(t.posts)+" posts/min · "+formatNumber(t.requests)+" requests/min · "+
+      plural(t.workers,"worker")+" active · "+activity);
+    line.title="Last 60 seconds since service start. Posts include known and skipped items. Requests count provider reservations across both backends, excluding media.";
+  }
   if(details){
     const tools=details.querySelector(".panel-actions");
     tools.classList.add("sheet-controls");
@@ -9509,7 +9518,7 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
     const history=section("Historical archival");
     const archive=fields(history,3);
     numericFields.push({key:"archive_buffer_pages",...choiceSlider(archive,"Hybrid page buffer · including current page",
-      [1,2,3],twitterSetting(values,"archive_buffer_pages"),v=>v===1?"1 · No lookahead":v+" pages")});
+      [1,2,3,4,5,6,7,8,9,10],twitterSetting(values,"archive_buffer_pages"),v=>v===1?"1 · No lookahead":v+" pages")});
     numericFields.push({key:"recovery_history_limit",...choiceSlider(archive,"Range recoveries retained per author",
       [1,5,10,20,50,100],twitterSetting(values,"recovery_history_limit"),v=>formatNumber(v))});
     quietText(history,"With FxTwitter thread lookups enabled, archival can spend credits to fetch TwexAPI pages ahead. Choose 1 to disable lookahead. Saved changes apply after pending pages finish. No restart needed.");

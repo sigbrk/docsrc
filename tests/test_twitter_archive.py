@@ -284,6 +284,35 @@ with open_installation(Path(sys.argv[1])) as (install,db):
             self.assertEqual(self.calls.count("/2/thread/42"),1)
             self.assertEqual(self.calls.count("/2/profile/Fixture/statuses"),1)
 
+    def test_archive_long_ancestry_across_restart(self):
+        ids=[]
+        def get(url,*_):
+            path=urlsplit(url).path
+            if path.endswith("/statuses"):
+                return page(self.focal)
+            if "/thread/" in path:
+                raise HTTPError(url,404,"missing",None,None)
+            sid=int(path.split("/")[-1])
+            ids.append(sid)
+            post=self.focal if sid==42 else node(sid,author="other",**(
+                dict(replying_to="other",replying_to_status=str(sid-1)) if sid>9 else {}))
+            return json.dumps({"code":200,"tweet":post}).encode()
+        for restart in (False,True):
+            with open_installation(self.root) as (i,db):
+                s=self.scheduler(Library(i,db))
+                s.get=get
+                if not restart:
+                    self.action(s,self.configure(s),"archive_start")
+                for _ in range(90):
+                    job=self.step(s,seconds=2)
+                    if job["status"]!="running" or not restart and len(ids)==24:
+                        break
+                if not restart:
+                    self.assertEqual(len(ids),24)
+        self.assertEqual(job["status"],"completed",job)
+        self.assertEqual(job["counts"]["saved"],1)
+        self.assertEqual(ids,[42,*range(40,8,-1)])
+
     def test_resumable_thread_budget_and_independent_cursor(self):
         with open_installation(self.root) as (i,db):
             lib=Library(i,db);s=self.scheduler(lib)
@@ -339,19 +368,31 @@ with open_installation(Path(sys.argv[1])) as (install,db):
     def test_legacy_fx_default_preserves_attempts_and_manual_override(self):
         with open_installation(self.root) as (_,db):
             data=archive.quota(db,"twitter",NOW)
-            data.update(requests_per_hour=120,archive_attempts=1,
+            data.update(requests_per_hour=120,share_percent=10,archive_attempts=1,
                         next_archive_at=archive.stamp(NOW+timedelta(seconds=300)))
             archive.store_quota(db,data)
             upgraded=archive.quota_view(db,"twitter",NOW,endpoint="lookup")
             self.assertEqual(upgraded["requests_per_hour"],7200)
+            self.assertEqual(upgraded["share_percent"],50)
             self.assertEqual(upgraded["archive_attempts"],1)
             self.assertEqual(upgraded["available_at"],archive.stamp(NOW+timedelta(seconds=.5)))
             archive.set_quota(db,"twitter",NOW,120,10,concurrency=1)
         with open_installation(self.root) as (_,db):
             manual=archive.quota_view(db,"twitter",NOW,endpoint="lookup")
             self.assertEqual(manual["requests_per_hour"],120)
+            self.assertEqual(manual["share_percent"],10)
             self.assertEqual(manual["rate"]["concurrency"],1)
             self.assertEqual(manual["available_at"],archive.stamp(NOW+timedelta(seconds=30)))
+
+    def test_fx_eight_workers_and_ten_pages_are_opt_in(self):
+        with open_installation(self.root) as (i,db):
+            s=self.scheduler(Library(i,db))
+            item=self.configure(s,archive_buffer_pages=10)
+            self.assertEqual(item["definition"]["settings"]["archive_buffer_pages"],10)
+            archive.set_quota(db,"twitter",NOW,None,50,concurrency=8)
+            self.assertEqual(archive.quota_view(db,"twitter",NOW)["rate"]["concurrency"],8)
+            with self.assertRaises(ValueError):
+                archive.set_quota(db,"twitter",NOW,None,50,concurrency=9)
 
     def test_archive_borrows_only_elapsed_unused_live_slots(self):
         with open_installation(self.root) as (i,db):
@@ -585,7 +626,7 @@ with open_installation(Path(sys.argv[1])) as (install,db):
         with open_installation(self.root) as (i,db):
             s=self.scheduler(Library(i,db))
             item=self.action(s,self.configure(s,page_gap_seconds=300),"archive_start")
-            self.assertEqual(archive.quota_view(db,"twitter",self.now)["archive_limit"],720)
+            self.assertEqual(archive.quota_view(db,"twitter",self.now)["archive_limit"],3600)
             archive.set_quota(db,"twitter",self.now,120,50)
             self.assertEqual(archive.quota_view(db,"twitter",self.now)["archive_limit"],60)
             self.step(s);self.step(s)
@@ -609,7 +650,7 @@ with open_installation(Path(sys.argv[1])) as (install,db):
             self.step(s)
             job=self.step(s)
             self.assertTrue(job["waiting_for_quota"],job)
-            self.assertEqual(archive.quota_view(db,"twitter",self.now)["archive_limit"],720)
+            self.assertEqual(archive.quota_view(db,"twitter",self.now)["archive_limit"],3600)
             item=s.list(LOCAL_OWNER)[0]
             definition=ScheduleDefinition.model_validate(item["definition"])
             definition.settings["page_gap_seconds"]=30
