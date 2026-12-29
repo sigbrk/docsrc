@@ -851,8 +851,9 @@ class AdmissionIntegrationTest(unittest.TestCase):
             self.assertIsNone(polled["error_code"],polled)
             self.assertEqual(polled["counts"]["transient"],1)
             self.assertEqual(lib.list(LOCAL_OWNER),[])
-            self.assertEqual(capture_lookup(lib,LOCAL_OWNER,"reference",alias),
-                             {"collection":"reference","saved":False,"forwarding":"queued"})
+            match=capture_lookup(lib,LOCAL_OWNER,"reference",alias)
+            self.assertEqual((match["seen"],match["saved"],match["forwarding"]),(True,False,"queued"))
+            self.assertEqual(match["assessment"]["effective"]["relevance"]["label"],"relevant")
             now=datetime.now(timezone.utc)
             lease=delivery.pull(lib,feed["id"],now=now)
             event=lease["event"]
@@ -861,8 +862,9 @@ class AdmissionIntegrationTest(unittest.TestCase):
             transient.configure(lib,LOCAL_OWNER,"reference",0,0,None)
             transient.maintain(lib,"reference",now=now+timedelta(minutes=1))
             self.assertEqual(db.execute("SELECT state FROM delivery_ext_transients").fetchone()[0],"purged")
-            self.assertEqual(capture_lookup(lib,LOCAL_OWNER,"reference",alias),
-                             {"collection":"reference","saved":False,"forwarding":"forwarded"})
+            match=capture_lookup(lib,LOCAL_OWNER,"reference",alias)
+            self.assertEqual((match["seen"],match["saved"],match["forwarding"]),(True,False,"forwarded"))
+            self.assertEqual(match["assessment"]["effective"]["relevance"]["label"],"relevant")
             self.assertEqual(capture_lookup(lib,LOCAL_OWNER,"reference",alias.replace("12345","12346"))["forwarding"],"none")
 
     def test_sort_staging_and_audit_by_displayed_assessment(self):
@@ -1299,6 +1301,49 @@ class AdmissionIntegrationTest(unittest.TestCase):
         self.assertEqual(initial["counts"]["filtered"],1)
         self.now+=timedelta(minutes=10)
         return scheduler
+
+    def test_popup_lookup_retained_audit_and_seen_after_expiry(self):
+        from docsrc.server.capture import capture_lookup
+        from docsrc.core.registry_migration import migrate
+        from test_staging import command,packet
+        url="https://mobile.twitter.com/renamed/status/42?s=20"
+        with open_installation(self.state) as (i,db),patch.object(classifier,"infer",
+                return_value=result(assessment(relevance="irrelevant"))):
+            lib=Library(i,db);self.configured(lib)
+            stage=Staging(lib)
+            stage.configure_limits(LOCAL_OWNER,"reference",max_items=1,max_bytes=1048576)
+            self._repeat_twitter_post(lib)
+            match=capture_lookup(lib,LOCAL_OWNER,"reference",url)
+            self.assertEqual(match["status"],"filtered")
+            self.assertEqual(match["assessment"]["rationale"],assessment()["rationale"])
+            restricted=Actor("capture-test",frozenset({"reference"}),can_stage=True)
+            self.assertEqual(capture_lookup(lib,restricted,"reference",url),
+                             {"collection":"reference","seen":True,"saved":False,"forwarding":"none"})
+            stage.stage(LOCAL_OWNER,command("inbox",packet("inbox")))
+            self.assertIsNone(db.execute("SELECT rationale FROM admission_decisions").fetchone()[0])
+            with db:
+                db.execute("DROP TRIGGER capture_seen_suppress")
+                db.execute("DROP TABLE capture_seen")
+                db.execute("PRAGMA user_version=38")
+        migrate(self.state,apply=True)
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            match=capture_lookup(lib,LOCAL_OWNER,"reference",url)
+            self.assertTrue(match["seen"])
+            self.assertNotIn("status",match)
+            self.assertEqual(match["assessment"]["rationale"],assessment()["rationale"])
+            with db:
+                db.execute("DELETE FROM admission_audit")
+            match=capture_lookup(lib,LOCAL_OWNER,"reference",url)
+            self.assertTrue(match["seen"])
+            self.assertIsNone(match["assessment"]["rationale"])
+            self.assertFalse(capture_lookup(lib,LOCAL_OWNER,"reference",url.replace("42","43"))["seen"])
+            from docsrc.core.models import DocumentIdentity
+            from docsrc.core.retention import identity_digest
+            with db:
+                db.execute("INSERT INTO suppressed_identities VALUES (?,?,?)",
+                    ("reference",identity_digest(DocumentIdentity("tweet_status","42")),"deleted"))
+            self.assertFalse(capture_lookup(lib,LOCAL_OWNER,"reference",url)["seen"])
 
     def test_equivalent_tweet_after_set_aside_eviction_reuses_audit_without_restoring_old_decision(self):
         from test_staging import command,packet

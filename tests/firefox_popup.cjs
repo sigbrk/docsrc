@@ -49,6 +49,20 @@ with open_installation(Path(argv[1])) as (installation,db):
     packet=DocumentPacket(DocumentIdentity("tweet_status","12345"),
         DocumentMetadata("Synthetic reference","https://x.com/fixture/status/12345"),
         b"Fixture tweet",(),"full_text",Provenance("fixture",datetime.now(timezone.utc)))
+    from docsrc.core.commands import IntakeRequest
+    from docsrc.core.models import AdmissionPolicy
+    from docsrc.core.staging import Staging
+    import json
+    stamp=datetime.now(timezone.utc).isoformat()
+    labels=json.dumps({"relevance":{"label":"irrelevant","confidence":0.99}})
+    with db:
+        db.execute("""INSERT INTO admission_decisions
+            (collection,actor,request_id,input_digest,rubric_digest,config_revision,policy,model,
+             created_at,finished_at,proposed,effective,rationale,outcome)
+            VALUES ('biology',?,'example','fixture','fixture',1,'{}','fixture',?,?,?,?,?,'filter')""",
+            (actor.id,stamp,stamp,labels,labels,"No relevant evidence in the exchange."))
+    Staging(lib).stage(local_collection_actor(db,"biology"),
+        IntakeRequest("example","biology",AdmissionPolicy.CLASSIFY,packet),initial_filtered=True)
     transient.admit(lib,actor,"finance",packet,{})
     leased=delivery.pull(lib,subscription)
     event=leased["event"]
@@ -284,7 +298,7 @@ serve(state, 0)
    .map(id=>document.getElementById(id).getBoundingClientRect().top));
   assert.equal(positions[0]<60,true);
   assert.deepEqual(positions,[...positions].sort((a,b)=>a-b));
-  assert.equal(await page.locator("select, details, #captureActions input").count(),0);
+  assert.equal(await page.locator("select, details:not(#captureAssessment), #captureActions input").count(),0);
   const bookmarkOnSave=page.getByRole("checkbox",{name:"Bookmark when saved",exact:true});
   assert.equal(await page.locator("#annotations").getByRole("checkbox",{name:"Bookmark when saved",exact:true}).count(),1);
   assert.ok(await bookmarkOnSave.evaluate(input=>!!(input.compareDocumentPosition(document.getElementById("tags"))&Node.DOCUMENT_POSITION_FOLLOWING)));
@@ -396,7 +410,7 @@ serve(state, 0)
   assert.match(await page.locator("#captureLookup").textContent(),/Already saved · Forward queued/);
   assert.equal(await page.getByRole("button",{name:"Send to staging",exact:true}).isDisabled(),true);
   await pick(collection,"finance");
-  await page.locator("#captureLookup").waitFor({state:"hidden"});
+  await page.locator("#captureLookup").filter({hasText:"No previous record"}).waitFor();
   assert.equal(await page.getByRole("button",{name:"Save to library",exact:true}).isEnabled(),true);
   tabUrl="https://mobile.twitter.com/renamed/status/12345?s=20";
   tabTitle="A long X post to make the source preview wrap across multiple lines. ".repeat(8);
@@ -448,7 +462,14 @@ serve(state, 0)
   assert.equal(await largeMedia.isVisible(),false);
   assert.equal(await largeMedia.isChecked(),false);
   await pick(collection,"biology");
-  await page.locator("#captureLookup").filter({hasText:/^No forward recorded$/}).waitFor();
+  await page.locator("#captureLookup").filter({hasText:"Seen · Filtered"}).waitFor();
+  await page.locator("#captureAssessment summary").click();
+  assert.match(await page.locator("#captureScores").innerText(),/irrelevant .*99% confidence/);
+  assert.equal(await page.locator("#captureRationale").innerText(),"No relevant evidence in the exchange.");
+  assert.equal(await page.getByRole("button",{name:"Send to staging",exact:true}).isEnabled(),true);
+  await pick(collection,"finance");
+  await page.locator("#captureAssessment").waitFor({state:"hidden"});
+  await pick(collection,"biology");
   tabUrl="https://example.org/article";
   await page.reload();
   await page.getByRole("button",{name:"Save again",exact:true}).waitFor();

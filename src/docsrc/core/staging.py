@@ -29,6 +29,7 @@ from .catalog import FILTER_KINDS, KINDS, FILE_TYPES, classify_metadata
 from .filesystem import artifact_limit, checked_dir, fsync_dir, verify, write_new, read_regular
 from .models import AcquisitionRequest, AdmissionPolicy, Artifact, DocumentPacket, fingerprint, sha256
 from .prepared import decode_packet, decode_request, encode_packets, encode_request
+from .capture_history import plan_keys, remember
 from .retention import identity_digest, require_active, require_identity, require_request, require_cache
 from .tweet_reconciliation import choose_source
 
@@ -809,6 +810,7 @@ class Staging:
                  payload_id if retrieval == "ready" else None, _json(baseline) if baseline is not None else None, now, now))
             self.db.execute("INSERT INTO stage_requests VALUES (?,?,?,?,?,?)",
                             (*args, binding, command.admission.value, candidate_id))
+            remember(self.db, command.collection, actor.id, command.request_id, now, plan_keys(plan))
             self._evict(command.collection,victims)
         if victims:
             self._cleanup()

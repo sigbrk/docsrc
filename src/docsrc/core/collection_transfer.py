@@ -45,7 +45,7 @@ DIRECT = (
     "collection_names", "collection_storage", "collection_lineage", "documents", "document_aliases", "path_tag_vocabulary",
     "export_checkpoints", "requests", "acquisition_requests",
     "acquisition_groups", "observations", "observation_artifacts",
-    "staging_limits", "stage_payloads", "stage_candidates", "stage_requests",
+    "staging_limits", "stage_payloads", "stage_candidates", "stage_requests", "capture_seen",
     "review_requests", "stage_rejected_examples", "lifecycle_events", "suppressed_identities",
     "suppressed_acquisitions", "revoked_requests", "deletion_operations",
     "capture_requests", "capture_archive_forwards", "library_bookmarks", "connector_instances", "sources", "source_endpoints", "endpoint_profiles", "source_library_bylines", "delivery_events",

@@ -874,6 +874,9 @@ def _claim(db,collection,principal,entry,policy,reason,revision,config,now,run_i
         (collection,principal,entry["request_id"],entry.get("author_key"),_identity(entry),
          _criteria_digest(config,policy,rubric),revision,_json(policy.model_dump(exclude={"classifier"})),
          config.model,run_id,_stamp(now)))
+    from .capture_history import remember, seen_keys
+    remember(db, collection, principal, entry["request_id"], _stamp(now),
+             seen_keys(entry.get("identity"), entry.get("metadata", {}).get("source_url")))
     if "candidate_id" in entry:
         db.execute("INSERT INTO stage_requests VALUES (?,?,?,?,?,?)",
             (principal,collection,entry["request_id"],entry["binding"],"classify",entry["candidate_id"]))

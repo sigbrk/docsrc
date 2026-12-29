@@ -851,7 +851,9 @@ class Handler(BaseHTTPRequestHandler):
             if not scoped or parsed.query or self.headers.get_all("X-Docsrc-Installation")!=[lib.installation.id] or self.headers.get_all("X-Docsrc-Principal")!=[actor.id]:
                 raise AuthorizationError("capture lookup requires pinned collection and identity")
             model=CaptureLookup.model_validate_json(self._body(8192))
-            self._json(200,capture_lookup(lib,actor,select_collection(actor.collections),model.locator))
+            from .auth import TRUSTED_CAPTURE
+            self._json(200,capture_lookup(lib,actor,select_collection(actor.collections),model.locator,
+                trusted_capture=principal.credential_id==TRUSTED_CAPTURE))
             return
         monitoring=re.fullmatch(r"/api/v2/monitoring/([a-z][a-z0-9_]{0,62})/([A-Za-z0-9_][A-Za-z0-9_.-]{0,127})",path)
         if monitoring:

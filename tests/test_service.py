@@ -2734,7 +2734,7 @@ serve(Path(sys.argv[1]),0,authentication="required")
         body={"locator":locator+"&utm_source=fixture#section"}
         code,_,data=self.http("POST",path,body,headers)
         self.assertEqual(code,200,data)
-        self.assertEqual(json.loads(data),{"collection":"reference","saved":True,"forwarding":"none"})
+        self.assertEqual(json.loads(data),{"collection":"reference","saved":True,"forwarding":"none","seen":True})
         self.assertEqual(self.http("POST",path,body,self.bearer())[0],403)
         self.assertEqual(self.http("POST",path.replace("/reference/","/another/"),body,headers)[0],403)
         code,_,data=self.http("POST",path,{"locator":"https://example.org/story?id=2"},headers)

@@ -677,6 +677,8 @@ class RegistryMigrationTest(unittest.TestCase):
         with open_installation(self.state) as (_, db), db:
             _new_source(db, "reference", "Fixture source", "person")
             before = [tuple(row) for row in db.execute("SELECT * FROM sources")]
+            db.execute("DROP TRIGGER IF EXISTS capture_seen_suppress")
+            db.execute("DROP TABLE IF EXISTS capture_seen")
             db.execute("DROP TABLE endpoint_profiles")
             db.execute("DROP TABLE capture_archive_forwards")
             db.execute("DROP TABLE source_library_bylines")
@@ -687,9 +689,37 @@ class RegistryMigrationTest(unittest.TestCase):
             self.assertEqual([tuple(row) for row in db.execute("SELECT * FROM sources")], before)
             self.assertEqual(db.execute("SELECT count(*) FROM source_library_bylines").fetchone()[0], 0)
 
+    def test_v38_backfills_public_locators_from_staging(self):
+        from docsrc.core.commands import LOCAL_OWNER
+        from docsrc.core.library import Library
+        from docsrc.core.models import AcquisitionRequest
+        from docsrc.core.staging import Staging
+        from docsrc.server.capture import capture_lookup
+        from test_staging import command
+
+        migration.migrate(self.state, apply=True)
+        with open_installation(self.state) as (i, db):
+            stage = Staging(Library(i, db))
+            stage.stage(LOCAL_OWNER, command("video", AcquisitionRequest("https://youtu.be/abcdefghijk")))
+            stage.stage(LOCAL_OWNER, command("article", AcquisitionRequest("https://example.org/page?utm_source=a")))
+            with db:
+                db.execute("DROP TRIGGER capture_seen_suppress")
+                db.execute("DROP TABLE capture_seen")
+                db.execute("PRAGMA user_version=38")
+        report = migration.migrate(self.state, apply=True)
+        self.assertEqual(report["from_version"], 38)
+        with open_installation(self.state) as (i, db):
+            lib = Library(i, db)
+            for url in ("https://www.youtube.com/watch?v=abcdefghijk", "https://example.org/page#section"):
+                result = capture_lookup(lib, LOCAL_OWNER, "reference", url)
+                self.assertEqual((result["seen"], result["status"], result["saved"]), (True, "staged", False))
+            self.assertFalse(capture_lookup(lib, LOCAL_OWNER, "reference", "https://example.org/page?id=2")["seen"])
+
     def test_v37_adds_endpoint_profiles_without_renaming_sources(self):
         migration.migrate(self.state, apply=True)
         with open_installation(self.state) as (_, db), db:
+            db.execute("DROP TRIGGER IF EXISTS capture_seen_suppress")
+            db.execute("DROP TABLE IF EXISTS capture_seen")
             db.execute("DROP TABLE endpoint_profiles")
             db.execute("PRAGMA user_version=37")
             before = list(map(tuple, db.execute("SELECT * FROM sources")))
@@ -709,6 +739,8 @@ class RegistryMigrationTest(unittest.TestCase):
         with open_installation(self.state) as (i, db):
             before=submit(Library(i,db),LOCAL_OWNER,json.dumps(envelope()).encode())
             with db:
+                db.execute("DROP TRIGGER IF EXISTS capture_seen_suppress")
+                db.execute("DROP TABLE IF EXISTS capture_seen")
                 db.execute("DROP TABLE endpoint_profiles")
                 db.execute("DROP TABLE capture_archive_forwards")
                 db.execute("PRAGMA user_version=36")
@@ -738,6 +770,8 @@ class RegistryMigrationTest(unittest.TestCase):
                     self.connector_batches_v33(db)
                     db.execute("UPDATE connector_runtime SET due_at=?",(blocked["authors"][0]["due_at"],))
                 else:
+                    db.execute("DROP TRIGGER IF EXISTS capture_seen_suppress")
+                    db.execute("DROP TABLE IF EXISTS capture_seen")
                     db.execute("DROP TABLE endpoint_profiles")
                     db.execute("DROP TABLE capture_archive_forwards")
                     db.execute("DROP TABLE source_library_bylines")
@@ -769,6 +803,8 @@ class RegistryMigrationTest(unittest.TestCase):
 
     @staticmethod
     def connector_batches_v33(db):
+        db.execute("DROP TRIGGER IF EXISTS capture_seen_suppress")
+        db.execute("DROP TABLE IF EXISTS capture_seen")
         db.execute("DROP TABLE IF EXISTS endpoint_profiles")
         db.execute("DROP TABLE IF EXISTS capture_archive_forwards")
         db.execute("DROP TABLE IF EXISTS source_library_bylines")

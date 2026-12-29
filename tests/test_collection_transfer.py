@@ -89,9 +89,11 @@ class CollectionTransferTest(unittest.TestCase):
             (i.library / "biology" / "untracked.txt").write_text("untracked-private-marker")
             Staging(lib).configure_limits(bio, "biology", max_items=20, max_bytes=1024**2, overflow="oldest-first")
             staged = Staging(lib).stage(bio, command("staged", "private staged fixture", admission=AdmissionPolicy.STAGE))
+            from docsrc.server.capture import capture_lookup
             # A locator-only candidate has an owned empty payload directory.
             empty = Staging(lib).stage(bio, IntakeRequest(
                 "locator", "biology", AdmissionPolicy.STAGE, AcquisitionRequest("https://example.org/paper")))
+            self.assertFalse(capture_lookup(lib, fin, "finance", "https://example.org/paper")["seen"])
             Catalog(lib).configure_vocabulary(bio, ("biology/papers",), collection="biology")
             gone = lib.save(bio, command("gone", "delete me"))
             delete(lib, bio, gone.document_id, plan_delete(lib, bio, gone.document_id, "biology")["digest"], "biology")
@@ -229,6 +231,7 @@ class CollectionTransferTest(unittest.TestCase):
             self.assertEqual(db.execute("SELECT count(*) FROM service_credentials").fetchone()[0], 0)
             self.assertEqual(Catalog(lib).vocabulary(bio, "biology"), ("biology/papers",))
             self.assertEqual(Staging(lib).show(bio, empty.candidate_id, "biology")["retrieval"], "unacquired")
+            self.assertEqual(capture_lookup(lib, bio, "biology", "https://example.org/paper")["status"], "staged")
             self.assertEqual(Staging(lib).show(bio, staged.candidate_id, "biology")["state"], "inbox")
             self.assertEqual(Staging(lib).capacity(bio,"biology")["overflow_policy"],"oldest-first")
             self.assertTrue(Catalog(lib).search(bio, collection="biology", query="updated biological")["items"])

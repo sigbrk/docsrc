@@ -17,8 +17,8 @@ from .filesystem import fsync_dir
 from .installation import Installation, normalized_root, require_migration_ready, writer_lock
 from .schema import SCHEMA, SCHEMA_VERSION, SOURCE_RESEARCH_PRIORITY_COLUMN
 
-SOURCE_VERSIONS = (13, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37)
-TARGET_VERSION = 38
+SOURCE_VERSIONS = (13, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38)
+TARGET_VERSION = 39
 CAPTURE_LOOKUP_INDEXES = {"versions_capture_url", "delivery_assessments_capture_url"}
 BOOKMARK_OBJECTS = {"library_bookmarks", "library_bookmarks_recent", "consumer_deliveries_event_state"}
 CAPTURE_FORWARD_LINKS_V32 = """CREATE TABLE capture_forwards (
@@ -77,7 +77,8 @@ def _schemas() -> tuple[dict[int, dict], dict]:
         target = _objects(fresh)
     # Reconstruct the exact previous subscription DDL solely for offline
     # upgrades. The ordinary runtime has one subscription table and contract.
-    v37 = {name: obj for name, obj in target.items() if name != "endpoint_profiles"}
+    v38 = {name: obj for name, obj in target.items() if not name.startswith("capture_seen")}
+    v37 = {name: obj for name, obj in v38.items() if name != "endpoint_profiles"}
     v36 = {name: obj for name, obj in v37.items() if name != "capture_archive_forwards"}
     v35 = {name: obj for name, obj in v36.items() if name != "source_library_bylines"}
     v34 = dict(v35)
@@ -152,7 +153,7 @@ def _schemas() -> tuple[dict[int, dict], dict]:
     sql = sql.replace("role IN ('capture','reader') AND collection IS NOT NULL",
                       "role='capture' AND collection IS NOT NULL")
     old["service_credentials"] = kind, table, sql
-    return {13: old, 15: v15, 16: v16, 17: v17, 18: v18, 19: v19, 20: v20, 21: v21, 22: v22, 23: v23, 24: v24, 25: v25, 26: v26, 27: v27, 28: v28, 29: v29, 30: v30, 31: v31, 32: v32, 33: v33, 34: v34, 35: v35, 36: v36, 37: v37}, target
+    return {13: old, 15: v15, 16: v16, 17: v17, 18: v18, 19: v19, 20: v20, 21: v21, 22: v22, 23: v23, 24: v24, 25: v25, 26: v26, 27: v27, 28: v28, 29: v29, 30: v30, 31: v31, 32: v32, 33: v33, 34: v34, 35: v35, 36: v36, 37: v37, 38: v38}, target
 
 
 def _check(db: sqlite3.Connection) -> None:
@@ -216,7 +217,7 @@ def _quiescent(db: sqlite3.Connection, version: int) -> None:
         )
     if version >= 19:
         checks += (("delivery_ext_transients WHERE state IN ('writing','cleanup')", "unfinished transient payload operation"),)
-        # Upgrades from v36 and v37 only add tables. Review bindings, staged bytes
+        # Upgrades from v36 onward preserve existing tables. Review bindings, staged bytes
         # and delivery receipts remain valid for an authorized retry.
         if version < 36:
             checks += (("delivery_ext_reviews WHERE completed_at IS NULL", "unfinished independent review"),)
@@ -607,6 +608,39 @@ def _ready_schedules(db: sqlite3.Connection) -> list[tuple[str,str]]:
     return updates
 
 
+def _backfill_seen(db: sqlite3.Connection) -> None:
+    """Stream retained registry metadata once. No scratch files or provider reads."""
+    from .capture_history import plan_keys, remember, seen_keys
+
+    for collection, actor, request, stamp, hashes, url in db.execute("""
+            SELECT collection,actor,request_id,assessed_at,identity_digests,
+                   json_extract(evidence,'$.source_url') FROM admission_audit"""):
+        remember(db, collection, actor, request, stamp, set(json.loads(hashes)) | seen_keys(None, url))
+    # A saved request can outlive the private audit. Match only the exact
+    # intake (including acquisition children), never a title or author.
+    for collection, actor, request, stamp, namespace, external_id, url in db.execute("""
+            SELECT d.collection,d.actor,d.request_id,d.created_at,m.namespace,m.external_id,
+                   json_extract(v.metadata,'$.source_url')
+            FROM requests r JOIN versions v ON v.id=r.version_id
+            JOIN documents m ON m.collection=r.collection AND m.id=v.document_id
+            LEFT JOIN acquisition_requests q ON (q.actor,q.collection,q.id)=(r.actor,r.collection,r.id)
+            JOIN admission_decisions d ON (d.collection,d.actor,d.request_id)=
+                (r.collection,r.actor,coalesce(q.parent_id,r.id))
+            WHERE m.visibility='active' AND d.proposed IS NOT NULL"""):
+        remember(db, collection, actor, request, stamp,
+                 seen_keys({"namespace":namespace, "external_id":external_id}, url))
+    for collection, actor, request, stamp, plan in db.execute("""
+            SELECT r.collection,r.actor,r.id,c.created_at,p.plan FROM stage_requests r
+            JOIN stage_candidates c ON (c.collection,c.id)=(r.collection,r.candidate_id)
+            JOIN stage_payloads p ON p.id IN (c.input_payload,c.prepared_payload)
+                AND p.collection=c.collection AND p.candidate_id=c.id AND p.status='owned'"""):
+        remember(db, collection, actor, request, stamp, plan_keys(json.loads(plan)))
+    for collection, actor, request, stamp, digest in db.execute("""
+            SELECT r.collection,r.actor,r.id,e.rejected_at,e.identity_digest
+            FROM stage_requests r JOIN stage_rejected_examples e USING(collection,candidate_id)"""):
+        remember(db, collection, actor, request, stamp, {digest})
+
+
 def migrate(state: Path, *, apply: bool = False) -> dict:
     state = normalized_root(state)
     try:
@@ -721,7 +755,9 @@ def _migrate(db: sqlite3.Connection, state: Path, path: Path, *,
         report["changes"].append("isolate retained connector batches by watched source")
     if version<36:
         report["changes"].append("store explicit source links for library bylines")
-    report["changes"].append("store last known platform names by collection and endpoint")
+    report["changes"].append("index retained staged and classified identities for Firefox lookup")
+    if version < 38:
+        report["changes"].append("store last known platform names by collection and endpoint")
     if version < 37:
         report["changes"].append("record browser capture Save & forward consent and delivery receipts")
     outstanding=db.execute("SELECT count(*) FROM consumer_deliveries WHERE state='leased'").fetchone()[0] if version<23 else 0
@@ -810,7 +846,12 @@ def _migrate(db: sqlite3.Connection, state: Path, path: Path, *,
             db.execute(target["source_library_bylines"][2])
         if version < 37:
             db.execute(target["capture_archive_forwards"][2])
-        db.execute(target["endpoint_profiles"][2])
+        if version < 38:
+            db.execute(target["endpoint_profiles"][2])
+        for name, (_, _, sql) in target.items():
+            if name.startswith("capture_seen"):
+                db.execute(sql)
+        _backfill_seen(db)
         # A retained transient was already explicitly approved for delivery.
         # The audit excerpt alone never creates a hold or reconstructs payloads.
         if version < 31:

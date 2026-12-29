@@ -522,11 +522,21 @@ function renderCaptureLookup() {
     const match=lookup?.match;
     const forwarding=match?.forwarding;
     const forwarded=!!forwarding&&forwarding!=='none';
-    const detail=[match?.saved?'Already saved':'',forwarding==='forwarded'?'Already forwarded':
+    const history=match?.status==='staged'?'In staging':match?.status==='filtered'?'Seen · Filtered':
+        match?.status==='set_aside'?'Seen · Set aside':match?.saved||forwarded?'':
+        match?.seen?'Previously seen':match?.seen===false?'No previous record':'';
+    const detail=[history,match?.saved?'Already saved':'',forwarding==='forwarded'?'Already forwarded':
         forwarding==='queued'?'Forward queued':forwarding==='waiting'?'Waiting for consumer':
-        forwarding==='none'&&(lookup?.tweet||match?.saved)?'No forward recorded':''].filter(Boolean).join(' · ');
-    text('captureLookup',detail||(lookup?.error?failure('Check saved or forwarding status',lookup.error,captureSubject()):''));
+        forwarding==='none'&&(match?.saved||(lookup?.tweet&&match?.seen===undefined))?'No forward recorded':'',
+        match?.seenAt?new Date(match.seenAt).toLocaleString():''].filter(Boolean).join(' · ');
+    text('captureLookup',detail||(lookup?.error?failure('Check capture history',lookup.error,captureSubject()):''));
     hide('captureLookup',!detail&&!lookup?.error);
+    const assessment=match?.assessment;
+    hide('captureAssessment',!assessment);
+    if(!assessment)$<HTMLDetailsElement>('captureAssessment').open=false;
+    text('captureScores',assessment?[new Date(assessment.at).toLocaleString(),...assessment.lines].join('\n'):'');
+    text('captureRationale',assessment?.rationale||'');
+    hide('captureRationale',!assessment?.rationale);
     if(!busy){
         $<HTMLButtonElement>('stageSubmit').disabled=checkingConnection||restoringDraft||!targetReady||!!match?.saved||!state.viewBinding||
             !state.capabilities?.destinations.find(d=>d.id===choice('destination'))?.handling.includes('stage');

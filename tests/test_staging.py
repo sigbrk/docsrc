@@ -351,6 +351,27 @@ class StagingTest(unittest.TestCase):
             self.assertIn(b"Reviewed replacement",lib.read_markdown(LOCAL_OWNER,original.document_id))
             self.assertEqual(len(lib.versions(LOCAL_OWNER,original.document_id)),3)
 
+    def test_popup_history_tracks_manual_review_without_creating_a_capture(self):
+        from docsrc.server.capture import capture_lookup
+        url="https://fixture.substack.com/p/example"
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            stage=Staging(lib)
+            def lookup():
+                return capture_lookup(lib,LOCAL_OWNER,"reference",url+"?utm_source=test")
+            before=db.total_changes
+            self.assertFalse(lookup()["seen"])
+            self.assertEqual(db.total_changes,before)
+            receipt=stage.stage(LOCAL_OWNER,command("manual",AcquisitionRequest(url)))
+            self.assertEqual(lookup()["status"],"staged")
+            filtered=stage.review(LOCAL_OWNER,action("aside",receipt,"filter"))
+            match=lookup()
+            self.assertEqual(match["status"],"set_aside")
+            self.assertNotIn("assessment",match)
+            self.assertFalse(match["saved"])
+            stage.review(LOCAL_OWNER,action("restore",filtered,"restore"))
+            self.assertEqual(lookup()["status"],"staged")
+
     def test_filter_restore_quota_discard_and_suppression(self):
         with open_installation(self.state) as (i,db):
             lib=Library(i,db)

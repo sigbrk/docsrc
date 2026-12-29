@@ -1,5 +1,5 @@
 import test from 'node:test';import assert from 'node:assert/strict';import {readFileSync} from 'node:fs';
-import {baseUrl,locator,recognize,richCapabilities,envelope,LIMITS,byteLength,utf8Cut,dashboardUrl,permissionPattern,receipt,validateObservation} from '../dist/js/contracts.js';
+import {captureMatch,baseUrl,locator,recognize,richCapabilities,envelope,LIMITS,byteLength,utf8Cut,dashboardUrl,permissionPattern,receipt,validateObservation} from '../dist/js/contracts.js';
 import {contentObservation,locatorObservation} from '../dist/js/extraction.js';
 const rich=richCapabilities(JSON.parse(readFileSync(new URL('./fixtures/capabilities-v2.json',import.meta.url))));
 const id='12345678-1234-4123-8123-123456789abc',now='2026-12-06T06:30:00Z';
@@ -116,4 +116,20 @@ test('Nested tag paths are captured and profile retrieval is blocked',()=>{
     for(const url of ['https://x.com/Example','https://x.com/Example/media?foo=1'])
         assert.throws(()=>build(draft({observation:locatorObservation(url)})),/Author profiles are monitored/);
     assert.equal(build(draft({observation:locatorObservation('https://x.com/Example/status/123')})).items[0].acquisition_policy,'server_if_allowed');
+});
+
+test('History checks bind to the collection and distinguish a threshold from a model verdict',()=>{
+    const item={collection:'finance',saved:false,forwarding:'none',seen:true,status:'staged',seen_at:now,
+        assessment:{assessed_at:now,rationale:'A synthetic reply.',
+            proposed:{relevance:{label:'irrelevant',confidence:.94}},
+            effective:{relevance:{label:'uncertain',confidence:.94}}}};
+    const match=captureMatch(item,'finance');
+    assert.equal(match.status,'staged');
+    assert.deepEqual(match.assessment.lines,['Relevance · uncertain · proposed irrelevant (94% confidence)']);
+    assert.equal(match.assessment.rationale,'A synthetic reply.');
+    assert.throws(()=>captureMatch(item,'other'));
+    assert.throws(()=>captureMatch({...item,status:'saved'},'finance'));
+    assert.equal(captureMatch({collection:'finance',saved:false,forwarding:'none'},'finance').seen,undefined);
+    item.assessment.proposed.relevance.confidence=2;
+    assert.throws(()=>captureMatch(item,'finance'));
 });

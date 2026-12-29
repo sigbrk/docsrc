@@ -19,6 +19,9 @@ label.check{display:flex;align-items:center;gap:7px;margin:8px 0;line-height:1.3
 label.check input{margin:0}
 .buttons{display:flex;flex-wrap:wrap;gap:8px;margin-top:10px}
 .stretch{flex:1;min-width:0}
+#captureAssessment{margin:0 0 10px;overflow-wrap:anywhere}
+#captureAssessment summary{cursor:pointer}
+#captureScores{white-space:pre-line;margin-top:6px}
 .hint,small{color:var(--muted);font-size:12px}
 #notice{overflow-wrap:anywhere;white-space:pre-wrap}
 #notice:not(:empty){border-left:3px solid var(--accent);background:var(--surface);border-radius:var(--control-radius);padding:8px 10px;margin:10px 0}

@@ -1,5 +1,5 @@
 """Initial unified registry schema; no legacy database is opened."""
-SCHEMA_VERSION = 38
+SCHEMA_VERSION = 39
 SOURCE_RESEARCH_PRIORITY_COLUMN = "research_priority TEXT NOT NULL DEFAULT 'standard' CHECK (research_priority IN ('high','standard','experimental'))"
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS installation (
@@ -542,6 +542,16 @@ CREATE TABLE IF NOT EXISTS stage_requests (
     PRIMARY KEY (actor,collection,id),
     FOREIGN KEY (collection,candidate_id) REFERENCES stage_candidates(collection,id)
 );
+-- Private lookup keys only. Content and judgments retain their original lifetimes.
+CREATE TABLE IF NOT EXISTS capture_seen (
+    collection TEXT NOT NULL REFERENCES collections(id),
+    actor TEXT NOT NULL,
+    request_id TEXT NOT NULL,
+    digest TEXT NOT NULL,
+    seen_at TEXT NOT NULL,
+    PRIMARY KEY(collection,actor,request_id,digest)
+);
+CREATE INDEX IF NOT EXISTS capture_seen_lookup ON capture_seen(collection,digest,seen_at DESC);
 CREATE TABLE IF NOT EXISTS stage_rejected_examples (
     collection TEXT NOT NULL,
     candidate_id TEXT NOT NULL,
@@ -584,6 +594,11 @@ CREATE TABLE IF NOT EXISTS suppressed_identities (
     deleted_document_id TEXT NOT NULL,
     PRIMARY KEY (collection,digest)
 );
+CREATE TRIGGER IF NOT EXISTS capture_seen_suppress AFTER INSERT ON suppressed_identities
+BEGIN
+    DELETE FROM capture_seen WHERE collection=NEW.collection AND (actor,request_id) IN (
+        SELECT actor,request_id FROM capture_seen WHERE collection=NEW.collection AND digest=NEW.digest);
+END;
 CREATE TRIGGER IF NOT EXISTS stage_rejected_delete_identity AFTER INSERT ON suppressed_identities
 BEGIN
     DELETE FROM stage_rejected_examples WHERE collection=NEW.collection AND identity_digest=NEW.digest;

@@ -1,5 +1,5 @@
 import { videoSteps } from './video-results.js';
-import { type Options, type Capabilities, type CaptureMatch, type Receipt, type Target, type Mode, type Observation, type Handling, validateOptions, validateToken, permissionPattern, dashboardUrl, uuid, obj, envelope, safeId, safeCaptureTag, fail, LIMITS, byteLength, locator } from './contracts.js';
+import { type Options, type Capabilities, captureMatch, type Receipt, type Target, type Mode, type Observation, type Handling, validateOptions, validateToken, permissionPattern, dashboardUrl, uuid, obj, envelope, safeId, safeCaptureTag, fail, LIMITS, byteLength, locator } from './contracts.js';
 import { discover, send, status, byRequest, captureProgress, CAPTURE_RETRY_ERRORS, CAPTURE_PHASES, MAX_CAPTURE_PHASES, type CapturePhase, ApiError, CompatibilityError, checkPermissions, request, ROUTES } from './api.js';
 import { CAPTURE_CONTRACT_REVISION, compatibilityNotice, compatibilityVersions, type CaptureCompatibility } from './compatibility.js';
 import { inspectTab, extract, locatorObservation } from './extraction.js';
@@ -810,12 +810,8 @@ async function dispatch(message:unknown,sender:Sender) {
             const {server,opts,a}=await requireConnection(route);
             if(m.profileId!==server.id||m.viewBinding!==a.binding||!a.capabilities.captureLookup)
                 fail('Capture lookup requires the selected destination.');
-            const r=obj((await request(opts,a.token,ROUTES.captureLookup,JSON.stringify({locator:locator(m.locator)}))).data);
-            const forwarding=r.forwarding;
-            if(r.collection!==opts.destination||typeof r.saved!=='boolean'||
-                (forwarding!=='none'&&forwarding!=='waiting'&&forwarding!=='queued'&&forwarding!=='forwarded'))
-                fail('Invalid or mismatched capture status.');
-            return {saved:r.saved,forwarding} satisfies CaptureMatch;
+            const r=await request(opts,a.token,ROUTES.captureLookup,JSON.stringify({locator:locator(m.locator)}));
+            return captureMatch(r.data,opts.destination);
         }
         case 'inspectAuthor':
         case 'saveAuthor': {

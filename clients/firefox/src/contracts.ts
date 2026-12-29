@@ -109,7 +109,50 @@ export type Capabilities = {
     manualMedia?: {packetMiB:number; fileMiB:number; downloadMiB:number; minutes:number};
     youtubeAudioFallback?: boolean;
 };
-export type CaptureMatch = { saved: boolean; forwarding: 'none' | 'waiting' | 'queued' | 'forwarded' };
+export type CaptureMatch = {
+    saved: boolean; forwarding: 'none' | 'waiting' | 'queued' | 'forwarded';
+    seen?: boolean; seenAt?: string; status?: 'staged' | 'filtered' | 'set_aside';
+    assessment?: { at: string; lines: string[]; rationale?: string };
+};
+
+export function captureMatch(value: unknown, destination: string): CaptureMatch {
+    const r=obj(value), {saved,forwarding,seen,status}=r;
+    if(r.collection!==destination || typeof saved!=='boolean' ||
+        (forwarding!=='none'&&forwarding!=='waiting'&&forwarding!=='queued'&&forwarding!=='forwarded') ||
+        (seen!==undefined && typeof seen!=='boolean') ||
+        (status!==undefined && status!=='staged' && status!=='filtered' && status!=='set_aside'))
+        fail('Invalid or mismatched capture status.');
+    const date=(v:unknown)=>{
+        if(typeof v!=='string'||v.length>64||!Number.isFinite(Date.parse(v)))fail('Invalid capture date.');
+        return v;
+    };
+    const match:CaptureMatch={saved,forwarding,seen,status};
+    if(r.seen_at!==undefined)match.seenAt=date(r.seen_at);
+    if(r.assessment!==undefined){
+        const a=obj(r.assessment), proposed=obj(a.proposed), effective=obj(a.effective);
+        const lines:string[]=[];
+        for(const [key,title,positive,negative] of [
+            ['relevance','Relevance','relevant','irrelevant'],
+            ['archival_value','Archival value','durable','ephemeral'],
+            ['time_sensitivity','Time sensitivity','time_sensitive','not_time_sensitive']
+        ] as const){
+            if(key!=='relevance' && effective[key]===undefined)continue;
+            const {label,horizon}=obj(effective[key]), raw=obj(proposed[key]), confidence=raw.confidence;
+            if(typeof raw.label!=='string'||(raw.label!==positive && raw.label!==negative && raw.label!=='uncertain') ||
+                (label!==raw.label && label!=='uncertain') ||
+                typeof confidence!=='number'||!Number.isFinite(confidence)||confidence<0||confidence>1)
+                fail('Invalid classifier judgment.');
+            const duration=horizon==='hours'||horizon==='days'||horizon==='weeks'?' · '+horizon:'';
+            const score=Math.round(100*confidence)+'% confidence';
+            const description=raw.label.replaceAll('_',' ')+' ('+score+')';
+            lines.push(title+' · '+(label===raw.label?description:'uncertain · proposed '+description)+duration);
+        }
+        const rationale=a.rationale??undefined;
+        if(rationale!==undefined&&(typeof rationale!=='string'||[...rationale].length>512))fail('Invalid classifier rationale.');
+        match.assessment={at:date(a.assessed_at),lines,rationale};
+    }
+    return match;
+}
 export type Draft = {
     destination: string;
     mode: Mode;

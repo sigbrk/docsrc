@@ -343,6 +343,8 @@ class TransientTest(unittest.TestCase):
             before = list(map(tuple, db.execute(query)))
             self.assertEqual(len(before), 4)
             with db:
+                db.execute("DROP TRIGGER IF EXISTS capture_seen_suppress")
+                db.execute("DROP TABLE IF EXISTS capture_seen")
                 db.execute("DROP TABLE endpoint_profiles")
                 db.execute("DROP TABLE capture_archive_forwards")
                 db.execute("PRAGMA user_version=36")

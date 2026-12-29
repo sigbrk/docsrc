@@ -11,12 +11,12 @@ from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from datetime import datetime, timezone
 import json
+from itertools import chain
 import re
 import shutil
 from subprocess import TimeoutExpired
 from threading import Lock
 from typing import Annotated, Literal
-from urllib.parse import unquote_plus, urlsplit
 from uuid import UUID, uuid5, NAMESPACE_URL
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError, field_validator
@@ -25,7 +25,7 @@ from docsrc.acquisition.dispatch import produce, resolve_profile, validate_reque
 from docsrc.acquisition.progress import CaptureReport, with_progress
 from docsrc.core import capture_diagnostics
 from docsrc.acquisition.images import validate_image
-from docsrc.acquisition.identity_hint import reference_identity
+from docsrc.core.capture_history import lookup_keys
 from docsrc.acquisition.network import clean_url, failure_detail
 from docsrc.acquisition.tweet_captions import TweetVideoUnavailable
 from docsrc.acquisition.transcripts import TranscriptionFailure
@@ -35,7 +35,6 @@ from docsrc.acquisition.tweet_fetch import TweetUnavailable
 from docsrc.acquisition.x_article import (ArticleBodyUnavailable, EXTRACTOR as X_ARTICLE_EXTRACTOR, MAX_BROWSER_IMAGES,
     article_id as x_article_id, render as render_x_article)
 from docsrc.acquisition.media_native import YouTubeAcquisitionError, video_id
-from docsrc.acquisition.substack import native_host, post_endpoint, SubstackAccessError
 from docsrc.core.commands import ActionConflict, Actor, Conflict, CoreError, IntegrityError, IntakeBlocked, IntakeRequest, ReviewCommand
 from docsrc.core.bookmarks import BOOKMARK_ON_SAVE
 from docsrc.core.collections import select_collection, require_collection_writable, local_installation_actor
@@ -43,7 +42,7 @@ from docsrc.core.delivery import WaitingCapacity, MAX_USER_CONTEXT, normalize_co
 from docsrc.core.intake import acquire_steps
 from docsrc.core.io_steps import IO, run_inline
 from docsrc.core.library import Library
-from docsrc.core.models import AcquisitionRequest, AdmissionPolicy, Artifact, DocumentMetadata, DocumentPacket, Provenance, DocumentIdentity, sha256
+from docsrc.core.models import AcquisitionRequest, AdmissionPolicy, Artifact, DocumentMetadata, DocumentPacket, Provenance, sha256
 from docsrc.core.filesystem import verify
 from docsrc.core.manual_media import configured as manual_media
 from docsrc.core.prepared import decode_packet,decode_request
@@ -182,38 +181,12 @@ class CaptureLookup(Strict):
     locator: str=Field(min_length=1,max_length=2048)
 
 
-def capture_lookup(library: Library, actor: Actor, collection: str, locator: str) -> dict:
-    """Find a matching reference or delivery without fetching or admitting it."""
+def capture_lookup(library: Library, actor: Actor, collection: str, locator: str, *,
+                   trusted_capture: bool = False) -> dict:
+    """Read collection history without fetching or admitting the queried URL."""
     _validate_destination(actor,collection)
-    locator=clean_url(locator)
-    parts=urlsplit(locator)
-    urls={locator}
-    lookup=parts if parts.fragment.startswith(("/", "!")) else parts._replace(fragment="")
-    urls.add(lookup.geturl())
-    query=[]
-    for field in lookup.query.split("&"):
-        name=unquote_plus(field.partition("=")[0]).lower()
-        if not name.startswith("utm_") and name not in {"fbclid","gclid","msclkid"}:
-            query.append(field)
-    urls.add(lookup._replace(query="&".join(query)).geturl())
-    identities=set()
-    if native_host(parts.hostname or ""):
-        try:
-            canonical,_=post_endpoint(locator,parts.hostname)
-        except SubstackAccessError:
-            pass
-        else:
-            urls.add(canonical)
-            identities.add(DocumentIdentity("substack_post_url",canonical))
-    for url in urls:
-        try:
-            identity=reference_identity(url,"auto",None,None)
-        except ValueError:
-            identity=None
-        if identity:
-            identities.add(identity)
-        identities.add(DocumentIdentity("bookmark",url))
-
+    urls,identities=lookup_keys(locator)
+    digests=json.dumps([identity_digest(i) for i in identities])
     row=library.db.execute("""WITH keys AS MATERIALIZED (
             SELECT json_extract(value,'$[0]') AS namespace,json_extract(value,'$[1]') AS external_id
             FROM json_each(:identities)
@@ -236,18 +209,62 @@ def capture_lookup(library: Library, actor: Actor, collection: str, locator: str
               AND json_extract(assessment,'$.document.source_url') IN (SELECT value FROM json_each(:urls))
         )
         SELECT EXISTS (SELECT 1 FROM saved) AS saved,
-            coalesce((SELECT max(CASE WHEN d.state='acked' THEN 3 WHEN d.state IN ('pending','leased') THEN 2
+            (SELECT max(CASE WHEN d.state='acked' THEN 3 WHEN d.state IN ('pending','leased') THEN 2
                 WHEN w.event_id IS NOT NULL THEN 1 ELSE 0 END)
               FROM matching m CROSS JOIN delivery_events e ON e.id=m.id AND e.collection=:collection
               LEFT JOIN consumer_deliveries d ON (d.collection,d.event_id)=(e.collection,e.id)
               LEFT JOIN delivery_waiting w ON w.event_id=e.id
               WHERE NOT EXISTS (SELECT 1 FROM delivery_events r WHERE (r.collection,r.version_id)=(e.collection,e.version_id)
-                  AND r.kind IN ('withdraw','delete'))),0) AS delivery""",
+                  AND r.kind IN ('withdraw','delete'))) AS delivery""",
         {"collection":collection,"urls":json.dumps(sorted(urls)),
          "identities":json.dumps([(i.namespace,i.external_id) for i in identities]),
-         "digests":json.dumps([identity_digest(i) for i in identities])}).fetchone()
-    return {"collection":collection,"saved":bool(row["saved"]),
-            "forwarding":("none","waiting","queued","forwarded")[row["delivery"]]}
+         "digests":digests}).fetchone()
+    result = {"collection":collection,"saved":bool(row["saved"]),
+              "forwarding":("none","waiting","queued","forwarded")[row["delivery"] or 0],
+              "seen":bool(row["saved"] or row["delivery"] is not None)}
+    if not (actor.can_review or trusted_capture):
+        if not result["seen"]:
+            result["seen"] = library.db.execute("""SELECT 1 FROM capture_seen
+                WHERE collection=? AND digest IN (SELECT value FROM json_each(?)) LIMIT 1""",
+                (collection, digests)).fetchone() is not None
+        return result
+    # The indexed receipt survives payload expiry. Never copy evidence or
+    # policy into the receipt, or disclose review details to capture tokens.
+    history = library.db.execute("""
+        SELECT h.seen_at,c.state,c.id AS candidate_id,d.outcome,d.finished_at,d.effective,d.proposed,
+               coalesce(d.rationale,json_extract(a.evidence,'$.rationale')) AS rationale
+        FROM capture_seen h
+        LEFT JOIN stage_requests r ON (r.collection,r.actor,r.id)=(h.collection,h.actor,h.request_id)
+        LEFT JOIN stage_candidates c ON (c.collection,c.id)=(r.collection,r.candidate_id)
+        LEFT JOIN admission_decisions d ON (d.collection,d.actor,d.request_id)=(h.collection,h.actor,h.request_id)
+        LEFT JOIN admission_audit a ON (a.collection,a.actor,a.request_id)=(h.collection,h.actor,h.request_id)
+        WHERE h.collection=? AND h.digest IN (SELECT value FROM json_each(?))
+        ORDER BY h.seen_at DESC,h.rowid DESC""",(collection,digests))
+    first = history.fetchone()
+    if first is None:
+        return result
+    result["seen"] = True
+    result["seen_at"] = first["seen_at"]
+    if first["state"] in ("inbox","promoting"):
+        result["status"] = "staged"
+    elif first["state"] == "filtered":
+        result["status"] = "filtered" if first["outcome"] == "filter" else "set_aside"
+    elif first["state"] == "discarded" and library.db.execute(
+            "SELECT 1 FROM stage_rejected_examples WHERE collection=? AND candidate_id=?",
+            (collection, first["candidate_id"])).fetchone():
+        result["status"] = "set_aside"
+    elif first["state"] is None and first["outcome"] == "filter":
+        result["status"] = "filtered"
+    # A newer manual submission can lack a judgment. Date the latest retained
+    # assessment separately so an older assessment is never presented as new.
+    for item in chain((first,), history):
+        if item["proposed"] and item["effective"]:
+            result["assessment"] = {"assessed_at": item["finished_at"],
+                                    "effective": json.loads(item["effective"]),
+                                    "proposed": json.loads(item["proposed"]),
+                                    "rationale": item["rationale"]}
+            break
+    return result
 
 
 def _uuid(value: str) -> str:
