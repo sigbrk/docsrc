@@ -584,6 +584,11 @@ class AdmissionIntegrationTest(unittest.TestCase):
                 self.assertEqual(retry(infer)["dispositions"],{"filtered":1})
                 infer.assert_called_once()
                 self.assertEqual(infer.call_args.args[1],classifier.SYSTEM)
+                system=" ".join(infer.call_args.args[1].split())
+                self.assertIn("what the reader learns and how it advances the collection's research objective",system)
+                self.assertIn("If its value to that objective is negligible or depends on a speculative "
+                              "chain of implications, choose irrelevant with high confidence",system)
+                self.assertIn("Credit implications supported by the evidence",system)
 
     def test_frozen_inference_receives_all_three_rubric_scopes(self):
         with open_installation(self.state) as (i,db):
