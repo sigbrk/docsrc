@@ -783,10 +783,20 @@ serve(state,0,authentication="required")
         self.assertEqual(self.http("GET",route,headers=bearer)[0],403)
         body={"generation":view["generation"],"revision":view["revision"],"account":view["account"]}
         body["account"]["monitoring_reason"]="Fixture"
+        for invalid in ({"unknown_setting":True},{"poll_interval_seconds":1}):
+            bad={**body,"account":{**body["account"],**invalid}}
+            self.assertEqual(self.http("POST",route,bad,trusted|pin)[0],422)
         code,_,raw=self.http("POST",route,body,trusted|pin)
         self.assertEqual(code,200,raw)
-        self.assertTrue(json.loads(raw)["monitored"])
+        saved=json.loads(raw)
+        self.assertTrue(saved["monitored"])
         self.assertEqual(self.http("POST",route,body,trusted|pin)[0],409)
+        # Firefox also echoes the full account when editing an existing source.
+        edit={key:saved[key] for key in ("generation","revision","account")}
+        edit["account"]["reply_criteria"]="normal"
+        code,_,raw=self.http("POST",route,edit,trusted|pin)
+        self.assertEqual(code,200,raw)
+        self.assertEqual(json.loads(raw)["account"]["reply_criteria"],"normal")
         self.assertEqual(self.http("GET","/api/v2/connectors",headers=trusted)[0],403)
 
     def test_default_localhost_trusted_access_and_browser_fences(self):
