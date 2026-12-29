@@ -263,6 +263,9 @@ def check(page):
     find("#library-filter-toggle").click()
     find("#library-sort").select_option("title")
     expect(find("#library-page .desk-row").first).to_contain_text("Entry 00")
+    expect(find("#library-filter-options")).to_be_visible()
+    find("#library-filter-toggle").click()
+    expect(find("#library-filter-options")).to_be_hidden()
     find("#library-page .reader-heading select").select_option("list")
     find("#library-page .desk-row").first.locator("button").click()
     expect(find("#library-page")).to_have_attribute("data-reading","focus")
@@ -1386,10 +1389,11 @@ def check_overview_cache(page, origin):
     path = "**/collections/reference/overview?days=all"
     page.route(path, lambda route: requests.append(route))
     page.clock.install()
-    with page.expect_request(path):
-        page.goto(origin+"/#collection=reference&page=capture-page")
+    page.goto(origin+"/#collection=reference&page=capture-page")
     expect(page.locator("#capture-page")).to_be_visible()
-    nav("overview")
+    assert not requests
+    with page.expect_request(path):
+        nav("overview")
     expect(overview.get_by_role("heading",name="Operational status")).to_be_visible()
     expect(overview.get_by_role("button",name="Review staging")).to_be_visible()
     expect(library.get_by_text("Loading library totals…")).to_be_visible()

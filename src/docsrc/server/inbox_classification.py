@@ -1,8 +1,9 @@
 """Collection-owned Inbox runs on the service's existing classification lane."""
 from __future__ import annotations
 
-from collections import Counter
+from collections import Counter, OrderedDict
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 import logging
 
 from docsrc.core import admission_classifier
@@ -26,6 +27,7 @@ class InboxRun:
     items: tuple[tuple[str, int], ...]
     total: int
     filters: dict[str, str]
+    started_at: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
     selected: bool = False
     phase: str = "running"
     processed: int = 0
@@ -34,11 +36,12 @@ class InboxRun:
     active: tuple[str, ...] = ()
     reasons: Counter[str] = field(default_factory=Counter)
     dispositions: Counter[str] = field(default_factory=Counter)
+    results: list[admission_classifier.InboxResult] = field(default_factory=list)
     error: str | None = None
 
     def view(self) -> dict:
         return {
-            "id": self.id, "phase": self.phase, "total": self.total, "processed": self.processed,
+            "id": self.id, "started_at": self.started_at, "phase": self.phase, "total": self.total, "processed": self.processed,
             "classified": self.classified, "skipped": self.skipped, "active": list(self.active),
             "reclassify": self.reclassify, "selected": self.selected, "filters": dict(self.filters), "reasons": dict(self.reasons),
             "dispositions": dict(self.dispositions), "error": self.error,
@@ -54,7 +57,7 @@ class InboxClassifications:
 
     def __init__(self, library: Library):
         self.library = library
-        self.runs: dict[str, InboxRun] = {}
+        self.runs: OrderedDict[str, InboxRun] = OrderedDict()
 
     @staticmethod
     def _owner(actor: Actor, collection: str) -> None:
@@ -66,6 +69,24 @@ class InboxClassifications:
         self._owner(actor, collection)
         run = self.runs.get(collection)
         return run.view() if run else None
+
+    def results(self, library: Library, actor: Actor, collection: str, run_id: str, *,
+                offset: int = 0, limit: int = 25, action: str = "all") -> dict:
+        self._owner(actor, collection)
+        if offset < 0 or not 1 <= limit <= 100:
+            raise ValueError("Invalid classification results page.")
+        run = self.runs.get(collection)
+        if not run or run.id != run_id:
+            raise ActionConflict("These results are no longer available. Open the latest run in Staging.")
+        if action not in {"all", "skipped", "staged", "filtered", "promoted", "transient", "forwarded_review"}:
+            raise ValueError("Invalid classification result action.")
+        # Only completed batches are published. The service's writer connection
+        # is never used by a read worker.
+        results = run.results if action == "all" else [r for r in run.results if r.action == action]
+        total = len(results)
+        page = results[offset:min(offset+limit, total)]
+        return {"items": admission_classifier.inbox_results(library, actor, collection, page),
+                "total": total, "next_offset": offset+limit if offset+limit < total else None}
 
     def start(self, actor: Actor, collection: str, request_id: str, *, reclassify: bool,
               exclude: set[str], filters: dict[str, str], selected: tuple[tuple[str, int], ...] | None = None) -> dict:
@@ -120,14 +141,14 @@ class InboxClassifications:
         run = next((item for item in self.runs.values() if item.phase == "running"), None)
         if run is None:
             return
-        self.runs.pop(run.collection)
-        self.runs[run.collection] = run
+        self.runs.move_to_end(run.collection)
         batch = list(run.items[run.processed:run.processed + run.batch_size])
         run.active = tuple(candidate for candidate, _ in batch)
         try:
             result = yield from admission_classifier.classify_staged_steps(
                 self.library, run.actor, run.collection, batch,
-                reclassify=run.reclassify, expected_revision=run.revision)
+                reclassify=run.reclassify, selected=run.selected, expected_revision=run.revision)
+            run.results.extend(result["results"])
             run.classified += result["classified"]
             run.skipped += result["skipped"]
             run.processed += len(batch)

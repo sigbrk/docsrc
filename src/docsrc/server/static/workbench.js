@@ -828,6 +828,9 @@ const desk=(()=>{
       line.append(time.cloneNode(true));
       const progress=row.querySelector("progress");
       if(progress&&!row.hidden)line.append(progress.cloneNode(true));
+      if(row===progressNotices.get("reclassification")?.row&&stageClassificationResult?.processed&&
+          !["running","pausing"].includes(state))
+        button(line,"View results",()=>{pane.close();showClassificationResults(stageClassificationResult);},"quiet");
     }
     if(!notices.length)quietText(log,"No current task notifications.");
   }

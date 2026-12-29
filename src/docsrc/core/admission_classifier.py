@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from functools import partial
 from collections import Counter
+from dataclasses import dataclass
 from datetime import datetime,timedelta,timezone
 import json
 from pathlib import Path
@@ -19,7 +20,7 @@ import xml.etree.ElementTree as ET
 from pydantic import ValidationError
 
 from .admission_policy import (
-    BatchJudgments,ClassifierSettings,DIMENSIONS,InvalidJudgmentBatch,Judgment,ResolvedSourcePolicy,disposition,rubric_digest,uncertain,
+    BatchJudgments,ClassifierSettings,DIMENSIONS,InvalidJudgmentBatch,Judgment,ResolvedSourcePolicy,SourcePolicy,disposition,rubric_digest,uncertain,
 )
 from .collections import require_collection_writable
 from .commands import ActionConflict,Actor,Conflict,CoreError,IntegrityError
@@ -406,7 +407,8 @@ def _capture_audit(db,collection,principal,entry,policy,judgment,evidence,outcom
                    *,assessment_key=None,reused_from=None):
     # Store only judgments eligible for an automatic action, not manual review,
     # bypassed classifiers, failed inference or uncertain-only decisions.
-    if judgment is None or policy.admission!="automatic" or evidence is None:
+    if judgment is None or evidence is None or (
+            policy.admission!="automatic" and not (outcome=="filter" and entry.get("selected_filter"))):
         return
     if outcome not in {"archive","filter","delivery_pending"}:
         decision=_read(db,collection,principal,entry["request_id"])
@@ -867,8 +869,7 @@ def _criteria_digest(config: ClassifierSettings, policy: SourcePolicy, rubric: s
 
 
 def _assessment_criteria(config: ClassifierSettings, policy: SourcePolicy, rubric: str) -> str:
-    # The frozen connector binding must survive upgrades. A voluntary Inbox
-    # reassessment also needs to know which instructions the model received.
+    # Record the instructions separately so frozen connector bindings survive upgrades.
     return _criteria_digest(config,policy,rubric)+"."+fingerprint(SYSTEM)
 
 
@@ -891,6 +892,10 @@ def _claim(db,collection,principal,entry,policy,reason,revision,config,now,run_i
 def _finish(db,collection,principal,entry,policy,config,now,judgment=None,reason=None,stale=False):
     effective=judgment.effective(config.thresholds) if judgment is not None else uncertain()
     outcome=disposition(policy,effective,stale=stale)
+    # Explicit selection only releases the prior-review hold for a confident
+    # rejection. Never grant automatic archival or forwarding permission.
+    if entry.get("selected_filter") and not stale and not reason and effective["relevance"]["label"]=="irrelevant":
+        outcome="filter"
     changed=db.execute("""UPDATE admission_decisions SET finished_at=?,proposed=?,effective=?,rationale=?,outcome=?,reason=?
         WHERE collection=? AND actor=? AND request_id=? AND outcome IS NULL""",
         (_stamp(now),_json(judgment.proposed()) if judgment is not None else None,
@@ -898,6 +903,7 @@ def _finish(db,collection,principal,entry,policy,config,now,judgment=None,reason
          collection,principal,entry["request_id"])).rowcount
     if changed!=1:
         raise IntegrityError("classifier decision no longer owns its claim")
+    return outcome
 
 
 def _check_binding(row,entry,policy,reason,revision,config):
@@ -1022,7 +1028,7 @@ def _retained_judgment(proposed: str,snapshot: dict,dimensions: tuple[str,...]) 
 def assess_steps(library,collection: str,principal: str,plan: dict,entries: list[dict],*,
                  load: Callable,fence: Callable,clock: Callable,provider=None,
                  still_current: Callable[[dict],bool] | None=None,progress: Callable | None=None,
-                 connector_generation: str | None=None):
+                 connector_generation: str | None=None,reuse_retained: bool=True):
     """Assess a bounded page in sub-batches, replaying durable decisions.
 
     A previously attempted but uncommitted inference is never retried
@@ -1151,7 +1157,7 @@ def assess_steps(library,collection: str,principal: str,plan: dict,entries: list
     # assessment is never a reusable model verdict.
     retained={}
     corrected=set()
-    if representatives:
+    if representatives and reuse_retained:
         for row in db.execute("""SELECT a.actor,a.request_id,a.evidence,d.proposed,d.run_id
             FROM admission_audit a JOIN admission_decisions d USING (collection,actor,request_id)
             JOIN admission_runs r ON (r.collection,r.id)=(d.collection,d.run_id)
@@ -1201,9 +1207,8 @@ def assess_steps(library,collection: str,principal: str,plan: dict,entries: list
         key=contexts[representative][3]
         original=reused_from or (principal,representative)
         for entry,policy,reason,evidence in members([item]):
-            _finish(db,collection,principal,entry,policy,config,now,judgment,error,stale=stale)
+            outcome=_finish(db,collection,principal,entry,policy,config,now,judgment,error,stale=stale)
             if judgment is not None:
-                outcome=disposition(policy,judgment.effective(config.thresholds),stale=stale)
                 _capture_audit(db,collection,principal,entry,policy,judgment,evidence,outcome,now,
                     audit_identities[entry["request_id"]],assessment_key=key,
                     reused_from=original if original!=(principal,entry["request_id"]) else None)
@@ -1436,14 +1441,20 @@ def _staged_policy(db,collection: str,candidate: str,config: ClassifierSettings)
                 policy=policy.resolve(feed.author_overrides.get(author) or legacy_override(feed.author_policies.get(author)))
     # Never turn an explicitly submitted or already owner-reviewed item into
     # an automatic intake. A connector backlog uses its actual current rules.
-    protected=db.execute("""SELECT 1 FROM stage_requests WHERE collection=? AND candidate_id=?
-        AND actor NOT LIKE 'connector-%' AND actor NOT LIKE 'stage-classifier-%'
-        UNION ALL SELECT 1 FROM review_requests WHERE collection=? AND candidate_id=?
-        AND actor NOT LIKE 'connector-%' AND actor NOT LIKE 'stage-classifier-%'""",
-        (collection,candidate,collection,candidate)).fetchone()
-    if source is None or protected:
+    hold=None
+    if source is None or db.execute("""SELECT 1 FROM stage_requests WHERE collection=? AND candidate_id=?
+            AND actor NOT LIKE 'connector-%' AND actor NOT LIKE 'stage-classifier-%' LIMIT 1""",
+            (collection,candidate)).fetchone():
+        hold="explicit_staging"
+    elif policy.admission=="review":
+        hold="manual_approval"
+    elif db.execute("""SELECT 1 FROM review_requests WHERE collection=? AND candidate_id=?
+            AND actor NOT LIKE 'connector-%' AND actor NOT LIKE 'stage-classifier-%' LIMIT 1""",
+            (collection,candidate)).fetchone():
+        hold="prior_review"
+    if hold:
         policy=policy.model_copy(update={"admission":"review"})
-    return policy,reason,author,source["actor"] if source else None,reply_criteria,discovery_context,source["source_key"] if source else None
+    return policy,reason,author,source["actor"] if source else None,reply_criteria,discovery_context,source["source_key"] if source else None,hold
 
 
 def classification_candidates(db, collection: str, candidate: str|None=None) -> dict[str,bool]:
@@ -1476,8 +1487,19 @@ def unclassified_candidates(db, collection: str, candidate: str|None=None) -> se
     return {item for item,assessed in classification_candidates(db,collection,candidate).items() if not assessed}
 
 
+@dataclass(slots=True)
+class InboxResult:
+    """A run-local reference to receipts, never a second store of private content."""
+    candidate: str
+    previous: tuple[str,str]|None=None
+    attempt: tuple[str,str]|None=None
+    action: str="skipped"
+    reason: str|None=None
+    hold: str|None=None
+
+
 def classify_staged_steps(library,actor: Actor,collection: str,items: list[tuple[str,int]],*,provider=None,
-                          reclassify: bool=False, expected_revision: int|None=None):
+                          reclassify: bool=False, selected: bool=False, expected_revision: int|None=None):
     """Classify or reassess Inbox candidates using the existing inference lane.
 
     Each explicit attempt has a separate durable decision linked to the exact
@@ -1508,53 +1530,55 @@ def classify_staged_steps(library,actor: Actor,collection: str,items: list[tuple
     if any(candidate in locked for candidate,_ in items):
         raise ActionConflict("Another classification run is processing one or more selected Inbox items. Wait for it to finish, then refresh Staging and classify the remaining items.")
     active[principal]={candidate for candidate,_ in items}
-    classified=0; reasons=Counter(); routed=Counter()
+    results={candidate:InboxResult(candidate) for candidate,_ in items}
     reviewer=Actor(principal,frozenset({collection}),can_save=True,can_stage=True,can_review=True)
     try:
         for start in range(0,len(items),config.batch_size):
             entries=[]; policies={}; values={}; expected={}; resolved_policies={}
             for candidate,version in items[start:start+config.batch_size]:
+                result=results[candidate]
+                latest=db.execute("""SELECT d.actor,d.request_id FROM admission_decisions d
+                    JOIN stage_requests r ON (r.collection,r.actor,r.id)=(d.collection,d.actor,d.request_id)
+                    WHERE r.collection=? AND r.candidate_id=? AND d.outcome IS NOT NULL
+                    ORDER BY (d.proposed IS NOT NULL) DESC,"""+CANDIDATE_ASSESSMENT_ORDER+" LIMIT 1",
+                    (collection,candidate)).fetchone()
+                if latest:
+                    result.previous=(latest["actor"],latest["request_id"])
                 try:
                     row=staging._row(collection,candidate)
                     if row["revision"]!=version or row["state"]!="inbox":
-                        reasons["candidate_changed"]+=1
+                        result.reason="candidate_changed"
                         continue
                     if candidate in library.active_review_acquisitions:
-                        reasons["acquisition_in_progress"]+=1
+                        result.reason="acquisition_in_progress"
                         continue
                     assessed=classification_candidates(db,collection,candidate).get(candidate)
                     if assessed is not reclassify:
-                        reasons["classification_eligibility_changed"]+=1
+                        result.reason="classification_eligibility_changed"
                         continue
                     resolved=_staged_policy(db,collection,candidate,config)
                     if resolved is None:
-                        reasons["source_policy_unavailable"]+=1
+                        result.reason="source_policy_unavailable"
                         continue
-                    policy,reason,author,feedback_actor,reply_criteria,discovery_context,source_key=resolved
+                    policy,reason,author,feedback_actor,reply_criteria,discovery_context,source_key,hold=resolved
+                    result.hold=hold
                     if policy.archive=="all":
-                        reasons["archive_all_bypasses_classifier"]+=1
+                        result.reason="archive_all_bypasses_classifier"
                         continue
                     loaded=staging._classification_input(row)
                     if loaded is None:
-                        reasons["insufficient_evidence"]+=1
+                        result.reason="insufficient_evidence"
                         continue
                     value,metadata,identity,format=loaded
                     # Native prepared tweet Markdown can include an ancestor
                     # chain. Classify only the verified retained timeline record.
                     if identity is None or (format=="markdown" and identity.namespace=="tweet_status"):
-                        reasons["insufficient_evidence"]+=1
+                        result.reason="insufficient_evidence"
                         continue
                     evidence=_source_text(value,metadata,config.max_item_bytes) if identity.namespace=="tweet_status" else None
                     reply=reply_criteria if evidence and evidence.get("tweet_preview",{}).get("is_reply") else None
+                    selected_filter=selected and reclassify and hold=="prior_review"
                     if reclassify:
-                        rubric=rubric_digest(policy,reason,reply,discovery_context=discovery_context)
-                        latest=db.execute("""SELECT d.rubric_digest FROM admission_decisions d
-                            JOIN stage_requests r ON (r.collection,r.actor,r.id)=(d.collection,d.actor,d.request_id)
-                            WHERE r.collection=? AND r.candidate_id=? AND d.proposed IS NOT NULL
-                            ORDER BY """+CANDIDATE_ASSESSMENT_ORDER+" LIMIT 1",(collection,candidate)).fetchone()
-                        if latest is not None and latest["rubric_digest"]==_assessment_criteria(config,policy,rubric):
-                            reasons["classifier_criteria_unchanged"]+=1
-                            continue
                         resolved_policies[candidate]=resolved
                     require_identity(db,collection,identity)
                     found=library._document(collection,identity)
@@ -1570,7 +1594,8 @@ def classify_staged_steps(library,actor: Actor,collection: str,items: list[tuple
                             "file":{"name":value.file.name} if value.file else None}))
                     entries.append({"document_kind":document_kind,"binding":fingerprint([candidate,version,row["input_payload"]]),
                         "kind":"staged","staged":{"candidate_id":candidate,"revision":version},
-                        "candidate_id":candidate,"request_id":request_id,"identity":{"namespace":identity.namespace,
+                        "candidate_id":candidate,"request_id":request_id,"selected_filter":selected_filter,
+                        "identity":{"namespace":identity.namespace,
                         "external_id":identity.external_id},"metadata":metadata,"policy_key":key,
                         "author_key":author,"feedback_actor":feedback_actor or principal,**origin,
                         **({"source_key":source_key} if source_key else {}),
@@ -1578,7 +1603,7 @@ def classify_staged_steps(library,actor: Actor,collection: str,items: list[tuple
                     values[request_id]=value
                     expected[candidate]=version
                 except (CoreError,ValueError,TypeError,UnicodeError):
-                    reasons["staged_input_unavailable"]+=1
+                    result.reason="staged_input_unavailable"
                     continue
             def fence():
                 require_collection_writable(db,collection)
@@ -1592,30 +1617,34 @@ def classify_staged_steps(library,actor: Actor,collection: str,items: list[tuple
             try:
                 yield from assess_steps(library,collection,principal,plan,entries,
                     load=lambda entry:values[entry["request_id"]],fence=fence,
-                    clock=lambda:datetime.now(timezone.utc),provider=provider,still_current=current)
+                    clock=lambda:datetime.now(timezone.utc),provider=provider,still_current=current,
+                    reuse_retained=not reclassify)
             except Conflict:
                 with db:
                     cancel_pending(db,collection,principal,datetime.now(timezone.utc),reason="candidate_changed")
             for entry in entries:
                 request=entry["request_id"];candidate=entry["candidate_id"]
+                result=results[candidate]
                 if not current(entry):
                     with db:
                         db.execute("""UPDATE admission_decisions SET finished_at=?,effective=?,outcome='review',
                             reason='candidate_changed' WHERE collection=? AND actor=? AND request_id=? AND outcome IS NULL""",
                             (_stamp(datetime.now(timezone.utc)),_json(uncertain()),collection,principal,request))
-                    reasons["candidate_changed"]+=1
+                    result.reason="candidate_changed"
                     continue
                 decision=_read(db,collection,principal,request)
-                if decision is None:continue
+                if decision is None:
+                    result.reason="candidate_changed"
+                    continue
+                result.attempt=(principal,request)
                 row=staging._row(collection,candidate)
-                if decision["reason"]:reasons[decision["reason"]]+=1
+                result.reason=decision["reason"]
                 if not decision["proposed"]:
                     with db:
                         db.execute("""UPDATE stage_candidates SET revision=revision+1
                             WHERE collection=? AND id=? AND revision=? AND state='inbox'""",
                             (collection,candidate,expected[candidate]))
                     continue
-                classified+=1
                 actual="staged"
                 try:
                     require_collection_writable(db,collection)
@@ -1660,7 +1689,7 @@ def classify_staged_steps(library,actor: Actor,collection: str,items: list[tuple
                     # Inference is complete; failed acquisition or promotion
                     # remains available for the existing explicit recovery path.
                     from .delivery import WaitingCapacity
-                    reasons["waiting_for_consumer_full" if isinstance(exc,WaitingCapacity) else "disposition_requires_review"]+=1
+                    result.reason="waiting_for_consumer_full" if isinstance(exc,WaitingCapacity) else "disposition_requires_review"
                 with db:
                     # Inference updates the review surface even when routing leaves
                     # an already-ready candidate in the Inbox.
@@ -1668,13 +1697,16 @@ def classify_staged_steps(library,actor: Actor,collection: str,items: list[tuple
                         WHERE collection=? AND id=? AND revision=? AND state='inbox'""",
                         (collection,candidate,expected[candidate]))
                     settle_audit(db,collection,principal,request,actual,datetime.now(timezone.utc))
-                routed["forwarded_review" if actual=="transient" and outcome=="review" else actual]+=1
+                result.action="forwarded_review" if actual=="transient" and outcome=="review" else actual
     finally:
         active.pop(principal,None)
         with db:
             require_collection_writable(db,collection)
             cancel_pending(db,collection,principal,datetime.now(timezone.utc),reason="interrupted_inference")
-    return {"classified":classified,"skipped":len(items)-classified,"reasons":dict(reasons),"dispositions":dict(routed)}
+    routed=Counter(r.action for r in results.values() if r.action!="skipped")
+    reasons=Counter(r.reason for r in results.values() if r.reason)
+    return {"classified":routed.total(),"skipped":len(items)-routed.total(),"reasons":dict(reasons),
+            "dispositions":dict(routed),"results":list(results.values())}
 
 
 def may_need_staging(db,collection: str,principal: str,entry: dict,plan: dict) -> bool:
@@ -1736,16 +1768,85 @@ def audit_preference_sources(db,collection: str,actor: str,request_id: str) -> l
     return candidate_preference_sources(db,collection,original["candidate_id"]) if original else []
 
 
+def _assessment(row) -> dict:
+    return {"rubric_digest":row["rubric_digest"].partition(".")[0],
+            **{k:row[k] for k in ("author_key","model","config_revision","input_digest",
+                "finished_at","rationale","outcome","reason")},
+            "policy":json.loads(row["policy"]),"proposed":json.loads(row["proposed"]) if row["proposed"] else None,
+            "effective":json.loads(row["effective"])}
+
+
 def candidate_assessments(db,collection: str,candidate: str) -> list[dict]:
     rows=db.execute("""SELECT d.* FROM admission_decisions d JOIN stage_requests r
         ON (d.actor,d.collection,d.request_id)=(r.actor,r.collection,r.id)
         WHERE r.collection=? AND r.candidate_id=? AND d.outcome IS NOT NULL
         ORDER BY """+CANDIDATE_ASSESSMENT_ORDER+" LIMIT 10",(collection,candidate))
-    return [{"rubric_digest":row["rubric_digest"].partition(".")[0],
-             **{k:row[k] for k in ("author_key","model","config_revision","input_digest",
-                 "finished_at","rationale","outcome","reason")},
-             "policy":json.loads(row["policy"]),"proposed":json.loads(row["proposed"]) if row["proposed"] else None,
-             "effective":json.loads(row["effective"])} for row in rows]
+    return [_assessment(row) for row in rows]
+
+
+def inbox_results(library,actor: Actor,collection: str,results: list[InboxResult]) -> list[dict]:
+    """Resolve one page on the caller's read snapshot. Never keep evidence alive for a run."""
+    from .staging import Staging
+    from .retention import suppressed
+    actor.require(collection)
+    if not actor.can_manage_identity or not actor.can_review:
+        raise CoreError("classification results require owner review")
+    db=library.db
+    staging=Staging(library)
+    cutoff=_stamp(datetime.now(timezone.utc)-timedelta(days=settings(db,collection)[1].audit_retention_days))
+    items=[]
+    for result in results:
+        item={"action":result.action,"reason":result.reason or (result.hold if result.action=="staged" else None)}
+        items.append(item)
+        evidence=None
+        for field,key in (("previous",result.previous),("current",result.attempt)):
+            if key is None or request_revoked(db,key[0],collection,key[1]):
+                continue
+            row=_read(db,collection,*key)
+            if row is None or not row["outcome"]:
+                continue
+            audit_row=db.execute("""SELECT evidence FROM admission_audit
+                WHERE collection=? AND actor=? AND request_id=? AND acted_at>?""",(collection,*key,cutoff)).fetchone()
+            snapshot=json.loads(audit_row["evidence"]) if audit_row else None
+            value=_assessment(row)
+            item[field]={k:value[k] for k in ("effective","proposed","reason","rationale","finished_at","policy")}
+            if snapshot:
+                item[field]["rationale"]=snapshot.get("rationale")
+                if field=="current":
+                    evidence=snapshot
+                    item["reused"]=bool(snapshot.get("reused_from"))
+        # Review-only and skipped items have no automatic audit. Read just the
+        # verified text still in staging, excluding media and released inputs.
+        if evidence is None:
+            row=db.execute("""SELECT * FROM stage_candidates WHERE collection=? AND id=?
+                AND state IN ('inbox','filtered')""",(collection,result.candidate)).fetchone()
+            try:
+                loaded=staging._classification_input(row) if row else None
+                if row and not loaded:
+                    # Oversize or unsupported evidence can still have a title or locator.
+                    _,plan=staging._payload(row,"input_payload")
+                    if plan["kind"]=="request":
+                        evidence={"source_url":plan["request"].get("locator")}
+                    elif plan["packets"]:
+                        metadata=plan["packets"][0]["metadata"]
+                        evidence={"title":str(metadata.get("title") or "")[:2048],
+                                  "source_url":metadata.get("source_url")}
+                if loaded:
+                    value,metadata,identity,body_format=loaded
+                    source=_source_text(value,metadata,65536,for_example=True)
+                    if identity is None or suppressed(db,collection,[identity]):
+                        continue
+                    if source:
+                        evidence=_audit_snapshot({"identity":{"namespace":identity.namespace},
+                            "metadata":metadata},source,None,body_format)
+                    else:
+                        evidence={"title":metadata.get("title"),"source_url":metadata.get("source_url")}
+            except (CoreError,OSError,ValueError,KeyError,TypeError,UnicodeError,ET.ParseError):
+                item["preview_error"]="staged_input_unavailable"
+        if evidence:
+            item.update({k:evidence[k] for k in ("title","authors","source_url","tweet_preview","format",
+                "excerpt","truncated") if k in evidence})
+    return items
 
 
 def archive_delivery_policy(db,collection: str,actor: str,request_id: str) -> tuple[bool,bool]:

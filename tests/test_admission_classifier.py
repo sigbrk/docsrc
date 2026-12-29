@@ -328,7 +328,7 @@ class AdmissionIntegrationTest(unittest.TestCase):
                 infer.assert_not_called()
             self.assertEqual((stale["skipped"],stale["reasons"]),(1,{"candidate_changed":1}))
 
-    def test_inbox_reclassification_requires_changed_criteria_and_routes_new_decision(self):
+    def test_inbox_reclassification_runs_again_with_unchanged_criteria_and_routes_new_decision(self):
         from docsrc.core.io_steps import run_inline
         with open_installation(self.state) as (i,db):
             lib=Library(i,db)
@@ -343,19 +343,19 @@ class AdmissionIntegrationTest(unittest.TestCase):
             [item]=stage.list(LOCAL_OWNER,selection=True)["items"]
             self.assertTrue(item["reclassifiable"])
             self.assertFalse(item["unclassified"])
-            binding=[(item["candidate_id"],item["revision"])]
-
             def retry(revision,provider):
+                [row]=stage.list(LOCAL_OWNER,selection=True)["items"]
+                binding=[(row["candidate_id"],row["revision"])]
                 return run_inline(classifier.classify_staged_steps(lib,LOCAL_OWNER,"reference",binding,
                     reclassify=True,expected_revision=revision,provider=provider))
 
-            with patch.object(classifier,"infer") as infer:
-                self.assertEqual(retry(1,infer)["reasons"],{"classifier_criteria_unchanged":1})
+            with patch.object(classifier,"infer",return_value=result(first)) as infer:
+                self.assertEqual(retry(1,infer)["dispositions"],{"staged":1})
                 classifier.configure(lib,LOCAL_OWNER,"reference",1,config.model_copy(update={"daily_requests":200}))
-                self.assertEqual(retry(2,infer)["reasons"],{"classifier_criteria_unchanged":1})
+                self.assertEqual(retry(2,infer)["dispositions"],{"staged":1})
                 with self.assertRaisesRegex(Conflict,"settings changed"):
                     retry(1,infer)
-                infer.assert_not_called()
+                self.assertEqual(infer.call_count,2)
 
             classifier.configure(lib,LOCAL_OWNER,"reference",2,config.model_copy(update={"defaults":
                 config.defaults.model_copy(update={"classifier":Rubric(research_interests="Only detailed synthetic evidence")})}))
@@ -366,7 +366,7 @@ class AdmissionIntegrationTest(unittest.TestCase):
                 infer.assert_called_once()
             self.assertEqual(stage.list(LOCAL_OWNER)["total"],0)
             [entry]=stage.list(LOCAL_OWNER,state="filtered")["items"]
-            self.assertEqual([d["outcome"] for d in entry["classifications"]],["filter","review"])
+            self.assertEqual([d["outcome"] for d in entry["classifications"]],["filter","review","review","review"])
             self.assertEqual(classifier.status(lib,LOCAL_OWNER,"reference")["outcomes"],{"filter":1})
 
     def test_selected_inbox_run_only_reassesses_checked_revisions(self):
@@ -414,11 +414,13 @@ class AdmissionIntegrationTest(unittest.TestCase):
             with self.assertRaises(Conflict):
                 submit([first,dict(second,candidate_id="f"*32)])
             self.assertIsNone(jobs.status(LOCAL_OWNER,"reference"))
-            with patch.object(classifier,"infer") as provider:
+            with patch.object(classifier,"infer",return_value=result(initial)) as provider:
                 self.assertEqual(submit([first])["total"],1)
                 run_inline(jobs.tick())
-                self.assertEqual(jobs.status(LOCAL_OWNER,"reference")["reasons"],{"classifier_criteria_unchanged":1})
-                provider.assert_not_called()
+                self.assertEqual(jobs.status(LOCAL_OWNER,"reference")["dispositions"],{"staged":1})
+                provider.assert_called_once()
+            first["revision"]=next(row["revision"] for row in stage.list(LOCAL_OWNER)["items"]
+                                   if row["candidate_id"]==first["candidate_id"])
 
             classifier.configure(lib,LOCAL_OWNER,"reference",1,config.model_copy(update={"defaults":
                 config.defaults.model_copy(update={"classifier":Rubric(research_interests="Changed synthetic criteria")})}))
@@ -436,8 +438,74 @@ class AdmissionIntegrationTest(unittest.TestCase):
             self.assertEqual({row["candidate_id"] for row in stage.list(LOCAL_OWNER)["items"]},
                              {second["candidate_id"],other["candidate_id"]})
             self.assertEqual(stage.list(LOCAL_OWNER,state="filtered")["items"][0]["candidate_id"],first["candidate_id"])
+            self.assertNotIn("results",done)
+            page=jobs.results(lib,LOCAL_OWNER,"reference",run["id"])
+            self.assertEqual([r["action"] for r in page["items"]],["filtered","skipped"])
+            self.assertEqual(page["items"][1]["reason"],"candidate_changed")
+            self.assertNotIn("current",page["items"][1])
+            self.assertEqual(page["items"][0]["previous"]["effective"]["relevance"]["label"],"uncertain")
+            self.assertEqual(page["items"][0]["current"]["effective"]["relevance"]["label"],"irrelevant")
+            with self.assertRaises(Conflict):
+                jobs.results(lib,LOCAL_OWNER,"reference",str(uuid4()))
 
-    def test_prompt_change_allows_one_voluntary_inbox_reassessment(self):
+    def test_selected_reviewed_items_only_move_on_fresh_confident_rejection(self):
+        from uuid import uuid4
+        from docsrc.core.io_steps import run_inline
+        from docsrc.server.inbox_classification import InboxClassifications
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            config=self.configured(lib,batch_size=5,thresholds=Thresholds(relevance_negative=.85))
+            scheduler=self.scheduler(lib,self.adapter(("one","two","three","four","five")))
+            scheduler.configure(LOCAL_OWNER,self.fixture())
+            with patch.object(classifier,"SYSTEM","Prior prompt"),patch.object(classifier,"infer",return_value=result(
+                    *(assessment(k,relevance="uncertain") for k in range(5)))):
+                self.assertEqual(scheduler.poll(LOCAL_OWNER,"reference-fixture")["counts"]["staged"],5)
+            stage=Staging(lib)
+            def inbox():
+                return [(r["candidate_id"],r["revision"]) for r in stage.list(LOCAL_OWNER)["items"]]
+            for k,(candidate,revision) in enumerate(inbox()):
+                for action in ("filter","restore"):
+                    revision=stage.review(LOCAL_OWNER,ReviewCommand(f"{action}-{k}",candidate,revision,action)).revision
+            jobs=InboxClassifications(lib)
+            def run(selected,judgments):
+                run_id=str(uuid4())
+                jobs.start(LOCAL_OWNER,"reference",run_id,reclassify=True,selected=selected,filters={},exclude=set())
+                with patch.object(classifier,"infer",return_value=result(*judgments)) as infer:
+                    run_inline(jobs.tick())
+                    self.assertEqual(infer.call_count,int(bool(judgments)))
+                self.assertEqual(jobs.status(LOCAL_OWNER,"reference")["phase"],"completed")
+                return jobs.results(lib,LOCAL_OWNER,"reference",run_id)["items"]
+            def negative(slot,confidence=.99):
+                return assessment(slot,relevance="irrelevant",archival="ephemeral",confidence=confidence)
+            # Explicitly checked negatives can move. A low-confidence negative,
+            # a durable positive and a forward-only positive all stay protected.
+            sample=tuple(inbox()[:4])
+            rows=run(sample,[negative(0),negative(1,.84),assessment(2),assessment(3,archival="ephemeral")])
+            self.assertEqual([r["action"] for r in rows],["filtered","staged","staged","staged"])
+            self.assertTrue(all(r["reason"]=="prior_review" for r in rows[1:]))
+            self.assertEqual(rows[1]["current"]["effective"]["relevance"]["label"],"uncertain")
+            self.assertEqual(len(lib.list(LOCAL_OWNER)),0)
+            self.assertEqual(db.execute("SELECT count(*) FROM delivery_events").fetchone()[0],0)
+            # Inbox-wide runs respect all prior reviews. Explicit selection
+            # gets a fresh assessment even with identical saved criteria.
+            rows=run(None,[negative(k,.98) for k in range(4)])
+            self.assertEqual([r["reason"] for r in rows],["prior_review"]*4)
+            [fresh]=run(tuple(inbox()[:1]),[negative(0,.99)])
+            self.assertEqual(fresh["action"],"filtered")
+            self.assertFalse(fresh.get("reused"))
+            self.assertEqual(fresh["previous"]["effective"]["relevance"]["confidence"],.98)
+            self.assertEqual(fresh["current"]["effective"]["relevance"]["confidence"],.99)
+            self.assertEqual(classifier.audit(lib,LOCAL_OWNER,"reference",outcome="rejected")["total"],2)
+            self.assertEqual(len(inbox()),3)
+            # The configured manual-approval mode takes precedence even when
+            # another change makes all checked candidates eligible again.
+            classifier.configure(lib,LOCAL_OWNER,"reference",1,config.model_copy(update={"defaults":
+                config.defaults.model_copy(update={"admission":"review","classifier":Rubric(
+                    research_interests="New interests for a manual source")})}))
+            rows=run(tuple(inbox()),[negative(k) for k in range(3)])
+            self.assertEqual([(r["action"],r["reason"]) for r in rows],[("staged","manual_approval")]*3)
+
+    def test_prompt_history_does_not_block_explicit_inbox_reassessment(self):
         from docsrc.core.io_steps import run_inline
         with open_installation(self.state) as (i,db):
             lib=Library(i,db)
@@ -456,8 +524,8 @@ class AdmissionIntegrationTest(unittest.TestCase):
                 with db:
                     db.execute("UPDATE admission_decisions SET rubric_digest=substr(rubric_digest,1,64)")
                 self.assertEqual(retry(infer)["classified"],1)
-                self.assertEqual(retry(infer)["reasons"],{"classifier_criteria_unchanged":1})
-                self.assertEqual(infer.call_count,2)
+                self.assertEqual(retry(infer)["classified"],1)
+                self.assertEqual(infer.call_count,3)
             # At the same confidence, a directional proposal can now pass the 85% minimum.
             revised=assessment(relevance="irrelevant",archival="ephemeral",confidence=.90)
             del revised["time_sensitivity"]
@@ -1598,6 +1666,27 @@ class AdmissionIntegrationTest(unittest.TestCase):
             self.assertEqual(reused["reused_from"],{"actor":original["actor"],"request_id":original["request_id"]})
             self.assertEqual(reused["rationale"],assessment()["rationale"])
 
+    def test_explicit_x_reclassification_bypasses_matching_retained_judgment(self):
+        from docsrc.core.io_steps import run_inline
+        with open_installation(self.state) as (i,db),patch.object(classifier,"infer",side_effect=[
+                result(assessment(relevance="irrelevant")),result(assessment(relevance="irrelevant")),
+                result(assessment(relevance="uncertain"))]) as infer:
+            lib=Library(i,db)
+            self.configured(lib)
+            self._repeat_twitter_post(lib)
+            stage=Staging(lib)
+            for expected in ("filtered","staged"):
+                [row]=stage.list(LOCAL_OWNER,state="filtered")["items"]
+                candidate=row["candidate_id"]
+                restored=stage.review(LOCAL_OWNER,ReviewCommand(
+                    "restore-"+expected,candidate,row["revision"],"restore"))
+                run=run_inline(classifier.classify_staged_steps(lib,LOCAL_OWNER,"reference",
+                    [(candidate,restored.revision)],reclassify=True,selected=True))
+                self.assertEqual(run["dispositions"],{expected:1})
+            self.assertEqual(infer.call_count,3)
+            [item]=stage.list(LOCAL_OWNER)["items"]
+            self.assertEqual(item["classifications"][0]["effective"]["relevance"]["label"],"uncertain")
+
     def test_missing_audit_rationale_triggers_fresh_assessment(self):
         with open_installation(self.state) as (i,db),patch.object(classifier,"infer",side_effect=[
                 result(assessment(relevance="irrelevant")),result(assessment(relevance="uncertain"))]) as infer:
@@ -2359,6 +2448,7 @@ class AdmissionIntegrationTest(unittest.TestCase):
                 paused=jobs.status(LOCAL_OWNER,"reference")
                 self.assertEqual((paused["id"],paused["phase"],paused["processed"],paused["active"]),
                                  (request_id,"paused",4,[]))
+                self.assertEqual(jobs.results(lib,LOCAL_OWNER,"reference",request_id)["total"],4)
                 self.assertFalse(jobs.has_work())
                 self.assertEqual(jobs.control(LOCAL_OWNER,"reference",request_id,"resume")["phase"],"running")
                 with patch.object(classifier,"infer",return_value=last_batch) as provider:
@@ -2386,6 +2476,33 @@ class AdmissionIntegrationTest(unittest.TestCase):
                              {"staging":2,"library":1,"pending_inbox":[current[0]["candidate_id"]]})
             # Exercise the real read-only HTTP dispatcher without binding a socket.
             from docsrc.server.http import snapshot_route
+            from docsrc.core.installation import open_read_snapshot
+            with open_read_snapshot(self.state) as (reader,read_db):
+                read=Library(reader,read_db)
+                handler.command="GET"
+                handler._snapshot_app=SimpleNamespace(library=read,inbox_classifications=jobs)
+                def results_page(query=""):
+                    handler.path="/api/v2/collections/reference/staging/classification/results?run_id="+request_id+query
+                    self.assertTrue(snapshot_route(handler.command,handler.path))
+                    run_inline(handler._route())
+                    return replies[-1][1]
+                first=results_page("&limit=2")
+                self.assertEqual((first["total"],first["next_offset"]),(5,2))
+                rows=first["items"]+results_page("&offset=2")["items"]
+                self.assertEqual([r["action"] for r in rows],["promoted","filtered","transient","staged","forwarded_review"])
+                self.assertTrue(all(r["current"]["rationale"] and r["preview_nodes"] for r in rows))
+                self.assertEqual(results_page("&action=transient")["items"],[rows[2]])
+                with self.assertRaises(ValueError):
+                    results_page("&limit=101")
+                with self.assertRaises(ValueError):
+                    results_page("&action=unknown")
+                with self.assertRaises(Conflict):
+                    jobs.results(read,other_owner,other,request_id)
+                from docsrc.server.auth import AuthorizationError
+                with self.assertRaises(AuthorizationError):
+                    jobs.results(read,replace(LOCAL_OWNER,can_manage_identity=False),"reference",request_id)
+                del handler._snapshot_app
+                handler.command="POST"
             handler.path="/api/v2/collections/reference/navigation-counts"
             handler.headers=Message()
             handler.headers["Host"]="127.0.0.1:8080"
@@ -2430,6 +2547,20 @@ class AdmissionIntegrationTest(unittest.TestCase):
                 infer.assert_not_called()
             self.assertEqual(classifier.status(lib,LOCAL_OWNER,"reference")["last_run"]["state"],"succeeded")
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(),[])
+            # The service retains receipt IDs only. A later page request
+            # cannot restore evidence after audit expiry or source deletion.
+            with db:
+                db.execute("UPDATE admission_audit SET acted_at='2000-01-01' WHERE action='forwarded'")
+            expired=jobs.results(lib,LOCAL_OWNER,"reference",request_id,action="transient")["items"][0]
+            self.assertNotIn("excerpt",expired)
+            self.assertIsNone(expired["current"]["rationale"])
+            [document]=lib.list(LOCAL_OWNER)
+            selection=((document["document_id"],document["version_id"]),)
+            plan=plan_batch_delete(lib,LOCAL_OWNER,selection)
+            self.assertEqual(delete_batch(lib,LOCAL_OWNER,selection,plan["digest"])["status"],"completed")
+            removed=jobs.results(lib,LOCAL_OWNER,"reference",request_id,action="promoted")["items"][0]
+            self.assertNotIn("excerpt",removed)
+            self.assertNotIn("Synthetic source judgment",json.dumps(removed))
 
     def test_revision_fence_during_inference(self):
         with open_installation(self.state) as (i,db):

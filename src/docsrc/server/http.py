@@ -1703,11 +1703,23 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(200,(yield from delete_steps(lib,actor,source,self._model(DeleteInput).digest,collection)))
                 return
         staging=Staging(lib)
-        if path=="/api/v2/staging/classification" or (post and path=="/api/v2/staging/classification/actions"):
+        if (path=="/api/v2/staging/classification" or (post and path=="/api/v2/staging/classification/actions")
+                or (not post and path=="/api/v2/staging/classification/results")):
             jobs=app.inbox_classifications
             if jobs is None:
                 raise HttpError(503,"Inbox classification requires the running Docsrc service.")
-            if not post:
+            if path.endswith("/results"):
+                q=parse_qs(parsed.query,keep_blank_values=True,max_num_fields=4)
+                if not q.get("run_id") or set(q)-{"run_id","offset","limit","action"} or any(len(v)!=1 for v in q.values()):
+                    raise ValueError("Invalid classification results query.")
+                page=jobs.results(lib,actor,collection,q["run_id"][0],offset=int(q.get("offset",["0"])[0]),
+                                  limit=int(q.get("limit",["25"])[0]),action=q.get("action",["all"])[0])
+                from .markdown_preview import markdown_nodes
+                for item in page["items"]:
+                    if item.get("format")=="markdown" and item.get("excerpt"):
+                        item["preview_nodes"]=markdown_nodes(item["excerpt"])
+                self._json(200,page)
+            elif not post:
                 self._json(200,{"run":jobs.status(actor,collection)})
             elif path.endswith("/actions"):
                 m=self._model(InboxClassificationControl)

@@ -287,7 +287,7 @@ with sync_playwright() as pw:
     assert empty_card.is_visible()
     assert empty_card.locator(":scope > .connector-facts dd").nth(2).inner_text()=="No posts discovered"
     assert empty_card.locator(":scope > .connector-facts dd").first.locator("time").count()==1
-    assert "including empty checks" in empty_card.locator(":scope > .connector-facts > div").first.get_attribute("title")
+    assert "including empty results" in empty_card.locator(":scope > .connector-facts > div").first.get_attribute("title")
     assert not empty_card.locator(":scope > .connector-facts dd").first.evaluate("el=>el.classList.contains('good-text')")
     assert page.locator('[data-author="https://x.com/Fixture2"]').is_visible() # never polled
     assert not page.locator('[data-author="https://x.com/Fixture0"]').count() # real post coverage
@@ -583,14 +583,15 @@ with sync_playwright() as pw:
     assert author_card.locator(".panel-heading .author-edit-trigger").inner_text()=="Edit"
     assert "Batch target ≈8 posts" in author_card.locator(".connector-author-policy").inner_text()
     assert "Batch target" not in page.locator('[data-author="https://x.com/Fixture1"] .connector-author-policy').inner_text()
-    assert author_card.locator(":scope > .connector-facts dt").all_text_contents()==["Last live check","Next live poll","Latest post","Historical coverage"]
+    assert author_card.locator(":scope > .connector-facts dt").all_text_contents()==[
+        "Last live check","Next live poll","Latest post","Historical coverage","Timeline","Automatic paid check"]
     assert author_card.locator(":scope > .connector-facts dd").first.locator("time").get_attribute("datetime")=="2026-12-15T10:00:00.000Z"
     headings=author_card.locator(".panel-stat-section>h4").all_text_contents()
     assert headings==["Collection reliability","Intake outcomes","Classification decisions","Historical archival"],headings
     window=author_card.locator(".connector-window-summary")
-    assert window.locator("h5").inner_text().startswith("Last window")
+    assert window.locator("h5 .window-title").inner_text()=="Last live window"
     assert window.locator(".window-details").is_visible()
-    assert window.locator(".window-details").get_by_text("Window outcomes:",exact=False).is_visible()
+    assert "10 staged · 2 already processed" in window.locator(".window-overview").inner_text()
     page.evaluate("renderConnectors(connectorItems,true)")
     assert window.locator(".window-details").is_visible()
     page.evaluate("renderConnectors(connectorItems,true)")
@@ -783,12 +784,16 @@ with sync_playwright() as pw:
     page.locator("#stage-filter-toggle[aria-expanded=false]").click()
     page.locator("#classifier-audit-days").select_option("1")
     page.wait_for_function("auditRequests.at(-1).includes('days=1')")
+    assert page.locator("#stage-filter-options").is_visible()
     page.locator("#classifier-audit-outcome").select_option("saved_and_delivered")
     page.wait_for_function("auditRequests.at(-1).includes('outcome=saved_and_delivered')")
     page.locator("#classifier-audit-outcome").select_option("all")
     page.wait_for_function("auditRequests.at(-1).includes('outcome=all')")
     page.locator("#stage-sort").select_option("confidence_asc")
     page.wait_for_function("auditRequests.at(-1).includes('sort=confidence_asc') && !stageListBusy")
+    assert page.locator("#stage-filter-toggle").get_attribute("aria-expanded")=="true"
+    page.locator("#stage-filter-toggle").click()
+    assert page.locator("#stage-filter-options").is_hidden()
     assert "stage-sort=confidence_asc" in page.evaluate("location.hash")
     anchor=page.locator("#results .stage-card").nth(2)
     anchor.evaluate("el=>window.scrollTo(0,window.scrollY+el.getBoundingClientRect().top-112)")
@@ -940,7 +945,9 @@ with sync_playwright() as pw:
     assert page.evaluate("document.querySelector('#results .stage-card')===firstStageNode")
     assert keep.locator("input[type=checkbox]").is_checked()
     assert page.locator("#stage-sentinel").is_hidden()
-    assert "kind=tweet" in page.evaluate("stagePageRequests.at(-1)")
+    query=page.evaluate("new URLSearchParams(stagePageRequests.at(-1).split('?')[1]).get('query')")
+    assert "type:tweet" in query and "from:@fixture" in query
+    assert page.locator("#stage-filter-options").is_visible()
     assert "sort=relevance_desc" in page.evaluate("stagePageRequests.at(-1)")
     assert page.locator("#results .stage-card").last.get_attribute("data-candidate")==format(0,"032x")
     # Use a real origin so the browser's sessionStorage survives a real reload.
@@ -980,11 +987,10 @@ with sync_playwright() as pw:
             classificationCalls.push({items:batch,reclassify:run.reclassify});
             run.active=batch.map(item=>item.candidate_id);
             function finish(){
+              run.classified+=batch.length;
               if(run.reclassify){
-                run.skipped+=batch.length;
-                run.reasons.classifier_criteria_unchanged=run.skipped;
+                run.dispositions.staged=run.classified;
               }else{
-                run.classified+=batch.length;
                 run.dispositions.promoted=run.classified;
                 fixtureItems=classificationRemoves?fixtureItems.filter(i=>!run.active.includes(i.candidate_id)):
                   fixtureItems.map(i=>run.active.includes(i.candidate_id)?{...i,classified:true}:i);
@@ -1015,10 +1021,26 @@ with sync_playwright() as pw:
                 snapshot=body.selected??fixtureItems.filter(i=>i.state==="inbox"&&!i.forwarding_approved&&!!i.classified===body.reclassify&&
                   !body.exclude.includes(i.candidate_id)).map(({candidate_id,revision})=>({candidate_id,revision}));
                 run={id:body.request_id,reclassify:body.reclassify,selected:!!body.selected,filters:body.filters,total:snapshot.length,
+                  started_at:new Date().toISOString(),
                   phase:snapshot.length?"running":"completed",processed:0,classified:0,skipped:0,active:[],reasons:{},dispositions:{}};
                 if(snapshot.length)advanceClassification();
               }
               return {run:structuredClone(run)};
+            }
+            if(path.includes("/staging/classification/results?")){
+              const params=new URLSearchParams(path.split("?")[1]);
+              if(params.get("run_id")!==run.id)throw Error("Wrong run");
+              if(window.resultsFail){resultsFail=false;throw Error("Fixture read failed");}
+              const offset=Number(params.get("offset")),action=params.get("action");
+              const previous={...auditFixture,rationale:"Original assessment."};
+              const negative={relevance:{label:"irrelevant",confidence:.98}};
+              const current={effective:negative,proposed:negative,rationale:"No useful evidence.",policy:{archive:"none"}};
+              const entries=[{action:"filtered",title:"Filtered sample",excerpt:"Source excerpt",previous,current},
+                {action:"staged",reason:"manual_approval",previous,current,tweet_preview:{author:"Writer",handle:"test",
+                  text:"Focal reply",reply_to:{post:{author:"Parent",handle:"parent",text:"The original post"}}}},
+                {action:"skipped",title:"Changed",reason:"candidate_changed",previous}];
+              const matching=entries.filter(row=>action==="all"||action===row.action);
+              return {items:matching.slice(offset,offset+2),total:matching.length,next_offset:matching.length>offset+2?offset+2:null};
             }
             if(path.endsWith("/staging/classification/actions")){
               if(body.action==="pause")run.phase=run.active.length?"pausing":"paused";
@@ -1181,7 +1203,8 @@ with sync_playwright() as pw:
     assert staging.locator("#stage-classification-progress").is_hidden()
     assert staging.locator("#stage-classify").is_hidden()
     staging.get_by_role("button",name="Reclassify Inbox",exact=True).click()
-    staging.wait_for_function("field('status').textContent.includes('already use the saved classifier criteria')")
+    staging.wait_for_function("field('status').textContent.includes('Left in review: 3')")
+    assert "3 classified · 0 skipped" in staging.locator("#status").inner_text()
     assert staging.evaluate("classificationCalls.slice(2).every(body=>body.reclassify)")
     assert sum(len(batch["items"]) for batch in staging.evaluate("classificationCalls.slice(2)"))==3
     # An explicit selection binds the checked revision, even in List layout.
@@ -1198,6 +1221,38 @@ with sync_playwright() as pw:
     assert staging.locator("#bulk").is_hidden()
     assert "selected items" in staging.locator("#stage-classification-progress").inner_text()
     staging.evaluate("releaseClassification()")
+    staging.evaluate("""async()=>{
+      window.resultsFail=true;
+      await receiveStageClassification({...stageClassificationResult,total:3,processed:3,classified:2,
+        skipped:1,dispositions:{staged:1,filtered:1},reasons:{candidate_changed:1}});
+    }""")
+    staging.locator("#stage-run-results").click()
+    results=staging.get_by_role("dialog",name="Reclassification results")
+    results.get_by_text("Fixture read failed",exact=False).wait_for()
+    assert "Started" in results.inner_text()
+    results.get_by_role("button",name="Retry",exact=True).click()
+    rows=results.locator(".stage-card")
+    rows.nth(1).wait_for()
+    assert rows.first.locator(".assessment-value").all_inner_texts()==["99%","99%","1%","2%","Disabled","Disabled"]
+    assert "Original assessment." in rows.first.inner_text() and "No useful evidence." in rows.first.inner_text()
+    assert "The original post" in rows.nth(1).locator("blockquote").inner_text()
+    assert "Source policy requires manual approval" in rows.nth(1).inner_text()
+    results.evaluate("el=>el.scrollTop=el.scrollHeight")
+    rows.nth(2).wait_for()
+    assert "Item changed or left the Inbox" in rows.nth(2).inner_text()
+    results.get_by_role("combobox",name="Outcome").select_option("filtered")
+    assert rows.count()==1 and "Set aside" in rows.first.inner_text()
+    staging.set_viewport_size({"width":375,"height":720})
+    assert results.evaluate("el=>el.scrollWidth<=el.clientWidth")
+    staging.keyboard.press("Escape")
+    results.wait_for(state="detached")
+    staging.set_viewport_size({"width":1280,"height":820})
+    staging.locator("#activity").click()
+    staging.locator("#activity-log").get_by_role("button",name="View results").click()
+    rows.first.wait_for()
+    assert "Filtered sample" in rows.first.inner_text()
+    staging.keyboard.press("Escape")
+    results.wait_for(state="detached")
     layout.select_option("feed")
     # Select all matching spans pages. Keep unassessed and unchecked items out.
     staging.evaluate("""async()=>{
@@ -1348,7 +1403,7 @@ with sync_playwright() as pw:
     staging.reload()
     prepare_staging()
     staging.get_by_role("button",name="Classifier audit",exact=True).click()
-    assert staging.locator("#results .stage-card").is_hidden()
+    staging.locator("#results .stage-card").wait_for(state="hidden")
     assert staging.evaluate("readPendingActions()")==jobs
     assert staging.locator("#undo-actions .undo-action").count()==3
     staging.locator("#undo-count").click()
@@ -1501,7 +1556,7 @@ with sync_playwright() as pw:
         if tab!="PubMed":page.locator('.connector-group:visible [data-provider-view="details"]').click()
     first=page.locator('[data-author="https://first.example.org/feed"]')
     second=page.locator('[data-author="https://second.example.org/feed"]')
-    assert first.get_by_role("link",name="https://first.example.org/feed").is_visible()
+    assert first.get_by_role("heading",name="first.example.org",exact=True).is_visible()
     assert second.is_visible()
     assert second.get_by_role("button",name="Resume feed").is_visible()
     first.get_by_role("button",name="Edit",exact=True).click()

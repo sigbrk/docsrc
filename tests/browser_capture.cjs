@@ -300,14 +300,13 @@ async function assertLibraryWebsiteFilters(page) {
     await advanced.press("Tab");
     await request;
     await chip("Substack").waitFor();
-    await advanced.waitFor({state:"hidden"});
-    await openQueueFilters(page,"library");
+    assert.equal(await advanced.isVisible(),true);
     assert.equal(await advanced.inputValue(),"Substack");
     request=requestFor("");
     await chip("Substack").click();
     await request;
     assert.equal(await page.locator("#library-website").inputValue(),"");
-    await advanced.waitFor({state:"hidden"});
+    assert.equal(await advanced.isVisible(),true);
     await page.goBack();
     await chip("Substack").waitFor();
     await openQueueFilters(page,"library");
@@ -317,11 +316,14 @@ async function assertLibraryWebsiteFilters(page) {
     await request;
     await chip("Substack").waitFor({state:"hidden"});
     await page.getByRole("button",{name:"Clear filters",exact:true}).click();
-    await openQueueFilters(page,"library");
+    assert.equal(await advanced.isVisible(),true);
     const reposts=page.locator("#library-reposts");
     const matches=page.waitForResponse(r=>r.url().endsWith("/library/search")&&r.request().postDataJSON()?.query?.includes("is:repost"));
     await reposts.selectOption("only");
     assert.equal((await matches).status(),200);
+    assert.equal(await reposts.isVisible(),true);
+    await page.locator("#library-filter-toggle").click();
+    await advanced.waitFor({state:"hidden"});
     await page.getByRole("button",{name:"Clear filters",exact:true}).click();
     assert.equal(await reposts.inputValue(),"");
     const captureSort=page.waitForResponse(r=>r.url().endsWith("/library/search")&&
@@ -650,8 +652,8 @@ async function assertIndependentStagingActions(page) {
         if(body.reclassify){
           assert.deepEqual(body.selected,[{candidate_id:second,revision:1}]);
           assert.ok(!("filters" in body)&&!("exclude" in body));
-          run={id:body.request_id,phase:"completed",total:1,processed:1,classified:0,skipped:1,
-            active:[],reasons:{classifier_criteria_unchanged:1},dispositions:{},reclassify:true,selected:true,error:null};
+          run={id:body.request_id,phase:"completed",total:1,processed:1,classified:1,skipped:0,
+            active:[],reasons:{},dispositions:{staged:1},reclassify:true,selected:true,error:null};
           return route.fulfill({json:{run}});
         }
         assert.equal(body.reclassify,false);
@@ -5991,7 +5993,7 @@ async function assertArchiveHttpInspector(page,publication){
       await search.press("ArrowDown");
       await search.press("Enter");
       assert.deepEqual((await aliasRequest).postDataJSON().author,["Fixture Writer"]);
-      await page.locator("#library-filter-options").waitFor({state:"hidden"});
+      assert.equal(await page.locator("#library-filter-options").isVisible(),true);
       await search.fill("pdf");
       await options.getByRole("option",{name:"PDF File format",exact:true}).click();
       await waitUntil(()=>libraryKinds.some(k=>k?.includes("file:.pdf")),"original file type filter");
