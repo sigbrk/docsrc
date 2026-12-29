@@ -12,11 +12,11 @@ Capture once, preserve the source and the reason it mattered, then make the mate
 | Taxonomy, summaries, author and topic views | Docsrc semantic index and managed views | Regenerable navigation and optional cached dossiers |
 | Personal reflections and projects | Writable local Obsidian notes | Links to any of the above, preserved through refreshes |
 | Durable comparisons, investigations and concept articles | Independently versioned Markdown workspace | Obsidian, an agent and optionally a static site |
-| Financial and scientific judgments | DSys and Etiograph respectively | Selected, dated findings with references back to the producer |
+| Financial and scientific judgments | Specialized downstream applications | Selected, dated findings with references back to the producer |
 
 Keep the boundaries in [Design §§4–6](DESIGN.md), [semantic indexing](SEMANTIC-INDEXING.md) and [delivery](DELIVERY.md). Collections govern document identity, access and routing. A wiki can read several authorized collections and findings from several producers. No wiki owns the archive. No generated article becomes independent evidence for its own premises.
 
-**Example.** HF's historical theory belongs in the finance Library even when DSys receives only actionable calls. The finance wiki reads HF directly from the Library. Later it can compare a dated statement with a DSys evaluation. Readers should be able to distinguish what HF said, what an analyst inferred and what subsequently happened.
+**Example.** HF's historical theory belongs in the finance Library even when a market analysis tool receives only actionable calls. The finance wiki reads HF directly from the Library. It can compare a dated statement with a later evaluation by that tool. Readers should be able to distinguish what HF said, what an analyst inferred and what subsequently happened.
 
 ## One publishing path per purpose
 
@@ -93,7 +93,7 @@ Follow the [LLM wiki pattern](https://gist.github.com/karpathy/442a6bf555914893e
 
 ### First HF build
 
-1. **Inventory before inference.** Select the exact author across the full finance archive, independent of the DSys subscription. Freeze a manifest of selected IDs, versions, dates and coverage. Count indexed and unindexed documents, identify repeated material and preserve thread and quotation context. Estimate input volume and cost before authorizing any model calls.
+1. **Inventory before inference.** Select the exact author across the full finance archive, independent of the operational subscription. Freeze a manifest of selected IDs, versions, dates and coverage. Count indexed and unindexed documents, identify repeated material and preserve thread and quotation context. Estimate input volume and cost before authorizing any model calls.
 2. **Pick a small set of questions.** Start with one mechanism whose history the owner knows. Use existing topic membership plus direct text search to catch missing classifications. Compare the earliest, latest and dissenting passages. Expand to additional topics only when the first article earns reuse.
 3. **Use the existing dossier first.** [Thematic views](SEMANTIC-INDEXING.md#thematic-views) already cache cited synthesis for a topic or exact author within a topic. Respect the current 1,000-source and 100,000 estimated input-token bounds. A scope exceeding either limit must be narrowed explicitly. Never present a truncated sample as exhaustive.
 4. **Handle large scopes deliberately.** Partition the frozen selection by subtopic or time period, keeping related posts together. Save a coverage list and cited working notes for each batch. Resume unchanged batches after interruption. Reconcile conflicts across periods by reopening the originals. Mark gaps and overlapping batches. Use the research workflow for this step without feeding generated material back through Docsrc as source text.
@@ -119,13 +119,13 @@ On review, check for missing citations, stale conclusions, contradictions, broke
 
 ## M6. Incorporate findings and close the action loop
 
-1. **Keep operational intake separate.** DSys continues classifying the finance stream it receives. Etiograph controls scientific evaluation and clinical boundaries. Each may independently research a broader authorized archive. Verify producer and receiver protocol compatibility before enabling a new subscription.
+1. **Keep operational intake separate.** A market analysis tool classifies its finance stream. A scientific research tool evaluates studies and keeps clinical records separate. Each may independently research a broader authorized archive. Verify producer and receiver protocol compatibility before enabling a new subscription.
 2. **Start with one exported finding.** Have the producer emit a dated Markdown report containing a stable finding ID and revision, status, question, method, conclusion, limitations, supporting source versions and any dataset references. Preserve knowledge time and later corrections. Consume this as an input alongside Docsrc. Never recapture it as independent corroboration. Retire superseded findings from current answers while preserving dated reasoning.
 3. **Try a contact's call.** Save the original message or label a recollection as such. Attribute it to the contact with the call date, conditions and horizon where stated. Use the author view for a per-contact history. Keep personal interpretation in User context. Confirm whether existing capture metadata can represent the byline and date before adding a new form.
 4. **Distinguish forwarding from investigation.** A delivery ACK establishes receipt. An explicit investigation belongs in the domain application. First try linking a saved source to an existing research item. If needed, add a request with an idempotent ID, source version, question and link to the producer's status and outcome. Exercise pending, declined, already covered and completed cases. Avoid a second task queue in Docsrc.
-5. **Separate practitioner publication.** Build an external edition only from approved literature and findings. Keep clinical records and patient-specific reasoning within Etiograph. Provide the external assistant the approved search index, public citations and permitted evidence. Rebuild after withdrawal and test that private material cannot be retrieved.
+5. **Separate practitioner publication.** Build an external edition only from approved literature and findings. Keep clinical records and patient-specific reasoning in the originating system. Provide the external assistant the approved search index, public citations and permitted evidence. Rebuild after withdrawal and test that private material cannot be retrieved.
 
-**Acceptance.** Answer a question combining HF theory absent from the operational feed with a dated DSys outcome. Trace each statement to the correct producer. Revise the outcome without rewriting HF's position. Follow a contact's call through to an investigation result. Test a synthetic practitioner edition with an excluded finding.
+**Acceptance.** Answer a question combining HF theory absent from the operational feed with a dated outcome from a market analysis tool. Trace each statement to the correct producer. Revise the outcome without rewriting HF's position. Follow a contact's call through to an investigation result. Test a synthetic practitioner edition with an excluded finding.
 
 ## Decisions to revisit after use
 

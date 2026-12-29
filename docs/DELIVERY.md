@@ -17,7 +17,7 @@ accepted after creation; current additionally queues each active source's
 current accepted version (not withdrawn sources, private staged candidates
 or older historical versions). Later revisions have independent events.
 
-    doc --collection biology consumers create etiograph --backfill current
+    doc --collection biology consumers create research --backfill current
     doc --collection biology consumers list
 
 Use the Consumers page for creation, activation, pause, configuration,
@@ -402,12 +402,11 @@ backfill is needed simply because the server moves.
 
 ## Qualification boundary
 
-This is the domain-neutral producer contract. Etiograph must consume it into
-its existing private research custody, never its clinical chart or publication
-pipeline. The legacy Docbroker SourceDelivery/v1 contract is not wire-compatible
-with the Docsrc delivery contract; adapt and test the actual Etiograph research receiver
-rather than silently mapping old receipts. End-to-end Etiograph qualification
-and periodic downstream reconciliation are separate next gates.
+Qualify each receiver against the Docsrc delivery contract using disposable
+fixtures. Keep research intake independent of clinical records and publication.
+The legacy Docbroker SourceDelivery/v1 contract is incompatible with Docsrc
+delivery. Adapt and test the receiver before switching protocols. Never silently
+map old receipts. Verify end-to-end delivery and periodic reconciliation separately.
 
 ## Admission and expiry
 

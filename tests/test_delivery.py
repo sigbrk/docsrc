@@ -166,7 +166,7 @@ class DeliveryTest(unittest.TestCase):
             lib=Library(i,db)
             bio=local_collection_actor(db,"biology")
             fin=local_collection_actor(db,"finance")
-            one=start(lib,bio,"biology","etiograph")["id"]
+            one=start(lib,bio,"biology","research")["id"]
             two=start(lib,bio,"biology","second")["id"]
             other=start(lib,fin,"finance","finance")["id"]
             saved=lib.save(bio,command("biology","paper","first version"))
@@ -206,9 +206,9 @@ class DeliveryTest(unittest.TestCase):
             pulse=activity(lib,bio,"biology")
             self.assertEqual(sum(b["acknowledged"] for b in pulse["buckets"]),1)
             consumers={c["name"]:c for c in pulse["consumers"]}
-            self.assertEqual(set(consumers),{"etiograph","second"})
-            self.assertEqual(consumers["etiograph"]["acknowledged"],1)
-            self.assertIsNotNone(consumers["etiograph"]["last_ack_at"])
+            self.assertEqual(set(consumers),{"research","second"})
+            self.assertEqual(consumers["research"]["acknowledged"],1)
+            self.assertIsNotNone(consumers["research"]["last_ack_at"])
             self.assertEqual(consumers["second"]["counts"]["leased"],1)
             self.assertEqual(consumers["second"]["acknowledged"],0)
             self.assertEqual(sum(b["acknowledged"] for b in activity(lib,fin,"finance")["buckets"]),0)
