@@ -360,10 +360,15 @@ sources from the latest run. Starting a new run can recheck old warnings.
 run. Automatic, individual and bulk TwexAPI verifications count equally for
 enabled public FxTwitter sources. Two checks finding missed posts, ten missed
 posts in one check, or 48 hours of suspected staleness with confirmed misses
-qualify. Continuation pages count toward their original check. The connector
-retains the last 50 checks with misses per author independently of bulk reports.
-Existing authors use retained bulk results and the latest verification where
-available. Overwritten individual results cannot be reconstructed. The
+qualify. Only the last 30 days and any ongoing FxTwitter outage count.
+Recommendations show the last confirmed miss and consecutive clean checks.
+Three clean verifications after the last miss clear the recommendation once
+FxTwitter has demonstrated fresh activity. A miss resets the streak. Empty,
+inconclusive and unfinished checks do not advance it. Continuation pages
+belong to their original check. The connector retains the latest 50 clean
+check times and 50 incidents with misses per author separately from reports.
+Existing authors use retained incidents, bulk results, the latest verification
+and live discovery evidence. Overwritten checks cannot be reconstructed. The
 daily estimate uses current polling intervals and one average timeline page
 per poll (configured page size if unknown). It excludes extra pages, lookups
 and savings from replacing existing verifications. **Apply recommendations**

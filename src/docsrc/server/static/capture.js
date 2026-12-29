@@ -6194,8 +6194,8 @@ function bulkFreshnessButton(tools,item,open){
     const cost=advice.every(a=>a.daily!=null)?"≈ "+formatNumber(advice.reduce((n,a)=>n+a.daily,0))+" credits/day":"Daily estimate unavailable";
     const detail=collapsible(panel,"Recommended timeline switches · "+advice.length+" · "+cost);
     detail.dataset.scrollKey="switch:"+id;detail.open=open.has(detail.dataset.scrollKey);
-    quietText(detail,"Automatic, individual and bulk TwexAPI checks count. A switch is suggested after two checks found misses, one found at least 10 missed posts, or suspected staleness lasted 48 hours with confirmed misses. Estimate assumes one timeline page per poll at current intervals and average page sizes, before subtracting existing checks. Extra pages and lookups cost more.");
-    for(const a of advice)quietText(detail,connectorHandle({author_url:a.url})+" · "+plural(a.incidents,"check")+" with misses"+" · "+
+    quietText(detail,"The last 30 days of automatic, individual and bulk checks count, plus ongoing outages. Two checks with misses, 10 misses in one check, or 48 hours of suspected staleness with misses qualify. Three clean checks and fresh FxTwitter activity clear the recommendation. Empty checks don’t count. Estimate assumes one timeline page per poll at current intervals and average page sizes, before subtracting existing checks. Extra pages and lookups cost more.");
+    for(const a of advice)quietText(detail,connectorHandle({author_url:a.url})+" · "+"Last confirmed miss "+absoluteDate(a.last_miss)+" · "+plural(a.clean_checks,"consecutive clean check")+" · "+plural(a.incidents,"check")+" with misses"+" · "+
       plural(a.missed,"late post")+(a.hours>=48?" · Suspected stale for "+a.hours+" h":"")+
       (a.peak>=10?" · "+a.peak+" missed in one check":"")+(a.daily==null?"":" · ≈ "+formatNumber(a.daily)+" credits/day"));
     button(detail,"Apply recommendations",async()=>{

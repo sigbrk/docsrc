@@ -209,6 +209,9 @@ def observe(state, window, page, profile_count, now, *, late):
     advanced=bool(dates and (previous is None or dates[-1]>previous))
     checking=window.get("spot_check")
     recovered=_recovery(model,window,page,previous,advanced,now)
+    if (not checking and not window["pages"] and page.listing_backend=="fxtwitter"
+            and not (page.live_page or {}).get("request_cursor_id") and (advanced or recovered)):
+        model["fx_fresh_at"]=stamp(now)
     if advanced or recovered or (checking and late):
         if not model.get("fx_recovery"):
             model.pop("suspect_since",None)

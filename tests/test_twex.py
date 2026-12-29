@@ -3390,6 +3390,49 @@ class TwexTest(unittest.TestCase):
         self.assertNotIn("empty_since",source["freshness"])
         self.assertFalse(self.calls)
 
+    def test_freshness_recommendation_expiry_and_clean_history(self):
+        from docsrc.connectors import twitter_bulk as bulk
+        key="https://x.com/fixture"
+        def ago(days):
+            return archive.stamp(NOW-timedelta(days=days))
+        state=dict(created_at=ago(100),freshness={},verification_incidents=[
+            dict(at=ago(day),missed=1,hours=0) for day in (12,10)])
+        root=dict(author_schedule={key:state},freshness_runs=[])
+        source=dict(author_url=key,configured_backend="twitter",enabled=True,protected=False,freshness={"can_verify":False})
+        view=dict(authors=[source],definition={"settings":{}},generation="g",revision=1)
+        def advice(now=NOW):
+            bulk.project(view,root,now)
+            return view["freshness_actions"].get("apply",{}).get("sources",[])
+        self.assertEqual(advice()[0]["last_miss"],ago(10))
+        self.assertFalse(advice(NOW+timedelta(days=21)))
+        model=state["freshness"]
+        model.update(suspect_since=ago(15),fx_recovery="stale")
+        self.assertTrue(advice(NOW+timedelta(days=40)))
+        for day in (2,4,6):
+            row=dict(membership=state["created_at"],backend="twitter",pages=1,continued=False,
+                     status="current",missed=0,at=ago(day))
+            root["freshness_runs"].append(dict(started_at=ago(day+1),sources={key:row}))
+        model.update(verified_at=ago(2),missed=0,inconclusive=False)
+        self.assertEqual(advice()[0]["clean_checks"],3)
+        model.pop("fx_recovery")
+        self.assertTrue(advice())
+        state.update(discovery=dict(latest_origin="live",latest_observed_at=ago(1)),
+                     timeline_checked={"twitter":ago(1)})
+        self.assertFalse(advice())
+        row["status"]="inconclusive"
+        self.assertEqual(advice()[0]["clean_checks"],2)
+        bulk.preserve_history(root,key)
+        root["freshness_runs"].clear()
+        model.update(verified_at=ago(0.5),inconclusive=True)
+        bulk.record_check(root,key,ago(0.5),0)
+        self.assertEqual(advice()[0]["clean_checks"],2)
+        model.update(verified_at=ago(0.2),inconclusive=False)
+        bulk.record_check(root,key,ago(0.2),0)
+        self.assertFalse(advice())
+        model.update(verified_at=ago(0),missed=10)
+        bulk.record_check(root,key,ago(0),10)
+        self.assertEqual(advice()[0]["clean_checks"],0)
+
     def test_freshness_recommendation_automatic_outage_and_legacy(self):
         item=self.s.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="from_now",
             settings={"backend":"fxtwitter","verification_scope":"all","accounts":[

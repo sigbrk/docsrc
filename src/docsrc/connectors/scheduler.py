@@ -2704,7 +2704,7 @@ class Scheduler:
                 if lease.spot_check:
                     twitter_freshness.settle_verification(state,window,plan,now,selected.catchup_limit(selected.accounts[0]))
                     if not selected.uses_twex(selected.accounts[0]):
-                        twitter_bulk.record_check(accounting,lease.author_key,_stamp(now))
+                        twitter_bulk.record_check(accounting,lease.author_key,_stamp(now),plan.get("late",0))
                     twitter_bulk.settle(accounting,lease.author_key,_stamp(now),plan,counts)
                     plan["cursor"]=ts.reset_cursor(plan["cursor"])
                 elif window.get("freshness_catchup") and not continuation:
