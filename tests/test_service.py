@@ -1012,6 +1012,9 @@ serve(state,0,authentication="required")
             self.assertEqual(result.returncode,0,result.stderr)
             result=self.cli("--collection","reference","operations")
             self.assertEqual(result.returncode,0,result.stderr)
+            for command in (("review","list"),("get",)):
+                result=self.cli("--collection","reference",*command)
+                self.assertEqual(result.returncode,0,result.stderr)
             self.assertNotEqual(self.cli("collections","create","second-writer").returncode,0)
             db.rollback()
 
@@ -1060,6 +1063,10 @@ serve(state,0,authentication="required")
             began=time.monotonic()
             self.assertEqual(self.owner_call("GET","/api/v2/collections")["items"],["reference"])
             self.assertEqual(self.owner_call("GET","/api/v2/overview")["documents"],0)
+            for path in ("staging/classification","captures","connectors","connectors/activity?days=all",
+                         "sources","consumers","settings","operations","index/status"):
+                with self.subTest(path=path):
+                    self.owner_call("GET","/api/v2/"+path)
             self.assertEqual(self.owner_call("POST","/api/v2/library/search",{"query":"fixture"})["items"],[])
             self.assertEqual(self.owner_call("GET","/api/v2/sources/library-authors")["items"],[])
             # The session store is synchronized and authentication is based

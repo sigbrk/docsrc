@@ -122,7 +122,7 @@ class StagingTest(unittest.TestCase):
                     self.assertTrue(pending.done(),"snapshot retry did not complete")
                     pending.result()
                     self.assertEqual(observed,["managed directory is missing"])
-                    self.assertTrue(hasattr(handler,"_writer_wait"))
+                    self.assertFalse(hasattr(handler,"_writer_wait"))
                     status,value=handler.response
                     self.assertEqual(status,200,value)
                     self.assertEqual(value["total"],1)

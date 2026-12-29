@@ -1322,6 +1322,9 @@ class AdmissionIntegrationTest(unittest.TestCase):
             stage.stage(LOCAL_OWNER,command("inbox",packet("inbox")))
             self.assertIsNone(db.execute("SELECT rationale FROM admission_decisions").fetchone()[0])
             with db:
+                from docsrc.core.registry_migration import CANDIDATE_INDEXES
+                for name in CANDIDATE_INDEXES:
+                    db.execute("DROP INDEX IF EXISTS "+name)
                 db.execute("DROP TRIGGER capture_seen_suppress")
                 db.execute("DROP TABLE capture_seen")
                 db.execute("PRAGMA user_version=38")

@@ -289,7 +289,7 @@ class SchedulerTest(unittest.TestCase):
             self.assertEqual(db.execute("SELECT count(*) FROM consumer_deliveries WHERE subscription_id=?",(sub["id"],)).fetchone()[0],2)
             self.assertEqual(scheduler.poll(LOCAL_OWNER,"reference-fixture")["acceptance"],expected)
             # The dashboard must use the very same disjoint outcome ledger.
-            from docsrc.core.overview import activity,connector_activity
+            from docsrc.core.overview import activity,connector_activity,connector_activity_periods
             before=db.total_changes
             pulse=activity(lib,LOCAL_OWNER,"reference",now=self.now)
             totals=pulse["connectors"][0]["totals"]
@@ -313,6 +313,11 @@ class SchedulerTest(unittest.TestCase):
             self.assertEqual(overview["connectors"],lifetime["connectors"])
             self.assertEqual(len(overview["buckets"]),7)
             self.assertEqual(db.total_changes,before)
+            # Grouped windows must agree with standalone reads at the same cutoff.
+            for instant in (self.now,self.now+timedelta(days=2)):
+                grouped=connector_activity_periods(lib,LOCAL_OWNER,"reference",now=instant)
+                for days in (1,7,30):
+                    self.assertEqual(grouped[days],connector_activity(lib,LOCAL_OWNER,"reference",days=days,now=instant))
             # A settled revision is not another discovery when replayed.
             for days,slots in ((1,24),(7,7),(30,30)):
                 pulse=activity(lib,LOCAL_OWNER,"reference",days=days,now=self.now+timedelta(days=2))

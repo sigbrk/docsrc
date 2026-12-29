@@ -2702,8 +2702,10 @@ async function connected(session) {
     for(const [key,edit] of pollTierEdits)if(edit.error)notifyPollTierFailure(key,edit);
     if(activePage==="connectors-page"){
       syncPollingTierControls(field("connector-list"),connectorItems);void connectors();
-    }else warmConnectors();
-    void overview(false);
+    }else if(activePage==="overview-page"){
+      void overview(false);
+      warmConnectors();
+    }
     for(const p of reviewPreviews)if(p.state==="error")queueReviewPreview(p);
     for(const card of stageCards.values())if(card.state==="error")card.state="queued";
     restorePendingActions();void pumpReviewPreviews();void pumpStageCards();
@@ -2731,9 +2733,8 @@ async function connected(session) {
     const resume=saved?.hash===location.hash?saved:null;
     if(resume?.dashboard)dashboardPositions.set(resume.hash,resume.dashboard);
     const pageLoad=restoreDashboardRoute(route,{reader:resume?.reader});
-    if(activePage!=="overview-page")void overview(false);
     await pageLoad;
-    if(activePage!=="connectors-page")warmConnectors();
+    if(activePage==="overview-page")warmConnectors();
   }
   else {
     navigationHash=location.hash;
@@ -4503,7 +4504,6 @@ function warmConnectors(){
   // Keep private data in the current dashboard document. A visit during
   // preloading joins this request; a failed preload can be retried on entry.
   void loadConnectorCatalogue(scope).catch(()=>{});
-  void refreshConnectorActivity(false,{preload:true});
 }
 function resetConnectorView(scope){
   connectorViewScope=scope;++connectorLoad;

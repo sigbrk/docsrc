@@ -260,6 +260,11 @@ class TransientTest(unittest.TestCase):
                     self.assertEqual(delivery.read_artifact(lib, relevant, accepted["event_id"], leased["lease_id"], index, now=now), packet.markdown)
             receipt = ack(lib, relevant, leased, now=now)
             future = now + timedelta(seconds=6)
+            with patch.object(delivery,"_now",return_value=future):
+                changes=db.total_changes
+                status=delivery.event_status(lib,timely,accepted["event_id"],snapshot=True)
+                self.assertEqual(status["delivery_state"],"expired")
+                self.assertEqual(db.total_changes,changes)
             with self.assertRaises(Conflict):
                 ack(lib, timely, expiring, now=future)
             transient.configure(lib, actor, "finance", 0, 0, None)
@@ -343,6 +348,9 @@ class TransientTest(unittest.TestCase):
             before = list(map(tuple, db.execute(query)))
             self.assertEqual(len(before), 4)
             with db:
+                from docsrc.core.registry_migration import CANDIDATE_INDEXES
+                for name in CANDIDATE_INDEXES:
+                    db.execute("DROP INDEX IF EXISTS "+name)
                 db.execute("DROP TRIGGER IF EXISTS capture_seen_suppress")
                 db.execute("DROP TABLE IF EXISTS capture_seen")
                 db.execute("DROP TABLE endpoint_profiles")

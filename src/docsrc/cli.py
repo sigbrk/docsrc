@@ -707,8 +707,9 @@ def save_inputs(library: Library, args: argparse.Namespace, actor: Actor) -> int
 
 def review_command(library: Library, args: argparse.Namespace, actor: Actor) -> int:
     staging = Staging(library)
-    staging.recover()
     action = args.review_action
+    if action not in {"list","show","examples","capacity"}:
+        staging.recover()
     if action == "list":
         emit(staging.list(actor,args.collection,state=args.state,limit=args.limit,offset=args.offset))
     elif action == "show":
@@ -773,20 +774,22 @@ def review_command(library: Library, args: argparse.Namespace, actor: Actor) -> 
 
 
 def metadata_read_command(args: argparse.Namespace) -> bool:
-    """Explicit allowlist: no acquisition, recovery, export or artifact reads."""
+    """Explicit allowlist: no acquisition, recovery or checkpoint writes."""
     return (
         args.command=="collections" and args.collection_action=="list"
-        or args.command=="status"
+        or args.command=="delete" and args.plan
+        or args.command=="get" and not args.checkpoint and args.output is None
+        or args.command in {"status","doctor"}
         or args.command=="sources" and args.source_action=="list"
         or args.command=="operations" and not args.recover
         or args.command=="auth" and args.auth_action=="list"
         or args.command=="config" and args.config_action=="show"
         or args.command=="consumers" and args.consumer_action in {"list","transients","retention","waiting"}
         or args.command=="connectors" and args.connector_action in {"list","catalogue","export","classifier","classifier-audit"}
-        or args.command=="review" and args.review_action=="capacity"
+        or args.command=="review" and args.review_action in {"list","show","examples","capacity"}
         or args.command=="search"
-        or args.command=="index" and args.index_action in {"status","topics","proposals","dossiers","reviews"}
-        or args.command=="library" and (args.action in {"list","withdrawn","authors","author-review","tags","versions"}
+        or args.command=="index" and args.index_action in {"status","preflight","topics","proposals","dossiers","reviews"}
+        or args.command=="library" and (args.action in {"list","show","withdrawn","authors","author-review","tags","versions"}
             or args.action=="tag-vocabulary" and not (args.add or args.remove))
     )
 
@@ -795,22 +798,19 @@ def execute_metadata_read(library: Library, args: argparse.Namespace) -> int:
     """Pure metadata path, also used while another process owns the writer."""
     if not metadata_read_command(args) or args.destination is not None:
         raise CoreError("command is not a local registry metadata read")
-    if args.command in {"collections","status","operations","auth","config","consumers","connectors"}:
-        # These branches of execute already terminate before library.recover().
+    if args.command in {"collections","status","operations","auth","config","consumers","connectors","delete","get","doctor","index"}:
+        # These command variants skip recovery.
         return execute(library,args)
     from .core.installation import require_migration_ready
     require_migration_ready(library.installation)
     args.collection=select_collection(local_installation_actor(library.db).collections,args.collection,
                                       library=library.installation.library,cwd=Path.cwd(),db=library.db)
     actor=local_collection_actor(library.db,args.collection)
-    if args.command=="index":
-        from .semantic_cli import execute as execute_index
-        emit(execute_index(library,actor,args,selection))
-    elif args.command=="sources":
+    if args.command=="sources":
         from .core.source_directory import list_sources
         emit(list_sources(library.db,actor,args.collection))
     elif args.command=="review":
-        emit(Staging(library).capacity(actor,args.collection))
+        return review_command(library,args,actor)
     elif args.command=="search":
         # Exact registered Markdown verification still fails closed if a
         # concurrent version replacement makes a snapshot path unavailable.
@@ -826,6 +826,8 @@ def execute_metadata_read(library: Library, args: argparse.Namespace) -> int:
         emit(review(library,actor,args.collection,view=args.view,query=args.query,limit=args.limit,offset=args.offset))
     elif args.action=="tags":
         emit(Catalog(library).tags(actor,args.collection))
+    elif args.action=="show":
+        sys.stdout.buffer.write(library.read_markdown(actor,args.document_id,args.collection,version_id=args.version))
     elif args.action=="versions":
         emit(library.versions(actor,args.document_id,args.collection))
     elif args.action=="tag-vocabulary":
@@ -1125,7 +1127,8 @@ def execute(library: Library, args: argparse.Namespace, *, live_polls=None) -> i
         from .core.status import operations,recover_operations
         emit((recover_operations if args.recover else operations)(library,actor,args.collection))
         return 0
-    library.recover()
+    if not metadata_read_command(args):
+        library.recover()
     if args.command in {"add","stage"}:
         return save_inputs(library, args, actor)
     elif args.command == "review":

@@ -1,5 +1,5 @@
 """Initial unified registry schema; no legacy database is opened."""
-SCHEMA_VERSION = 39
+SCHEMA_VERSION = 40
 SOURCE_RESEARCH_PRIORITY_COLUMN = "research_priority TEXT NOT NULL DEFAULT 'standard' CHECK (research_priority IN ('high','standard','experimental'))"
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS installation (
@@ -542,6 +542,7 @@ CREATE TABLE IF NOT EXISTS stage_requests (
     PRIMARY KEY (actor,collection,id),
     FOREIGN KEY (collection,candidate_id) REFERENCES stage_candidates(collection,id)
 );
+CREATE INDEX IF NOT EXISTS stage_requests_candidate ON stage_requests(candidate_id,collection,actor,id);
 -- Private lookup keys only. Content and judgments retain their original lifetimes.
 CREATE TABLE IF NOT EXISTS capture_seen (
     collection TEXT NOT NULL REFERENCES collections(id),
@@ -578,6 +579,7 @@ CREATE TABLE IF NOT EXISTS review_requests (
     PRIMARY KEY (actor,collection,id),
     FOREIGN KEY (collection,candidate_id) REFERENCES stage_candidates(collection,id)
 );
+CREATE INDEX IF NOT EXISTS review_requests_candidate ON review_requests(candidate_id,collection,action,status);
 CREATE TABLE IF NOT EXISTS lifecycle_events (
     id TEXT PRIMARY KEY,
     collection TEXT NOT NULL REFERENCES collections(id),
@@ -1057,4 +1059,5 @@ CREATE TABLE IF NOT EXISTS delivery_ext_intakes (
     keep_review INTEGER NOT NULL CHECK(keep_review IN (0,1)),
     PRIMARY KEY(collection,actor,request_id)
 );
+CREATE INDEX IF NOT EXISTS delivery_ext_intakes_candidate ON delivery_ext_intakes(candidate_id,collection);
 """

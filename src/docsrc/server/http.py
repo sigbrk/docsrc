@@ -368,16 +368,7 @@ class BookmarkInput(Strict):
     bookmarked: bool
 
 
-# Explicit read-only allowlist: committed metadata, verified bounded
-# previews, and synchronized in-memory session operations. Arbitrary GETs
-# (including downloads and destructive-operation planning) are not included.
 _MONITORING_ROUTE=re.compile(r"/api/v2/monitoring/([a-z][a-z0-9_]{0,62})/([A-Za-z0-9_][A-Za-z0-9_.-]{0,127})")
-_METADATA_GET={"/api/v2/saved-searches","/api/v2/capture-tags","/api/v2/access","/api/v2/session","/api/v2/capabilities",
-               "/api/v2/collections","/api/v2/name","/api/v2/overview","/api/v2/tool-health","/api/v2/navigation-counts","/api/v2/operations","/api/v2/models/codex",
-               "/api/v2/settings","/api/v2/settings/videos","/api/v2/settings/credentials","/api/v2/settings/server-transfers","/api/v2/sources","/api/v2/sources/profiles","/api/v2/sources/library-authors","/api/v2/connectors","/api/v2/connectors/status","/api/v2/connectors/twitter/debug","/api/v2/connectors/twitter/timeline","/api/v2/connectors/activity","/api/v2/connectors/classifier","/api/v2/consumers",
-               "/api/v2/connectors/substack/session-check","/api/v2/consumers/audit","/api/v2/consumers/waiting","/api/v2/library","/api/v2/library/tags","/api/v2/library/suggestions","/api/v2/library/withdrawn","/api/v2/staging","/api/v2/staging/suggestions","/api/v2/staging/examples","/api/v2/staging/classifier-audit",
-               "/api/v2/index/status","/api/v2/index/activity","/api/v2/index/topics","/api/v2/index/authors","/api/v2/index/author-review",
-               "/api/v2/index/proposals","/api/v2/index/dossiers","/api/v2/index/reviews"}
 
 def unscoped_route(path):
     parsed=urlsplit(path)
@@ -389,22 +380,21 @@ def unscoped_route(path):
 
 
 def snapshot_route(method,path):
-    route=unscoped_route(path)
-    if route is None:
-        return False
+    # All GET handlers must work on a query-only connection. POST also
+    # carries structured queries and in-memory browser session operations.
     if method=="GET":
-        return (route in STATIC_ASSETS or route=="/api/v2/research/capabilities" or route in _METADATA_GET
-            or bool(_MONITORING_ROUTE.fullmatch(route))
-            or (urlsplit(path).query=="progress=1" and bool(re.fullmatch(r"/api/v2/captures/by-request/[0-9a-fA-F-]{36}",route)))
-            or bool(re.fullmatch(r"/api/v2/library/"+HEX+r"/versions(?:/"+HEX+r"/(?:preview|body-preview|image))?",route))
-            or (bool(re.fullmatch(r"/api/v2/library/"+HEX+r"/versions/"+HEX+r"/artifact",route))
-                and urlsplit(path).query.startswith("role="+TEMPORARY_VIDEO_ROLE+"&"))
-            or bool(re.fullmatch(r"/api/v2/staging/"+HEX+r"(?:/preview|/image)?",route))
-            or bool(re.fullmatch(r"/api/v2/connectors/errors/"+HEX,route))
-            or bool(re.fullmatch(r"/api/v2/index/(?:reindex-history|dossiers)/"+HEX,route)))
-    return method=="POST" and route in {"/api/v2/capture-lookup","/api/v2/library/search","/api/v2/research/search",
+        return True
+    route=unscoped_route(path)
+    if method!="POST" or route is None:
+        return False
+    if re.fullmatch(r"/api/v2/staging/"+HEX+r"/reply-context",route):
+        return True
+    return route in {
+        "/api/v2/capture-lookup","/api/v2/library/search","/api/v2/research/search",
         "/api/v2/index/scope","/api/v2/session","/api/v2/session/logout","/api/v2/navigation-counts",
-        "/api/v2/collection-split/preview"}
+        "/api/v2/collection-split/preview","/api/v2/research/export","/api/v2/settings/video-purge/plan",
+        "/api/v2/library/tags/plan","/api/v2/library/batch-delete-plan","/api/v2/tweet-preview",
+        "/api/v2/connectors/author-origin-preview"}
 
 
 class HttpServer(ThreadingMixIn, HTTPServer):
@@ -615,7 +605,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         status_match=re.fullmatch(r"events/("+HEX+r")",action)
         if status_match and not post:
-            self._json(200,delivery.event_status(lib,subscription,status_match[1]))
+            self._json(200,delivery.event_status(lib,subscription,status_match[1],snapshot=True))
             return
         match=re.fullmatch(r"events/("+HEX+r")/(ack|retry)",action)
         if match and post:
@@ -633,7 +623,7 @@ class Handler(BaseHTTPRequestHandler):
             lease=self.headers.get_all("X-Docsrc-Lease") or []
             if len(lease)!=1 or not re.fullmatch(HEX,lease[0]):
                 raise AuthorizationError("delivery lease required")
-            data=delivery.read_artifact(lib,subscription,match[1],lease[0],int(match[2]))
+            data=delivery.read_artifact(lib,subscription,match[1],lease[0],int(match[2]),snapshot=True)
             self._send(200,data,"application/octet-stream",{"Content-Disposition":'attachment; filename="artifact.bin"'})
             return
         raise HttpError(404,"unknown delivery route")
@@ -663,40 +653,36 @@ class Handler(BaseHTTPRequestHandler):
         if route=="/api/v2/settings/twexapi/balance":
             self._buffered_body=self._body()
             return True
-        if route=="/api/v2/connectors/author-origin-preview":
-            self._buffered_body=self._body(MAX_REQUEST)
-            return True
-        if route in {"/api/v2/tweet-preview","/api/v2/captures","/api/v2/images"}:
+        if route in {"/api/v2/captures","/api/v2/images"}:
             # Receive bounded request bytes on the request thread.
             self._buffered_body=self._body(MAX_IMAGE_REQUEST if route.endswith("/images") else MAX_REQUEST)
             # Stage-only submissions never invoke a producer.
-            if route!="/api/v2/tweet-preview":
-                try:
-                    model=json.loads(self._buffered_body)
-                    if route=="/api/v2/captures":
-                        item=model["items"][0]
-                        if ((item.get("snapshot") or {}).get("extractor")=="x_article_dom"
-                                and item.get("acquisition_policy")=="server_if_allowed"):
-                            return True
-                    stage=(model.get("handling_intent")=="stage" if route.endswith("/images") else
-                           model["items"][0].get("handling_intent")=="stage")
-                    if stage:
+            try:
+                model=json.loads(self._buffered_body)
+                if route=="/api/v2/captures":
+                    item=model["items"][0]
+                    if ((item.get("snapshot") or {}).get("extractor")=="x_article_dom"
+                            and item.get("acquisition_policy")=="server_if_allowed"):
+                        return True
+                stage=(model.get("handling_intent")=="stage" if route.endswith("/images") else
+                       model["items"][0].get("handling_intent")=="stage")
+                if stage:
+                    return False
+                if route=="/api/v2/captures":
+                    item=model["items"][0]
+                    # Supplied representations with no retrieval permission
+                    # are packets, not network acquisitions.
+                    if (item.get("text") is not None or item.get("snapshot") is not None) and (
+                            item.get("acquisition_policy")!="server_if_allowed" and
+                            item.get("capture_intent")!="url_only"):
                         return False
-                    if route=="/api/v2/captures":
-                        item=model["items"][0]
-                        # Supplied representations with no retrieval permission
-                        # are packets, not network acquisitions.
-                        if (item.get("text") is not None or item.get("snapshot") is not None) and (
-                                item.get("acquisition_policy")!="server_if_allowed" and
-                                item.get("capture_intent")!="url_only"):
-                            return False
-                except (ValueError,KeyError,IndexError,TypeError,AttributeError):
-                    pass
+            except (ValueError,KeyError,IndexError,TypeError,AttributeError):
+                pass
             return True
         if route in ("/api/v2/staging/classification","/api/v2/staging/classification/actions"):
             self._buffered_body=self._body()
             return False
-        if re.fullmatch(r"/api/v2/staging/"+HEX+r"/(?:reply-context|image)",route):
+        if re.fullmatch(r"/api/v2/staging/"+HEX+r"/image",route):
             self._buffered_body=self._body()
             return True
         if (re.fullmatch(r"/api/v2/connectors/[A-Za-z0-9_-][A-Za-z0-9_.:-]{0,127}/actions",route) or
@@ -719,8 +705,6 @@ class Handler(BaseHTTPRequestHandler):
                     return "manual-media"
             except (KeyError,IndexError,TypeError,ValueError,AttributeError):
                 pass
-        if route.startswith("/api/v2/staging/") and route.endswith("/reply-context"):
-            return "reply"
         if route.startswith("/api/v2/connectors/") and route.endswith("/actions"):
             return "poll"
         return "interactive"
@@ -1788,6 +1772,10 @@ class Handler(BaseHTTPRequestHandler):
         match=re.fullmatch(r"/api/v2/staging/("+HEX+r")/reply-context",path)
         if match and post:
             m=self._model(ReplyContextInput)
+            # Release the WAL snapshot before fetching a live parent. The
+            # workflow rechecks the candidate revision after the lookup.
+            if hasattr(self,"_snapshot_app"):
+                lib.db.rollback()
             result=yield from staging.reply_context_steps(actor,match[1],m.revision,collection)
             self._json(200,result)
             return
@@ -1886,7 +1874,7 @@ class Handler(BaseHTTPRequestHandler):
         self._json(code,{"detail":f"{detail} (error {reference}). See Operations or the service log."})
 
     def _read_snapshot(self) -> bool:
-        """Serve a committed read, or request a single serialized staging retry."""
+        """Serve a committed read, or request a fresh staging snapshot."""
         from docsrc.core.installation import require_migration_ready
         writer=self.server.app
         route=unscoped_route(self.path)
@@ -1913,9 +1901,7 @@ class Handler(BaseHTTPRequestHandler):
                 db.rollback()
                 if db.execute("PRAGMA data_version").fetchone()[0]==version:
                     raise
-                # Close the stale snapshot before dispatching another fully
-                # authorized read on the existing writer. Never repeat a
-                # mutation, suppress an integrity check, or skip a candidate.
+                # Retry authorization and payload verification on a fresh snapshot.
                 return False
             finally:
                 del self._snapshot_app
@@ -1928,7 +1914,10 @@ class Handler(BaseHTTPRequestHandler):
             dispatch=self.server.dispatch
             if dispatch is None:
                 run_inline(self._route())
-            elif not (snapshot_route(self.command,self.path) and self._read_snapshot()):
+            elif snapshot_route(self.command,self.path):
+                if not self._read_snapshot() and not self._read_snapshot():
+                    raise Conflict("staging changed during read, retry")
+            else:
                 network=self._network_mutation()
                 queued=time.perf_counter()
                 def begin():

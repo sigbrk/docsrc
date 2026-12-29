@@ -12,6 +12,7 @@ from collections.abc import Mapping
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timedelta, timezone
 import logging
+from math import gcd
 import json
 import os
 import random
@@ -286,7 +287,7 @@ def _routed_intake(row,accounting: dict,window: tuple[int,int]|None=None) -> tup
     historical,historical_args=_historical_intake(json.loads(row["definition"])["kind"],window)
     sql=f"""WITH scope AS (
         SELECT ? AS collection,? AS actor,? AS instance_id,? AS eviction_actor,? AS created_at
-    ), cohort AS (
+    ), cohort AS MATERIALIZED (
         SELECT json_extract(value,'$[0]') AS candidate_id,json_extract(value,'$[1]') AS author_key
         FROM json_each(?)
     ), promoted AS (
@@ -341,15 +342,21 @@ def _routed_intake(row,accounting: dict,window: tuple[int,int]|None=None) -> tup
                 _json(cohort),*(window or ()),*historical_args)
 
 
-def _intake_activity(db,row,accounting: dict,start: int,end: int,step: int) -> list[dict]:
+def _intake_activity(db,row,accounting: dict,end: int,windows: tuple[tuple[int,int],...]) -> dict:
     """Current outcomes of settled discoveries, not a log of disposition transitions.
 
     Count a retained model assessment once per item, including an assessed staging retry.
     Never infer a classification from an automatic archive or an unattempted/failed call.
     Outstanding frozen items and deferred captions are reported separately as live work.
     """
+    if not windows:
+        return {}
+    # The hourly and daily charts share a cutoff. Resolve each item's
+    # disposition once, then distribute the grouped counts across charts.
+    start=min(first for first,_ in windows)
+    step=gcd(*(size for _,size in windows))
+    charts={(first,size):[Counter() for _ in range((end-first)//size)] for first,size in windows}
     sql,args=_routed_intake(row,accounting,(start,end))
-    buckets=[Counter() for _ in range((end-start)//step)]
     # Build the collection's retry membership set once. A correlated scan of
     # stage requests for each observation makes longer periods grow quadratically.
     for result in db.execute(sql+""", classified_retries AS (
@@ -362,12 +369,15 @@ def _intake_activity(db,row,accounting: dict,start: int,end: int,step: int) -> l
                 (s.collection,s.actor,s.request_id) AND d.proposed IS NOT NULL AND d.outcome IS NOT NULL)
             OR (s.candidate_id IS NOT NULL AND s.candidate_id IN (SELECT candidate_id FROM classified_retries)))) AS classified
         FROM routed s GROUP BY bucket,s.outcome""",(*args,start,step)):
-        bucket=buckets[result["bucket"]]
-        bucket[result["outcome"]]+=result["n"]
-        bucket["classified"]+=result["classified"]
-    return [{**_outcome_counts(b),"classified":b["classified"],"not_admitted":b["not_admitted"],
-             "unaccepted":b["unaccepted"],"discovered":sum(n for k,n in b.items() if k!="classified")}
-            for b in buckets]
+        stamp=start+result["bucket"]*step
+        for (first,size),buckets in charts.items():
+            if stamp>=first:
+                bucket=buckets[(stamp-first)//size]
+                bucket[result["outcome"]]+=result["n"]
+                bucket["classified"]+=result["classified"]
+    return {window:[{**_outcome_counts(b),"classified":b["classified"],"not_admitted":b["not_admitted"],
+                     "unaccepted":b["unaccepted"],"discovered":sum(n for k,n in b.items() if k!="classified")}
+                    for b in buckets] for window,buckets in charts.items()}
 
 
 def _pending_total(pages: dict) -> dict:
@@ -379,10 +389,12 @@ def _acceptance(db,row,accounting: dict,totals: dict,pages: dict) -> tuple[dict,
     # Legacy review cohort evidence is only used for missing author attribution.
     memberships={key:state["created_at"] for key,state in accounting.get("author_schedule",{}).items()}
     sql,args=_routed_intake(row,accounting)
-    groups=db.execute(sql+""", attributed AS (
+    groups=db.execute(sql+""", memberships AS MATERIALIZED (
+        SELECT key,value FROM json_each(?)
+    ), attributed AS (
         SELECT s.*,CASE WHEN s.historical THEN julianday(s.observed_at)>=julianday(m.value)
                        ELSE s.observed_at>=m.value END AS current_member
-        FROM routed s LEFT JOIN json_each(?) m ON m.key=s.author_key
+        FROM routed s LEFT JOIN memberships m ON m.key=s.author_key
     ) SELECT author_key,outcome,post_type,count(*) AS total,sum(historical) AS archived,
         count(*) FILTER (WHERE current_member) AS current_count,
         count(*) FILTER (WHERE current_member AND historical) AS current_archived,
@@ -1072,8 +1084,7 @@ class Scheduler:
                 "provider_backoff_until":item.get("provider_backoff_until"),
                 "awaiting_intake":item["intake_progress"]["pending"],
                 "waiting_captions":item["intake_progress"].get("waiting_captions",0),
-                "activity":{(start,step):_intake_activity(self.db,row,_poll_counts(row["counts"]),start,end,step)
-                            for start,step in windows},
+                "activity":_intake_activity(self.db,row,_poll_counts(row["counts"]),end,windows),
                 **({"lifetime":{key:item[key] for key in ("intake_totals","intake_progress","acceptance")}}
                    if lifetime else {}),
             })

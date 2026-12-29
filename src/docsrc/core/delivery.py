@@ -909,15 +909,18 @@ def expire_due(db,collection,stamp):
                        (stamp,*tuple(row)))
 
 
-def event_status(library,subscription,event):
+def event_status(library,subscription,event,*,snapshot=False):
     sub=_active(library,subscription)
-    library.recover()
-    expire_due(library.db,sub["collection"],_stamp(_now()))
+    if not snapshot:
+        library.recover()
+        expire_due(library.db,sub["collection"],_stamp(_now()))
     row=_delivery(library.db,subscription,event)
     header=_offer_header(library.db,row)
     revoked=row["kind"]!="accepted" or bool(library.db.execute(
         "SELECT 1 FROM delivery_events WHERE accepted_event_id=? AND kind IN ('withdraw','delete')",(event,)).fetchone())
-    expired=bool(row["expired_at"])
+    # Snapshot readers report expiry immediately without mutating the lease.
+    expired=bool(row["expired_at"] or (snapshot and row["state"] in ("pending","leased")
+                 and row["deadline"] and row["deadline"]<=_stamp(_now())))
     purged=row["variant"]=="transient" and not library.db.execute(
         "SELECT 1 FROM delivery_ext_transients WHERE version_id=? AND state='owned'",(row["version_id"],)).fetchone()
     access="revoked" if revoked or row["state"]=="revoked" and not expired else "expired" if expired or purged else "available"
@@ -983,9 +986,10 @@ def _require_lease(row: sqlite3.Row, lease: str, instant: datetime) -> None:
 
 
 def read_artifact(library: Library, subscription: str, event: str, lease: str, index: int,
-                  *, now: datetime | None=None) -> bytes:
+                  *, now: datetime | None=None, snapshot: bool=False) -> bytes:
     _active(library,subscription)
-    library.recover()
+    if not snapshot:
+        library.recover()
     row=_delivery(library.db,subscription,event)
     _require_lease(row,lease,now or _now())
     if row["kind"]!="accepted":
