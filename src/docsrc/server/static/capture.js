@@ -3862,7 +3862,22 @@ function archiveRangeFields(dialog,source,desired,start,selection=null){
   return ()=>start.disabled?null:params;
 }
 const timelineChoices=[["fxtwitter","FxTwitter"],["adaptive","FxTwitter with TwexAPI fallback"],["twexapi","TwexAPI with FxTwitter fallback"]];
-const lookupChoices=[["false","Follow timeline backend"],["true","FxTwitter first"]];
+const lookupChoices=[["false","TwexAPI first, then FxTwitter"],["true","FxTwitter first, then TwexAPI"]];
+const lookupHelp="For supported post and thread lookups, the second provider is a fallback. TwexAPI uses credits. FxTwitter-only timelines use FxTwitter. Archives can override this order in Edit archive…";
+function updateLookupOrder(select,backend,inherited,archive=false){
+  const free=backend==="fxtwitter";
+  const paid=archive?!free:backend==="twexapi";
+  for(const option of select.options){
+    const fxFirst=option.value===""?inherited:option.value==="true";
+    const order=lookupChoices[fxFirst?1:0][1];
+    const label=paid?order:free&&(archive||!option.value)?"FxTwitter only":
+      fxFirst?"FxTwitter first on all pages":"TwexAPI first on TwexAPI pages";
+    option.textContent=(option.value===""?"Inherit · ":"")+label;
+  }
+  select.disabled=archive&&free;
+  help(select,archive?(free?"Choose a TwexAPI archive backend or dated search to enable paid lookups.":
+    "Only this archive uses this order. The second provider is a fallback. TwexAPI lookups use credits."):lookupHelp);
+}
 function historyFields(parent,{job,route,optional=false,joined}={}){
   const options=job?.options||{};
   const area=append(parent,"div","");area.className="provider-wide history-fields";
@@ -3925,11 +3940,11 @@ function historyFields(parent,{job,route,optional=false,joined}={}){
       if(search&&windows>0)methodHint.textContent+=" About "+formatNumber(windows)+" daily windows remain.";
       if(job?.shared_backfill&&!normal.checked)help.textContent="Normal processing applies within "+connectorDateRange(job.shared_backfill.begin,job.shared_backfill.end)+". Older posts are archived only.";
       backend.options[0].textContent="Inherit · "+(current.backend==="fxtwitter"?"FxTwitter":"TwexAPI with FxTwitter fallback");
-      threads.options[0].textContent="Inherit · "+(current.hybrid?"FxTwitter first":"Follow timeline backend");
+      updateLookupOrder(threads,search?"twexapi":backend.value||current.backend,current.hybrid,true);
     }
   };
   if(enable)enable.onchange=refresh;
-  if(method)method.onchange=refresh;
+  if(method)method.onchange=backend.onchange=refresh;
   date.onchange=refresh;
   normal.onchange=target.onchange=refresh;
   refresh();
@@ -9617,9 +9632,9 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
     help(backend,backendHelp);
     const toggles=fields(routing,1);toggles.classList.add("x-toggles");
     const adaptive=control(toggles,"Adaptive polling",values.adaptive_polling??true,{type:"checkbox"});
-    help(hybrid,"Applies to polling and historical archival. Try FxTwitter first for threads and individual posts, then TwexAPI on failure.");
+    updateLookupOrder(hybrid,backend.value);
     append(adaptive.parentElement,"small","Adjust poll intervals to each author’s activity. The backend choice stays the same.");
-    quietText(routing,"FxTwitter first tries free post and thread lookups, even on TwexAPI pages. Failed lookups can use TwexAPI credits.");
+    quietText(routing,"TwexAPI lookups use credits. Set a separate order for an author in Historical archive → Edit archive…");
     const intervals=section("Polling intervals");
     quietText(intervals,"Standard and Low tiers batch new posts up to their page target. High priority and fixed intervals skip batching.");
     function timing(parent,key,label,scale,description){
@@ -9726,7 +9741,6 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
       for(const option of authorBackend.querySelectorAll("option[value=twexapi],option[value=adaptive]"))option.disabled=!twexReady;
       const threadRoute=control(row,"Post/thread lookup backend",value.hybrid_threads==null?"":String(value.hybrid_threads),
         {choices:[["","Inherit default"],...lookupChoices]});
-      help(threadRoute,"Applies to live polling and archival unless overridden in archive settings.");
       help(authorBackend,backendHelp);
       const media=control(row,"Download media",value.media??"",{choices:[["","Inherit default"],...mediaOptions]});
       const captionLanguage=control(row,"Video caption language",value.caption_language??"",{maxLength:32});
@@ -9752,8 +9766,7 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
         verifyMax.options[0].textContent="Inherit · "+Math.max(first,ceiling)+" h";
         updateLimit(verifyMax,first);
         extraPages.input.dispatchEvent(new Event("input"));
-        const follows={fxtwitter:"FxTwitter",twexapi:"TwexAPI first",adaptive:"FxTwitter with TwexAPI fallback"};
-        threadRoute.options[0].textContent="Inherit · "+(inheritedHybrid?"FxTwitter first":follows[timeline]+" (follow timeline)");
+        updateLookupOrder(threadRoute,timeline,inheritedHybrid);
         const parentMedia=focused?(settingsParent().default_media||"images"):defaultMedia.value;
         media.options[0].textContent="Inherit · "+mediaOptions.find(([key])=>key===parentMedia)[1];
         const effective=media.value||parentMedia;
@@ -9805,7 +9818,10 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
       addAccount(account,authorMode!==null);
     }else if(values.accounts?.length)for(const account of values.accounts)addAccount(account,editing);
     else addAccount();
-    hybrid.onchange=backend.onchange=defaultMedia.onchange=()=>entries.forEach(e=>{e.updateMedia();e.archive?.refresh();});
+    hybrid.onchange=backend.onchange=defaultMedia.onchange=()=>{
+      updateLookupOrder(hybrid,backend.value);
+      entries.forEach(e=>{e.updateMedia();e.archive?.refresh();});
+    };
     scope.onchange=delay.onchange=maximum.onchange=catchup.input.oninput=()=>{
       delay.disabled=scope.value==="off";
       updateLimit(maximum,delay.disabled?0:Number(delay.value));

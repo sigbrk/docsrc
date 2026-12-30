@@ -1775,15 +1775,28 @@ class TwexTest(unittest.TestCase):
             self.assertEqual(len(requests),2)
 
     def test_paid_archive_eight_requests_share_one_start_rate(self):
+        self.check_paid_workers(switch=False)
+
+    def test_running_search_switches_buffered_lookups_to_paid_workers(self):
+        self.check_paid_workers(switch=True)
+
+    def check_paid_workers(self,*,switch):
         from docsrc.core.io_steps import run_inline
-        self.start_buffered_search(hybrid=False,width=2,days=1)
+        self.start_buffered_search(hybrid=switch,width=2,days=1)
         twex._update(self.state,tier="basic")
         rows=[tweet(str(n)) for n in range(50,59)]
         # Hold search behind the thread requests without blocking them.
         archive.set_quota(self.db,"twexapi",self.now,None,50,endpoints={"search":360})
         with patch.object(twex.network,"fetch",return_value=json.dumps(
                 {"data":rows,"has_next_page":True,"next_cursor":"more"}).encode()):
-            self.archive_slice("twexapi")
+            job=self.archive_slice("twexapi")
+        if switch:
+            item=self.stalled
+            updated=self.s.archives.control(LOCAL_OWNER,item["id"],"https://x.com/Fixture","archive_update",
+                item["revision"],item["generation"],job["revision"],job["job_id"],
+                archive_options={**job["options"],"hybrid_threads":False})["authors"][0]["archive"]
+            self.assertEqual(updated["status"],"running")
+            self.assertEqual(updated["pending"],len(rows))
         def attempts():
             return archive.quota_view(self.db,"twexapi",self.now)["archive_attempts"]
         initial=attempts()
