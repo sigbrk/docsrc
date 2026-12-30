@@ -796,11 +796,30 @@ measured gaps, missed slots and cooldowns at each pace. A tie keeps the
 previous pace. An isolated throttle can extend confirmation from 32 to
 256 successes when the gain could cover the loss. A failed test costs
 more qualifying requests before another try when more time was lost.
-Repeated failed retests double the minimum up to eight times. A successful
-retest can open 20 ms and then 40 ms steps. After a large slowdown, a
-confirmed interval more than twice the configured gap can also reclaim a
-quarter of the remaining range. Near a recent burst or after a marginal
-result, adjustments stay at 5 ms.
+Repeated failed retests double the minimum up to eight times. After a
+successful test, Docsrc carries forward at least 75% of the previous
+estimated background loss. This keeps a single lucky run from making
+ordinary intermittent errors look like a sudden decline in throughput.
+
+**Probe pace** shows how quickly Docsrc is willing to try a shorter interval.
+At a learned interval above the configured minimum, it also shows how many
+qualifying successes count toward the next retest. Meeting the target still
+requires a healthy error window before the test can start.
+
+- **Normal** starts with a 5 ms retest. A profitable retest can open 20 ms
+  and then 40 ms steps. After a full step pays off, the next reduction can
+  grow to 80 ms, using a quarter of the remaining gap to size the increase.
+  When spacing exceeds twice the configured interval, Docsrc can reclaim
+  a quarter of the gap even if that step exceeds 80 ms. Recent bursts and
+  marginal gains can hold the next step to 5 ms.
+- **Cautious** applies when a faster trial fails after reopening a range
+  and the fallback is within 80 ms. Docsrc keeps serving requests at the
+  proven pace for at least 128 qualifying successes. The next 5 ms test
+  needs at least 64 successes. Another failure while cautious raises those
+  targets to 256 and 128. A healthy run and each profitable test halve the
+  extra confirmation requirement until it returns to 32. A fallback outside
+  the 80 ms range clears this extra caution. Manual minimums, costly retries
+  and provider cooldowns still apply.
 
 The scheduler keeps this history across restarts, balance checks and archive
 share changes while the configured hourly limit stays the same. Learning

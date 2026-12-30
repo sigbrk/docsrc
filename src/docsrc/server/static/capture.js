@@ -3701,7 +3701,7 @@ function editArchiveQuota(q,label,pollOnly=false){
     v=>v==null?"Auto · Adaptive":v+" min");
   const tuning={};
   if(probe){
-    help(probe.input,"Test 5 ms faster when recent requests are healthy. A manual value sets the minimum successful traffic before a retest. Failed tests increase the wait according to their cost.");
+    help(probe.input,"Test 5 ms faster when recent requests are healthy. A manual value sets the minimum successful traffic before a retest. After a failed speedup, Docsrc waits for more successful requests and tests smaller steps.");
     const setting=(key,label,values,unit,tip)=>{
       const slider=limitSlider(label,values,manual[key],v=>v==null?"Default · "+auto[key]+unit:v+unit);
       help(slider.input,tip);
@@ -7088,6 +7088,9 @@ function backendRates(body,b,item){
   const windowText=probe&&(probe.window_seconds%60?probe.window_seconds+" s":(probe.window_seconds/60)+" min");
   const milliseconds=seconds=>seconds==null?"—":formatNumber(seconds*1000)+" ms";
   const learning=spacing&&spacing.status!=="learned";
+  const pace=probe?.confirmation_windows>1?"Cautious":"Normal";
+  const progress=probe?.retest_successes==null?"":probe.steady>=probe.retest_successes?
+    " · Success target met":" · "+formatNumber(probe.steady)+" / "+formatNumber(probe.retest_successes)+" to retest";
   const fallback=twexFallback(auto,manual?.requests_per_hour,manual?.endpoints?.search);
   if(fallback)quietText(body,fallback+". Choose Edit request limit → Plan preset.").classList.add("warning-text");
   const reason={manual:"Manual setting",resource_ceiling:"Worker ceiling",
@@ -7123,6 +7126,7 @@ function backendRates(body,b,item){
         (learning||r.level?" · "+r.successes+" / "+r.recovery_successes+" successes":"")],
       ["Last working spacing",milliseconds(spacing?.working_seconds)],
       ["Rejected spacing",milliseconds(spacing?.rejected_seconds)],
+      ["Probe pace",probe?.confirmation_windows?pace+progress:"—"],
       ["Probe health",probe?health+" · "+plural(probe.samples,"request")+" in "+windowText:"—"],
       ["Probe errors",errors==null?"—":Number(errors.toFixed(1))+"% · "+probe.throttles+" × 429 · "+probe.unavailable+" × 5xx"]
     ]:[["Rate recovery",r.level?r.successes+" / "+r.recovery_successes+" successes":"—"]]),

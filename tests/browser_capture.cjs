@@ -2481,17 +2481,22 @@ async function assertArchiveHttpInspector(page,publication){
           if(ready!==layout())throw Error("Rate fields shifted during backoff");
           const fact=label=>[...panel.querySelectorAll("dt")].find(dt=>dt.innerText===label)?.nextElementSibling.innerText;
           Object.assign(b.rate,{interval_seconds:1.035,level:0,successes:7,recovery_successes:32,
-            probe:{samples:50,minimum:48,window_seconds:120,eligible:true,throttles:1,unavailable:1},
+            probe:{samples:50,minimum:48,window_seconds:120,eligible:true,throttles:1,unavailable:1,confirmation_windows:1},
             spacing:{status:"testing",working_seconds:1.04,rejected_seconds:1}});
           if(ready!==layout()||fact("Current spacing")!==formatNumber(1035)+" ms"||
-             fact("Probe health")!=="Healthy · 50 requests in 2 min"||fact("Probe errors")!=="4% · 1 × 429 · 1 × 5xx"||
+             fact("Probe pace")!=="Normal"||fact("Probe health")!=="Healthy · 50 requests in 2 min"||fact("Probe errors")!=="4% · 1 × 429 · 1 × 5xx"||
              fact("Last working spacing")!==formatNumber(1040)+" ms"||fact("Spacing status")!=="Testing · 7 / 32 successes")
             throw Error("Live spacing test missing or rounded");
+          Object.assign(b.rate.probe,{confirmation_windows:4,steady:4,retest_successes:128});
           Object.assign(b.rate,{interval_seconds:1.04,successes:0,
             spacing:{status:"learned",working_seconds:1.04,rejected_seconds:1.035}});
           if(ready!==layout()||fact("Current spacing")!==formatNumber(1040)+" ms"||
+             fact("Probe pace")!=="Cautious · 4 / 128 to retest"||
              fact("Rejected spacing")!==formatNumber(1035)+" ms"||fact("Spacing status")!=="Learned")
             throw Error("Learned spacing did not refresh");
+          Object.assign(b.rate.probe,{steady:129,eligible:false});
+          if(ready!==layout()||fact("Probe pace")!=="Cautious · Success target met"||
+             !fact("Probe health").startsWith("Paused"))throw Error("Probe health must still allow a retest");
           Object.assign(b.rate,{successes:2,recovery_successes:4});
           b.rate.spacing.status="rechecking";
           if(ready!==layout()||fact("Spacing status")!=="Rechecking · 2 / 4 successes"||

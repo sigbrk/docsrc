@@ -4,6 +4,8 @@ Use --compare for all fixed API backends, --help for paired run settings.
 Exercise the real writer, reservations and rate observer on a disposable
 installation. Only time and the provider are simulated. No API key is used.
 Comparison runs default to four paired seeds, one simulated hour each.
+For independent validation after testing seeds 0–11, use --seed-offset 12.
+For example, --compare mini-boundary --unavailable .01 --seeds 36 --seed-offset 12.
 The gap column counts rejections due to arrivals being too close together
 after excluding independently injected rejections.
 Compare revisions with this same script and the desired src on PYTHONPATH.
@@ -190,12 +192,12 @@ CASES = {
 
 
 def compare(name: str, chance: float, minutes: int, seeds: int, jitter_ms: int, retry_after: int,
-            unavailable: float, every_503: int):
+            unavailable: float, every_503: int, seed_offset: int = 0):
     provider, learned, floor, delays = CASES[name]
     results = [loaded(chance, provider=provider, learned_ms=learned, minimum_ms=floor,
                       latencies=delays, seed=i, minutes=minutes, jitter_ms=jitter_ms, report=False,
                       retry_after=retry_after, unavailable=unavailable, every_503=every_503, slowdown=name=="mini-slowdown")
-               for i in range(seeds)]
+               for i in range(seed_offset, seed_offset + seeds)]
     good, limited, gap, failures, confirmed, final = zip(*results)
     times = [t for t in confirmed if t is not None]
     gain = f" first gain {sum(times)/len(times):.2f} min ({len(times)}/{seeds})" if times else ""
@@ -211,6 +213,7 @@ if __name__ == "__main__":
     parser.add_argument("--compare", nargs="*", choices=CASES)
     parser.add_argument("--minutes", type=int, default=60)
     parser.add_argument("--seeds", type=int, default=4)
+    parser.add_argument("--seed-offset", type=int, default=0, help="First seed in each comparison case")
     parser.add_argument("--noise", type=float, nargs="+", default=[.04])
     errors = parser.add_mutually_exclusive_group()
     errors.add_argument("--unavailable", type=float, default=0, help="Fraction of requests with independent 503s")
@@ -218,14 +221,15 @@ if __name__ == "__main__":
     parser.add_argument("--jitter", type=int, default=60)
     parser.add_argument("--retry-after", type=int, default=0, help="Seconds requested on every comparison 429 (0 omits header)")
     args = parser.parse_args()
-    if (args.minutes <= 0 or args.seeds <= 0 or args.jitter < 0 or args.retry_after < 0
+    if (args.minutes <= 0 or args.seeds <= 0 or args.seed_offset < 0 or args.jitter < 0 or args.retry_after < 0
             or args.every_503 < 0 or not (0 <= args.unavailable <= 1)
             or not all(0 <= n <= 1 - args.unavailable for n in args.noise)):
-        parser.error("Use positive minutes and seeds, nonnegative delays and noise probabilities from 0 to 1.")
+        parser.error("Use positive minutes and seeds, nonnegative seed offset and delays, and noise probabilities from 0 to 1.")
     if args.compare is not None:
         for name in args.compare or CASES:
             for chance in args.noise:
-                compare(name, chance, args.minutes, args.seeds, args.jitter, args.retry_after, args.unavailable, args.every_503)
+                compare(name, chance, args.minutes, args.seeds, args.jitter, args.retry_after,
+                        args.unavailable, args.every_503, args.seed_offset)
         raise SystemExit
     print(" min jitter seed    OK 429s OK/min last10 final_ms")
     for minimum, jitter in [(1000, 0), (1037, 0), (1000, 20), (1000, 60)]:
