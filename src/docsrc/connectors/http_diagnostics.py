@@ -8,6 +8,7 @@ from urllib.error import HTTPError
 from urllib.parse import urlsplit
 from uuid import uuid4
 
+from docsrc.acquisition.network import retry_hint
 from docsrc.acquisition.substack import ARCHIVE_QUERY
 
 HTTP_FAILURE_RETENTION = timedelta(hours=24)
@@ -146,7 +147,7 @@ def http_failure(error, provider, source_key, lane, at, *, request_url=None, aut
                 result["retry_after_at"] = retry_at.isoformat()
         except (ValueError, OverflowError):
             pass
-    if hint := getattr(response,"retry_seconds",None):
+    if hint := retry_hint(response):
         result["retry_after_seconds"]=max(result.get("retry_after_seconds",0),hint)
     ray = headers.get("CF-Ray", "")
     if re.fullmatch(r"[A-Fa-f0-9]{16}-[A-Z]{3}", ray):

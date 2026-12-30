@@ -509,6 +509,19 @@ provider_read.main()
         for secret in ("synthetic-key","privatecursor","secret"):
             self.assertNotIn(secret,str(failure))
 
+    def test_twex_embedded_throttle_respects_the_longer_http_header(self):
+        from docsrc.acquisition import twex
+        from docsrc.connectors import rate_limits
+        response=(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                  b"Retry-After: 74\r\nConnection: close\r\n\r\n"
+                  b'{"code":429,"retry_after":2.3,"msg":"Slow down"}')
+        with transport(response),patch.object(twex,"key",return_value="synthetic-key"):
+            with self.assertRaises(HTTPError) as raised:
+                provider_read.ProviderReads(None).run(lambda:twex.fetch(self.root,twex.PAGE,4096,twex.HOST,
+                    payload={"screen_name":"Fixture"}))
+        self.assertEqual(raised.exception.retry_seconds,3)
+        self.assertEqual(rate_limits.retry_delay("twexapi",raised.exception,datetime.now(timezone.utc),1),74)
+
     def test_fxtwitter_requests_on_wire_and_retry_after_failed_continuation(self):
         # Exercise the real HTTP writer and worker, replacing only the public socket.
         from docsrc.core.status import connector_http_failure
@@ -621,6 +634,34 @@ provider_read.main()
         self.assertEqual(live.path,archive.path)
         self.assertNotIn("cursor",parse_qs(live.query))
         self.assertEqual(parse_qs(archive.query)["cursor"],["older+/="])
+
+    def test_fx_retry_hints_reach_live_and_archive_gates(self):
+        from docsrc.connectors import rate_limits
+        from docsrc.core.status import connector_http_failure
+        now=datetime.now(timezone.utc)
+        for index,(status,header,body,delay) in enumerate((
+            (429,"Retry-After: 37",b'{"retry_after":5}',37),
+            (429,"Retry-After: 3",b'{"message":"Retry after 22.2 seconds"}',23),
+            (200,"Retry-After: 3",b'{"code":429,"retry_after":42}',42),
+            (429,"X-RateLimit-Reset-At: "+(now+timedelta(seconds=89)).isoformat(),b'{}',89),
+            (429,"X-RateLimit-Reset: "+str(int(now.timestamp())+65),b'{}',65),
+        )):
+            state=self.root/f"state{index}"
+            initialize(state,self.root/f"notes{index}")
+            response=(f"HTTP/1.1 {status} Fixture\r\nContent-Type: application/json\r\n"
+                      f"{header}\r\nConnection: close\r\n\r\n").encode()+body
+            with self.subTest(index=index),open_installation(state) as (i,db),transport(response):
+                s=Scheduler(Library(i,db),clock=lambda:now)
+                item=s.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="backfill",backfill_days=1,
+                    settings={"accounts":[{"author_url":"https://x.com/Fixture"}]}))
+                failed=s.poll(LOCAL_OWNER,item["id"])
+                self.assertEqual(failed["error_code"],"rate_limited")
+                deadline=now+timedelta(seconds=delay)
+                self.assertEqual(datetime.fromisoformat(failed["provider_pause_until"]),deadline)
+                self.assertEqual(datetime.fromisoformat(rate_limits.live_gate(db,"twitter",now)),deadline)
+                if header.startswith("Retry-After"):
+                    record=connector_http_failure(s.library,LOCAL_OWNER,"reference",failed["last_poll_error"]["response_id"])
+                    self.assertEqual(record["retry_after_seconds"],delay)
 
     def test_fxtwitter_rate_limit_bound_and_unsolicited_no_content_after_restart(self):
         now=datetime.now(timezone.utc)

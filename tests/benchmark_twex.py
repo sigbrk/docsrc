@@ -7,6 +7,7 @@ Comparison runs default to four paired seeds, one simulated hour each.
 The gap column counts rejections due to arrivals being too close together
 after excluding independently injected rejections.
 Compare revisions with this same script and the desired src on PYTHONPATH.
+For a provider-directed wait, add --retry-after 30 to --compare fx-lookup.
 """
 from contextvars import Context
 from datetime import datetime, timedelta
@@ -69,7 +70,7 @@ LATENCIES_MS = (860, 1250, 1040, 1470, 1330, 2070, 1460, 1170, 610, 790,
 
 def loaded(chance: float, *, faster=False, minutes=120, seed=0, jitter_ms=0,
            provider="twexapi", learned_ms=1300, minimum_ms=1300, latencies=LATENCIES_MS,
-           report=True):
+           report=True, retry_after=0):
     """Simulate overlapping reads, including responses arriving out of order.
 
     Start at a learned interval or at the configured rate. Reject faster arrivals and inject
@@ -100,6 +101,7 @@ def loaded(chance: float, *, faster=False, minutes=120, seed=0, jitter_ms=0,
         sent = accepted = None
         active = []
         good = limited = recent = count = 0
+        resume = case.now
         while True:
             rate = rate_limits.limits(case.db, provider, case.now)
             start = datetime.fromisoformat(rate["next_at"])
@@ -109,7 +111,11 @@ def loaded(chance: float, *, faster=False, minutes=120, seed=0, jitter_ms=0,
                     context.run(backend_rates.failed, error)
                 context.run(slot.__exit__, None, None, None)
                 rate_limits.observe(case.db, provider, case.now, instance, error, sample=sample)
+                if error:
+                    resume = max(resume, case.now + timedelta(seconds=min(7 * 86400, retry_after)))
                 continue
+            if start < resume:
+                raise AssertionError("dispatched before the provider's Retry-After expired")
             if start >= stop:
                 break
             case.now = start
@@ -133,7 +139,8 @@ def loaded(chance: float, *, faster=False, minutes=120, seed=0, jitter_ms=0,
             random_reject = noise.random() < chance
             if random_reject or (accepted and arrival - accepted < timedelta(milliseconds=minimum)):
                 compressed += not random_reject
-                error = HTTPError(twex.THREAD, 429, "QPS", {}, None)
+                headers = {"Retry-After": str(retry_after)} if retry_after else {}
+                error = HTTPError("https://" + backend_rates.API_HOSTS[provider], 429, "QPS", headers, None)
                 limited += 1
             else:
                 accepted = arrival
@@ -166,13 +173,14 @@ CASES = {
 }
 
 
-def compare(name: str, chance: float, minutes: int, seeds: int, jitter_ms: int):
+def compare(name: str, chance: float, minutes: int, seeds: int, jitter_ms: int, retry_after: int):
     provider, learned, floor, delays = CASES[name]
     results = [loaded(chance, provider=provider, learned_ms=learned, minimum_ms=floor,
-                      latencies=delays, seed=i, minutes=minutes, jitter_ms=jitter_ms, report=False)
+                      latencies=delays, seed=i, minutes=minutes, jitter_ms=jitter_ms, report=False, retry_after=retry_after)
                for i in range(seeds)]
     good, limited, gap, final = zip(*results)
-    print(f"{name:14} {chance:5.1%} {jitter_ms:3} ms {sum(good)/(seeds*minutes):6.2f} OK/min "
+    hint = f" Retry-After {retry_after}s" if retry_after else ""
+    print(f"{name:14} {chance:5.1%} {jitter_ms:3} ms{hint} {sum(good)/(seeds*minutes):6.2f} OK/min "
           f"{sum(limited):4} 429s {sum(gap):4} from spacing   final ms {final}", flush=True)
 
 
@@ -184,13 +192,15 @@ if __name__ == "__main__":
     parser.add_argument("--seeds", type=int, default=4)
     parser.add_argument("--noise", type=float, nargs="+", default=[.04])
     parser.add_argument("--jitter", type=int, default=60)
+    parser.add_argument("--retry-after", type=int, default=0, help="Seconds requested on every comparison 429 (0 omits header)")
     args = parser.parse_args()
-    if args.minutes <= 0 or args.seeds <= 0 or args.jitter < 0 or not all(0 <= n <= 1 for n in args.noise):
-        parser.error("Use positive minutes and seeds, nonnegative jitter and noise probabilities from 0 to 1.")
+    if (args.minutes <= 0 or args.seeds <= 0 or args.jitter < 0 or args.retry_after < 0
+            or not all(0 <= n <= 1 for n in args.noise)):
+        parser.error("Use positive minutes and seeds, nonnegative delays and noise probabilities from 0 to 1.")
     if args.compare is not None:
         for name in args.compare or CASES:
             for chance in args.noise:
-                compare(name, chance, args.minutes, args.seeds, args.jitter)
+                compare(name, chance, args.minutes, args.seeds, args.jitter, args.retry_after)
         raise SystemExit
     print(" min jitter seed    OK 429s OK/min last10 final_ms")
     for minimum, jitter in [(1000, 0), (1037, 0), (1000, 20), (1000, 60)]:

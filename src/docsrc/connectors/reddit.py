@@ -6,7 +6,6 @@ import json
 from math import ceil
 import re
 from typing import Literal
-from urllib.error import HTTPError
 from urllib.parse import urlencode
 
 from pydantic import Field, field_validator, model_validator
@@ -32,29 +31,6 @@ POST_FIELDS = "id,author,created_utc,subreddit,title,selftext,over_18,url"
 COMMENT_FIELDS = "id,author,created_utc,subreddit,body,link_id,parent_id"
 PARENT_FIELDS = "id,author,subreddit,title,selftext,over_18"
 STREAMS = ("posts", "comments")
-
-
-def retry_reset_seconds(error: HTTPError, now: datetime) -> int:
-    headers = error.headers or {}
-    delays = [0]
-    for key in ("X-RateLimit-Reset", "X-RateLimit-Reset-At"):
-        value = headers.get(key, "")
-        if re.fullmatch(r"[0-9]{1,13}", value):
-            seconds = int(value)
-            if key == "X-RateLimit-Reset-At":
-                # Some API deployments serialize Unix milliseconds.
-                if len(value) == 13:
-                    seconds /= 1000
-                seconds -= now.timestamp()
-            delays.append(ceil(seconds))
-        elif key == "X-RateLimit-Reset-At" and 0 < len(value) <= 64:
-            try:
-                reset = datetime.fromisoformat(value)
-                if reset.utcoffset() is not None:
-                    delays.append(ceil((reset - now).total_seconds()))
-            except (ValueError, OverflowError):
-                pass
-    return min(604800, max(delays))
 
 
 def account_url(value: str) -> str:

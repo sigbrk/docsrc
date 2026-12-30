@@ -13,7 +13,7 @@ from pathlib import Path
 from urllib.error import HTTPError
 
 from docsrc.acquisition import backend_rates, pacing, twex
-from .reddit import retry_reset_seconds
+from docsrc.acquisition.network import retry_hint
 from .watch_schedule import stamp
 
 
@@ -36,7 +36,6 @@ class Policy:
     legacy_hourly: int | None = None
     detect: Callable | None = None
     endpoint_group: Callable | None = None
-    reset_hint: Callable[[HTTPError, datetime], int] | None = None
 
     def minimum(self, hourly: int) -> float:
         # An hourly cutoff is not necessarily a per-second limit.
@@ -45,18 +44,15 @@ class Policy:
 
 DEFAULT = Policy()
 POLICIES = {
-    "twitter": Policy(7200, 50, interval=.5, concurrency=4, initial_retry=300, max_retry=1800,
-                      legacy_hourly=120),
+    "twitter": Policy(7200, 50, interval=.5, concurrency=4, legacy_hourly=120),
     "twexapi": Policy(3600 // twex.STARTER_GAP, 10, detect=twex.detected_rates,
-                      first_retry_seconds=1,
                       endpoint_group=twex.endpoint_group),
     "substack": Policy(120, 10, initial_retry=300, max_retry=1800),
-    "reddit": Policy(reset_hint=retry_reset_seconds),
     "pubmed": Policy(interval=0.35),
 }
 for _provider in backend_rates.API_HOSTS:
     POLICIES[_provider] = replace(POLICIES.get(_provider, DEFAULT), spacing_step_ms=5,
-                                  burst_steps=6, probe_minutes=8)
+                                  burst_steps=6, probe_minutes=8, first_retry_seconds=1)
 
 
 def policy(provider):
@@ -172,6 +168,34 @@ def retry_after_seconds(error: Exception, now: datetime) -> int:
         return 0
 
 
+def retry_reset_seconds(error: HTTPError, now: datetime) -> int:
+    """Read relative seconds, Unix timestamps and explicit reset dates."""
+    headers = error.headers or {}
+    delays = [0]
+    for key in ("X-RateLimit-Reset", "X-RateLimit-Reset-At"):
+        value = headers.get(key, "")
+        if not isinstance(value, str) or not 0 < len(value) <= 64:
+            continue
+        value = value.strip()
+        if value.isascii() and value.isdecimal() and len(value) <= 13:
+            seconds = int(value)
+            # Reset-At is absolute. Reset is also used for delay seconds
+            # (e.g. Arctic Shift) and for Unix seconds or milliseconds.
+            if key == "X-RateLimit-Reset-At" or len(value) in (10, 13):
+                if len(value) == 13:
+                    seconds /= 1000
+                seconds -= now.timestamp()
+            delays.append(ceil(seconds))
+        elif key == "X-RateLimit-Reset-At":
+            try:
+                reset = datetime.fromisoformat(value)
+                if reset.utcoffset() is not None:
+                    delays.append(ceil((reset - now).total_seconds()))
+            except (ValueError, OverflowError):
+                pass
+    return max(delays)
+
+
 def _state(db, provider):
     path = '$.rate_limits."' + provider + '"'
     row = db.execute("""SELECT json_extract(counts, ?) FROM connector_runtime r
@@ -235,7 +259,8 @@ def note_start(db, provider, instance_id, now, endpoint, *, archive=False, share
         _record(db, provider, instance_id, state)
 
 
-def retry_delay(provider, error, now, level, *, first_retry_seconds=None):
+def retry_delay(provider: str, error: HTTPError, now: datetime, level: int, *,
+                first_retry_seconds: int | None = None) -> int:
     rule = policy(provider)
     first = first_retry_seconds or rule.first_retry_seconds
     if first and level <= 1:
@@ -243,8 +268,9 @@ def retry_delay(provider, error, now, level, *, first_retry_seconds=None):
     else:
         exponent = level - (2 if first else 1)
         delay = min(rule.max_retry, rule.initial_retry * rule.multiplier ** min(8, max(0, exponent)))
-    hint = rule.reset_hint(error, now) if rule.reset_hint else 0
-    return min(7*86400, max(delay, hint, retry_after_seconds(error, now), getattr(error,"retry_seconds",0)))
+    if rule.spacing_step_ms:
+        delay = max(delay, retry_reset_seconds(error, now), retry_hint(error))
+    return min(7*86400, max(delay, retry_after_seconds(error, now)))
 
 
 @dataclass

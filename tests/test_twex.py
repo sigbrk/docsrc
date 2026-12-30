@@ -777,6 +777,23 @@ class TwexTest(unittest.TestCase):
             attempt()
         self.assertEqual(attempt(True)["interval_seconds"],1.3)
 
+    def test_all_fixed_providers_share_the_same_429_backoff(self):
+        instance=self.configure(enabled=False)["id"]
+        for provider,host in twex.backend_rates.API_HOSTS.items():
+            with self.subTest(provider=provider):
+                self.assertEqual(rate_limits.configuration(self.db,provider)["automatic"]["first_retry_seconds"],1)
+                for seconds in (1,10,20,40,80,160,300,300):
+                    rate=rate_limits.limits(self.db,provider,self.now)
+                    self.now=datetime.fromisoformat(rate["next_at"])
+                    archive.live_attempt(self.db,provider,self.now,instance,track_window=False,lookup=True)
+                    error=HTTPError("https://"+host,429,"limited",{},None)
+                    rate_limits.observe(self.db,provider,self.now,instance,error)
+                    self.assertEqual(error.backoff_seconds,seconds)
+                    self.assertEqual(rate_limits.limits(self.db,provider,self.now)["pause_until"],
+                                     archive.stamp(self.now+timedelta(seconds=seconds)))
+                error=HTTPError("https://"+host,429,"limited",{"Retry-After":"900"},None)
+                self.assertEqual(rate_limits.retry_delay(provider,error,self.now,9),900)
+
     def test_fx_lookup_probe_respects_cooldown_and_profile_gate(self):
         instance=self.configure(enabled=False)["id"]
         provider="twitter"
@@ -784,7 +801,8 @@ class TwexTest(unittest.TestCase):
         self.assertTrue(archive.reserve(self.db,provider,self.now,instance,"lookup"))
         error=HTTPError("https://api.fxtwitter.com",429,"limited",{},None)
         rate_limits.observe(self.db,provider,self.now,instance,error,sample=pacing.Sample(.5,{"write_gap_ms":500}))
-        self.assertEqual(error.backoff_seconds,300)
+        self.assertEqual(error.backoff_seconds,1)
+        self.assertEqual(rate_limits.live_gate(self.db,provider,self.now),archive.stamp(self.now+timedelta(seconds=1)))
         self.assertFalse(archive.reserve(self.db,provider,self.now,instance,"lookup"))
         rate=rate_limits.limits(self.db,provider,self.now)
         for _ in range(4):
@@ -798,7 +816,7 @@ class TwexTest(unittest.TestCase):
         self.assertEqual(rate["overrides"]["probe_minutes"],17)
         self.assertEqual(rate["spacing"]["working_seconds"],1)
         self.assertEqual(rate["spacing"]["rejected_seconds"],.5)
-        self.assertGreater(rate["interval_seconds"],.625)
+        self.assertAlmostEqual(rate["interval_seconds"],.625)
         spacing=rate["interval_seconds"]
         self.now+=timedelta(seconds=2)
         self.assertTrue(archive.reserve(self.db,provider,self.now,instance))
@@ -1065,8 +1083,12 @@ class TwexTest(unittest.TestCase):
         self.assertEqual(config["overrides"]["probe_minutes"],39)
         self.assertEqual(config["automatic"]["first_retry_seconds"],1)
         self.assertEqual(config["automatic"]["probe_minutes"],8)
-        with self.assertRaises(ValueError):
-            archive.set_quota(self.db,"twitter",self.now,None,50,first_retry_seconds=1)
+        archive.set_quota(self.db,"twitter",self.now,None,50,first_retry_seconds=4)
+        self.assertEqual(rate_limits.configuration(self.db,"twitter")["overrides"]["first_retry_seconds"],4)
+        error=HTTPError("https://api.fxtwitter.com",429,"limited",{},None)
+        rate_limits.observe(self.db,"twitter",self.now,None,error)
+        self.assertEqual(error.backoff_seconds,4)
+        self.assertEqual(rate_limits.configuration(self.db,"twexapi")["overrides"]["first_retry_seconds"],3)
 
     def test_twex_one_request_slot_can_overlap_archive_render(self):
         from docsrc.acquisition.backend_rates import MAX_WORKERS
@@ -5189,8 +5211,9 @@ class TwexTest(unittest.TestCase):
         self.hybrid_paid_retry(503)
 
     def test_hybrid_paid_retry_preserves_free_provider_cooldown(self):
-        self.hybrid_paid_retry(429)
-        self.assertGreater(archive.quota(self.db,"twitter",self.now)["pause_until"],archive.stamp(self.now))
+        denied=self.hybrid_paid_retry(429)
+        self.assertEqual(archive.quota(self.db,"twitter",self.now)["pause_until"],
+                         archive.stamp(denied+timedelta(seconds=600)))
         self.assertIsNone(archive.quota(self.db,"twexapi",self.now)["pause_until"])
 
     def hybrid_paid_retry(self,code):
@@ -5199,10 +5222,13 @@ class TwexTest(unittest.TestCase):
         item=self.s.control(LOCAL_OWNER,item["id"],item["revision"],enabled=True)
         self.s.archives.control(LOCAL_OWNER,item["id"],"https://x.com/Fixture","archive_start",
                                 item["revision"],item["generation"],None,None,archive_options={"method":"timeline"})
+        attempted=None
         def unavailable(url,*_):
+            nonlocal attempted
+            attempted=self.now
             self.calls.append("free")
             if code==429:
-                return b'{"code":429,"message":"rate limited"}'
+                return b'{"code":429,"message":"rate limited","retry_after":600}'
             raise HTTPError(url,code,"unavailable",{},None)
         self.s.get=unavailable
         for _ in range(10):
@@ -5212,6 +5238,7 @@ class TwexTest(unittest.TestCase):
         self.assertEqual(job["status"],"completed",job)
         self.assertEqual(job["paid_retries"],1)
         self.assertEqual(self.calls,[twex.BALANCE,twex.PAGE,"free",twex.THREAD])
+        return attempted
 
     def test_lookup_and_page_commits_survive_out_of_order_completion_and_restart(self):
         self.concurrent_timeline_restart(hybrid=True)

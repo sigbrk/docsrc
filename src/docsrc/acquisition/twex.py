@@ -1,7 +1,6 @@
 """TwexAPI reads and FxTwitter fallback for the X connector."""
 from __future__ import annotations
 
-from math import ceil
 from decimal import Decimal, InvalidOperation
 import json
 from pathlib import Path
@@ -162,25 +161,12 @@ def _rate_limit(error, body, token, payload):
     """Keep the throttle explanation and retry hint only, never the full body."""
     if error.code != 429:
         return
-    if isinstance(body, str):
-        try:
-            body = json.loads(body)
-        except (ValueError, RecursionError):
-            pass
-    data = body if isinstance(body, dict) else {}
-    message = body if isinstance(body, str) else next((data[k] for k in ("msg","message","detail","error")
-                                                     if isinstance(data.get(k), str) and data[k]), "")
+    message, error.retry_seconds = network.rate_limit_details(body)
     if message:
         cursor = payload.get("next_cursor") if isinstance(payload,dict) else None
         safe = network.error_json_preview(message.replace(token, "[redacted]"), urlencode({"cursor":cursor}) if cursor else "")
         if safe:
             error.twex_message = " ".join(json.loads(safe).split())[:512]
-    retry = str(data.get("retry_after", ""))
-    if not re.fullmatch(r"[0-9]{1,9}(?:\.[0-9]{1,6})?", retry):
-        match = re.search(r"retry after\s+([0-9]{1,9}(?:\.[0-9]{1,6})?)\s*(?:seconds?|s)\b", message, re.I)
-        retry = match[1] if match else ""
-    if retry:
-        error.retry_seconds = ceil(float(retry))
 
 
 def _fetch(state, url, size, token, payload, include_reposts):
@@ -204,7 +190,8 @@ def _fetch(state, url, size, token, payload, include_reposts):
             if not 1 <= code <= 999999:
                 raise ValueError
             note = _error(state, code, str(obj.get("msg") or obj.get("detail") or obj.get("message") or obj.get("error")))
-            error = HTTPError(url, code, "TwexAPI request failed", None, None)
+            headers = raw.headers if isinstance(raw, network.ProviderBody) else None
+            error = HTTPError(url, code, "TwexAPI request failed", headers, None)
             error.api_status = code
             error.twex_note = note
             _rate_limit(error, obj, token, payload)

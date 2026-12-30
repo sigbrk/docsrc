@@ -15,7 +15,7 @@ All scheduled provider requests use the same backend policy for live discovery a
 
 **Telemetry** shows the configured hourly ceiling and the effective rate after pacing and backoff. The effective rate is a ceiling, with zero indicating a cooldown or exhausted budget. Actual traffic depends on demand and response time. Choose **Edit request limit** on the backend’s Telemetry tab to set the hourly ceiling, concurrent requests and any additional endpoint limits. **Scheduler → Edit archive quota** opens the same controls for historical backends. Each slider starts at Auto. **Use automatic limits** clears rate and concurrency overrides when saved and leaves the archive allocation unchanged. Overrides apply installation-wide and persist in `backend-rates.json` in the state directory. Existing custom hourly caps are retained. Changing a limit preserves charged attempts and outstanding cooldowns. The archive share restricts historical traffic within the combined hourly limit. A zero share leaves polling enabled.
 
-A 429 pauses only the affected backend. The scheduler respects Retry-After, TwexAPI retry hints and Reddit reset headers up to seven days. Consecutive throttles increase the delay exponentially. FxTwitter, TwexAPI, PubMed, Arctic Shift (Reddit) and YouTube feeds share a spacing algorithm. Each learns independently from queued requests and remembers rejected speeds. The provider's minimum interval, hourly cutoff, endpoint limits and retry rules still apply. FxTwitter starts with a five-minute cooldown and TwexAPI defaults to one second. RSS and Substack span multiple publishers and keep their existing backoff without learning a shared speed. Provider errors, cooldowns and rate adjustments survive restarts. Local processing of already acquired data spends no request budget.
+A 429 pauses only the affected backend. FxTwitter, TwexAPI, PubMed, Arctic Shift (Reddit) and YouTube feeds share the same spacing and retry algorithm. Each learns independently from queued requests and remembers rejected speeds. The default cooldown is one second for a single 429, then 10, 20, 40, 80, 160 and 300 seconds for consecutive throttles. Longer Retry-After values, provider reset headers and explicit retry delays in error responses take priority up to seven days. The provider's minimum interval, hourly cutoff and endpoint limits still apply. RSS and Substack span multiple publishers and keep their existing backoff without learning a shared speed. Provider errors, cooldowns and rate adjustments survive restarts. Local processing of already acquired data spends no request budget.
 
 **Telemetry → Overview** keeps the combined progress ladder, source coverage and intake totals. The comparison shows request outcomes for the current UTC hour and the preceding 23 hourly buckets. Quota counters cover the installation for the current hour. A backend view shows its own chart, preceding seven-day baseline, latency, errors and up to 20 recent requests. The counters start when this instrumentation is installed. A fallback request is charged to its actual service. The first failure remains in the ladder and error history even when the fallback succeeds.
 
@@ -674,7 +674,7 @@ The service reserves a finite number of scheduling slots per backend to bound
 thread and provider subprocess use. A manual concurrency value overrides
 the automatic ceiling. Existing manual values stay fixed until changed,
 including worker counts saved by earlier versions of the plan editor. Choosing **Use automatic limits** clears
-manual rates, concurrency and TwexAPI retry and test settings while retaining
+manual rates, concurrency, retry and spacing test settings while retaining
 the resource ceiling and archive share.
 
 Automatic mode starts with 1.5 seconds of overlap at the configured start rate,
@@ -723,11 +723,13 @@ work is scarce, workers are busy or an endpoint has its own limit. **Spacing
 status** shows progress toward the next change. **Last working spacing**
 and **Rejected spacing** show the bounds of the search.
 
-For TwexAPI, **Edit request limit → First 429 cooldown** sets the initial wait
-from 1 to 10 seconds (default 1). Longer provider retry instructions take
-priority, up to seven days. Repeated 429s increase the wait to 10 seconds,
-then double it up to five minutes. Each request must also clear the account
-and search spacing limits.
+On each backend that learns spacing, **Edit request limit → First 429 cooldown**
+sets the initial wait from 1 to 10 seconds (default 1). Longer provider retry
+instructions take priority, up to seven days. A second consecutive throttle
+requires 10 seconds, then the wait doubles up to five minutes. When the
+cooldown expires, other limits can still delay a request. For example,
+FxTwitter timeline pages keep the configured discovery gap, while thread
+lookups can resume as soon as their own spacing and quota allow.
 
 Without a working interval, Docsrc starts conservatively after a rejection
 (two seconds between starts on Mini). Four successes allow a large step
@@ -799,9 +801,9 @@ suspends paid reads across the installation, including after a service restart.
 Eligible requests continue on FxTwitter. A [403](https://docs.twexapi.io/guides/error-handling) can also mean
 restricted access, so a generic denial falls back without a credit alert.
 For a TwexAPI 429, the scheduler keeps the cursor and retries the same page.
-The cooldown begins at 10 seconds and doubles on repeated throttling up to
-five minutes. Longer provider retry hints take precedence within the seven-day
-safety limit. The archive panel and progress ladder link errors and fallback
+The shared cooldown starts at one second by default. Repeated throttles
+increase it to 10 seconds, then double it up to five minutes. Longer provider
+retry hints take precedence within the seven-day safety limit. The archive panel and progress ladder link errors and fallback
 steps to the original request. Open the details for the status, redacted
 rate-limit message and any retry time. Older responses may lack these details.
 

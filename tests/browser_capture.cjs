@@ -2573,7 +2573,9 @@ async function assertArchiveHttpInspector(page,publication){
       await fxEdit.click();
       const fxProbe=fxLimits.getByRole("slider",{name:"Faster spacing test"});
       assert.equal(await fxProbe.getAttribute("aria-valuetext"),"Default · 8 min");
-      assert.equal(await fxLimits.getByRole("slider",{name:"First 429 cooldown"}).count(),0);
+      const fxRetry=fxLimits.getByRole("slider",{name:"First 429 cooldown"});
+      assert.equal(await fxRetry.getAttribute("aria-valuetext"),"Default · 1 s");
+      await fxRetry.press("End");
       await fxProbe.press("End");
       const fxHourly=fxLimits.getByRole("slider",{name:"Hourly request limit"});
       await fxHourly.press("Home");
@@ -2583,7 +2585,9 @@ async function assertArchiveHttpInspector(page,publication){
       await card.getByText(/This manual cap includes thread/).waitFor({timeout:4000});
       await fxEdit.click();
       assert.equal(await fxProbe.getAttribute("aria-valuetext"),"240 min");
+      assert.equal(await fxRetry.getAttribute("aria-valuetext"),"10 s");
       await fxLimits.getByRole("button",{name:"Use automatic limits"}).click();
+      assert.equal(await fxRetry.getAttribute("aria-valuetext"),"Default · 1 s");
       assert.equal(await fxProbe.getAttribute("aria-valuetext"),"Default · 8 min");
       assert.match(await fxHourly.getAttribute("aria-valuetext"),/^Auto · 7,?200/);
       await fxLimits.getByRole("button",{name:"Save",exact:true}).click();

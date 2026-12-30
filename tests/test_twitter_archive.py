@@ -510,7 +510,7 @@ with open_installation(Path(sys.argv[1])) as (install,db):
             self.assertEqual(job["wait"],{"reason":"archive_retry","until":retry})
             with db:
                 db.execute("UPDATE connector_runtime SET lease_until=NULL WHERE instance_id=?",(item["id"],))
-            archive.cooldown(db,"twitter",self.now,HTTPError("https://api.fxtwitter.com",429,"rate limited",None,None))
+            archive.cooldown(db,"twitter",self.now,HTTPError("https://api.fxtwitter.com",429,"rate limited",{"Retry-After":"90"},None))
             job=s.list(LOCAL_OWNER)[0]["authors"][0]["archive"]
             self.assertEqual(job["wait"],{"reason":"archive_retry","until":retry})
             self.assertEqual(self.step(s,seconds=30)["wait"]["reason"],"provider_cooldown")
@@ -787,7 +787,7 @@ with open_installation(Path(sys.argv[1])) as (install,db):
             result=s.poll(LOCAL_OWNER,item["id"],author_url="https://x.com/Fixture")
             self.assertEqual(result["error_code"],"rate_limited",result)
             self.assertEqual(archive.quota_view(db,"twitter",self.now)["pause_until"],
-                             archive.stamp(self.now+timedelta(minutes=5)))
+                             archive.stamp(self.now+timedelta(seconds=1)))
             self.assertEqual(archive.quota_view(db,"twitter",self.now)["live_attempts"],1)
             self.assertFalse(archive.reserve(db,"twitter",self.now))
 

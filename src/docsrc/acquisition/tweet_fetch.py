@@ -10,7 +10,8 @@ from typing import Callable
 from contextlib import nullcontext
 from urllib.parse import urlparse, urlsplit, urljoin
 
-from .network import Redirect, clean_url, fetch, failure_detail, error_json_preview, MAX_ERROR_JSON_BYTES, ProviderBody
+from .network import (Redirect, clean_url, fetch, failure_detail, error_json_preview,
+                      MAX_ERROR_JSON_BYTES, ProviderBody, rate_limit_details)
 from .provider_read import request_observer
 
 from .tweet_identity import live_status_id, live_node_id, live_date_fields, normalize_twitter_author_key, twitter_key_from_url
@@ -63,6 +64,8 @@ def check_api_retryable_status(url: str, data: bytes) -> None:
     headers=data.headers if isinstance(data,ProviderBody) else None
     error=urllib.error.HTTPError(url,code,"FxTwitter API error",headers,None)
     error.api_status=code
+    if code == 429:
+        error.retry_seconds = rate_limit_details(obj)[1]
     # Keep only error fields from a successful HTTP envelope. Never retain
     # tweets, profile data or the paging cursor as diagnostics.
     if len(data)<=MAX_ERROR_JSON_BYTES:

@@ -6,6 +6,7 @@ from hashlib import sha256
 from http.client import HTTPConnection, HTTPSConnection, HTTPException, HTTPResponse
 import ipaddress
 import json
+from math import ceil
 import os
 from ipaddress import ip_address
 import re
@@ -39,6 +40,33 @@ _PROVIDER_HEADERS = ("Retry-After", "X-RateLimit-Reset", "X-RateLimit-Reset-At",
 def provider_headers(headers) -> dict[str, str]:
     """Only bounded cooldown and diagnostic fields may cross the worker pipe."""
     return {key: value for key in _PROVIDER_HEADERS if (value := headers.get(key)) and len(value) <= 256}
+
+
+def rate_limit_details(body: object) -> tuple[str, int]:
+    """Extract a provider's message and explicit retry delay in seconds."""
+    if isinstance(body, str):
+        try:
+            body = json.loads(body)
+        except (ValueError, RecursionError):
+            pass
+    data = body if isinstance(body, dict) else {}
+    message = body if isinstance(body, str) else next((data[k] for k in ("msg","message","detail","error")
+                                                     if isinstance(data.get(k), str) and data[k]), "")
+    retry = str(data.get("retry_after", ""))
+    if not re.fullmatch(r"[0-9]{1,9}(?:\.[0-9]{1,6})?", retry):
+        match = re.search(r"retry after\s+([0-9]{1,9}(?:\.[0-9]{1,6})?)\s*(?:seconds?|s)\b", message, re.I)
+        retry = match[1] if match else ""
+    return message, ceil(float(retry)) if retry else 0
+
+
+def retry_hint(error: HTTPError) -> int:
+    """API error envelopes carry a parsed hint. HTTP errors have a bounded preview."""
+    if error.code != 429:
+        return 0
+    if hasattr(error, "retry_seconds"):
+        return error.retry_seconds
+    body = getattr(error, "body_json", None) or getattr(error, "body_text", None)
+    return rate_limit_details(body)[1] if body else 0
 
 
 class ProviderBody(bytes):
@@ -457,7 +485,7 @@ def fetch(url: str, limit: int, allowed_host: str, *, content_type: str | tuple[
             if (_session and conn.sock is not None and not res.will_close and res.isclosed()
                     and (res.chunked or res.length == 0)):
                 _session.connection = conn
-            if capture_error_json and allowed_host == "api.fxtwitter.com" and not typed:
+            if capture_error_json and allowed_host in ("api.fxtwitter.com", "api.twexapi.io") and not typed:
                 return ProviderBody(body, provider_headers(res.headers))
             return (media, body) if typed else body
         except (HTTPError, NetworkFailure):
