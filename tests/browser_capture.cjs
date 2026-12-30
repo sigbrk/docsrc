@@ -2487,6 +2487,9 @@ async function assertArchiveHttpInspector(page,publication){
              fact("Probe pace")!=="Normal"||fact("Probe health")!=="Healthy · 50 requests in 2 min"||fact("Probe errors")!=="4% · 1 × 429 · 1 × 5xx"||
              fact("Last working spacing")!==formatNumber(1040)+" ms"||fact("Spacing status")!=="Testing · 7 / 32 successes")
             throw Error("Live spacing test missing or rounded");
+          b.rate.probe.accelerated=true;
+          if(ready!==layout()||fact("Probe pace")!=="Accelerated")throw Error("Accelerated probe missing or shifted");
+          b.rate.probe.accelerated=false;
           Object.assign(b.rate.probe,{confirmation_windows:4,steady:4,retest_successes:128});
           Object.assign(b.rate,{interval_seconds:1.04,successes:0,
             spacing:{status:"learned",working_seconds:1.04,rejected_seconds:1.035}});

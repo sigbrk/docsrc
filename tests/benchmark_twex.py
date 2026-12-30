@@ -9,6 +9,11 @@ For example, --compare mini-boundary --unavailable .01 --seeds 36 --seed-offset 
 The gap column counts rejections due to arrivals being too close together
 after excluding independently injected rejections.
 Compare revisions with this same script and the desired src on PYTHONPATH.
+Use --compare mini-headroom fx-headroom pubmed-headroom for room at the
+configured pace, or mini-open to start with conservative learned spacing
+and no recent measurements. Compare mini-boundary for the jitter risk.
+To isolate larger recovery steps after a burst, use --minutes 5 --compare
+mini-rebound fx-rebound pubmed-rebound reddit-rebound youtube-rebound.
 For a provider-directed wait, add --retry-after 30 to --compare fx-lookup.
 For 4% random 429s and 1% 503s, use --compare --noise .04 --unavailable .01.
 To reproduce a stalled confirmation, use --compare mini-recover --noise 0 --every-503 25.
@@ -72,9 +77,35 @@ LATENCIES_MS = (860, 1250, 1040, 1470, 1330, 2070, 1460, 1170, 610, 790,
                 870, 1590, 1910, 1210, 940, 1480, 3400, 1700, 980, 870)
 
 
+def after_burst(case: TwexTest, provider: str, instance: str, learned_ms: int) -> None:
+    """Replay a known pace and two brief throttle bursts before timing recovery."""
+    config = rate_limits.configuration(case.db, provider)
+    step_ms = rate_limits.policy(provider).spacing_step_ms
+    steps = round((learned_ms - config["interval_seconds"] * 1000) / step_ms)
+    with case.db:
+        state = rate_limits._state(case.db, provider)
+        state["spacing"] = dict(hourly=config["requests_per_hour"], rejected=steps-1,
+                                working=[steps+700//step_ms, steps+140//step_ms, steps])
+        rate_limits._record(case.db, provider, instance, state)
+    # At 1.3 s this fits inside the health window, including both cooldowns.
+    # The timed run starts with the same 1.44 s fallback on both revisions.
+    now = NOW - timedelta(seconds=90)
+    for limited in [False]*44 + [True]*2 + [False]*4 + [True]*2:
+        rate = rate_limits.limits(case.db, provider, now)
+        gap = rate["interval_seconds"]
+        previous = now
+        now = max(datetime.fromisoformat(rate["next_at"]), previous + timedelta(seconds=gap))
+        actual_ms = round((now - previous).total_seconds() * 1000)
+        sample = pacing.Sample(gap, {"write_gap_ms": actual_ms}, rate["throttle_epoch"])
+        error = HTTPError("https://" + backend_rates.API_HOSTS[provider], 429, "QPS", {}, None) if limited else None
+        rate_limits.observe(case.db, provider, now, instance, error, sample=sample)
+    rate = rate_limits.limits(case.db, provider, NOW)
+    assert datetime.fromisoformat(rate["next_at"]) <= NOW and round(1000*rate["interval_seconds"]) == learned_ms+140
+
+
 def loaded(chance: float, *, faster=False, minutes=120, seed=0, jitter_ms=0,
            provider="twexapi", learned_ms=1300, minimum_ms=1300, latencies=LATENCIES_MS,
-           report=True, retry_after=0, unavailable=0., every_503=0, slowdown=False):
+           report=True, retry_after=0, unavailable=0., every_503=0, slowdown=False, rebound=False):
     """Simulate overlapping reads, including responses arriving out of order.
 
     Start at a learned interval or at the configured rate. Reject faster arrivals and inject
@@ -87,13 +118,15 @@ def loaded(chance: float, *, faster=False, minutes=120, seed=0, jitter_ms=0,
         instance = case.configure(enabled=False)["id"]
         if provider == "twexapi":
             archive.set_quota(case.db, provider, NOW, None, 50, plan="mini")
-            if learned_ms:
-                steps = (learned_ms - 1000) // 5
-                with case.db:
-                    state = rate_limits._state(case.db, provider)
-                    state["spacing"] = dict(hourly=3600, rejected=steps-1,
-                                            working=[200, steps+28, *range(steps+6, steps-1, -1)])
-                    rate_limits._record(case.db, provider, instance, state)
+        if rebound:
+            after_burst(case, provider, instance, learned_ms)
+        elif learned_ms:
+            steps = (learned_ms - 1000) // 5
+            with case.db:
+                state = rate_limits._state(case.db, provider)
+                state["spacing"] = dict(hourly=3600, rejected=steps-1,
+                                        working=[200, steps+28, *range(steps+6, steps-1, -1)])
+                rate_limits._record(case.db, provider, instance, state)
         def clock():
             return (case.now - NOW).total_seconds()
 
@@ -178,17 +211,26 @@ def loaded(chance: float, *, faster=False, minutes=120, seed=0, jitter_ms=0,
 # mix includes the 5.3 s delays seen on slow profile requests. The remaining
 # feed/API timings are synthetic. All cases use saturated queues.
 FX_LATENCIES_MS = (590, 800, 970, 1100, 1300, 1550, 1920, 2600, 3800, 5300)
+PUBMED_LATENCIES_MS = (280, 310, 450, 670, 820, 1150)
 CASES = {
+    "mini-headroom": ("twexapi", 0, 850, LATENCIES_MS),
+    "mini-open": ("twexapi", 1580, 850, LATENCIES_MS),
     "mini-recover": ("twexapi", 1580, 1300, LATENCIES_MS),
     "mini-boundary": ("twexapi", 1360, 1300, LATENCIES_MS),
     "mini-slowdown": ("twexapi", 1360, 1300, LATENCIES_MS),
     "mini-steady": ("twexapi", 1300, 1300, LATENCIES_MS),
     "fx-lookup": ("twitter", 0, 500, FX_LATENCIES_MS),
     "fx-headroom": ("twitter", 0, 0, FX_LATENCIES_MS),
-    "pubmed": ("pubmed", 0, 350, (280, 310, 450, 670, 820, 1150)),
+    "pubmed": ("pubmed", 0, 350, PUBMED_LATENCIES_MS),
+    "pubmed-headroom": ("pubmed", 0, 250, PUBMED_LATENCIES_MS),
     "reddit": ("reddit", 0, 0, (390, 640, 910, 1190, 1450, 2600)),
     "youtube": ("youtube", 0, 0, (380, 580, 810, 1190, 1600, 2350)),
 }
+# Isolate a fallback from a proven 1.3 s interval. A 1.24 s service floor
+# tolerates the default 60 ms jitter. Reuse each backend's latency mix.
+for _case in ("mini-headroom", "fx-headroom", "pubmed-headroom", "reddit", "youtube"):
+    _provider, _, _, _delays = CASES[_case]
+    CASES[_case.split("-")[0]+"-rebound"] = (_provider, 1300, 1240, _delays)
 
 
 def compare(name: str, chance: float, minutes: int, seeds: int, jitter_ms: int, retry_after: int,
@@ -196,7 +238,8 @@ def compare(name: str, chance: float, minutes: int, seeds: int, jitter_ms: int, 
     provider, learned, floor, delays = CASES[name]
     results = [loaded(chance, provider=provider, learned_ms=learned, minimum_ms=floor,
                       latencies=delays, seed=i, minutes=minutes, jitter_ms=jitter_ms, report=False,
-                      retry_after=retry_after, unavailable=unavailable, every_503=every_503, slowdown=name=="mini-slowdown")
+                      retry_after=retry_after, unavailable=unavailable, every_503=every_503,
+                      slowdown=name=="mini-slowdown", rebound=name.endswith("-rebound"))
                for i in range(seed_offset, seed_offset + seeds)]
     good, limited, gap, failures, confirmed, final = zip(*results)
     times = [t for t in confirmed if t is not None]

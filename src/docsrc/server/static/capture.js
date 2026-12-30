@@ -3701,7 +3701,7 @@ function editArchiveQuota(q,label,pollOnly=false){
     v=>v==null?"Auto · Adaptive":v+" min");
   const tuning={};
   if(probe){
-    help(probe.input,"Test 5 ms faster when recent requests are healthy. A manual value sets the minimum successful traffic before a retest. After a failed speedup, Docsrc waits for more successful requests and tests smaller steps.");
+    help(probe.input,"Healthy traffic allows 5 ms retests. Automatic mode can recover faster when recent requests proved a shorter spacing works. A manual value sets the minimum successful traffic before a retest.");
     const setting=(key,label,values,unit,tip)=>{
       const slider=limitSlider(label,values,manual[key],v=>v==null?"Default · "+auto[key]+unit:v+unit);
       help(slider.input,tip);
@@ -7088,7 +7088,7 @@ function backendRates(body,b,item){
   const windowText=probe&&(probe.window_seconds%60?probe.window_seconds+" s":(probe.window_seconds/60)+" min");
   const milliseconds=seconds=>seconds==null?"—":formatNumber(seconds*1000)+" ms";
   const learning=spacing&&spacing.status!=="learned";
-  const pace=probe?.confirmation_windows>1?"Cautious":"Normal";
+  const pace=probe?.accelerated?"Accelerated":probe?.confirmation_windows>1?"Cautious":"Normal";
   const progress=probe?.retest_successes==null?"":probe.steady>=probe.retest_successes?
     " · Success target met":" · "+formatNumber(probe.steady)+" / "+formatNumber(probe.retest_successes)+" to retest";
   const fallback=twexFallback(auto,manual?.requests_per_hour,manual?.endpoints?.search);

@@ -847,6 +847,96 @@ class TwexTest(unittest.TestCase):
         self.assertEqual(rate["probe"],before)
         self.assertEqual(rate["interval_seconds"],1.295)
 
+    def test_proven_configured_pace_survives_one_throttle_and_honors_retry_after(self):
+        attempt=self.learned_mini()
+        with self.db:
+            state=rate_limits._state(self.db,"twexapi")
+            state.pop("spacing")
+            rate_limits._record(self.db,"twexapi","reference-twitter",state)
+        for i in range(9):
+            rate=attempt(unavailable=i==4)
+        self.assertIsNone(rate["spacing"])
+        rate=attempt(True,hint=9)
+        self.assertEqual(rate["pause_until"],archive.stamp(self.now+timedelta(seconds=9)))
+        self.assertEqual(rate["interval_seconds"],1)
+        self.assertEqual(rate["spacing"]["status"],"rechecking")
+        rate=attempt(True)
+        self.assertEqual(rate["interval_seconds"],2)
+        self.assertEqual(rate["pause_until"],archive.stamp(self.now+timedelta(seconds=10)))
+
+    def test_headroom_jump_is_shared_and_must_prove_its_gain(self):
+        instance=self.configure(enabled=False)["id"]
+        for provider,host in twex.backend_rates.API_HOSTS.items():
+            with self.subTest(provider=provider):
+                hourly=rate_limits.configuration(self.db,provider)["requests_per_hour"]
+                with self.db:
+                    state=rate_limits._state(self.db,provider)
+                    state["spacing"]=dict(hourly=hourly,working=[200,88,60],rejected=59)
+                    rate_limits._record(self.db,provider,instance,state)
+
+                def send(count,limited=False):
+                    for _ in range(count):
+                        rate=rate_limits.limits(self.db,provider,self.now)
+                        pace=rate["interval_seconds"]
+                        self.now=datetime.fromisoformat(rate["next_at"])+timedelta(seconds=pace)
+                        sample=pacing.Sample(pace,{"write_gap_ms":round(pace*1000)},rate["throttle_epoch"])
+                        error=HTTPError("https://"+host,429,"limited",{},None) if limited else None
+                        rate_limits.observe(self.db,provider,self.now,instance,error,sample=sample)
+                    return rate_limits.limits(self.db,provider,self.now)
+
+                # Two bursts displace a recently demonstrated interval and
+                # defeat its immediate recheck. The fallback is 140 ms slower.
+                original=send(44)["interval_seconds"]
+                for _ in range(2):
+                    send(2,True)
+                    rate=send(4)
+                self.assertAlmostEqual(rate["spacing"]["working_seconds"],original+.14)
+                self.assertAlmostEqual(rate["interval_seconds"],original+.03)
+                self.assertTrue(rate["probe"]["accelerated"])
+                self.assertEqual(rate["recovery_successes"],32)
+                rate_limits.observe(self.db,provider,self.now,instance)
+                self.assertAlmostEqual(send(31)["spacing"]["working_seconds"],original+.14)
+                rate=send(1)
+                self.assertAlmostEqual(rate["spacing"]["working_seconds"],original+.03)
+                self.assertFalse(rate["probe"]["accelerated"])
+
+    def test_slow_or_stale_samples_cannot_justify_headroom(self):
+        attempt=self.learned_mini()
+        for _ in range(31):
+            attempt()
+        attempt(epoch=17)
+        for _ in range(12):
+            attempt(gap=1311)
+        def evidence():
+            state=rate_limits._state(self.db,"twexapi")
+            return rate_limits._evidence(state,3600,int(self.now.timestamp()),120)
+        self.assertIsNone(evidence().verified)
+        attempt()
+        self.assertEqual(evidence().verified,60)
+        state=rate_limits._state(self.db,"twexapi")
+        self.assertIsNone(rate_limits._evidence(state,7200,int(self.now.timestamp()),120).verified)
+        self.now+=timedelta(minutes=2)
+        self.assertIsNone(evidence().verified)
+        attempt()
+        self.assertIsNone(evidence().verified)
+
+    def test_accelerated_retest_respects_caution_and_restores_bound_on_failure(self):
+        rule=rate_limits.policy("twexapi")
+        for steps,minutes,windows,delay in ((76,None,1,1),(88,1,1,1),(88,None,2,1),(88,None,1,4),(88,None,1,1)):
+            with self.subTest(steps=steps,minutes=minutes,windows=windows,delay=delay):
+                spacing=rate_limits._Spacing(3600,working=[steps],rejected=steps-6,margin=5,
+                                             eligible=True,probe_windows=windows,probe_delay=delay)
+                for _ in range(4):
+                    spacing.retest(rule,spacing.seconds(rule,steps),minutes,verified=60)
+                if steps==76 or minutes or windows>1 or delay>1:
+                    self.assertIsNone(spacing.probe)
+                else:
+                    self.assertEqual(spacing.probe,66)
+                    spacing.reject(rule,1.33,None,loss=1.33)
+                    self.assertEqual((spacing.rejected,spacing.lower_bound),(82,87))
+                    self.assertFalse(spacing.accelerated)
+                    self.assertTrue(spacing.settled)
+
     def test_failed_acceleration_waits_at_the_proven_pace_then_rebuilds_confidence(self):
         attempt=self.learned_mini()
         for _ in range(48+32):

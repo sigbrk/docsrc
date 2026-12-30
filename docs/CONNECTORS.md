@@ -731,6 +731,11 @@ cooldown expires, other limits can still delay a request. For example,
 FxTwitter timeline pages keep the configured discovery gap, while thread
 lookups can resume as soon as their own spacing and quota allow.
 
+In automatic mode, eight recent successes at the configured minimum
+qualify that interval for a recheck after one 429. This avoids doubling
+spacing after an isolated rejection at a pace that has already worked.
+The cooldown still applies.
+
 Without a working interval, Docsrc starts conservatively after a rejection
 (two seconds between starts on Mini). For a backend with a minimum start
 interval, backoff doubles that interval. The hourly cutoff still applies
@@ -759,7 +764,7 @@ The next periodic test can reclaim that margin.
 **Faster spacing test** defaults to **Auto · Adaptive** on TwexAPI, FxTwitter,
 PubMed, Reddit and YouTube. Each backend keeps its own measurements. A manual
 choice (1 to 240 minutes) still sets a minimum amount of successful traffic at
-the learned pace. Before retesting, Docsrc counts at least 32 successes with
+the learned pace. A normal retest requires at least 32 successes with
 measured gaps within 10% of the target. Idle time and widely spaced searches
 cannot earn a faster pace. Only queued requests are used.
 
@@ -773,7 +778,7 @@ Under **Edit request limit**, four controls govern the health check.
   successes, HTTP 429s and HTTP 5xx errors at the active setting. Late results
   from an earlier trial and responses during cooldown do not train the test.
 - **Resume probing below** defaults to 5%. A lower failure rate allows
-  a new test at 5 ms less spacing.
+  a new test when the success target is met.
 - **Pause probing at** defaults to 8%. At or above this rate Docsrc stops
   exploring and returns to the last working interval. Between thresholds it
   keeps the previous decision. Both percentages are whole numbers from 1 to
@@ -812,6 +817,18 @@ requires a healthy error window before the test can start.
   When spacing exceeds twice the configured interval, Docsrc can reclaim
   a quarter of the gap even if that step exceeds 80 ms. Recent bursts and
   marginal gains can hold the next step to 5 ms.
+- **Accelerated** can recover from a slowdown when recent requests
+  demonstrated a pace more than 80 ms faster than the fallback. Docsrc
+  keeps 30 ms of room for jitter above that faster pace. For example, if
+  1,300 ms worked recently and traffic fell back to 1,440 ms, it can test
+  1,330 ms after as few as four qualifying successes at the fallback.
+  A learned pace needs 32 successful starts to serve as this reference.
+  The measured gaps must be within 10 ms of the target inside the error
+  window. Idle time cannot establish headroom. A 429 during a new trial
+  clears the faster reference. The test still needs 32 qualifying successes
+  and an improvement in time per success. Acceleration stays off during
+  cautious probes and extended waits after failed retests. A manual retest
+  duration also disables it.
 - **Cautious** applies when a faster trial fails after reopening a range
   and the fallback is within 80 ms. Docsrc keeps serving requests at the
   proven pace for at least 128 qualifying successes. The next 5 ms test
