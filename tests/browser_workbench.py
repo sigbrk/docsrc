@@ -1446,6 +1446,71 @@ def check_tool_health(page, origin):
     expect(page.locator("#routine-status")).to_have_text("No eligible transcription copies to purge.")
 
 
+def check_next_freshness(page, origin):
+    from datetime import datetime, timedelta, timezone
+
+    now = datetime.now(timezone.utc)
+    early = (now + timedelta(minutes=35)).isoformat(timespec="milliseconds").replace("+00:00","Z")
+    late = (now + timedelta(hours=3)).isoformat()
+    checks = [
+        dict(error_code="network",freshness=dict(status="normal",verification_hours=1,check_at=early)),
+        dict(configured_backend="adaptive",effective_backend="twexapi",
+             freshness=dict(status="suspected",reason="silence",verification_hours=6,check_at=late)),
+        dict(configured_backend="twexapi",effective_backend="twitter",error_code="network",
+             freshness=dict(status="suspected",verification_hours=0,check_at=early)),
+    ]
+    def status(route):
+        response = route.fetch()
+        data = response.json()
+        data["twexapi_ready"] = True
+        item = data["items"][0]
+        item["enabled"] = True
+        for source, check in zip(item["authors"],checks,strict=True):
+            source.update(check)
+        route.fulfill(response=response,json=data)
+
+    page.route("**/collections/reference/connectors",status)
+    page.route("**/collections/reference/connectors/status",status)
+    page.goto(origin+"/#collection=reference&page=connectors-page&connector=twitter")
+    table = page.locator(".connector-group:visible .monitor-table table")
+    expect(table.locator("tbody tr")).to_have_count(3)
+    heading = table.get_by_role("columnheader",name="Next freshness check",exact=True)
+    expect(heading).to_be_visible()
+    index = heading.evaluate("th => th.cellIndex + 1")
+    cells = table.locator(f"tbody td:nth-child({index})")
+    def cell(author):
+        row = table.locator("tbody tr").filter(has=page.locator(f'button[title="https://x.com/{author}" i]'))
+        return row.locator(f"td:nth-child({index})")
+
+    expect(cell("Fixture0")).to_have_text(re.compile(r"in \d+ min"))
+    expect(cell("Fixture1")).to_have_text(re.compile(r"in \d+ h"))
+    expect(cell("Fixture2")).to_have_text("—")
+    scheduled = cell("Fixture0").locator("time")
+    expect(scheduled).to_have_attribute("datetime",early)
+    expect(scheduled).to_have_attribute("title",re.compile("TwexAPI verification"))
+    check_column_alignment(table)
+    sort = heading.get_by_role("button")
+    sort.click()
+    assert cells.all_text_contents() == [cell("Fixture1").inner_text(),cell("Fixture0").inner_text(),"—"]
+    sort.click()
+    assert cells.all_text_contents() == [cell("Fixture0").inner_text(),cell("Fixture1").inner_text(),"—"]
+
+    checks[0]["error_code"] = None
+    checks[1]["freshness"]["check_at"] = (now - timedelta(minutes=5)).isoformat()
+    checks[2].update(configured_backend="twitter",freshness=dict(status="suspected",verification_hours=0))
+    page.evaluate("refreshConnectors()")
+    expect(cell("Fixture0")).to_have_text("—")
+    expect(cell("Fixture1")).to_have_text("Now")
+    expect(cell("Fixture2")).to_have_text("Off")
+    expect(cells.first).to_have_text("Now")
+
+    checks[0].update(error_code="network",freshness=dict(status="learning",verification_hours=1))
+    checks[1]["enabled"] = False
+    page.evaluate("refreshConnectors()")
+    expect(cell("Fixture0")).to_have_text("No check scheduled")
+    expect(cell("Fixture1")).to_have_text("Paused")
+
+
 def check_overview_cache(page, origin):
     requests = []
     overview = page.locator("#overview")
@@ -1636,6 +1701,9 @@ with tempfile.TemporaryDirectory() as tmp:
             check_queue_ranges(search_page, origin)
             check_queue_search(search_page, origin)
             search_page.close()
+            freshness_page = browser.new_page(viewport={"width":1280,"height":850})
+            check_next_freshness(freshness_page,origin)
+            freshness_page.close()
             overview_page = browser.new_page(viewport={"width":1280,"height":850})
             check_overview_cache(overview_page,origin)
             overview_page.close()

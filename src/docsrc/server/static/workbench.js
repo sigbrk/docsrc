@@ -1248,7 +1248,11 @@ const desk=(()=>{
       ["Failures",s=>s.failure_count],
       ["Routing",s=>humanLabel(sourceRouting(s,item).mode||"")],
     ];
-    if(kind==="twitter")columns.splice(2,0,["Freshness",s=>freshnessInfo(s).label],["Tier",s=>xPollTier(s)]);
+    if(kind==="twitter")columns.splice(2,0,
+      ["Freshness",s=>freshnessInfo(s).label],
+      ["Next freshness check",s=>s.configured_backend!=="twexapi"&&!s.queued_addition&&!s.protected&&
+        (s.error_code||s.freshness?.status==="suspected")?nextTwexVerification(item,s):null],
+      ["Tier",s=>xPollTier(s)]);
     if(item.backend_telemetry?.length>1){
       const label=id=>id==="adaptive"?"Adaptive":item.backend_telemetry.find(b=>b.id===id)?.label||"—";
       columns.splice(2,0,["Backend",s=>label(s.configured_backend)+(s.backend_override?" · override":" · default")],
@@ -1283,7 +1287,7 @@ const desk=(()=>{
     const all=append(append(head,"th",""),"input","");all.type="checkbox";all.setAttribute("aria-label","Select visible sources");
     const visible=columns.filter(([name])=>!state.hide.includes(name));
     // Derive widths from the column definition, never the current values.
-    const widths={"Source":185,"Status":125,"Freshness":166,"Backend":145,"Last used":145,"Tier":105,
+    const widths={"Source":185,"Status":125,"Freshness":166,"Next freshness check":165,"Backend":145,"Last used":145,"Tier":105,
       "Last live check":150,"Next live poll":165,"Latest post":150,"Historical coverage":190,"Added":150,"Routing":150};
     const cols=document.createElement("colgroup");
     table.prepend(cols);
@@ -1338,6 +1342,9 @@ const desk=(()=>{
         }else if(name==="Freshness"){
           const {tone,reason}=freshnessInfo(source);
           badge(cell,value,tone).title=reason;
+        }else if(name==="Next freshness check"){
+          if(value?.dateTime)value.title="Eligible for TwexAPI verification from "+value.title+". Provider pacing may delay the request.";
+          cell.append(value??"—");
         }else if(name==="Next live poll"){
           cell.append(nextLivePoll(item,source,source.backend_active||item.progress?.account===source.author_url&&["discovering","admitting"].includes(item.progress.phase)));
         }else if(name==="Last live check"){
@@ -1362,6 +1369,7 @@ const desk=(()=>{
         const value=getters.get(name)?.(row.source);
         if(name==="Tier")return -xPollTiers.findIndex(([tier])=>tier===value);
         if(name==="Status")return row.statusLabel??value;
+        if(name==="Next freshness check")return Date.parse(value?.dateTime);
         if(["Last live check","Next live poll","Latest post","Added"].includes(name))return Date.parse(value);
         return value;
       },

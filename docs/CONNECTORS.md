@@ -389,6 +389,12 @@ the connector setting, including when the connector default is off. TwexAPI live
 timelines already check the paid provider and skip additional automatic checks.
 Historical archival and immediate TwexAPI fallback have separate billing.
 
+In **Connectors → X / Twitter → Sources**, sort **Next freshness check** to see
+when failed or possible-gap sources using FxTwitter (including FxTwitter with
+TwexAPI fallback) become eligible for automatic TwexAPI verification. Hover over
+a countdown for the exact time. **Now** means the check is due. Provider pacing
+and pending work can delay the request. A dash marks sources outside this group.
+
 In `[settings]`, set `verification_scope` to `"all"` or `"adaptive"` and
 `verification_hours` to 1–168 hours (default 24, 0 disables).
 **Maximum verification interval** (`verification_max_hours`, 1–168 hours,
