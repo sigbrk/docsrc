@@ -29,6 +29,8 @@ class Policy:
     recovery_successes: int = 4
     spacing_step_ms: int = 0
     probe_successes: int = 32
+    fine_steps: int = 16
+    burst_steps: int = 1
     first_retry_seconds: int | None = None
     probe_minutes: int | None = None
     legacy_hourly: int | None = None
@@ -41,7 +43,7 @@ DEFAULT = Policy()
 POLICIES = {
     "twitter": Policy(7200, 50, interval=.5, concurrency=4, initial_retry=300, max_retry=1800,
                       legacy_hourly=120),
-    "twexapi": Policy(3600 // twex.STARTER_GAP, 10, spacing_step_ms=5, detect=twex.detected_rates,
+    "twexapi": Policy(3600 // twex.STARTER_GAP, 10, spacing_step_ms=5, burst_steps=6, detect=twex.detected_rates,
                       first_retry_seconds=1, probe_minutes=30,
                       endpoint_group=twex.endpoint_group),
     "substack": Policy(120, 10, initial_retry=300, max_retry=1800),
@@ -257,11 +259,16 @@ class _Spacing:
     revisit_remaining: int = 0
     steady: int = 0
     probe_delay: int = 1
+    margin: int = 0
+
+    @property
+    def lower_bound(self) -> int | None:
+        return None if self.rejected is None else self.rejected + self.margin
 
     @property
     def settled(self) -> bool:
         return bool(self.working and self.probe is None and not self.revisit and
-                    (not self.working[-1] or self.rejected == self.working[-1] - 1))
+                    (not self.working[-1] or self.lower_bound == self.working[-1] - 1))
 
     def retest(self, rule: Policy, interval: float, minutes: int) -> None:
         # Count time actually exercised at this pace. Idle hours, cooldowns
@@ -281,6 +288,12 @@ class _Spacing:
     def reject(self, rule: Policy, interval: float, sample: pacing.Sample | None) -> None:
         self.throttles += 1
         if self.working:
+            # During a temporary rollback the displaced speed isn't being
+            # exercised. Allow the fallback its own short confirmation run
+            # before discarding both bounds. Cooldowns still escalate.
+            if self.revisit and self.probe is None and self.throttles <= rule.recovery_successes:
+                self.rechecking = True
+                return
             if self.throttles == 1 and (self.probe is None or self.revisit):
                 # A single rejection is weak evidence against a known speed.
                 self.rechecking = True
@@ -290,8 +303,9 @@ class _Spacing:
                 # disprove a spacing that the request didn't exercise.
                 return
         self.rechecking = False
+        repeated = self.revisit_remaining > 0 or (self.revisit and self.probe is not None)
         if self.probe is not None:
-            if self.probe == self.rejected and not self.revisit:
+            if self.probe == self.lower_bound and not self.revisit:
                 self.probe_delay = min(self.probe_delay * 2, 8)
             self.revisit = False
             self.rejected = self.probe
@@ -307,6 +321,14 @@ class _Spacing:
             # below the next probe even when it falls between grid points.
             excess_us = round((interval - 3600 / self.hourly) * 1_000_000)
             self.rejected = max(self.rejected, excess_us // (rule.spacing_step_ms * 1000))
+        self.margin = 0
+        if repeated and self.working:
+            # A second burst at a revalidated speed calls nearby fallback
+            # speeds into question too. Keep the measured rejection distinct
+            # from the temporary margin, which the next retest can reclaim.
+            while len(self.working) > 1 and self.working[-1] < self.rejected + rule.burst_steps:
+                self.working.pop()
+            self.margin = min(rule.burst_steps, self.working[-1] - self.rejected) - 1
         if not self.revisit:
             self.steady = self.revisit_remaining = 0
 
@@ -319,15 +341,17 @@ class _Spacing:
             if self.revisit:
                 self.working.append(self.probe)
                 self.rejected = self.probe - 1 if self.probe else None
-                # A second burst before a full sample confirms the slowdown.
-                self.revisit_remaining = rule.probe_successes
+                # Link bursts only for one more confirmation run. A full
+                # fine-probe window links too many unrelated rejections.
+                self.revisit_remaining = rule.recovery_successes
                 self.revisit = False
                 self.probe = None
                 return
-            if self.probe == self.rejected:
+            if self.probe == self.lower_bound:
                 # The previous bound has expired. Continue in fine steps
                 # until another rejection or the configured minimum.
                 self.rejected = None
+                self.margin = 0
                 self.probe_delay = 1
             self.working.append(self.probe)
         if self.revisit:
@@ -339,13 +363,13 @@ class _Spacing:
             self.working = self.working[-rule.probe_successes:]
             self.probe = self.working[-1] - 1 if self.working[-1] else None
             return
-        distance = self.working[-1] - self.rejected
+        distance = self.working[-1] - self.lower_bound
         if distance <= 1:
             self.probe = None
-        elif distance <= 16:
+        elif distance <= rule.fine_steps:
             self.probe = self.working[-1] - 1
         else:
-            self.probe = self.rejected + ceil(distance / 4)
+            self.probe = self.lower_bound + ceil(distance / 4)
 
     def view(self, rule: Policy) -> dict:
         status = ("rechecking" if self.rechecking or (self.revisit and self.probe is not None) else
@@ -363,9 +387,14 @@ def _spacing(state: dict, hourly: int) -> _Spacing | None:
 
 
 def _recovery_goal(rule: Policy, spacing: _Spacing | None) -> int:
-    # Require more evidence before accepting each fine adjustment.
-    if spacing and not spacing.revisit and spacing.probe is not None and spacing.working[-1] - spacing.probe == 1:
-        return rule.probe_successes
+    # Confirm fine adjustments and large jumps into the fine range.
+    # A large jump has no nearby fallback if we accept it too soon.
+    if spacing and not spacing.revisit and spacing.probe is not None:
+        step = spacing.working[-1] - spacing.probe
+        bound = spacing.lower_bound
+        if step == 1 or (step > rule.fine_steps and bound is not None and
+                         spacing.probe - bound <= rule.fine_steps):
+            return rule.probe_successes
     return rule.recovery_successes
 
 
@@ -385,8 +414,11 @@ def _recover(rule: Policy, state: dict, spacing: _Spacing | None, interval: floa
              sample: pacing.Sample | None) -> None:
     # Sparse polls and searches waiting on a separate endpoint limit don't
     # demonstrate that a faster account-wide interval is sustainable.
-    if spacing and spacing.probe is not None and sample and not sample.near_interval():
-        return
+    if spacing and spacing.probe is not None and sample:
+        # Near the lower bound, writer delay can hide an unsustainable target.
+        fine = _recovery_goal(rule, spacing) == rule.probe_successes
+        if not sample.near_interval(slack_ms=2 * rule.spacing_step_ms if fine else None):
+            return
     state["successes"] += 1
     if state["successes"] < _recovery_goal(rule, spacing):
         return
@@ -426,6 +458,11 @@ def observe(db, provider, now, instance_id, error=None, *, sample: pacing.Sample
         if current:
             if rule.spacing_step_ms:
                 spacing = spacing or _Spacing(hourly)
+                # At an established speed two successes separate isolated
+                # rejections. A just-restored speed still needs confirmation.
+                if (spacing.rechecking and spacing.settled and
+                        not spacing.revisit_remaining and state["successes"] >= 2):
+                    spacing.throttles = 0
                 spacing.reject(rule, interval, sample)
                 state["throttle_epoch"] = epoch + 1
             if not spacing or not spacing.working:

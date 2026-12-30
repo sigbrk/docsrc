@@ -18,6 +18,9 @@ from urllib.error import HTTPError, URLError
 
 from .tls import tls_context
 
+DEFAULT_TIMEOUT = 8
+DEFAULT_READ_SECONDS = 15
+
 PRIVATE_URL_PARAMETERS = frozenset({
     "accesskey", "apikey", "auth", "authorization", "code", "credential", "key", "password",
     "passwd", "secret", "session", "sessionid", "sig", "signature", "token",
@@ -345,7 +348,7 @@ def fetch(url: str, limit: int, allowed_host: str, *, content_type: str | tuple[
           allow_redirects: bool = False, http_errors: bool = False,
           capture_error_json: bool = False,
           user_agent: str = "Docsrc/0.1", accept: str = "*/*",
-          timeout: float = 8, read_seconds: float = 15,
+          timeout: float = DEFAULT_TIMEOUT, read_seconds: float = DEFAULT_READ_SECONDS,
           cookie_header: str | None = None, bearer: str | None = None,
           json_body: dict | list | None = None, _session: TwexSession | None = None) -> bytes | tuple[str, bytes]:
     if limit <= 0 or not 0 < timeout <= 60 or not 0 < read_seconds <= 180:
@@ -405,7 +408,10 @@ def fetch(url: str, limit: int, allowed_host: str, *, content_type: str | tuple[
                         **({"Cookie": cookie_header} if cookie_header is not None else {}),
                     },
                 )
-            res = conn.getresponse()
+            try:
+                res = conn.getresponse()
+            except TimeoutError as exc:
+                raise NetworkFailure(f"{allowed_host}: timeout waiting for response headers") from exc
             if (allow_redirects or isinstance(content_type, tuple)) and res.status in {301, 302, 303, 307, 308}:
                 location = res.getheader("Location")
                 if location:
@@ -432,7 +438,7 @@ def fetch(url: str, limit: int, allowed_host: str, *, content_type: str | tuple[
             if capture_error_json and allowed_host == "api.fxtwitter.com" and not typed:
                 return ProviderBody(body, provider_headers(res.headers))
             return (media, body) if typed else body
-        except HTTPError:
+        except (HTTPError, NetworkFailure):
             raise
         except (OSError, HTTPException) as exc:
             raise NetworkFailure(f"{allowed_host}: {failure_detail(exc)}") from exc

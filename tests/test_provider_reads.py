@@ -323,6 +323,7 @@ def connect(host, **kwargs):
     global peer
     event("connect")
     client, peer = socket.socketpair()
+    client.settimeout(kwargs["timeout"])
     return client
 network.connect_public = connect
 write = http.client.HTTPConnection.request
@@ -331,6 +332,8 @@ def respond(self, method, path, body, headers):
     wire = peer.recv(65536)
     assert b"Authorization: Bearer " in wire
     event(path)
+    if path == "/no-headers":
+        return
     if path == "/stall":
         time.sleep(30)
     elif path == "/drop":
@@ -358,6 +361,14 @@ provider_read.main()
             drive(dispatch, job.done)
             return job.result()
         return dispatch, send, trace
+
+    def test_twex_headers_timeout_identifies_the_stage_without_replaying(self):
+        dispatch, send, trace = self.twex_service()
+        # The server accepts the POST but never sends response headers.
+        with self.assertRaisesRegex(network.NetworkFailure, "timeout waiting for response headers"):
+            send("/no-headers", timeout=.15)
+        dispatch.close()
+        self.assertEqual([line.split()[0] for line in trace.read_text().splitlines()], ["connect", "/no-headers"])
 
     def test_twex_reuses_only_healthy_connections_with_the_same_credential(self):
         dispatch, send, trace = self.twex_service()

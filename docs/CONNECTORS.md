@@ -679,8 +679,11 @@ the resource ceiling and archive share.
 
 Automatic mode starts with 1.5 seconds of overlap at the configured start rate,
 subject to provider pacing. After four successful requests, it targets the
-request rate times mean latency plus 20% headroom, rounded up. Every four
-successes it adjusts by one worker, growing only if all slots were used.
+request rate times mean latency plus 20% headroom, rounded up. For TwexAPI,
+if the second slowest of the last 32 successful requests took longer than
+that latency allowance, Docsrc uses that duration to cover recurring delays.
+Every four successes it adjusts by one worker, growing only if all slots
+were used.
 A transport failure, a server error or an FxTwitter 429 halves the automatic
 width. Eight successful requests are required before it can grow again.
 A TwexAPI 429 pauses starts across the account and leaves concurrency alone.
@@ -703,6 +706,15 @@ cooldown and any longer retry instruction still apply.
 TwexAPI polling and historical archives reuse idle HTTPS connections for
 the same API key when the server supports it. Each request still takes a
 provider slot. A broken connection never causes a transparent retry.
+When a threaded archive has queued work and a free slot, the service can
+let the next request start before committing a post if the previous save
+took longer than the time left until that start. This wait is bounded by
+the shorter of the previous save duration and one request interval.
+
+TwexAPI advanced searches allow 15 seconds for a socket operation, including
+waiting for response headers. The overall request deadline still applies.
+If the search times out and the archive buffer is empty, request starts can
+drop to zero until the scheduled retry. The retry keeps the same date window.
 
 **Telemetry → TwexAPI → Current spacing** shows the minimum time between
 account request starts in milliseconds. The actual gap can be longer when
@@ -718,19 +730,24 @@ and search spacing limits.
 
 Without a working interval, Docsrc starts conservatively after a rejection
 (two seconds between starts on Mini). Four successes allow a large step
-toward the rejected speed. Within 80 ms, it tests 5 ms reductions, requiring
-32 successes near each test interval. A rejected test returns to the last
-working spacing. A late response from an earlier test still honors any
-cooldown but cannot change the current test result. A rejection after a long
-wait can extend the cooldown without ruling out a working interval that the
-request never tested.
+toward the rejected speed. Within 80 ms of the lower bound, Docsrc tests
+5 ms reductions. Each reduction requires 32 successes with measured gaps
+no more than 10 ms above the test interval. A jump of more than 80 ms that
+lands in this range also needs all 32 successes. A rejected test
+returns to the last working spacing. A late response from an earlier test
+still honors any cooldown but cannot change the current test result.
+A rejection after a long wait can extend the cooldown without ruling out a
+working interval that the request never tested.
 
 At **Learned**, one 429 switches to **Rechecking** at the same spacing.
-Four successes confirm that speed. Another rejection near the target before
-confirmation moves traffic to a slower interval. After four successes there, Docsrc
-rechecks the displaced speed. Repeated rejection during that recheck or
-another burst within 32 successful starts near that speed triggers a new
-search for a slower interval.
+Four successes confirm that speed. At an established spacing, two successes
+between 429s are enough to avoid escalating the cooldown. A second rejection
+near the target with fewer intervening successes moves traffic to a slower
+interval. After four successes there, Docsrc rechecks the displaced speed.
+Repeated rejection during that recheck or another burst within the next
+four successful starts near that speed triggers a new search. Docsrc then
+leaves up to 30 ms above the rejected spacing before trying nearby speeds
+again. The next periodic test can reclaim that margin.
 
 **Faster spacing test** sets how much successful traffic to accumulate at
 the learned pace before trying 5 ms faster (1 to 240 minutes, default 30).
@@ -738,6 +755,9 @@ Docsrc counts at least 32 successes with measured gaps within 10% of the
 target. Idle time and widely spaced searches do not count. A failed test
 doubles the wait between tests up to eight times the setting. A successful
 test allows further 5 ms reductions down to the configured minimum.
+For example, at 1,300 ms the default requires 1,385 qualifying successes
+before trying 1,295 ms. If that test fails, traffic returns to 1,300 ms
+after the cooldown and the next test needs an hour of successful traffic.
 
 The scheduler keeps this history across restarts, balance checks and archive
 share changes while the configured hourly limit stays the same. Learning

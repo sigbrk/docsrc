@@ -450,8 +450,17 @@ class ArchiveManager:
         self.db = scheduler.db
         self.library = scheduler.library
         self.clock = scheduler.clock
+        self.save_seconds = {}
         self.flights = {}  # writer-only claims, never persisted as progress
         self.active_rows = {}  # borrowed by the writer to extend a running scan
+
+    def _accept(self, adapter, state, result, provider):
+        if provider != "twexapi" or result[0] not in ("packet", "focal_packet"):
+            return adapter.accept(state, result)
+        start = time.monotonic()
+        packet = adapter.accept(state, result)
+        self.save_seconds[provider] = time.monotonic() - start
+        return packet
 
     def row(self, instance_id, source_key):
         return self.db.execute("SELECT * FROM connector_archives WHERE instance_id=? AND source_key=?",
@@ -1605,8 +1614,17 @@ class ArchiveManager:
                                 rate_limits.observe(self.db,provider,self.clock(),row["instance_id"],error,sample=sample)
                             raise
                         if result[0] in ("packet", "focal_packet"):
-                            from docsrc.core.file_work import prepare_save
+                            from docsrc.core.file_work import current as file_work, prepare_save
                             yield from prepare_save(self.library, scope, result[1])
+                            # Only the service can dispatch a sibling while this
+                            # claim is suspended. Recheck ownership after any wait.
+                            if (backend == "twexapi" and file_work.get() is not None and not task.provider_request
+                                    and publication.include_thread and len(state["pending"]) > 1
+                                    and (duration := self.save_seconds.get(backend))):
+                                rate = rate_limits.limits(self.db, backend, self.clock())
+                                wait = backend_rates.before_save(self.library.installation.state, backend, rate, duration)
+                                if wait:
+                                    yield IO(wait, connector_generation=row["generation"])
                         if not self.matches(row,background=slot!=pipeline.HEAD):
                             return None
                         self.scheduler._owner(actor, scope)
@@ -1627,7 +1645,7 @@ class ArchiveManager:
                                 if entry.get("admission"):
                                     yield from self.scheduler.admit_recovered(row,settled,adapter,result,live,mutate)
                                 else:
-                                    adapter.accept(settled,result)
+                                    self._accept(adapter,settled,result,provider)
                                 if not self.matches(row,background=True):
                                     return None
                                 phase="archive_process"
@@ -1638,7 +1656,7 @@ class ArchiveManager:
                                 and state["pending"][0].get("admission")):
                             yield from self.scheduler.admit_recovered(row,state,adapter,result,live,mutate)
                         else:
-                            packet=adapter.accept(state, result)
+                            packet=self._accept(adapter,state,result,provider)
                             if definition.kind=="substack" and packet is not None:
                                 yield from self.scheduler.admit_recovered(row,state,adapter,("packet",packet),live,mutate)
                             if definition.kind=="twitter" and result[0]=="profile" and result[1] is None:

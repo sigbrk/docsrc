@@ -1,11 +1,12 @@
 """Installation-local rate overrides shared by the writer and acquisition workers."""
 from collections import defaultdict, deque
+from collections.abc import Callable
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 import json
 from math import ceil
 import os
-from threading import RLock
+from threading import Event, RLock
 from time import perf_counter
 from urllib.error import HTTPError
 from uuid import uuid4
@@ -32,6 +33,7 @@ class _Load:
     """Process-local observations. Never hold this lock while waiting for a slot."""
     def __init__(self):
         self.starts = deque()
+        self.on_start = None
         self.latencies = deque(maxlen=32)
         self.active = self.peak = self.completed = self.recovery = 0
         self.generation = 0
@@ -39,19 +41,22 @@ class _Load:
         self.width = None
         self.last = None
 
-    def target(self, qps: float) -> int:
+    def target(self, provider: str, qps: float) -> int:
         if len(self.latencies) < 4:
             return initial_width(qps)
-        return max(1, ceil(1.2 * qps * sum(self.latencies) / len(self.latencies)))
+        # Cover recurring slow responses without scaling to a single outlier.
+        mean = sum(self.latencies) / len(self.latencies)
+        tail = sorted(self.latencies)[-2] if provider == "twexapi" else 0
+        return max(1, ceil(qps * max(1.2 * mean, tail)))
 
-    def snapshot(self, qps: float, ceiling: int, manual: int | None) -> dict:
+    def snapshot(self, provider: str, qps: float, ceiling: int, manual: int | None) -> dict:
         now = perf_counter()
         while self.starts and self.starts[0] <= now - 60:
             self.starts.popleft()
         if not self.active and self.last is not None and now - self.last > 300:
             self.__init__()
         mean = sum(self.latencies) / len(self.latencies) if self.latencies else None
-        target = self.target(qps)
+        target = self.target(provider, qps)
         width = min(ceiling, self.width or target)
         reason = ("manual" if manual else "provider_recovery" if self.recovery else
                   "resource_ceiling" if target > ceiling and width == ceiling else
@@ -92,7 +97,7 @@ class _Load:
             self.recovery_cause = None
         if self.completed < 4:
             return
-        target = self.target(settings["qps"])
+        target = self.target(provider, settings["qps"])
         if target < width:
             width -= 1
         elif target > width and self.peak >= width and not self.recovery:
@@ -110,6 +115,24 @@ _loads = defaultdict(_Load)
 _attempt = ContextVar("backend_attempt", default=None)
 
 
+def before_save(state, provider: str, rate: dict, duration: float) -> Callable[[], bool] | None:
+    """Yield the writer if this save is likely to block the next start."""
+    interval = rate["interval_seconds"]
+    with _lock:
+        load = _loads[state, provider]
+        if not load.starts or load.active >= rate["concurrency"] or rate["blocked_until"]:
+            return None
+        remaining = load.starts[-1] + interval - perf_counter()
+        if not 0 < remaining < duration:
+            return None
+        if load.on_start is None:
+            load.on_start = Event()
+        event = load.on_start
+    # A competing request might be cancelled or lose its quota. Don't
+    # wait more than a save's cost, or longer than one pacing interval.
+    return lambda: event.wait(min(duration, interval))
+
+
 def dispatched():
     """Count transport starts, excluding slots rejected by the writer's final check."""
     if (attempt := _attempt.get()) is not None:
@@ -117,6 +140,9 @@ def dispatched():
             load = attempt["load"]
             started = perf_counter()
             load.starts.append(started)
+            if load.on_start is not None:
+                load.on_start.set()
+                load.on_start = None
             attempt.update(started=started, generation=load.generation)
             load.peak = max(load.peak, load.active)
 
@@ -219,7 +245,7 @@ def resolve(state, provider, defaults, manual=None, *, minimum_gap=0):
         ceiling = manual.get("worker_ceiling") or DEFAULT_CEILING
         qps = 1 / max(3600 / hourly, minimum_gap)
         with _lock:
-            workers = _loads[state, provider].snapshot(qps, ceiling, manual.get("concurrency"))
+            workers = _loads[state, provider].snapshot(provider, qps, ceiling, manual.get("concurrency"))
         width = manual.get("concurrency") or workers["automatic"]
         defaults = dict(defaults, concurrency=workers["automatic"])
         extra["workers"] = dict(workers, maximum=MAX_WORKERS, default_ceiling=DEFAULT_CEILING)

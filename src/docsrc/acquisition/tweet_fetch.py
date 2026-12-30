@@ -36,6 +36,7 @@ LIVE_TWEET_SETTINGS = {
     'includeAuthorBio': False, 'metadataAtTop': False,
 }
 MAX_QUOTE_DEPTH = 12
+LIVE_JSON_TIMEOUT = 15
 LIVE_JSON_LIMIT = 32 * 1024 * 1024
 LIVE_MEDIA_LIMIT = 256 * 1024 * 1024
 
@@ -87,7 +88,7 @@ def live_http(url: str, *, media: bool = False, retries: int = 2,
     # Keep the original ingestor's headers and timeout policy. This is still
     # the single bounded public-address-validated transport, not urllib
     # proxy/redirect fallback.
-    timeout = 60 if media else 15
+    timeout = 60 if media else LIVE_JSON_TIMEOUT
     for attempt in range(retries):
         try:
             current = clean_url(url,provider_request=True)

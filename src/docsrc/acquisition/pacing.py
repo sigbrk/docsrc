@@ -19,10 +19,11 @@ class Sample:
     gaps: dict
     throttle_epoch: int | None = None
 
-    def near_interval(self) -> bool:
+    def near_interval(self, *, slack_ms: int | None = None) -> bool:
         gap = self.gaps.get("write_gap_ms", self.gaps.get("dispatch_gap_ms"))
         target = self.interval_seconds * 1000
-        return gap is not None and round(target) <= gap <= target * 1.1
+        return (gap is not None and round(target) <= gap <= target * 1.1 and
+                (slack_ms is None or gap <= round(target) + slack_ms))
 
 
 class _Slots:

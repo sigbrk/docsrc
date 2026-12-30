@@ -30,10 +30,10 @@ _WORKER = [sys.executable, "-P", "-m", "docsrc.acquisition.provider_read"]
 _METADATA_BYTES = 8 * network.MAX_ERROR_JSON_BYTES
 
 
-def _transport_seconds(request: dict) -> float:
+def transport_seconds(request: dict) -> float:
     # DNS, connect/TLS, request/headers, then body. This also covers
     # media reads outside the discovery deadline.
-    return 3 * request["timeout"] + request["read_seconds"]
+    return 3 * request.get("timeout", network.DEFAULT_TIMEOUT) + request.get("read_seconds", network.DEFAULT_READ_SECONDS)
 
 
 _FRAME = Struct("!Q")
@@ -168,7 +168,7 @@ class ProviderReads:
             network.isolated_read.reset(token)
 
     def fetch(self, **request: Any) -> bytes | tuple[str, bytes]:
-        seconds = _transport_seconds(request)
+        seconds = transport_seconds(request)
         if self.deadline is not None:
             seconds = min(seconds, self.deadline - time.monotonic())
         if seconds <= 0 or self.cancelled.is_set():
@@ -247,7 +247,7 @@ def main() -> None:
         for line in sys.stdin.buffer:
             request = json.loads(line)
             # Bound orphan lifetime even while libc is inside getaddrinfo.
-            signal.setitimer(signal.ITIMER_REAL, _transport_seconds(request))
+            signal.setitimer(signal.ITIMER_REAL, transport_seconds(request))
             if request.pop("keep_alive", False):
                 if session is None:
                     session = network.TwexSession()

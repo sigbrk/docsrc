@@ -13,11 +13,11 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 from . import backend_rates, network, pacing, twex_credits as usage
 from .twex_credits import status, update as _update, clear as clear_status
 from .tweet_identity import repost_text
-from .provider_read import request_observer
+from .provider_read import request_observer, transport_seconds
 from .cookies import CookieAccessError
 from .api_keys import api_key
 from .tweet_timeline import HOST as FX, MAX_PAGE_BYTES, cursor_value, validate_status, page_metrics, account_created, account_statuses
-from .tweet_fetch import TweetResponse
+from .tweet_fetch import LIVE_JSON_TIMEOUT, TweetResponse
 
 HOST = "api.twexapi.io"
 BASE = "https://" + HOST
@@ -139,12 +139,18 @@ def fetch(state: Path, url: str, size: int, host: str, *, payload=None, include_
         return response
 
 
+def _timeouts(url: str) -> dict[str, int]:
+    # Dated searches can spend most of the request waiting for headers.
+    # Give them the same socket budget as other X JSON reads.
+    return {"timeout": LIVE_JSON_TIMEOUT} if url == SEARCH else {}
+
+
 def _observed_fetch(state, url, size, token, payload, include_reposts):
     observer = request_observer.get()
     if observer is None:
         return _fetch(state, url, size, token, payload, include_reposts)
     # Include envelope validation in the same attempt as the transport.
-    with observer.request(url, HOST, 39):
+    with observer.request(url, HOST, transport_seconds(_timeouts(url))):
         reset = request_observer.set(None)
         try:
             return _fetch(state, url, size, token, payload, include_reposts)
@@ -180,7 +186,7 @@ def _rate_limit(error, body, token, payload):
 def _fetch(state, url, size, token, payload, include_reposts):
     try:
         raw = network.fetch(url, size, HOST, bearer=token, json_body=payload,
-                            http_errors=True, capture_error_json=True, accept="application/json")
+                            http_errors=True, capture_error_json=True, accept="application/json", **_timeouts(url))
     except HTTPError as error:
         note = _error(state, error.code, getattr(error, "body_json", None) or getattr(error, "body_text", None) or "")
         # Never send a credentialed error body to connector diagnostics.
