@@ -10,8 +10,11 @@ The gap column counts rejections due to arrivals being too close together
 after excluding independently injected rejections.
 Compare revisions with this same script and the desired src on PYTHONPATH.
 Use --compare mini-headroom fx-headroom pubmed-headroom for room at the
-configured pace, or mini-open to start with conservative learned spacing
-and no recent measurements. Compare mini-boundary for the jitter risk.
+configured pace. Compare matching cases starting at 1580 ms with no recent
+measurements using --seeds 12 --unavailable .01 --compare mini-open fx-open
+pubmed-open reddit-open youtube-open mini-tight fx-tight pubmed-tight
+reddit-tight youtube-tight. The tight cases impose a 1520 ms service minimum.
+Compare mini-recover and mini-boundary for a 1300 ms service minimum.
 To isolate larger recovery steps after a burst, use --minutes 5 --compare
 mini-rebound fx-rebound pubmed-rebound reddit-rebound youtube-rebound.
 For a provider-directed wait, add --retry-after 30 to --compare fx-lookup.
@@ -121,11 +124,14 @@ def loaded(chance: float, *, faster=False, minutes=120, seed=0, jitter_ms=0,
         if rebound:
             after_burst(case, provider, instance, learned_ms)
         elif learned_ms:
-            steps = (learned_ms - 1000) // 5
+            config = rate_limits.configuration(case.db, provider)
+            step = rate_limits.policy(provider).spacing_step_ms
+            floor_ms = round(config["interval_seconds"] * 1000)
+            steps = (learned_ms - floor_ms) // step
             with case.db:
                 state = rate_limits._state(case.db, provider)
-                state["spacing"] = dict(hourly=3600, rejected=steps-1,
-                                        working=[200, steps+28, *range(steps+6, steps-1, -1)])
+                state["spacing"] = dict(hourly=config["requests_per_hour"], rejected=steps-1,
+                                        working=[(2000-floor_ms)//step, steps+28, *range(steps+6, steps-1, -1)])
                 rate_limits._record(case.db, provider, instance, state)
         def clock():
             return (case.now - NOW).total_seconds()
@@ -214,7 +220,6 @@ FX_LATENCIES_MS = (590, 800, 970, 1100, 1300, 1550, 1920, 2600, 3800, 5300)
 PUBMED_LATENCIES_MS = (280, 310, 450, 670, 820, 1150)
 CASES = {
     "mini-headroom": ("twexapi", 0, 850, LATENCIES_MS),
-    "mini-open": ("twexapi", 1580, 850, LATENCIES_MS),
     "mini-recover": ("twexapi", 1580, 1300, LATENCIES_MS),
     "mini-boundary": ("twexapi", 1360, 1300, LATENCIES_MS),
     "mini-slowdown": ("twexapi", 1360, 1300, LATENCIES_MS),
@@ -229,8 +234,13 @@ CASES = {
 # Isolate a fallback from a proven 1.3 s interval. A 1.24 s service floor
 # tolerates the default 60 ms jitter. Reuse each backend's latency mix.
 for _case in ("mini-headroom", "fx-headroom", "pubmed-headroom", "reddit", "youtube"):
-    _provider, _, _, _delays = CASES[_case]
-    CASES[_case.split("-")[0]+"-rebound"] = (_provider, 1300, 1240, _delays)
+    _provider, _, _floor, _delays = CASES[_case]
+    _prefix = _case.split("-")[0]
+    CASES[_prefix+"-rebound"] = (_provider, 1300, 1240, _delays)
+    # Same learned spacing and no recent measurements. The scheduler
+    # cannot see whether the provider has room or sits one jitter span away.
+    CASES[_prefix+"-open"] = (_provider, 1580, _floor, _delays)
+    CASES[_prefix+"-tight"] = (_provider, 1580, 1520, _delays)
 
 
 def compare(name: str, chance: float, minutes: int, seeds: int, jitter_ms: int, retry_after: int,

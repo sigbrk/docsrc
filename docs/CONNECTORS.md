@@ -817,6 +817,20 @@ requires a healthy error window before the test can start.
   When spacing exceeds twice the configured interval, Docsrc can reclaim
   a quarter of the gap even if that step exceeds 80 ms. Recent bursts and
   marginal gains can hold the next step to 5 ms.
+- **Exploring** tests for spare capacity when no faster pace has been
+  established recently. In automatic mode, a healthy queue using at most
+  two thirds of its configured capacity can try a larger first step. Docsrc
+  compares spacing with both the hourly budget and any per-request minimum.
+  It waits for the usual retest target and avoids larger steps during
+  burst recovery, cautious probing and extended waits.
+  The first step aims to save one request slot over 32 successes, rounded
+  up to the next 5 ms increment and capped at 80 ms. For example, on a
+  plan allowing one request per second, Docsrc can test 1,530 ms from
+  1,580 ms. A trial still has to improve time per success before it
+  replaces the working pace. A failed first test restores the prior bounds.
+  If the test succeeds, Docsrc continues exploring until a trial fails,
+  health pauses probing or the configured minimum is reached. All tests
+  use ordinary queued requests.
 - **Accelerated** can recover from a slowdown when recent requests
   demonstrated a pace more than 80 ms faster than the fallback. Docsrc
   keeps 30 ms of room for jitter above that faster pace. For example, if
@@ -829,14 +843,17 @@ requires a healthy error window before the test can start.
   and an improvement in time per success. Acceleration stays off during
   cautious probes and extended waits after failed retests. A manual retest
   duration also disables it.
-- **Cautious** applies when a faster trial fails after reopening a range
-  and the fallback is within 80 ms. Docsrc keeps serving requests at the
-  proven pace for at least 128 qualifying successes. The next 5 ms test
-  needs at least 64 successes. Another failure while cautious raises those
-  targets to 256 and 128. A healthy run and each profitable test halve the
-  extra confirmation requirement until it returns to 32. A fallback outside
-  the 80 ms range clears this extra caution. Manual minimums, costly retries
-  and provider cooldowns still apply.
+- **Cautious** applies after an early exploratory failure or a failed
+  follow-up test when the fallback is within 80 ms. Docsrc keeps serving
+  requests at the proven pace for at least 128 qualifying successes. The
+  next 5 ms test needs at least 64 successes. Another failure raises those
+  targets to 256 and 128. Docsrc can apply these higher targets immediately
+  after reopening a range if an exploratory step or a reduction over 30 ms
+  fails within the first four successes or after multiple missed slots.
+  A healthy run and each profitable test halve the extra confirmation
+  requirement until it returns to 32. A fallback outside the 80 ms range
+  clears this extra caution. Manual minimums, costly retries and provider
+  cooldowns still apply.
 
 The scheduler keeps this history across restarts, balance checks and archive
 share changes while the configured hourly limit stays the same. Learning

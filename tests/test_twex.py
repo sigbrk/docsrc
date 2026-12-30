@@ -711,7 +711,7 @@ class TwexTest(unittest.TestCase):
         # As written by the original learner before an upgrade or restart.
         with self.db:
             state=rate_limits._state(self.db,"twexapi")
-            state["spacing"]=dict(hourly=3600,working=[200,88,steps],rejected=steps-1)
+            state["spacing"]=dict(hourly=3600,working=[200,max(88,steps+1),steps],rejected=steps-1)
             rate_limits._record(self.db,"twexapi",instance,state)
         def attempt(limited=False, *, gap=None, hint=None, epoch=None, unavailable=False):
             rate=rate_limits.limits(self.db,"twexapi",self.now)
@@ -765,7 +765,8 @@ class TwexTest(unittest.TestCase):
                 hourly=rate_limits.configuration(self.db,provider)["requests_per_hour"]
                 with self.db:
                     state=rate_limits._state(self.db,provider)
-                    state["spacing"]=dict(hourly=hourly,working=[88,60],rejected=59)
+                    # Keep the 5 ms retest near the configured pace on every backend.
+                    state["spacing"]=dict(hourly=hourly,working=[88,40],rejected=39)
                     rate_limits._record(self.db,provider,instance,state)
 
                 def result(status=200):
@@ -863,6 +864,109 @@ class TwexTest(unittest.TestCase):
         rate=attempt(True)
         self.assertEqual(rate["interval_seconds"],2)
         self.assertEqual(rate["pause_until"],archive.stamp(self.now+timedelta(seconds=10)))
+
+    def test_explore_unmeasured_headroom_across_backends(self):
+        instance=self.configure(enabled=False)["id"]
+        archive.set_quota(self.db,"twexapi",self.now,None,50,plan="mini")
+        for provider in twex.backend_rates.API_HOSTS:
+            with self.subTest(provider=provider):
+                config=rate_limits.configuration(self.db,provider)
+                step=rate_limits.policy(provider).spacing_step_ms
+                steps=round((1.58-config["interval_seconds"])*1000/step)
+                with self.db:
+                    state=rate_limits._state(self.db,provider)
+                    state["spacing"]=dict(hourly=config["requests_per_hour"],working=[steps+28,steps],
+                                          rejected=steps-1)
+                    rate_limits._record(self.db,provider,instance,state)
+
+                def send(count,pace):
+                    sample=pacing.Sample(pace,{"write_gap_ms":round(pace*1000)})
+                    for _ in range(count):
+                        self.now+=timedelta(seconds=pace)
+                        rate_limits.observe(self.db,provider,self.now,instance,sample=sample)
+                    return rate_limits.limits(self.db,provider,self.now)
+
+                self.assertAlmostEqual(send(47,1.58)["interval_seconds"],1.58)
+                rate=send(1,1.58)
+                self.assertAlmostEqual(rate["interval_seconds"],1.53)
+                self.assertTrue(rate["probe"]["exploring"])
+                self.assertFalse(rate["probe"]["accelerated"])
+                self.assertEqual(rate["recovery_successes"],32)
+                rate_limits.observe(self.db,provider,self.now,instance)
+                trial=rate["interval_seconds"]
+                self.assertAlmostEqual(send(31,trial)["spacing"]["working_seconds"],1.58)
+                self.assertAlmostEqual(send(1,trial)["spacing"]["working_seconds"],1.53)
+
+    def test_exploration_retains_the_bound_and_honors_retry_after(self):
+        attempt=self.learned_mini(steps=116)
+        for _ in range(48):
+            rate=attempt()
+        self.assertAlmostEqual(rate["interval_seconds"],1.53)
+        rate=attempt(True,hint=12)
+        self.assertEqual(rate["pause_until"],archive.stamp(self.now+timedelta(seconds=12)))
+        self.assertAlmostEqual(rate["interval_seconds"],1.58)
+        self.assertAlmostEqual(rate["spacing"]["rejected_seconds"],1.575)
+        self.assertFalse(rate["probe"]["exploring"])
+        self.assertEqual(rate["probe"]["confirmation_windows"],4)
+
+    def test_early_throttle_as_headroom_shrinks_stops_exploration(self):
+        attempt=self.learned_mini(steps=116)
+        for _ in range(48+32):
+            rate=attempt()
+        self.assertAlmostEqual(rate["spacing"]["working_seconds"],1.53)
+        self.assertAlmostEqual(rate["interval_seconds"],1.45)
+        self.assertTrue(rate["probe"]["exploring"])
+        rate=attempt(True)
+        self.assertAlmostEqual(rate["interval_seconds"],1.53)
+        self.assertFalse(rate["probe"]["exploring"])
+        self.assertEqual(rate["probe"]["confirmation_windows"],8)
+        self.assertEqual(rate["probe"]["retest_successes"],256)
+
+    def test_reopened_range_keeps_caution_after_a_large_step_fails(self):
+        rule=rate_limits.policy("twexapi")
+        for successes,misses,windows in ((1,[],8),(15,[7],8),(15,[],4)):
+            with self.subTest(successes=successes,misses=misses):
+                spacing=rate_limits._Spacing(3600,working=[86,70],rejected=None,probe=54,misses=misses)
+                spacing.reject(rule,1.27,None,loss=1.27,successes=successes)
+                self.assertEqual(spacing.probe_windows,windows)
+                self.assertTrue(spacing.settled)
+                self.assertEqual(spacing.working[-1],70)
+
+    def test_health_hold_abandons_exploration_without_marking_spacing_rejected(self):
+        attempt=self.learned_mini(steps=116)
+        for _ in range(48):
+            attempt()
+        for _ in range(5):
+            rate=attempt(unavailable=True)
+        self.assertFalse(rate["probe"]["eligible"])
+        self.assertFalse(rate["probe"]["exploring"])
+        self.assertAlmostEqual(rate["interval_seconds"],1.58)
+        self.assertAlmostEqual(rate["spacing"]["rejected_seconds"],1.575)
+
+    def test_exploration_requires_spare_capacity_and_automatic_healthy_retests(self):
+        rule=rate_limits.policy("twexapi")
+        for steps,minutes,windows,delay,burst in ((72,None,1,1,None),(116,1,1,1,None),
+                                                 (116,None,2,1,None),(116,None,1,2,None),(116,None,1,1,114)):
+            with self.subTest(steps=steps,minutes=minutes,windows=windows,delay=delay,burst=burst):
+                spacing=rate_limits._Spacing(3600,working=[steps],rejected=steps-1,eligible=True,
+                                             probe_windows=windows,probe_delay=delay,burst_bound=burst)
+                interval=spacing.seconds(rule,steps)
+                for _ in range(spacing.retest_goal(rule,interval,minutes)):
+                    spacing.retest(rule,interval,minutes)
+                self.assertEqual(spacing.probe,steps-1)
+                self.assertFalse(spacing.exploring)
+
+    def test_exploration_scales_with_the_cost_of_one_slot_and_stops_at_the_plan(self):
+        rule=rate_limits.policy("twitter")
+        for steps,expected in ((49,1),(50,5),(60,5),(216,10),(500,16)):
+            with self.subTest(steps=steps):
+                spacing=rate_limits._Spacing(7200,working=[steps],rejected=steps-1,eligible=True)
+                self.assertEqual(spacing.exploration_step(rule,spacing.seconds(rule,steps)),expected)
+        spacing=rate_limits._Spacing(7200,working=[1],rejected=None,probe=0,exploring=True)
+        spacing.advance(rule,.5,32,None)
+        self.assertTrue(spacing.settled)
+        self.assertFalse(spacing.exploring)
+        self.assertIsNone(spacing.probe)
 
     def test_headroom_jump_is_shared_and_must_prove_its_gain(self):
         instance=self.configure(enabled=False)["id"]

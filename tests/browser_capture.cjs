@@ -2490,6 +2490,9 @@ async function assertArchiveHttpInspector(page,publication){
           b.rate.probe.accelerated=true;
           if(ready!==layout()||fact("Probe pace")!=="Accelerated")throw Error("Accelerated probe missing or shifted");
           b.rate.probe.accelerated=false;
+          b.rate.probe.exploring=true;
+          if(ready!==layout()||fact("Probe pace")!=="Exploring")throw Error("Exploratory probe missing or shifted");
+          b.rate.probe.exploring=false;
           Object.assign(b.rate.probe,{confirmation_windows:4,steady:4,retest_successes:128});
           Object.assign(b.rate,{interval_seconds:1.04,successes:0,
             spacing:{status:"learned",working_seconds:1.04,rejected_seconds:1.035}});
