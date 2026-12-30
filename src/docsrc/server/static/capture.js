@@ -3697,9 +3697,26 @@ function editArchiveQuota(q,label,pollOnly=false){
   const firstRetry=auto.first_retry_seconds&&limitSlider("First 429 cooldown",[1,2,4,8,10],manual.first_retry_seconds,
     v=>v==null?"Default · "+auto.first_retry_seconds+" s":v+" s");
   if(firstRetry)help(firstRetry.input,"Wait after one throttle. A longer provider instruction takes priority. Repeated throttles increase the wait to 10 seconds and then double it.");
-  const probe=auto.probe_minutes&&limitSlider("Faster spacing test",[1,2,4,8,15,30,60,120,240],manual.probe_minutes,
-    v=>v==null?"Default · "+auto.probe_minutes+" min":v+" min");
-  if(probe)help(probe.input,"After this much successful traffic at the learned pace, try 5 ms faster with queued requests. Success opens 20–40 ms steps. A failed retest doubles the waiting period up to eight times the setting.");
+  const probe=auto.probe_window_minutes&&limitSlider("Faster spacing test",[1,2,4,8,15,30,60,120,240],manual.probe_minutes,
+    v=>v==null?"Auto · Adaptive":v+" min");
+  const tuning={};
+  if(probe){
+    help(probe.input,"Test 5 ms faster when recent requests are healthy. A manual value sets the minimum successful traffic before a retest. Failed tests increase the wait according to their cost.");
+    const setting=(key,label,values,unit,tip)=>{
+      const slider=limitSlider(label,values,manual[key],v=>v==null?"Default · "+auto[key]+unit:v+unit);
+      help(slider.input,tip);
+      tuning[key]=slider;
+    };
+    setting("probe_window_minutes","Error window",[1,2,4,8,16,32,60]," min",
+      "Recent requests used to decide whether to test a faster pace. Slow rates extend the window to fit the sample.");
+    setting("probe_samples","Minimum sample",[1,2,4,8,16,32,48,64,128,256,512]," requests",
+      "Minimum responses in the error window before retesting a learned spacing.");
+    const percents=[1,2,4,5,8,10,16,20,25,32,50,64,100];
+    setting("probe_resume_percent","Resume probing below",percents,"%",
+      "Resume testing when the share of HTTP 429 and server errors falls below this value. Choose a lower value than the pause threshold.");
+    setting("probe_pause_percent","Pause probing at",percents,"%",
+      "At or above this error rate, stop testing faster intervals and use the last working spacing. Provider cooldowns always apply.");
+  }
   const share=pollOnly?{read:()=>0}:choiceSlider(form,"Archive allocation",[0,1,2,5,10,15,20,25,30,33,40,50,75,100],q.share_percent,v=>v+"%");
   const summary=quietText(form,"");
   const controls=[capacity,...endpoints.map(([,slider])=>slider)];
@@ -3741,7 +3758,7 @@ function editArchiveQuota(q,label,pollOnly=false){
     preset.options[0].disabled=true;
     preset.onchange=()=>applyLimits(preset.value);
   }
-  const reset=button(form,"Use automatic limits",()=>{applyLimits(null);parallel.set(null);firstRetry?.set(null);probe?.set(null);},"quiet");
+  const reset=button(form,"Use automatic limits",()=>{applyLimits(null);parallel.set(null);firstRetry?.set(null);probe?.set(null);Object.values(tuning).forEach(s=>s.set(null));},"quiet");
   reset.type="button";
   const error=quietText(form,"");error.className="warning-text";
   const footer=panelActions(form);
@@ -3754,7 +3771,8 @@ function editArchiveQuota(q,label,pollOnly=false){
     try{
       await call("/api/v2/connectors/archive-quota",{provider:q.provider,requests_per_hour:capacity.read(),share_percent:share.read(),
         plan:auto.presets?.[preset?.value]?preset.value:null,concurrency:parallel.read(),worker_ceiling:ceiling?.read(),
-        first_retry_seconds:firstRetry?.read(),probe_minutes:probe?.read(),endpoints:Object.fromEntries(endpoints.map(([name,s])=>[name,s.read()]))});
+        first_retry_seconds:firstRetry?.read(),probe_minutes:probe?.read(),
+        ...Object.fromEntries(Object.entries(tuning).map(([key,s])=>[key,s.read()])),endpoints:Object.fromEntries(endpoints.map(([name,s])=>[name,s.read()]))});
       dialog.close();await refreshConnectors();
     }catch(e){error.textContent=actionFailure("Save archive quota",e,{subject:{title:connectorProviderName(q.provider)},area:"Connectors"});save.disabled=false;}
   };
@@ -7063,7 +7081,11 @@ function backendRates(body,b,item){
   const r=b.rate;
   if(!r)return;
   const auto=r.automatic,manual=r.overrides,w=r.workers;
-  const adaptive=!!auto?.probe_minutes,spacing=r.spacing;
+  const adaptive=!!auto?.probe_window_minutes,spacing=r.spacing,probe=r.probe;
+  const errors=probe?.samples?(probe.throttles+probe.unavailable)*100/probe.samples:null;
+  const health=probe?.eligible===false?"Paused":probe?.eligible?"Healthy":
+    probe?.samples>=probe?.minimum?"Waiting for lower errors":"Sampling";
+  const windowText=probe&&(probe.window_seconds%60?probe.window_seconds+" s":(probe.window_seconds/60)+" min");
   const milliseconds=seconds=>seconds==null?"—":formatNumber(seconds*1000)+" ms";
   const learning=spacing&&spacing.status!=="learned";
   const fallback=twexFallback(auto,manual?.requests_per_hour,manual?.endpoints?.search);
@@ -7100,7 +7122,9 @@ function backendRates(body,b,item){
       ["Spacing status",humanLabel(spacing?.status||(r.level?"backoff":"configured"))+
         (learning||r.level?" · "+r.successes+" / "+r.recovery_successes+" successes":"")],
       ["Last working spacing",milliseconds(spacing?.working_seconds)],
-      ["Rejected spacing",milliseconds(spacing?.rejected_seconds)]
+      ["Rejected spacing",milliseconds(spacing?.rejected_seconds)],
+      ["Probe health",probe?health+" · "+plural(probe.samples,"request")+" in "+windowText:"—"],
+      ["Probe errors",errors==null?"—":Number(errors.toFixed(1))+"% · "+probe.throttles+" × 429 · "+probe.unavailable+" × 5xx"]
     ]:[["Rate recovery",r.level?r.successes+" / "+r.recovery_successes+" successes":"—"]]),
     ["Next request",b.next_at>item.status_at?slotStamp(b.next_at):"Now"]]);
   if(b.id==="twitter"&&manual?.requests_per_hour<auto?.requests_per_hour)

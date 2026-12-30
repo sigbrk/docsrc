@@ -370,7 +370,9 @@ def pacing_changed(db, provider, old_limit, now):
 
 
 def set_quota(db, provider, now, requests_per_hour, share_percent, *, concurrency=None, endpoints=None, worker_ceiling=None,
-              plan: str | None=None, probe_minutes: int | None=None, first_retry_seconds: int | None=None):
+              plan: str | None=None, probe_minutes: int | None=None, first_retry_seconds: int | None=None,
+              probe_window_minutes: int | None=None, probe_samples: int | None=None,
+              probe_resume_percent: int | None=None, probe_pause_percent: int | None=None):
     if plan is not None:
         if provider!="twexapi" or not isinstance(plan,str) or plan not in twex.PLAN_RATES:
             raise ValueError("Choose a valid TwexAPI plan.")
@@ -396,11 +398,18 @@ def set_quota(db, provider, now, requests_per_hour, share_percent, *, concurrenc
     if plan is not None:
         manual["plan"]=plan
     for key,value,maximum in (("probe_minutes",probe_minutes,backend_rates.MAX_PROBE_MINUTES),
+                              ("probe_window_minutes",probe_window_minutes,backend_rates.MAX_WINDOW_MINUTES),
+                              ("probe_samples",probe_samples,backend_rates.MAX_PROBE_SAMPLES),
+                              ("probe_resume_percent",probe_resume_percent,100),
+                              ("probe_pause_percent",probe_pause_percent,100),
                               ("first_retry_seconds",first_retry_seconds,backend_rates.MAX_FIRST_RETRY_SECONDS)):
         if value is not None:
-            if old["rate"]["automatic"].get(key) is None or not valid(value,maximum):
+            if key not in old["rate"]["automatic"] or not valid(value,maximum):
                 raise ValueError("Invalid backend retry or probe interval.")
             manual[key]=value
+    thresholds = backend_rates.PROBE_DEFAULTS | manual
+    if thresholds["probe_resume_percent"] >= thresholds["probe_pause_percent"]:
+        raise ValueError("Resume probing below a lower error rate than the pause threshold.")
     if worker_ceiling is not None:
         manual["worker_ceiling"] = worker_ceiling
     config = rate_limits.configuration(db, provider, manual)

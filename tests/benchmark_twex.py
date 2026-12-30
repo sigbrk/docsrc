@@ -8,6 +8,8 @@ The gap column counts rejections due to arrivals being too close together
 after excluding independently injected rejections.
 Compare revisions with this same script and the desired src on PYTHONPATH.
 For a provider-directed wait, add --retry-after 30 to --compare fx-lookup.
+For 4% random 429s and 1% 503s, use --compare --noise .04 --unavailable .01.
+To reproduce a stalled confirmation, use --compare mini-recover --noise 0 --every-503 25.
 """
 from contextvars import Context
 from datetime import datetime, timedelta
@@ -70,7 +72,7 @@ LATENCIES_MS = (860, 1250, 1040, 1470, 1330, 2070, 1460, 1170, 610, 790,
 
 def loaded(chance: float, *, faster=False, minutes=120, seed=0, jitter_ms=0,
            provider="twexapi", learned_ms=1300, minimum_ms=1300, latencies=LATENCIES_MS,
-           report=True, retry_after=0):
+           report=True, retry_after=0, unavailable=0., every_503=0, slowdown=False):
     """Simulate overlapping reads, including responses arriving out of order.
 
     Start at a learned interval or at the configured rate. Reject faster arrivals and inject
@@ -96,7 +98,8 @@ def loaded(chance: float, *, faster=False, minutes=120, seed=0, jitter_ms=0,
         case.enterContext(patch.object(backend_rates, "perf_counter", clock))
         latency, noise = Random(715 + seed), Random(104 + seed)
         network = Random(123 + seed)
-        compressed = 0
+        compressed = errors_503 = 0
+        confirmed = None
         stop = NOW + timedelta(minutes=minutes)
         sent = accepted = None
         active = []
@@ -111,7 +114,7 @@ def loaded(chance: float, *, faster=False, minutes=120, seed=0, jitter_ms=0,
                     context.run(backend_rates.failed, error)
                 context.run(slot.__exit__, None, None, None)
                 rate_limits.observe(case.db, provider, case.now, instance, error, sample=sample)
-                if error:
+                if error and error.code == 429:
                     resume = max(resume, case.now + timedelta(seconds=min(7 * 86400, retry_after)))
                 continue
             if start < resume:
@@ -132,16 +135,27 @@ def loaded(chance: float, *, faster=False, minutes=120, seed=0, jitter_ms=0,
                 context.run(backend_rates.measured_write, {"write_gap_ms": round((start - sent).total_seconds()*1000)})
             sent = start
             minimum = minimum_ms - 20 if faster and clock() >= 1200 else minimum_ms
+            if slowdown and 1200 <= clock() < 1800:
+                minimum += 200
+            working = (rate.get("spacing") or {}).get("working_seconds")
+            if confirmed is None and working is not None and round(working * 1000) < learned_ms:
+                confirmed = clock() / 60
             error = None
             # Vary one-way delay within the observed round trip. A later
             # write can arrive too close to a previously delayed request.
             arrival = start + timedelta(milliseconds=network.uniform(0, jitter_ms))
-            random_reject = noise.random() < chance
+            draw = noise.random()
+            random_reject = draw < chance
             if random_reject or (accepted and arrival - accepted < timedelta(milliseconds=minimum)):
                 compressed += not random_reject
                 headers = {"Retry-After": str(retry_after)} if retry_after else {}
                 error = HTTPError("https://" + backend_rates.API_HOSTS[provider], 429, "QPS", headers, None)
                 limited += 1
+            elif draw < chance + unavailable or (every_503 and (count+1) % every_503 == 0):
+                # An admitted request may still fail upstream.
+                accepted = arrival
+                error = HTTPError("https://" + backend_rates.API_HOSTS[provider], 503, "unavailable", {}, None)
+                errors_503 += 1
             else:
                 accepted = arrival
                 good += 1
@@ -150,7 +164,7 @@ def loaded(chance: float, *, faster=False, minutes=120, seed=0, jitter_ms=0,
             end = start + timedelta(milliseconds=latency.choice(latencies))
             heappush(active, (end, count, context, slot, sample, error))
         if not report:
-            return good, limited, compressed, round(rate['interval_seconds']*1000)
+            return good, limited, compressed, errors_503, confirmed, round(rate['interval_seconds']*1000)
         print(f"{chance:5.1%} {str(faster):6} {jitter_ms:6} {seed:4} {good:5} {limited:4} {compressed:4} {good/minutes:6.2f} "
               f"{recent/10:6.2f} {rate['interval_seconds']*1000:8.2f}", flush=True)
         return good / minutes
@@ -164,6 +178,8 @@ def loaded(chance: float, *, faster=False, minutes=120, seed=0, jitter_ms=0,
 FX_LATENCIES_MS = (590, 800, 970, 1100, 1300, 1550, 1920, 2600, 3800, 5300)
 CASES = {
     "mini-recover": ("twexapi", 1580, 1300, LATENCIES_MS),
+    "mini-boundary": ("twexapi", 1360, 1300, LATENCIES_MS),
+    "mini-slowdown": ("twexapi", 1360, 1300, LATENCIES_MS),
     "mini-steady": ("twexapi", 1300, 1300, LATENCIES_MS),
     "fx-lookup": ("twitter", 0, 500, FX_LATENCIES_MS),
     "fx-headroom": ("twitter", 0, 0, FX_LATENCIES_MS),
@@ -173,15 +189,20 @@ CASES = {
 }
 
 
-def compare(name: str, chance: float, minutes: int, seeds: int, jitter_ms: int, retry_after: int):
+def compare(name: str, chance: float, minutes: int, seeds: int, jitter_ms: int, retry_after: int,
+            unavailable: float, every_503: int):
     provider, learned, floor, delays = CASES[name]
     results = [loaded(chance, provider=provider, learned_ms=learned, minimum_ms=floor,
-                      latencies=delays, seed=i, minutes=minutes, jitter_ms=jitter_ms, report=False, retry_after=retry_after)
+                      latencies=delays, seed=i, minutes=minutes, jitter_ms=jitter_ms, report=False,
+                      retry_after=retry_after, unavailable=unavailable, every_503=every_503, slowdown=name=="mini-slowdown")
                for i in range(seeds)]
-    good, limited, gap, final = zip(*results)
+    good, limited, gap, failures, confirmed, final = zip(*results)
+    times = [t for t in confirmed if t is not None]
+    gain = f" first gain {sum(times)/len(times):.2f} min ({len(times)}/{seeds})" if times else ""
+    pattern = f"1/{every_503}" if every_503 else f"{unavailable:.1%}"
     hint = f" Retry-After {retry_after}s" if retry_after else ""
-    print(f"{name:14} {chance:5.1%} {jitter_ms:3} ms{hint} {sum(good)/(seeds*minutes):6.2f} OK/min "
-          f"{sum(limited):4} 429s {sum(gap):4} from spacing   final ms {final}", flush=True)
+    print(f"{name:14} {chance:5.1%} 429 + {pattern} 503 {jitter_ms:3} ms{hint} {sum(good)/(seeds*minutes):6.2f} OK/min "
+          f"{sum(limited):4} 429s {sum(gap):4} from spacing {sum(failures):4} 503s{gain}   final ms {final}", flush=True)
 
 
 if __name__ == "__main__":
@@ -191,16 +212,20 @@ if __name__ == "__main__":
     parser.add_argument("--minutes", type=int, default=60)
     parser.add_argument("--seeds", type=int, default=4)
     parser.add_argument("--noise", type=float, nargs="+", default=[.04])
+    errors = parser.add_mutually_exclusive_group()
+    errors.add_argument("--unavailable", type=float, default=0, help="Fraction of requests with independent 503s")
+    errors.add_argument("--every-503", type=int, default=0, help="Return a 503 every N requests")
     parser.add_argument("--jitter", type=int, default=60)
     parser.add_argument("--retry-after", type=int, default=0, help="Seconds requested on every comparison 429 (0 omits header)")
     args = parser.parse_args()
     if (args.minutes <= 0 or args.seeds <= 0 or args.jitter < 0 or args.retry_after < 0
-            or not all(0 <= n <= 1 for n in args.noise)):
+            or args.every_503 < 0 or not (0 <= args.unavailable <= 1)
+            or not all(0 <= n <= 1 - args.unavailable for n in args.noise)):
         parser.error("Use positive minutes and seeds, nonnegative delays and noise probabilities from 0 to 1.")
     if args.compare is not None:
         for name in args.compare or CASES:
             for chance in args.noise:
-                compare(name, chance, args.minutes, args.seeds, args.jitter, args.retry_after)
+                compare(name, chance, args.minutes, args.seeds, args.jitter, args.retry_after, args.unavailable, args.every_503)
         raise SystemExit
     print(" min jitter seed    OK 429s OK/min last10 final_ms")
     for minimum, jitter in [(1000, 0), (1037, 0), (1000, 20), (1000, 60)]:

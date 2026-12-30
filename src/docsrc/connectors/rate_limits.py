@@ -4,7 +4,7 @@ Only the writer changes counters. Rate state lives alongside the originating
 connector's runtime, with an installation-wide sequence per backend.
 """
 from collections.abc import Callable
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 import json
@@ -32,7 +32,6 @@ class Policy:
     fine_steps: int = 16
     burst_steps: int = 1
     first_retry_seconds: int | None = None
-    probe_minutes: int | None = None
     legacy_hourly: int | None = None
     detect: Callable | None = None
     endpoint_group: Callable | None = None
@@ -52,7 +51,7 @@ POLICIES = {
 }
 for _provider in backend_rates.API_HOSTS:
     POLICIES[_provider] = replace(POLICIES.get(_provider, DEFAULT), spacing_step_ms=5,
-                                  burst_steps=6, probe_minutes=8, first_retry_seconds=1)
+                                  burst_steps=6, first_retry_seconds=1)
 
 
 def policy(provider):
@@ -92,7 +91,8 @@ def configuration(db, provider, manual=None, *, stored=None):
             if stored not in (rule.requests_per_hour, rule.legacy_hourly):
                 manual = dict(manual, requests_per_hour=stored)
     if rule.spacing_step_ms:
-        defaults = dict(defaults, first_retry_seconds=rule.first_retry_seconds, probe_minutes=rule.probe_minutes)
+        defaults = dict(defaults, first_retry_seconds=rule.first_retry_seconds, probe_minutes=None,
+                        **backend_rates.PROBE_DEFAULTS)
     rate = backend_rates.resolve(state, provider, defaults, manual, minimum_gap=rule.interval)
     if rule.spacing_step_ms and manual.get("concurrency") != 1:
         # Even a single automatic worker counts response time toward the gap.
@@ -291,11 +291,45 @@ class _Spacing:
     revisit_remaining: int = 0
     steady: int = 0
     probe_delay: int = 1
+    retry_samples: int = 0
+    window: list[list[int]] = field(default_factory=list)
+    eligible: bool | None = None
     margin: int = 0
     baseline_loss: float = 0
     trial_loss: float = 0
     misses: list[int] = field(default_factory=list)
     burst_bound: int | None = None
+
+    def health(self, now: datetime, settings: dict, interval: float, *, status: int | None = None) -> dict:
+        """Keep at most 24 time buckets per backend. Reading telemetry never adds a sample."""
+        minimum = settings["probe_samples"]
+        # At long intervals even a saturated queue needs more time to fill the window.
+        seconds = max(60 * settings["probe_window_minutes"], ceil(1.5 * interval * minimum))
+        instant = int(now.timestamp())
+        self.window = [b for b in self.window if instant - seconds < b[0] <= instant]
+        if not self.window:
+            self.eligible = None
+        if status is not None:
+            if not self.window or instant - self.window[-1][0] >= ceil(seconds / 24):
+                # The width can change when the operator edits the window.
+                self.window = self.window[-23:] + [[instant, 0, 0, 0]]
+            bucket = self.window[-1]
+            bucket[1] += 1
+            bucket[2] += status == 429
+            bucket[3] += status >= 500
+        count = sum(b[1] for b in self.window)
+        throttles = sum(b[2] for b in self.window)
+        unavailable = sum(b[3] for b in self.window)
+        failures = throttles + unavailable
+        if count >= minimum:
+            if 100 * failures >= settings["probe_pause_percent"] * count:
+                self.eligible = False
+            elif 100 * failures < settings["probe_resume_percent"] * count:
+                self.eligible = True
+        elif self.eligible:
+            self.eligible = None
+        return dict(samples=count, minimum=minimum, throttles=throttles, unavailable=unavailable,
+                    window_seconds=seconds, eligible=self.eligible)
 
     def tolerate(self, rule: Policy, interval: float, successes: int, delay: int) -> bool:
         """Compare seconds per success, including slots lost to throttling.
@@ -318,7 +352,8 @@ class _Spacing:
         budget = rule.probe_successes * (previous - interval) + self.baseline_loss
         if self.misses and successes - self.misses[-1] < 2:
             return False
-        if self.trial_loss + loss > budget + max(interval, rule.first_retry_seconds or 0):
+        if (self.trial_loss + loss > budget + max(interval, rule.first_retry_seconds or 0)
+                or self.trial_loss + loss >= 8 * budget):
             return False
         self.misses.append(successes)
         self.trial_loss += loss
@@ -333,7 +368,7 @@ class _Spacing:
         return bool(self.working and self.probe is None and not self.revisit and
                     (not self.working[-1] or self.lower_bound == self.working[-1] - 1))
 
-    def retest(self, rule: Policy, interval: float, minutes: int) -> None:
+    def retest(self, rule: Policy, interval: float, minutes: int | None, overrun: float = 0) -> None:
         # Count time actually exercised at this pace. Idle hours, cooldowns
         # and slower search-only traffic cannot trigger a faster test.
         if self.revisit_remaining:
@@ -341,17 +376,21 @@ class _Spacing:
         if not self.working[-1]:
             return
         self.steady += 1
-        if self.steady >= max(rule.probe_successes, ceil(60 * minutes * self.probe_delay / interval)):
+        self.baseline_loss += overrun
+        required = max(rule.probe_successes * self.probe_delay, self.retry_samples,
+                       ceil(60 * (minutes or 0) * self.probe_delay / interval))
+        if self.eligible and self.steady >= required:
             # Normalize losses to one probe window and bound the influence
             # of a past outage on future trials.
             self.baseline_loss = min(2 * interval, self.baseline_loss * rule.probe_successes / self.steady)
-            self.steady = 0
+            self.steady = self.retry_samples = 0
             self.probe = self.working[-1] - 1
 
     def seconds(self, rule: Policy, steps: int) -> float:
         return rule.minimum(self.hourly) + steps * rule.spacing_step_ms / 1000
 
-    def reject(self, rule: Policy, interval: float, sample: pacing.Sample | None) -> None:
+    def reject(self, rule: Policy, interval: float, sample: pacing.Sample | None, *,
+               loss: float = 0, successes: int = 0) -> None:
         if self.working:
             # During a temporary rollback the displaced speed isn't being
             # exercised. Allow the fallback its own short confirmation run
@@ -371,6 +410,16 @@ class _Spacing:
         self.rechecking = False
         repeated = self.revisit_remaining > 0 or self.revisit
         retest = self.probe is not None and self.probe == self.lower_bound and not self.revisit
+        if self.probe is not None and not self.revisit:
+            # Charge a failed test in successful starts at the previous pace.
+            # Larger losses take longer to repay. Discount background throttling.
+            saving = self.seconds(rule, self.working[-1]) - interval
+            excess = self.trial_loss + loss - self.baseline_loss - saving * successes
+            # An isolated 429 in an otherwise healthy window is weaker
+            # evidence than multiple misses or a long explicit cooldown.
+            if self.eligible and not self.misses and loss <= max(interval, rule.first_retry_seconds or 0):
+                saving = max(saving, 4 * rule.spacing_step_ms / 1000)
+            self.retry_samples = min(8 * rule.probe_successes, ceil(max(0, excess) / saving))
         self.trial_loss = 0
         self.misses.clear()
         if self.probe is not None:
@@ -382,7 +431,7 @@ class _Spacing:
         elif self.working:
             # A burst can force a temporary rollback. Give a displaced
             # learned speed one recheck after the slower pace recovers.
-            self.revisit = self.settled and not self.revisit_remaining
+            self.revisit = (self.settled or self.eligible is False) and not self.revisit_remaining
             self.rejected = self.working.pop()
         else:
             self.revisit = self.revisit and not interval
@@ -412,10 +461,24 @@ class _Spacing:
             self.steady = self.revisit_remaining = 0
             self.baseline_loss = 0
 
-    def advance(self, rule: Policy, interval: float) -> None:
+    def advance(self, rule: Policy, interval: float, successes: int) -> None:
+        if self.probe is not None and not self.revisit:
+            # Compare time per successful request under the same background
+            # availability. A marginal 5 ms win must pay for missed slots and
+            # cooldowns, even if we reached the confirmation sample cap.
+            previous = self.seconds(rule, self.working[-1]) + self.baseline_loss / rule.probe_successes
+            if round(interval + self.trial_loss / successes, 9) >= round(previous, 9):
+                self.reject(rule, interval, None, successes=successes)
+                return
         stride = 8 if self.rejected is None else 4
-        if self.trial_loss > self.baseline_loss:
+        # Reopen the coarse search only after a successful test when
+        # the interval still exceeds twice the configured gap.
+        if self.probe is not None and interval > 2 * rule.minimum(self.hourly):
+            stride = max(stride, self.probe // 4)
+        if self.misses and self.trial_loss > self.baseline_loss:
             stride = 1
+        if self.probe is not None and not self.revisit:
+            self.baseline_loss = self.trial_loss * rule.probe_successes / successes
         self.misses.clear()
         self.trial_loss = 0
         if not self.working:
@@ -451,7 +514,8 @@ class _Spacing:
             # A burst near this pace is stronger evidence than one failed
             # probe. Reclaim that range in fine steps until we clear it.
             if self.burst_bound is not None:
-                if self.working[-1] <= self.burst_bound - rule.burst_steps:
+                if (self.working[-1] <= self.burst_bound - rule.burst_steps or
+                        (stride == 8 and self.eligible and not any(b[2] for b in self.window))):
                     self.burst_bound = None
                 elif self.working[-1] - self.burst_bound <= rule.fine_steps:
                     stride = 1
@@ -490,8 +554,8 @@ def _recovery_goal(rule: Policy, spacing: _Spacing | None) -> int:
             # Keep successes after an isolated rejection. Give a marginal
             # gain up to eight windows to pay for the lost time.
             saving = step * rule.spacing_step_ms / 1000 + spacing.baseline_loss / rule.probe_successes
-            if spacing.trial_loss and saving:
-                needed = ceil(spacing.trial_loss / saving)
+            if spacing.misses and saving:
+                needed = int(spacing.trial_loss / saving) + 1
                 return max(rule.probe_successes, min(8 * rule.probe_successes, needed))
             return rule.probe_successes
     return rule.recovery_successes
@@ -502,7 +566,9 @@ def _interval(rule, data, state, interval, spacing):
         return spacing.seconds(rule, spacing.probe if spacing.probe is not None else spacing.working[-1])
     if not state["level"]:
         return interval
-    base = max(interval, 3600 / data["requests_per_hour"])
+    # Where the provider has a per-request floor, back off from that
+    # spacing. The hourly cutoff is enforced independently.
+    base = interval if spacing and interval else max(interval, 3600 / data["requests_per_hour"])
     gap = max(interval, min(rule.max_retry, base * rule.multiplier ** state["level"]))
     if spacing:
         gap = max(gap, spacing.seconds(rule, spacing.lower_bound + 1))
@@ -518,9 +584,12 @@ def _recover(rule: Policy, state: dict, spacing: _Spacing | None, interval: floa
         fine = _recovery_goal(rule, spacing) >= rule.probe_successes
         if not sample.near_interval(slack_ms=2 * rule.spacing_step_ms if fine else None):
             return
+        if fine:
+            spacing.trial_loss += sample.overrun
     state["successes"] += 1
     if state["successes"] < _recovery_goal(rule, spacing):
         return
+    successes = state["successes"]
     state["successes"] = 0
     if spacing:
         if spacing.rechecking:
@@ -531,7 +600,7 @@ def _recover(rule: Policy, state: dict, spacing: _Spacing | None, interval: floa
         # The first successful backoff interval brackets the search. Do
         # not step down through any intervening levels that already failed.
         state["level"] = 0
-        spacing.advance(rule, interval)
+        spacing.advance(rule, interval, successes)
     else:
         state["level"] -= 1
 
@@ -541,7 +610,13 @@ def observe(db, provider, now, instance_id, error=None, *, sample: pacing.Sample
     rule = policy(provider)
     state = _state(db, provider)
     limited = isinstance(error, HTTPError) and error.code == 429
-    if not limited and not state["level"] and not state.get("spacing") and not rule.interval and not rule.detect:
+    unavailable = isinstance(error, HTTPError) and 500 <= error.code < 600
+    # A 503 signals service unavailability. Other server errors can be
+    # specific to one resource, whose scheduler handles its own retry.
+    instructed = 0
+    if rule.spacing_step_ms and unavailable and error.code == 503:
+        instructed = min(7*86400, retry_after_seconds(error, now))
+    if not limited and not instructed and not state["level"] and not state.get("spacing") and not rule.interval and not rule.detect:
         return
     config = configuration(db, provider)
     data = quota(db, provider, now, config=config)
@@ -553,13 +628,16 @@ def observe(db, provider, now, instance_id, error=None, *, sample: pacing.Sample
     epoch = state.get("throttle_epoch", 0)
     current = not rule.spacing_step_ms or sample is None or (
         sample.interval_seconds == interval and sample.throttle_epoch in (None, epoch))
+    cooling = rule.spacing_step_ms and (data["pause_until"] or "") > stamp(now)
+    if current and rule.spacing_step_ms and limited and not spacing:
+        # Recheck an hourly-only provider's unpaced setting directly.
+        spacing = _Spacing(hourly, revisit=not interval)
+    if current and not cooling and spacing and sample and (limited or unavailable or error is None):
+        spacing.health(now, config["automatic"] | config["overrides"], interval, status=error.code if error else 200)
     if limited:
         # Charge the cooldown even if the observation belongs to an older
         # experiment. Only the active trial can change the learned pace.
         if current and rule.spacing_step_ms:
-            # Recheck an hourly-only provider's unpaced setting directly.
-            # A fractional trial may be shorter than every serial response.
-            spacing = spacing or _Spacing(hourly, revisit=not interval)
             if spacing.rechecking and spacing.settled and state["successes"] >= 2:
                 spacing.throttles = 0
             state["throttle_epoch"] = epoch + 1
@@ -575,32 +653,48 @@ def observe(db, provider, now, instance_id, error=None, *, sample: pacing.Sample
                     keep_trial = spacing.tolerate(rule, interval, state["successes"], delay)
                 spacing.throttles = level
                 if not keep_trial:
-                    spacing.reject(rule, interval, sample)
+                    spacing.reject(rule, interval, sample, loss=max(delay, interval), successes=state["successes"])
             if not spacing or not spacing.working:
                 state["level"] = min(6, state["level"] + 1)
             if not keep_trial:
                 state["successes"] = 0
         error.backoff_seconds = delay
-        until = stamp(now + timedelta(seconds=delay))
-        data["pause_until"] = max(until, data["pause_until"] or until)
+        instructed = delay
     elif current and error is not None:
-        state["successes"] = 0
-    elif current and not (rule.spacing_step_ms and (data["pause_until"] or "") > stamp(now)):
+        # A transient outage is a worker/availability signal. It is not
+        # evidence that an otherwise successful interval was too short.
+        if not (spacing and unavailable):
+            state["successes"] = 0
+    elif current and not cooling:
         if spacing and not spacing.rechecking:
             spacing.throttles = 0
         if spacing and spacing.settled and not spacing.rechecking:
             if not interval or (sample and sample.near_interval()):
-                spacing.retest(rule, interval, config["overrides"].get("probe_minutes", rule.probe_minutes))
+                overrun = sample.overrun if interval and sample.near_interval(slack_ms=2 * rule.spacing_step_ms) else 0
+                spacing.retest(rule, interval, config["overrides"].get("probe_minutes"), overrun)
         elif state["level"] or spacing:
-            _recover(rule, state, spacing, interval, sample)
+            # A health hold suspends new tests. Recovery at the fallback
+            # and validation of a displaced working speed must still finish.
+            if not spacing or spacing.eligible is not False or not spacing.working or spacing.rechecking or spacing.revisit:
+                _recover(rule, state, spacing, interval, sample)
+    if current and spacing and spacing.eligible is False and spacing.probe is not None and not spacing.revisit:
+        # Suspend exploration at the last proven interval. A service outage
+        # alone does not establish a new rejected bound.
+        spacing.probe = None
+        spacing.trial_loss = 0
+        spacing.misses.clear()
+        state["successes"] = 0
+    if instructed:
+        until = stamp(now + timedelta(seconds=instructed))
+        data["pause_until"] = max(until, data["pause_until"] or until)
     if rule.spacing_step_ms:
         for key in ("ramp", "holds", "recovered_at", "spacing"):
             state.pop(key, None)
         if spacing:
-            state["spacing"] = asdict(spacing)
+            state["spacing"] = vars(spacing)
     state["finished"] = stamp(now)
     with db:
-        if limited:
+        if instructed:
             store_quota(db, data)
         if instance_id:
             _record(db, provider, instance_id, state)
@@ -646,6 +740,7 @@ def limits(db, provider, now):
                 endpoint_next_at=endpoint_next_at, attempts=data["live_attempts"]+data["archive_attempts"],
                 reason=reason or ("adaptive_backoff" if state["level"] else None),
                 level=state["level"], successes=state["successes"], recovery_successes=_recovery_goal(rule, spacing),
+                probe=spacing.health(now, config["automatic"] | config["overrides"], interval) if spacing else None,
                 spacing=spacing.view(rule) if spacing else None, throttle_epoch=state.get("throttle_epoch", 0),
                 next_at=gate, blocked_until=blocked, pause_until=pause if pause and pause>current else None)
 

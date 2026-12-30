@@ -28,6 +28,9 @@ API_HOSTS = {
 ADAPTIVE = ("twitter", "twexapi")
 MAX_HOURLY = 72_000
 MAX_PROBE_MINUTES = 240
+MAX_WINDOW_MINUTES = 60
+MAX_PROBE_SAMPLES = 512
+PROBE_DEFAULTS = dict(probe_window_minutes=2, probe_samples=48, probe_resume_percent=5, probe_pause_percent=8)
 MAX_FIRST_RETRY_SECONDS = 10
 _FILE = "backend-rates.json"
 _lock = RLock()

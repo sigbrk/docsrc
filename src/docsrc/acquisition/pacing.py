@@ -19,8 +19,17 @@ class Sample:
     gaps: dict
     throttle_epoch: int | None = None
 
+    @property
+    def gap_ms(self) -> int | None:
+        return self.gaps.get("write_gap_ms", self.gaps.get("dispatch_gap_ms"))
+
+    @property
+    def overrun(self) -> float:
+        """Extra seconds spent between starts, at transport measurement precision."""
+        return max(0, (self.gap_ms or 0) - round(self.interval_seconds * 1000)) / 1000
+
     def near_interval(self, *, slack_ms: int | None = None) -> bool:
-        gap = self.gaps.get("write_gap_ms", self.gaps.get("dispatch_gap_ms"))
+        gap = self.gap_ms
         target = self.interval_seconds * 1000
         return (gap is not None and round(target) <= gap <= target * 1.1 and
                 (slack_ms is None or gap <= round(target) + slack_ms))

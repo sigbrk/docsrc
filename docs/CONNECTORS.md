@@ -732,7 +732,9 @@ FxTwitter timeline pages keep the configured discovery gap, while thread
 lookups can resume as soon as their own spacing and quota allow.
 
 Without a working interval, Docsrc starts conservatively after a rejection
-(two seconds between starts on Mini). Four successes allow a large step
+(two seconds between starts on Mini). For a backend with a minimum start
+interval, backoff doubles that interval. The hourly cutoff still applies
+independently. Four successes allow a large step
 toward the rejected speed. Within 80 ms of the lower bound, Docsrc tests
 5 ms reductions. Each reduction requires at least 32 successes with measured gaps
 no more than 10 ms above the test interval. A jump of more than 80 ms that
@@ -754,23 +756,51 @@ leaves up to 30 ms above a repeatedly rejected spacing or a speed where
 a cooldown would cost more than the possible gain over a full fine test.
 The next periodic test can reclaim that margin.
 
-**Faster spacing test** sets how much successful traffic to accumulate at
-the learned pace before trying 5 ms faster (1 to 240 minutes, default 8).
-Existing explicit choices still apply. Docsrc counts at least 32 successes
-with measured gaps within 10% of the target. Idle time and widely spaced
-searches do not count. At 1,300 ms the default takes 370 qualifying successes
-before trying 1,295 ms. A failed retest restores 1,300 ms after cooldown and
-doubles the next wait to 16 minutes of successful traffic, up to eight times
-the setting. A successful retest can open 20 ms and then 40 ms steps.
-Near a recent burst or after a marginal result, adjustments stay at 5 ms.
+**Faster spacing test** defaults to **Auto · Adaptive** on TwexAPI, FxTwitter,
+PubMed, Reddit and YouTube. Each backend keeps its own measurements. A manual
+choice (1 to 240 minutes) still sets a minimum amount of successful traffic at
+the learned pace. Before retesting, Docsrc counts at least 32 successes with
+measured gaps within 10% of the target. Idle time and widely spaced searches
+cannot earn a faster pace. Only queued requests are used.
 
-The scheduler compares time saved per success with the cost of lost slots
-and cooldowns at the previous pace. A trial can retain progress through
-one isolated 429, or two separated misses when the previous pace also had
-losses or the gain covers them. A marginal result can raise the confirmation
-target from 32 to as many as 256 successes. A cluster, a third miss or a
-cooldown that exceeds the trial's budget ends the test early. The provider's
-retry instructions always apply. No synthetic requests are sent.
+Under **Edit request limit**, four controls govern the health check.
+
+- **Error window** defaults to two minutes (1 to 60). The window extends
+  when necessary to fit the minimum sample at the current spacing with 50%
+  headroom. It uses 24 time buckets, so the oldest results can expire up
+  to one bucket early.
+- **Minimum sample** defaults to 48 responses (1 to 512). The sample includes
+  successes, HTTP 429s and HTTP 5xx errors at the active setting. Late results
+  from an earlier trial and responses during cooldown do not train the test.
+- **Resume probing below** defaults to 5%. A lower failure rate allows
+  a new test at 5 ms less spacing.
+- **Pause probing at** defaults to 8%. At or above this rate Docsrc stops
+  exploring and returns to the last working interval. Between thresholds it
+  keeps the previous decision. Both percentages are whole numbers from 1 to
+  100, with the resume value strictly below the pause value.
+
+**Probe health** shows the current decision and sample size. An isolated
+503 preserves confirmation progress. Server errors still affect automatic
+concurrency, and a Retry-After on HTTP 503 pauses the shared backend
+for the requested time up to seven days. A 429 still triggers a cooldown.
+A cluster, a third miss or an expensive retry instruction can end a test
+early even when the overall failure rate is low.
+
+A pause stops a faster trial and restores the last working interval. If
+the scheduler is already at the learned interval, scattered errors prevent
+further tests without repeatedly slowing that interval. Repeated throttles
+still trigger the separate cooldown and recheck rules above.
+
+For a fine adjustment Docsrc estimates time per successful start from
+measured gaps, missed slots and cooldowns at each pace. A tie keeps the
+previous pace. An isolated throttle can extend confirmation from 32 to
+256 successes when the gain could cover the loss. A failed test costs
+more qualifying requests before another try when more time was lost.
+Repeated failed retests double the minimum up to eight times. A successful
+retest can open 20 ms and then 40 ms steps. After a large slowdown, a
+confirmed interval more than twice the configured gap can also reclaim a
+quarter of the remaining range. Near a recent burst or after a marginal
+result, adjustments stay at 5 ms.
 
 The scheduler keeps this history across restarts, balance checks and archive
 share changes while the configured hourly limit stays the same. Learning
