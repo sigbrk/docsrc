@@ -42,6 +42,27 @@ def stamp(value):
     return value.astimezone(timezone.utc).isoformat(timespec="microseconds")
 
 
+def _transient(error: Exception | None) -> bool:
+    if isinstance(error, HTTPError):
+        return error.code in (408,429) or 500 <= error.code <= 599
+    return isinstance(error,OSError)
+
+
+def _twitter_retry(db, provider, error: Exception, now: datetime, failures: int) -> str:
+    pacing=ts.provider_pacing(db,provider)
+    delay=min(pacing.backoff_max_seconds,pacing.backoff_initial_seconds*2**(failures-1))
+    if isinstance(error,HTTPError):
+        delay=max(delay,min(ts.MAX_RETRY_AFTER_SECONDS,retry_after_seconds(error,now)))
+    return stamp(now+timedelta(seconds=delay))
+
+
+def _page_due(state: dict, due: str) -> str:
+    """Only delay the job once the retrying cursor is its next work."""
+    if state["pending"] or state.get("prefetched") or not (retry:=state.get("prefetch_retry")):
+        return due
+    return max(due,retry["until"])
+
+
 def encoded(value):
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
 
@@ -672,6 +693,7 @@ class ArchiveManager:
         """Project the independent listing position without exposing buffered evidence."""
         begin,end,exhausted,probe,size=(fields.pop(key) for key in
             ("tail_begin","tail_end","tail_end_of_window","tail_probe","queued_bytes"))
+        retry=fields.pop("prefetch_retry")
         run=fields["search"]
         if not run or not config:
             return
@@ -691,6 +713,9 @@ class ArchiveManager:
             reason="fetching"
         elif not enabled or fields["prefetch_failed"] or fields["needs_join_date"]:
             reason="draining"
+        elif retry and retry>stamp(now):
+            reason="waiting"
+            buffer["wait"]={"reason":"archive_retry","until":retry,"backend":"twexapi","endpoint":"search"}
         elif exhausted and datetime.fromisoformat(begin or run["window_begin"])<=datetime.fromisoformat(run["begin"]):
             reason="target"
         elif blocked and blocked["reason"]=="staging_capacity":
@@ -760,6 +785,7 @@ class ArchiveManager:
             json_extract(state,'$.prefetched[#-1].empty_probe') AS tail_probe,
             CASE WHEN json_type(state,'$.search')='object' THEN length(json_extract(state,'$.prefetched')) END AS queued_bytes,
             json_extract(state,'$.prefetch_failed') AS prefetch_failed,
+            json_extract(state,'$.prefetch_retry.until') AS prefetch_retry,
             coalesce(json_extract(state,'$.paid_retries'),0) AS paid_retries,
             json_extract(state,'$.pending[0].id') AS pending_id,
             json_extract(state,'$.pending[0].request_id') AS pending_request_id,
@@ -831,6 +857,9 @@ class ArchiveManager:
         if (row["status"]=="running" and row["last_error"] and not row["waiting_for_quota"]
                 and row["due_at"]>stamp(now)):
             blocking={"reason":"archive_retry","until":row["due_at"]}
+        if (row["status"]=="running" and not blocking and not row["pending"] and not row["queued_pages"]
+                and (row["prefetch_retry"] or "")>stamp(now)):
+            blocking={"reason":"archive_retry","until":row["prefetch_retry"]}
         if (capacity:=fields.pop("waiting_for_staging")) and row["status"]=="running":
             blocking={"reason":"staging_capacity","until":row["due_at"]}
             if isinstance(capacity,str):  # Older checkpoints stored only a flag.
@@ -908,7 +937,7 @@ class ArchiveManager:
             state["quota_provider"]="twexapi"
             for key in ("replay_pause","replay_page","pagination_pause","waiting_for_quota","quota_route","quota_endpoint","empty_probe",
                         "confirm_empty","retry_fx","fallback_scan","fallback_reason","fallback_error","check_profile",
-                        "retry_page","balance_checked","cursor_restarted","verification_retry","prefetch_failed"):
+                        "retry_page","balance_checked","cursor_restarted","verification_retry","prefetch_failed","prefetch_retry"):
                 state.pop(key,None)
         if previous.get("joined_at"):
             settings["joined_at"]=previous["joined_at"]
@@ -1166,6 +1195,7 @@ class ArchiveManager:
                         state.pop("buffered", None)
                         state.pop("prefetched",None)
                         state.pop("prefetch_failed",None)
+                        state.pop("prefetch_retry",None)
                 if after in {"running","cancelled"}:
                     state.pop("last_error", None)
                     state.pop("waiting_for_quota",None)
@@ -1225,10 +1255,20 @@ class ArchiveManager:
         current=self.row(row["instance_id"],row["source_key"])
         latest=json.loads(current["state"])
         if slot==pipeline.PAGE:
-            if result is None:
-                latest["prefetch_failed"]="Lookahead interrupted. Retrying in order."
-            else:
+            prior=latest.pop("prefetch_retry",{})
+            if result is not None:
                 adapter.accept(latest,result)
+            elif _transient(error):
+                # A throttle already set the shared provider cooldown. Other
+                # failures delay just this cursor, leaving paid posts runnable.
+                if not (isinstance(error,HTTPError) and error.code==429):
+                    failures=min(16,prior.get("failures",0)+1)
+                    until=_twitter_retry(self.db,adapter.prefetch_backend,error,self.clock(),failures)
+                    latest["prefetch_retry"]=dict(until=until,failures=failures)
+            else:
+                latest["prefetch_failed"]=(f"HTTP {error.code}" if isinstance(error,HTTPError) else
+                                           "invalid timeline response" if isinstance(error,ValueError) else
+                                           "Lookahead interrupted. Retrying in order.")
         else:
             pipeline.accept_lookup(adapter,latest,slot,result,live.last_failure,settled)
             if settled:
@@ -1246,9 +1286,10 @@ class ArchiveManager:
             # page becomes current. Commit its progress with the saved count.
             if settled and pipeline.advance_frontier(latest):
                 self._record_history(row,latest)
-            self.db.execute("""UPDATE connector_archives SET status=?,state=?
+            self.db.execute("""UPDATE connector_archives SET status=?,due_at=?,state=?
                 WHERE instance_id=? AND source_key=? AND job_id=? AND revision=?""",
-                (status,encoded(latest),row["instance_id"],row["source_key"],row["job_id"],row["revision"]))
+                (status,_page_due(latest,current["due_at"]),encoded(latest),
+                 row["instance_id"],row["source_key"],row["job_id"],row["revision"]))
         diagnostic={}
         if error:
             from .scheduler import _poll_error_code
@@ -1256,6 +1297,10 @@ class ArchiveManager:
                             detail="Archive lookahead failed. The pending item will retry in order.",
                             **(live.last_failure or {}))
         if slot==pipeline.PAGE:
+            if error and _transient(error):
+                diagnostic["detail"]="Page fetch failed. Retained posts can continue while the same page waits for retry."
+                if retry:=latest.get("prefetch_retry"):
+                    diagnostic["due_at"]=retry["until"]
             if latest.get("replay_pause"):
                 diagnostic["replay_pause"]=latest["replay_pause"]
             elif latest.get("narrowed_search")!=prior_retry:
@@ -1439,10 +1484,18 @@ class ArchiveManager:
             if active and not original:
                 # With the old page drained, prepare() can promote the next
                 # page synchronously. Its lookup claims follow their request
-                # IDs across promotion. Never race a cursor owner or profile check.
-                if (not state.get("prefetched") or state.get("check_profile")
-                        or pipeline.HEAD in active or pipeline.PAGE in active):
+                # IDs across promotion. A tail fetch appends to the latest
+                # queue, but an empty-page confirmation replaces its tail.
+                if (not state.get("prefetched") or state.get("check_profile") or pipeline.HEAD in active
+                        or (pipeline.PAGE in active and state["prefetched"][0].get("empty_probe"))):
                     continue
+            page_wait=state.get("prefetch_retry",{}).get("until","")>current
+            if not original and not state.get("prefetched"):
+                if page_wait:
+                    continue
+                if retry:=state.pop("prefetch_retry",None):
+                    # The same cursor now belongs to the ordered worker.
+                    state["retry_failures"]=retry["failures"]
             if not active and definition.kind=="twitter" and not state.get("joined") and not state.get("search_until"):
                 with self.db:
                     if self._join_history(connector,definition,config,publication,state):
@@ -1490,7 +1543,8 @@ class ArchiveManager:
                     request_slot=capacity and sum(service==backend for service in active.values())<width
                     if not request_slot and not lookahead_only:
                         continue
-                    if request_slot and backend and pipeline.PAGE not in active and getattr(adapter,"prefetch_backend",None)==backend:
+                    if (request_slot and backend and not page_wait and pipeline.PAGE not in active
+                            and getattr(adapter,"prefetch_backend",None)==backend):
                         # Paid lookups share the listing slots. Start the head
                         # first and keep serving lookups when search is paced.
                         shared=definition.kind=="twitter" and not config.hybrid(publication)
@@ -1628,7 +1682,8 @@ class ArchiveManager:
                             # Only the service can dispatch a sibling while this
                             # claim is suspended. Recheck ownership after any wait.
                             if (backend in backend_rates.ADAPTIVE and file_work.get() is not None and not task.provider_request
-                                    and publication.include_thread and len(state["pending"]) > 1
+                                    and publication.include_thread and (len(state["pending"]) > 1
+                                        or any(page["pending"] for page in state.get("prefetched",())))
                                     and (duration := self.save_seconds.get(backend))):
                                 rate = rate_limits.limits(self.db, backend, self.clock())
                                 wait = backend_rates.before_save(self.library.installation.state, backend, rate, duration)
@@ -1726,8 +1781,7 @@ class ArchiveManager:
                             failure["response_id"]=response["id"]
                     state["last_error"]=failure
                     state.pop("waiting_for_quota",None)
-                    transient = isinstance(error, (NetworkFailure, OSError)) and not isinstance(error, HTTPError) and not local_io
-                    transient = transient or isinstance(error, HTTPError) and (error.code in (408,429) or 500 <= error.code <= 599)
+                    transient = _transient(error) and not local_io
                     if definition.kind=="twitter" and (provider_failure or isinstance(error,TimelinePaginationStalled)):
                         recovery=adapter.recover_page(state,error)
                         if recovery:
@@ -1747,15 +1801,12 @@ class ArchiveManager:
                         failures=min(16,state.get("retry_failures",0)+1)
                         state["retry_failures"]=failures
                         if definition.kind=="twitter":
-                            pacing=ts.provider_pacing(self.db,state.get("quota_provider"))
-                            delay=min(pacing.backoff_max_seconds,pacing.backoff_initial_seconds*2**(failures-1))
-                            if isinstance(error,HTTPError) and 500<=error.code<=599:
-                                delay=max(delay,min(ts.MAX_RETRY_AFTER_SECONDS,retry_after_seconds(error,instant)))
+                            due=_twitter_retry(self.db,state.get("quota_provider"),error,instant,failures)
                         else:
                             # Reuse the existing live retry base and the
                             # configured polling interval as the retry ceiling.
                             delay=min(definition.interval_seconds,30*2**(failures-1))
-                        due=stamp(instant+timedelta(seconds=delay))
+                            due=stamp(instant+timedelta(seconds=delay))
                     else:
                         due=stamp(instant)
                 # A control/configuration change invalidates the entire old step.
@@ -1775,6 +1826,7 @@ class ArchiveManager:
                             if state.get("search"):
                                 paid_run["scanned"]=latest["search"]["scanned"]
                     pipeline.advance_frontier(state)
+                    due=_page_due(state,due)
                     state["last_step_at"]=stamp(self.clock())
                     pagination={}
                     if state.get("replay_pause") and not failure:

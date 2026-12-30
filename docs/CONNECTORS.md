@@ -540,6 +540,15 @@ and the card shows the buffered page count and paid lookup retries.
 
 Each accepted page and its outgoing cursor commit together before another page
 is requested. A full buffer stops pagination without dropping its last cursor.
+Processing can move to an already buffered page while a slower request
+fetches the next one. A pending empty-page confirmation keeps its place
+until the result arrives. After a transient listing failure, the archive
+keeps processing retained posts and can retry the same cursor before the
+buffer empties. HTTP 429 uses the shared provider cooldown. Other transient
+failures use the archive retry delay and honor longer retry instructions.
+The buffer shows when it is waiting for a retry. The retry deadline and
+failure count survive restart and carry over if the queue empties.
+
 Lookup responses commit independently, so a slow request cannot undo a
 completed sibling. On shutdown the writer gives returning archive reads a
 one-second grace period to checkpoint. A hard stop may require a retry for a
@@ -709,8 +718,10 @@ and media downloads are excluded. Each request still takes a
 provider slot. A broken connection never causes a transparent retry.
 When a threaded archive has queued work and a free slot, the service can
 let the next request start before committing a post if the previous save
-took longer than the time left until that start. This wait is bounded by
-the shorter of the previous save duration and one request interval.
+took longer than the time left until that start. This includes work on
+buffered pages and a start that fell due less than one interval ago while
+the writer was busy. Each save can yield once, for at most the shorter
+of the previous save duration and one request interval.
 
 TwexAPI advanced searches allow 15 seconds for a socket operation, including
 waiting for response headers. The overall request deadline still applies.
@@ -895,6 +906,8 @@ requires a healthy error window before the test can start.
   reopen testing at 1,650 ms. An early rejection or closely repeated misses
   protect the failed range against another jump. While headroom remains,
   an isolated throttle can still allow a profitable trial to advance.
+  Once exploration uses more than two thirds of configured capacity,
+  the next reduction is at most 30 ms, or 5 ms if the trial had a 429.
   Exploratory steps over 80 ms require a confirmed full 80 ms step and
   an error window free of 429s. Exploration ends when a trial fails,
   health pauses probing or the configured minimum is reached. All tests

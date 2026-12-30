@@ -167,7 +167,7 @@ def settle_pagination(state,now):
     state.update(search_until=int(datetime.fromisoformat(until).timestamp()),cursor=None,seen=[],exhausted=False,
                  quota_provider="twexapi")
     for key in ("pagination_pause","replay_pause","replay_page","empty_probe","retry_page",
-                "cursor_restarted","prefetch_failed","retry_fx"):
+                "cursor_restarted","prefetch_failed","prefetch_retry","retry_fx"):
         state.pop(key,None)
     return "running"
 
@@ -451,13 +451,8 @@ class TwitterHistory:
                     return None
         task=self._page(checkpoint)
         def work():
-            try:
-                return "prefetch",(checkpoint,task.work())
-            except (OSError,ValueError) as error:
-                # Keep processing previously paid entries even when lookahead fails.
-                reason=(f"HTTP {error.code}" if isinstance(error,HTTPError) else
-                        "network error" if isinstance(error,OSError) else "invalid timeline response")
-                return "prefetch_failed",reason
+            # Let the writer observe the actual exception, including Retry-After.
+            return "prefetch",(checkpoint,task.work())
         return replace(task,work=work)
 
     def prepare_lookup(self,state,entry,backend):
@@ -850,9 +845,6 @@ class TwitterHistory:
             return
         if phase=="replay":
             self._pause_replay(state,value)
-            return
-        if phase=="prefetch_failed":
-            state["prefetch_failed"]=value
             return
         if phase=="prefetch":
             checkpoint,page=value

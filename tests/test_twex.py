@@ -1127,6 +1127,18 @@ class TwexTest(unittest.TestCase):
                     self.assertTrue(spacing.settled)
                     self.assertEqual((spacing.working[-1],spacing.rejected),(114,expected))
 
+    def test_exploration_stops_expanding_when_it_leaves_headroom(self):
+        for provider in twex.backend_rates.API_HOSTS:
+            rule=rate_limits.policy(provider)
+            for misses in ([],[12]):
+                with self.subTest(provider=provider,misses=misses):
+                    trial=round((1.48-rule.minimum(3600))*1000/rule.spacing_step_ms)
+                    spacing=rate_limits._Spacing(3600,working=[trial+10],rejected=trial+9,
+                        probe=trial,exploring=True,eligible=True,misses=misses.copy(),
+                        trial_loss=1.48*len(misses),baseline_loss=1.53*len(misses))
+                    spacing.advance(rule,1.48,rule.probe_successes,None)
+                    self.assertEqual(spacing.probe,trial-(1 if misses else rule.burst_steps))
+
     def test_profitable_exploration_with_a_miss_scales_only_while_room_remains(self):
         rule=rate_limits.policy("twexapi")
         for trial,expected in ((130,16),(90,1)):
@@ -1999,6 +2011,17 @@ class TwexTest(unittest.TestCase):
                 with pacing.request(self.state,provider,rate):
                     backend_rates.dispatched()
                 self.assertTrue(wait())
+                self.assertIsNone(before())
+                # Another Save has just run across the next available slot.
+                # Yield once instead of compounding its overrun.
+                clock.return_value=2.1*interval
+                late=before()
+                self.assertIsNotNone(late)
+                with pacing.request(self.state,provider,rate):
+                    backend_rates.dispatched()
+                self.assertTrue(late())
+                # A stale start after an idle period cannot predict the next one.
+                clock.return_value+=3*interval
                 self.assertIsNone(before())
 
     def test_automatic_workers_cover_repeated_slow_responses(self):
@@ -3523,6 +3546,114 @@ class TwexTest(unittest.TestCase):
             self.assertEqual(datetime.fromisoformat(job["oldest_at"]),NOW-timedelta(hours=3))
             self.assertEqual(pages,[None,"more"])
             self.assertEqual(lookups,["81","80","79"])
+
+    def test_prefetch_transient_retries_same_cursor_while_buffered(self):
+        from docsrc.acquisition.backend_rates import MAX_WORKERS
+        clock=self.enterContext(patch.object(pacing,"time"))
+        clock.monotonic.side_effect=lambda:(self.now-NOW).total_seconds()
+        self.start_buffered_search(hybrid=False,width=3)
+        archive.set_quota(self.db,"twexapi",self.now,None,50,plan="mini",concurrency=3)
+        cursors=[]
+        def read(url,*args,**kw):
+            if url!=twex.SEARCH:
+                return self.read(url,*args,**kw)
+            cursors.append(kw["json_body"].get("next_cursor"))
+            if len(cursors) in (2,3):
+                code=429 if len(cursors)==2 else 503
+                raise HTTPError(url,code,"temporary",{"Retry-After":"8"},None)
+            return json.dumps({"data":[tweet(str(41+len(cursors)))],"has_next_page":True,
+                               "next_cursor":"c"+str(len(cursors))}).encode()
+        initial_attempts=archive.quota_view(self.db,"twexapi",self.now)["archive_attempts"]
+        def ahead(seconds):
+            self.now+=timedelta(seconds=seconds)
+            return self.background_step("twexapi",MAX_WORKERS)
+        def job():
+            return self.s.list(LOCAL_OWNER)[0]["authors"][0]["archive"]
+        with patch.object(twex.network,"fetch",read):
+            self.archive_slice("twexapi")
+            self.assertTrue(ahead(6))
+            self.assertFalse(ahead(7))
+            self.assertTrue(ahead(1))
+            self.assertEqual(cursors,[None,"c1","c1"])
+            self.assertEqual(job()["search_buffer"]["wait"]["reason"],"archive_retry")
+            self.s=Scheduler(self.s.library,get=self.fx,clock=lambda:self.now)
+            self.assertFalse(ahead(29))
+            self.assertTrue(ahead(1))
+            self.assertEqual(cursors,[None,"c1","c1","c1"])
+            self.assertEqual((job()["pages"],job()["pending"],job()["queued_pages"]),(1,1,1))
+            self.assertEqual(job()["search"]["scanned"],2)
+            self.assertEqual(archive.quota_view(self.db,"twexapi",self.now)["archive_attempts"],initial_attempts+4)
+
+    def test_prefetch_retry_survives_drain_and_continues_ordered_backoff(self):
+        from docsrc.acquisition.backend_rates import MAX_WORKERS
+        clock=self.enterContext(patch.object(pacing,"time"))
+        clock.monotonic.side_effect=lambda:(self.now-NOW).total_seconds()
+        self.start_buffered_search(hybrid=False,width=2)
+        archive.set_quota(self.db,"twexapi",self.now,None,50,plan="mini",concurrency=2)
+        cursors=[]
+        def read(url,*args,**kw):
+            if url==twex.THREAD:
+                return json.dumps({"data":[tweet("42")]}).encode()
+            cursors.append(kw["json_body"].get("next_cursor"))
+            if len(cursors)>1:
+                raise HTTPError(url,502,"temporary",{"Retry-After":"35"},None)
+            return json.dumps({"data":[tweet("42")],"has_next_page":True,"next_cursor":"c1"}).encode()
+        with patch.object(twex.network,"fetch",read):
+            self.archive_slice("twexapi")
+            self.now+=timedelta(seconds=6)
+            self.assertTrue(self.background_step("twexapi",MAX_WORKERS))
+            due=self.now+timedelta(seconds=35)
+            for _ in range(3):
+                self.now+=timedelta(seconds=2)
+                self.assertTrue(self.background_step("twexapi"))
+            job=self.s.list(LOCAL_OWNER)[0]["authors"][0]["archive"]
+            self.assertEqual((job["pending"],job["counts"]["saved"]),(0,1))
+            self.assertEqual(job["wait"],{"reason":"archive_retry","until":archive.stamp(due)})
+            self.assertEqual(job["due_at"],archive.stamp(due))
+            self.s=Scheduler(self.s.library,get=self.fx,clock=lambda:self.now)
+            self.now=due-timedelta(seconds=1)
+            self.assertFalse(self.background_step("twexapi"))
+            self.now=due
+            self.assertTrue(self.background_step("twexapi"))
+            self.assertEqual(cursors,[None,"c1","c1"])
+            job=self.s.list(LOCAL_OWNER)[0]["authors"][0]["archive"]
+            self.assertEqual(job["due_at"],archive.stamp(due+timedelta(seconds=60)))
+
+    def test_slow_prefetch_does_not_block_an_already_buffered_page(self):
+        from docsrc.acquisition.backend_rates import MAX_WORKERS
+        clock=self.enterContext(patch.object(pacing,"time"))
+        clock.monotonic.side_effect=lambda:(self.now-NOW).total_seconds()
+        self.start_buffered_search(hybrid=False,width=3)
+        archive.set_quota(self.db,"twexapi",self.now,None,50,plan="mini",concurrency=3)
+        cursors,lookups=[],[]
+        def read(url,*args,**kw):
+            if url==twex.SEARCH:
+                cursors.append(kw["json_body"].get("next_cursor"))
+                return json.dumps({"data":[tweet(str(41+len(cursors)))],"has_next_page":True,
+                                   "next_cursor":"c"+str(len(cursors))}).encode()
+            sid=kw["json_body"]["tweet_id"]
+            lookups.append(sid)
+            return json.dumps({"data":[tweet(sid)]}).encode()
+        with patch.object(twex.network,"fetch",read):
+            self.archive_slice("twexapi")
+            self.now+=timedelta(seconds=6)
+            self.assertTrue(self.background_step("twexapi",MAX_WORKERS))
+            self.now+=timedelta(seconds=6)
+            slow=self.s.archives.run_step(LOCAL_OWNER,backend="twexapi",lookahead_only=True)
+            self.addCleanup(slow.close)
+            request=next(slow)
+            result=request.work()
+            for _ in range(6):
+                self.now+=timedelta(seconds=2)
+                self.assertTrue(self.background_step("twexapi"))
+            self.assertEqual(lookups,["42","43"])
+            with self.assertRaises(StopIteration):
+                slow.send(result)
+            self.s=Scheduler(self.s.library,get=self.fx,clock=lambda:self.now)
+            job=self.s.list(LOCAL_OWNER)[0]["authors"][0]["archive"]
+            self.assertEqual((job["pages"],job["counts"]["saved"],job["queued_pages"]),(2,1,1))
+            self.assertEqual(cursors,[None,"c1","c2"])
+            self.assertEqual(job["search"]["estimated_credits"],55)
 
     def test_paid_archive_lookahead_shares_slots_and_restarts(self):
         from docsrc.core.io_steps import run_inline

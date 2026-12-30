@@ -48,7 +48,7 @@ def _checkpoint(state):
     result={**_position(state),**_pick(state,"""anchor last_step_at selected_backend last_backend quota_provider
         quota_endpoint waiting_for_quota waiting_for_staging oldest_at page_newest last_page resumed_from
         search_since search_until searched_to pagination_pause narrowed_search replay_page target_reached retry_page retry_fx cursor_restarted
-        fallback_scan verification_retry empty_probe confirm_empty check_profile prefetch_failed
+        fallback_scan verification_retry empty_probe confirm_empty check_profile prefetch_failed prefetch_retry
         paid_retries retry_failures counts options shared_backfill recovery search account_joined needs_join_date""")}
     result["last_error"]=_failure(state.get("last_error"))
     result["profile_cursors"]={name:_token(value) for name,value in state.get("profile_cursors",{}).items()}

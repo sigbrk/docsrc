@@ -61,7 +61,10 @@ def merge_head(state, latest, original, baseline):
     state["pending"]=head+[e for e in latest["pending"] if history_request_id(e)!=original]
     for key,value in latest["counts"].items():
         state["counts"][key]=state["counts"].get(key,0)+value-baseline.get(key,0)
-    for field in ("prefetched", "prefetch_failed", "recent_pages", "replay_pause", "replay_page", "paused_at",
+    # A returning page can both set and clear its own retry while the
+    # head is suspended. Never resurrect a satisfied wait from the head.
+    state.pop("prefetch_retry",None)
+    for field in ("prefetched", "prefetch_failed", "prefetch_retry", "recent_pages", "replay_pause", "replay_page", "paused_at",
                   "pagination_pause","settled_oldest"):
         if field in latest:
             state[field]=latest[field]

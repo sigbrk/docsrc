@@ -698,6 +698,11 @@ class _Spacing:
         if (self.accelerated or self.probe_windows > 1
                 or (marginal and not (self.exploring and self.has_room(rule, interval)))):
             stride = 1
+        if self.exploring and not self.has_room(rule, interval):
+            # The first successful jump can itself consume the apparent
+            # headroom. Keep the next trial within the burst margin, even
+            # when better slot utilization made the jump profitable.
+            stride = min(stride, 1 if self.misses else rule.burst_steps)
         self.accelerated = False
         if confirmed:
             self.probe_windows = max(1, self.probe_windows // 2)

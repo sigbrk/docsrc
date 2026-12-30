@@ -177,7 +177,9 @@ def before_save(state, provider: str, rate: dict, duration: float) -> Callable[[
         if not load.starts or load.active >= rate["concurrency"] or rate["blocked_until"]:
             return None
         remaining = load.starts[-1].at + interval - perf_counter()
-        if not 0 < remaining < duration:
+        # Another writer operation may just have crossed the deadline.
+        # Give a ready sibling a turn before adding a second save to the gap.
+        if not -interval < remaining < duration:
             return None
         if load.on_start is None:
             load.on_start = Event()
