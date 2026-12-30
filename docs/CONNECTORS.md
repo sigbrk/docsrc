@@ -3,7 +3,7 @@ Normative adapter contract. See [design](DESIGN.md).
 
 ## 1. Connector scheduling and optional adapters
 
-Each backend gets its own pool of up to four recurring poll workers, or up to eight for FxTwitter. A backend supporting archive lookahead also has one worker restricted to listing evidence while the poll workers are occupied. All workers share the backend’s request slots. A watch-list adapter with several services declares `backends` (stable service IDs and display names), `backend_hosts` (request hosts mapped to service IDs), and `backend_selector(config, installation)` (returns a function of account and schedule state). Use `backend_aliases` for settings whose public values differ from service IDs. Archive steps specify their actual service in `quota_provider`. A dynamic backend registers a `Policy.detect` callback returning hourly capacity, concurrency and optional endpoint ceilings. Map live request URLs with `Policy.endpoint_group` and use the same group in `HistoricalStep.endpoint`. Each backend schedules live and historical work independently. Live polling gets the first turn and history gets regular turns during sustained catch-up. Requests can overlap across backends, including within a single watch list. One SQLite writer serializes reservations, receipts and checkpoints.
+Each backend gets its own pool of up to four recurring poll workers, or up to eight for FxTwitter and TwexAPI. A backend supporting archive lookahead also has one worker restricted to listing evidence while the poll workers are occupied. All workers share the backend’s request slots. A watch-list adapter with several services declares `backends` (stable service IDs and display names), `backend_hosts` (request hosts mapped to service IDs), and `backend_selector(config, installation)` (returns a function of account and schedule state). Use `backend_aliases` for settings whose public values differ from service IDs. Archive steps specify their actual service in `quota_provider`. A dynamic backend registers a `Policy.detect` callback returning hourly capacity, concurrency and optional endpoint ceilings. Map live request URLs with `Policy.endpoint_group` and use the same group in `HistoricalStep.endpoint`. Each backend schedules live and historical work independently. Live polling gets the first turn and history gets regular turns during sustained catch-up. Requests can overlap across backends, including within a single watch list. One SQLite writer serializes reservations, receipts and checkpoints.
 
 History adapters can opt into same-source concurrency with `prepare_lookup(state, entry, backend)` and `accept_lookup(state, entry, result, failure)`. Prepare an independent read using a private copy of the entry. The writer matches the result to the original listing occurrence by request ID. Only ordered processing at the front of the queue can settle an item, advance the active page, or perform admission and Save. An adapter with page lookahead also declares `prefetch_backend` and supplies `prefetch(state)`. Only one continuation request can own the page cursor at a time.
 
@@ -497,9 +497,12 @@ archive** shows posts settled and provider requests reserved over the last
 counters reset on service restart. Cumulative archive counts persist.
 During timeline or dated search archival, Docsrc can use spare TwexAPI slots to
 buffer upcoming pages behind the active page. Each page respects the connector byte
-budget. **Hybrid page buffer** (`archive_buffer_pages`) sets the total
+budget. **Archive page buffer** (`archive_buffer_pages`) sets the total
 from 1 to 10 pages, including the active page. New configurations default to five pages. Existing values remain in effect. Choose 1 to disable lookahead
-while keeping free lookups. In **Archive checkpoints**, **Pages buffered** counts
+without changing the lookup backend. With threads enabled, both FxTwitter-first
+and TwexAPI-first archives can fetch ahead. TwexAPI-first starts processing
+the current page first and uses spare slots for lookahead. At concurrency one,
+paid lookups and pages run in sequence. In **Archive checkpoints**, **Pages buffered** counts
 extra timeline pages. **TwexAPI search** counts the active and buffered pages
 together and reports its own availability separately from thread lookup waits.
 Each dated page retains its exact window and cursor, including empty-page
@@ -649,8 +652,10 @@ Choose **Automatic** to follow balance checks again.
 
 Request spacing is measured between starts. Starter has one in-flight request.
 Mini allows two independent requests to overlap, with starts at least one
-second apart. Higher plans use the rate rounded up to a maximum of four
-in-flight requests. Pages in a cursor chain still run in order.
+second apart. Automatic concurrency allows 1.5 seconds per request at the
+detected rate, rounded up to at most eight in flight. Basic and Standard
+allow eight simultaneous requests with starts at least 200 ms apart.
+Saved manual settings still apply. Pages in a cursor chain still run in order.
 The search limit applies across live reconciliation and historical date ranges.
 Ordinary pages can use available capacity while search waits. History receives
 10% by default plus elapsed unused live slots. At Starter rates this gives
@@ -1250,7 +1255,7 @@ On an existing source card, open **Historical archival**. Choose **Archive histo
 - **Archive scope** offers the entire available history or **Back to a date**, inclusive from midnight in your browser’s time zone. Provider history can end before your target.
 - **Archive method → Dated search · TwexAPI** is the default on X with a configured key. Full history reuses a known creation date. If missing, Docsrc checks up to three saved timeline records for this monitored author, then tries FxTwitter if necessary. A modern X account ID can supply an estimated creation date, labeled on the timeline. If the job pauses for a missing date, choose **Edit archive → Archive scope → Back to a date**, save, then **Resume archive**. Use a date at or before the saved position and current search window.
 - Each search covers up to one day. TwexAPI receives `-filter:retweets` unless the author has **Include reposts** enabled. Search may miss posts. The card shows the current day, the last settled date, result count and estimated credits. There is no lifetime page limit. An older job paused at its former limit can continue from its saved cursor with **Resume archive**.
-- **Timeline pagination** remains available and is the default without a TwexAPI key. Choose **Archive timeline backend → TwexAPI with FxTwitter fallback** and **Archive post/thread lookup backend → FxTwitter first** to buffer timeline pages and use free lookups. Both archive methods allow separate lookup settings. For free live monitoring, set the author’s **Timeline backend** to **FxTwitter**. Live polling and archive discovery can run concurrently even for the same author. Intake remains serialized.
+- **Timeline pagination** remains available and is the default without a TwexAPI key. Choose **Archive timeline backend → TwexAPI with FxTwitter fallback** and **Archive post/thread lookup backend → FxTwitter first** to try free lookups first. TwexAPI-first lookups also support page buffering. Both archive methods allow separate lookup settings. For free live monitoring, set the author’s **Timeline backend** to **FxTwitter**. Live polling and archive discovery can run concurrently even for the same author. Intake remains serialized.
 - To switch an existing timeline job, choose **Pause archive** if running, then **Edit archive… → Archive method → Dated search · TwexAPI → Save archive changes → Resume archive**. A timeline that ran out of pages with a known position offers **Continue with dated search…**. The same job drains retained items and buffered pages first. Search starts at the last processed second or inherited archive position and reuses compatible completed ranges. The boundary second can overlap. Known posts are deduplicated before lookup. Both profile cursors remain parked. A dated search cannot generate a new profile cursor, so returning to timeline pagination requires a separate scan and can repeat paid requests.
 - **Archive only** is the default. It saves locally without classification or delivery. **Apply normal source processing** uses source rules, including possible classification, staging and forwarding. X respects the source’s reply setting in this mode. The processing choice stays fixed for this job.
 - **Edit archive** extends a scan to an earlier date or all available history. Pause dated search before extending it. **Extend archive** saves an earlier cutoff for a completed scan that reached its previous cutoff. The extension stays paused until you choose **Resume archive**, which continues at the saved boundary.

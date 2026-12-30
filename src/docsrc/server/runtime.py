@@ -24,7 +24,7 @@ from docsrc.core.commands import CoreError,Conflict
 from docsrc.acquisition.model_download import model_download_consent
 from docsrc.connectors.registry import backend_lanes
 from docsrc.connectors import archive, rate_limits
-from docsrc.acquisition.backend_rates import MAX_WORKERS
+from docsrc.acquisition.backend_rates import MAX_WORKERS, worker_limit
 from docsrc.acquisition.provider_read import ProviderReads
 from docsrc.core.collections import local_installation_actor
 from docsrc.connectors.scheduler import Scheduler,LeaseLost,recover_interrupted_polls
@@ -56,7 +56,7 @@ def backend_workers(service):
     # One listing-only worker can use a free provider slot while the live
     # worker is doing intake on another provider. Network concurrency is
     # still enforced at the shared request slot, including paid fallbacks.
-    width=MAX_WORKERS if service=="twitter" else 4
+    width=worker_limit(service)
     return (*range(width),MAX_WORKERS) if service in archive.PREFETCH_PROVIDERS else range(width)
 
 

@@ -38,9 +38,9 @@ STARTER_GAP = 5
 
 
 def _concurrency(hourly):
-    # QPS limits request starts. At one start per second a slow response
-    # may overlap the next independent request, even on Mini.
-    return min(4, max(2 if hourly>=3600 else 1, ceil(hourly / 3600)))
+    # Allow up to 1.5 seconds of overlapping work at the detected start rate.
+    # The shared provider and endpoint gates still pace every request.
+    return min(backend_rates.MAX_WORKERS, ceil(1.5 * hourly / 3600))
 
 
 PLAN_RATES = {

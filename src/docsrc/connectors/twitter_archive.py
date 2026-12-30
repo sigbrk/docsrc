@@ -426,7 +426,7 @@ class TwitterHistory:
         # Keep the active request's byte budget independent of lookahead.
         # An empty search probe is retried in the same slot, including after restart.
         replace_probe=bool(search and queue and tail.get("empty_probe"))
-        if not self.config.can_buffer(self.account,len(queue)+1-int(replace_probe),len(json.dumps(queue)),self.definition.budget.bytes):
+        if not self.config.can_buffer(self.account,len(queue)+1-int(replace_probe),len(json.dumps(queue)),self.definition.budget.bytes,archive=True):
             return None
         checkpoint={k:tail[k] for k in ("cursor","seen","pages","exhausted")}
         checkpoint["recent_pages"]=state.get("recent_pages",[])

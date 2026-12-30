@@ -374,7 +374,7 @@ def set_quota(db, provider, now, requests_per_hour, share_percent, *, concurrenc
         return value is None or type(value) is int and 1 <= value <= maximum
     if (provider not in backend_lanes() or (provider not in QUOTA_PROVIDERS and share_percent)
             or not valid(requests_per_hour, backend_rates.MAX_HOURLY)
-            or not valid(concurrency, backend_rates.MAX_WORKERS if provider=='twitter' else 4)
+            or not valid(concurrency, backend_rates.worker_limit(provider))
             or type(share_percent) is not int or not 0 <= share_percent <= 100):
         raise ValueError("Invalid request capacity, concurrency or archive share.")
     old = quota_view(db, provider, now)
@@ -659,7 +659,7 @@ class ArchiveManager:
         publication=archive_account(account,fields["options"])
         limit=config.archive_buffer_pages
         queued=fields["queued_pages"]
-        enabled=config.hybrid(publication) and publication.include_thread and limit>1
+        enabled=config.uses_twex(publication) and publication.include_thread and limit>1
         if not (enabled or queued):
             return
         used=int(bool(fields["pending"]))+queued
@@ -680,7 +680,7 @@ class ArchiveManager:
             reason="processing" if used else "next"
         elif used-int(bool(probe))>=limit:
             reason="full"
-        elif not config.can_buffer(publication,used-int(bool(probe)),size or 0,budget):
+        elif not config.can_buffer(publication,used-int(bool(probe)),size or 0,budget,archive=True):
             reason="byte_limit"
         elif (route:=TwitterHistory.quota_route(config,publication,self.library.installation.state))!="twexapi":
             reason=route
@@ -1442,8 +1442,16 @@ class ArchiveManager:
                             "include_replies":paid_run["source_replies"]})
                     adapter = HISTORY_ADAPTERS[definition.kind](self.scheduler, publication, definition, worker)
                     phase="lookahead"
-                    ahead=(adapter.prefetch(state) if backend and pipeline.PAGE not in active
-                           and getattr(adapter,"prefetch_backend",None)==backend else None)
+                    ahead=None
+                    if backend and pipeline.PAGE not in active and getattr(adapter,"prefetch_backend",None)==backend:
+                        # Paid lookups share the listing slots. Start the head
+                        # first and keep serving lookups when search is paced.
+                        shared=definition.kind=="twitter" and not config.hybrid(publication)
+                        if not shared or active or overlap or listings_only:
+                            ahead=adapter.prefetch(state)
+                        if shared and ahead and quota_view(self.db,backend,now,endpoint=ahead.endpoint,
+                                idle_slot=listings_only)["available_at"]>current:
+                            ahead=None
                     if (ahead and not check_capacity and listing_needs_staging(self.db,row,state,definition,publication)
                             and Staging(self.library).capacity(actor,scope)["backpressure"]):
                         # Let the direct save finish without paying for a page we cannot process.

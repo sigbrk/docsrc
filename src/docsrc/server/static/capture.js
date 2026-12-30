@@ -3681,7 +3681,7 @@ function editArchiveQuota(q,label,pollOnly=false){
   const rateSlider=(label,current,defaultValue)=>limitSlider(label,rates,current,
     v=>v==null?"Auto · "+rateText(defaultValue):rateText(v));
   const capacity=rateSlider("Hourly request limit",manual.requests_per_hour,auto.requests_per_hour);
-  const parallel=limitSlider("Concurrent requests",q.provider==="twitter"?[1,2,3,4,5,6,7,8]:[1,2,3,4],manual.concurrency,
+  const parallel=limitSlider("Concurrent requests",["twitter","twexapi"].includes(q.provider)?[1,2,3,4,5,6,7,8]:[1,2,3,4],manual.concurrency,
     v=>v==null?"Auto · "+auto.concurrency:String(v));
   const endpoints=Object.entries(auto.endpoints||{}).map(([name,value])=>
     [name,rateSlider(humanLabel(name)+" request limit",manual.endpoints?.[name],value)]);
@@ -9589,7 +9589,7 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
     help(backend,backendHelp);
     const toggles=fields(routing,1);toggles.classList.add("x-toggles");
     const adaptive=control(toggles,"Adaptive polling",values.adaptive_polling??true,{type:"checkbox"});
-    help(hybrid,"Applies to polling and historical archival. Try FxTwitter first for threads and individual posts, then TwexAPI on failure. Archival can buffer pages ahead.");
+    help(hybrid,"Applies to polling and historical archival. Try FxTwitter first for threads and individual posts, then TwexAPI on failure.");
     append(adaptive.parentElement,"small","Adjust poll intervals to each author’s activity. The backend choice stays the same.");
     quietText(routing,"FxTwitter first tries free post and thread lookups, even on TwexAPI pages. Failed lookups can use TwexAPI credits.");
     const intervals=section("Polling intervals");
@@ -9654,11 +9654,11 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
     const defaultMedia=control(downloads,"Default download media",values.default_media||"images",{choices:mediaOptions});
     const history=section("Historical archival");
     const archive=fields(history,3);
-    numericFields.push({key:"archive_buffer_pages",...choiceSlider(archive,"Hybrid page buffer · including current page",
+    numericFields.push({key:"archive_buffer_pages",...choiceSlider(archive,"Archive page buffer · including current page",
       [1,2,3,4,5,6,7,8,9,10],twitterSetting(values,"archive_buffer_pages"),v=>v===1?"1 · No lookahead":v+" pages")});
     numericFields.push({key:"recovery_history_limit",...choiceSlider(archive,"Range recoveries retained per author",
       [1,5,10,20,50,100],twitterSetting(values,"recovery_history_limit"),v=>formatNumber(v))});
-    quietText(history,"With FxTwitter thread lookups enabled, archival can spend credits to fetch TwexAPI pages ahead. Choose 1 to disable lookahead. Saved changes apply after pending pages finish. No restart needed.");
+    quietText(history,"With threads enabled, TwexAPI can spend credits to fetch pages ahead during FxTwitter or TwexAPI lookups. Choose 1 to disable lookahead. Saved changes apply after pending pages finish. No restart needed.");
     if(focused)for(const input of [adaptive,backend,hybrid,defaultMedia,...numericFields.map(x=>x.input)]){
       input.parentElement.hidden=true;input.disabled=true;
     }

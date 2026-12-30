@@ -1593,7 +1593,7 @@ async function assertArchiveHttpInspector(page,publication){
       assert.equal(await catchup.getAttribute("aria-valuetext"),"2 extra pages");
       await catchup.press("End");
       await defaults.getByLabel("Custom catch-up pages").fill("37");
-      const pageBuffer=card.getByRole("slider",{name:/Hybrid page buffer/});
+      const pageBuffer=card.getByRole("slider",{name:/Archive page buffer/});
       await pageBuffer.press("End");
       assert.equal(await pageBuffer.getAttribute("aria-valuetext"),"10 pages");
       await pageBuffer.press("Home");
@@ -2561,7 +2561,7 @@ async function assertArchiveHttpInspector(page,publication){
       }
       await limits.getByRole("button",{name:"Save",exact:true}).click();
       await limits.waitFor({state:"hidden"});
-      await card.getByText("4 · Manual",{exact:true}).waitFor();
+      await card.getByText("8 · Manual",{exact:true}).waitFor();
       await editLimits.click();
       await limits.getByRole("button",{name:"Use automatic limits"}).click();
       await limits.getByRole("button",{name:"Save",exact:true}).click();

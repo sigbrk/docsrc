@@ -546,7 +546,7 @@ class TwexTest(unittest.TestCase):
         self.assertEqual(faster["requests_per_hour"],18000)
         self.assertEqual(faster["archive_limit"],1800)
         self.assertEqual(faster["available_at"],archive.stamp(self.now+timedelta(seconds=.2)))
-        self.assertEqual(faster["rate"]["concurrency"],4)
+        self.assertEqual(faster["rate"]["concurrency"],8)
         self.assertEqual(faster["rate"]["endpoints"],{"search":7200})
         self.assertEqual(faster["live_attempts"],1)
         self.assertEqual(faster["archive_attempts"],1)
@@ -557,7 +557,7 @@ class TwexTest(unittest.TestCase):
         self.assertEqual(mini["rate"]["automatic"]["reported_per_minute"],60)
         lower=balance("Business",120)
         self.assertEqual(lower["requests_per_hour"],7200)
-        self.assertEqual(lower["rate"]["concurrency"],2)
+        self.assertEqual(lower["rate"]["concurrency"],3)
         self.assertEqual(lower["rate"]["endpoints"]["search"],7200)
         self.assertEqual(balance("unknown",6000)["requests_per_hour"],720)
         self.assertEqual(archive.quota(self.db,"twitter",self.now)["requests_per_hour"],7200)
@@ -584,7 +584,7 @@ class TwexTest(unittest.TestCase):
         self.assertEqual(rate["blocked_until"],archive.stamp(self.now+timedelta(seconds=180)))
         self.assertEqual(rate["effective_per_hour"],0)
         self.assertEqual(rate["level"],1)
-        for args in [dict(concurrency=5),dict(endpoints={"bad":100}),dict(endpoints={"search":0})]:
+        for args in [dict(concurrency=9),dict(endpoints={"bad":100}),dict(endpoints={"search":0})]:
             with self.assertRaises(ValueError):
                 archive.set_quota(self.db,"twexapi",self.now,None,20,**args)
 
@@ -1280,9 +1280,9 @@ class TwexTest(unittest.TestCase):
         finally:
             live.close()
 
-    def start_buffered_search(self,*,days=3,width=3,normal=False):
+    def start_buffered_search(self,*,days=3,width=3,normal=False,hybrid=True):
         item=self.s.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",admission_default="stage",settings={
-            "backend":"fxtwitter","hybrid_threads":True,"archive_buffer_pages":width,
+            "backend":"fxtwitter","hybrid_threads":hybrid,"archive_buffer_pages":width,
             "accounts":[{"author_url":"https://x.com/Fixture","enabled":False,"media":"none",
                          "initial_archive":{"method":"search","normal_processing":normal,
                          "begin":archive.stamp(NOW-timedelta(days=days))}}]}))
@@ -1606,6 +1606,82 @@ class TwexTest(unittest.TestCase):
             self.assertEqual(job["search_buffer"]["state"],"full",job)
             self.assertEqual(job["wait"]["reason"],"live_poll_due")
             self.assertEqual(len(requests),2)
+
+    def test_paid_archive_eight_requests_share_one_start_rate(self):
+        from docsrc.core.io_steps import run_inline
+        self.start_buffered_search(hybrid=False,width=2,days=1)
+        twex._update(self.state,tier="basic")
+        rows=[tweet(str(n)) for n in range(50,59)]
+        # Hold search behind the thread requests without blocking them.
+        archive.set_quota(self.db,"twexapi",self.now,None,50,endpoints={"search":360})
+        with patch.object(twex.network,"fetch",return_value=json.dumps(
+                {"data":rows,"has_next_page":True,"next_cursor":"more"}).encode()):
+            self.archive_slice("twexapi")
+        def attempts():
+            return archive.quota_view(self.db,"twexapi",self.now)["archive_attempts"]
+        initial=attempts()
+        for i in range(8):
+            # Discover the next independent URL, keeping earlier reads in flight.
+            run_inline(self.s.archives.run_step(LOCAL_OWNER,backend="twexapi"),provider_reads=True)
+            self.now+=timedelta(milliseconds=199)
+            self.assertFalse(archive.reserve(self.db,"twexapi",self.now))
+            self.now+=timedelta(milliseconds=1)
+            work=self.s.archives.run_step(LOCAL_OWNER,backend="twexapi")
+            self.addCleanup(work.close)
+            next(work)
+            self.assertEqual(attempts(),initial+i+1)
+        self.now+=timedelta(seconds=1)
+        with self.assertRaises(StopIteration):
+            next(self.s.archives.run_step(LOCAL_OWNER,backend="twexapi"))
+        self.assertEqual(attempts(),initial+8)
+
+    def test_paid_archive_lookahead_shares_slots_and_restarts(self):
+        from docsrc.core.io_steps import run_inline
+        from docsrc.server.runtime import backend_workers, backend_ready, backend_lane
+        self.start_buffered_search(hybrid=False,width=2)
+        archive.set_quota(self.db,"twexapi",self.now,18000,50,concurrency=8,endpoints={"search":3600})
+        self.assertIn(7,backend_workers("twexapi"))
+        self.assertTrue(backend_ready("twexapi",7,8,{backend_lane("twexapi",6)}))
+        cursors=[]
+        def read(url,*args,**kw):
+            if url!=twex.SEARCH:
+                return self.read(url,*args,**kw)
+            cursors.append(kw["json_body"].get("next_cursor"))
+            return json.dumps({"data":[tweet(str(41+len(cursors)))],"has_next_page":True,
+                               "next_cursor":"next"+str(len(cursors))}).encode()
+        def step():
+            run_inline(self.s.archives.run_step(LOCAL_OWNER,backend="twexapi"),provider_reads=True)
+        with patch.object(twex.network,"fetch",read):
+            self.archive_slice("twexapi")
+            self.s=Scheduler(self.s.library,get=self.fx,clock=lambda:self.now)
+            self.assertEqual(archive.quota_view(self.db,"twexapi",self.now)["rate"]["concurrency"],8)
+            step()  # discover the thread URL while search is paced
+            self.now+=timedelta(milliseconds=200)
+            active=self.s.archives.run_step(LOCAL_OWNER,backend="twexapi")
+            try:
+                request=next(active)
+                self.now+=timedelta(milliseconds=200)
+                step()
+                self.assertEqual(cursors,[None])
+                self.now+=timedelta(milliseconds=600)
+                with patch.object(archive,"_next_live_poll",side_effect=lambda *a,**kw:kw["current"]):
+                    step()
+                self.assertEqual(cursors,[None])
+                step()
+                self.assertEqual(cursors,[None,"next1"])
+                with self.assertRaises(StopIteration):
+                    active.send(request.work())
+            finally:
+                active.close()
+            self.s=Scheduler(self.s.library,get=self.fx,clock=lambda:self.now)
+            job=self.s.list(LOCAL_OWNER)[0]["authors"][0]["archive"]
+            self.assertEqual(job["search_buffer"]["state"],"full")
+            self.assertEqual(job["queued_pages"],1)
+            self.assertEqual(self.calls.count(twex.THREAD),1)
+            for _ in range(2):
+                self.archive_slice("twexapi")
+            self.assertEqual(cursors,[None,"next1"])
+            self.assertEqual(self.calls.count(twex.THREAD),1)
 
     def test_dated_buffer_disabled(self):
         self.start_buffered_search(width=1)
@@ -4069,29 +4145,46 @@ class TwexTest(unittest.TestCase):
         self.assertEqual(self.calls,[twex.BALANCE,twex.PAGE,"free",twex.THREAD])
 
     def test_lookup_and_page_commits_survive_out_of_order_completion_and_restart(self):
+        self.concurrent_timeline_restart(hybrid=True)
+
+    def test_paid_timeline_shares_workers_and_resumes_in_order(self):
+        self.concurrent_timeline_restart(hybrid=False)
+
+    def concurrent_timeline_restart(self,*,hybrid):
         from docsrc.server.runtime import WriterDispatch
         from threading import Event
         import time
         item=self.s.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",settings={"backend":"twexapi",
-            "hybrid_threads":True,"accounts":[{"author_url":"https://x.com/Fixture","enabled":False,"media":"none"}]}))
+            "hybrid_threads":hybrid,"archive_buffer_pages":3,
+            "accounts":[{"author_url":"https://x.com/Fixture","enabled":False,"media":"none"}]}))
         item=self.s.control(LOCAL_OWNER,item["id"],item["revision"],enabled=True)
         self.s.archives.control(LOCAL_OWNER,item["id"],"https://x.com/Fixture","archive_start",
                                 item["revision"],item["generation"],None,None,archive_options={"method":"timeline"})
+        provider="twitter" if hybrid else "twexapi"
+        if not hybrid:
+            archive.set_quota(self.db,"twexapi",self.now,18000,50,concurrency=8)
         pages,lookups=[],[]
         started,release=Event(),Event()
         def read(url,*args,**kw):
+            if url==twex.THREAD and not hybrid:
+                sid=kw["json_body"]["tweet_id"]
+                record(sid)
+                return json.dumps({"data":[tweet(sid)]}).encode()
             if url!=twex.PAGE:
                 return self.read(url,*args,**kw)
             pages.append(kw["json_body"].get("next_cursor"))
             n=len(pages)
             return json.dumps({"data":[tweet("82"),tweet("81")] if n==1 else [tweet(str(82-n))],
                                "has_next_page":n<4,"next_cursor":"next"+str(n)}).encode()
-        def thread(url,*_):
-            sid=url.split("/")[-1].split("?")[0]
+        def record(sid):
             lookups.append(sid)
             if len(lookups)==1:
                 started.set()
                 self.assertTrue(release.wait(8))
+        def thread(url,*_):
+            self.assertTrue(hybrid)
+            sid=url.split("/")[-1].split("?")[0]
+            record(sid)
             return json.dumps({"code":200,"status":node(sid),"thread":[node(sid)]}).encode()
         def state():
             return json.loads(self.db.execute("SELECT state FROM connector_archives").fetchone()[0])
@@ -4112,13 +4205,12 @@ class TwexTest(unittest.TestCase):
                 self.archive_slice() # balance, first page, first request plan
             self.assertEqual(len(state()["pending"]),2)
             try:
-                first=launch("twitter","twitter")
+                first=launch(provider,provider)
                 pump(lambda:started.is_set() or first.done())
                 if first.done():
                     self.fail(first.result())
-                for service,lane in [("twitter","twitter:1"),("twexapi","twexapi"),
-                                     ("twitter","twitter:1"),("twexapi","twexapi")]:
-                    other=launch(service,lane)
+                for service in [provider,"twexapi",provider,"twexapi"]:
+                    other=launch(service,service+":1" if service==provider else service)
                     pump(other.done)
                     other.result()
                 self.assertFalse(first.done())
@@ -4131,7 +4223,7 @@ class TwexTest(unittest.TestCase):
                 # Finish the second item and both buffered pages while the
                 # first thread is blocked. The listing frontier must not move.
                 for _ in range(7):
-                    other=launch("twitter","twitter:1")
+                    other=launch(provider,provider+":1")
                     pump(other.done)
                     other.result()
                 self.assertEqual(state()["counts"]["saved"],3)

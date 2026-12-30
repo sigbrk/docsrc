@@ -14,6 +14,10 @@ _lock = RLock()
 _cache = {}
 
 
+def worker_limit(provider: str) -> int:
+    return MAX_WORKERS if provider in ("twitter", "twexapi") else 4
+
+
 def overrides(state, provider):
     if state is None:
         return {}
