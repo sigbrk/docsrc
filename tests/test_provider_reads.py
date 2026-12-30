@@ -303,8 +303,8 @@ class ProviderReadTest(unittest.TestCase):
         # Exercise the real HTTP writer and worker, replacing only the public socket.
         from docsrc.core.status import connector_http_failure
         from test_twitter_timeline import page, node
-        now=datetime.now(timezone.utc)
-        published=now-timedelta(hours=1)
+        now=datetime.now(timezone.utc)-timedelta(hours=2)
+        published=now+timedelta(hours=1)
         state=self.root/"state"
         initialize(state,self.root/"notes")
         headers=b"\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n"
@@ -314,16 +314,20 @@ class ProviderReadTest(unittest.TestCase):
         token="opaque+/=:%&? "+("x"*2100)
         with open_installation(state) as (i,db):
             scheduler=Scheduler(Library(i,db),clock=lambda:now)
-            item=scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="backfill",backfill_days=1,
+            # A backfill continuation belongs to the archive after the first page.
+            # Open a live window with two eligible posts instead.
+            item=scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="from_now",
                 settings={"page_size":17,"accounts":[{"author_url":"https://x.com/MixedCase"}]}))
             scheduler.control(LOCAL_OWNER,item["id"],item["revision"],enabled=True)
+            now+=timedelta(hours=2)
             def poll(response):
                 nonlocal now
                 with transport(response,wire=wire):
                     result,=scheduler.run_due(LOCAL_OWNER)
                 now=max(datetime.fromisoformat(result[k]) for k in ("due_at","provider_next_at"))
                 return result
-            first=poll(ok+page(bottom=token))
+            first=poll(ok+page(node(43,author="MixedCase",date=published+timedelta(minutes=1)),bottom=token))
+            self.assertEqual(first["intake_totals"],{"staged":1})
             self.assertEqual(first["coverage"],"continuation")
             retry=b"HTTP/1.1 500 Error\r\nRetry-After: 900"+headers+error
             for n,response in enumerate((b"HTTP/1.1 500 Error"+headers+error,ok+error,retry),1):
@@ -346,7 +350,7 @@ class ProviderReadTest(unittest.TestCase):
             summary,=scheduler.overview(LOCAL_OWNER,"reference",start=None,end=0,step=1)
             self.assertEqual((summary["error_codes"],summary["failure_count"]),(["http_500"],3))
             final=poll(ok+page(node(42,author="MixedCase",date=published)))
-            self.assertEqual(final["intake_totals"],{"staged":1})
+            self.assertEqual(final["intake_totals"],{"staged":2})
             self.assertEqual(final["last_completed_end"],first["window_end"])
             self.assertEqual(final["failure_count"],0)
             self.assertEqual(sum(b["failed"] for b in final["poll_activity"]["buckets"]),3)
@@ -371,6 +375,42 @@ class ProviderReadTest(unittest.TestCase):
             network.clean_url("https://example.org"+target,provider_request=True)
         with self.assertRaises(ValueError):
             network.clean_url("https://api.fxtwitter.com"+target+"x"*2048,provider_request=True)
+
+    def test_fxtwitter_archive_keeps_backfill_cursor_through_live_failure_and_restart(self):
+        from test_twitter_timeline import node, page
+        now=datetime.now(timezone.utc)
+        published=now-timedelta(hours=1)
+        state=self.root/"state"
+        initialize(state,self.root/"notes")
+        wire=self.root/"wire"
+        headers=b"\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n"
+        ok=b"HTTP/1.1 200 OK"+headers
+        with open_installation(state) as (i,db):
+            scheduler=Scheduler(Library(i,db),clock=lambda:now)
+            item=scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="backfill",backfill_days=1,
+                settings={"accounts":[{"author_url":"https://x.com/Fixture","include_thread":False,"media":"none"}]}))
+            scheduler.control(LOCAL_OWNER,item["id"],item["revision"],enabled=True)
+            with transport(ok+page(bottom="older+/=")):
+                first,=scheduler.run_due(LOCAL_OWNER)
+            self.assertEqual(first["coverage"],"continuation")
+            now=max(datetime.fromisoformat(first[k]) for k in ("due_at","provider_next_at"))
+            with transport(b"HTTP/1.1 500 Error"+headers+b"{}",wire=wire):
+                failed,=scheduler.run_due(LOCAL_OWNER)
+            self.assertEqual(failed["error_code"],"http_500")
+            self.assertEqual(failed["window_begin"],first["window_end"])
+            self.assertIsNone(failed["last_completed_end"])
+            now=datetime.fromisoformat(failed["provider_next_at"])
+        with open_installation(state) as (i,db), transport(ok+page(node(42,date=published)),wire=wire):
+            scheduler=Scheduler(Library(i,db),clock=lambda:now)
+            scheduler.run_due(LOCAL_OWNER)  # List the remaining archive page during live backoff.
+            scheduler.run_due(LOCAL_OWNER)  # Stage its post.
+            author=scheduler.list(LOCAL_OWNER)[0]["authors"][0]
+            self.assertEqual(author["archive"]["counts"]["staged"],1)
+            self.assertEqual(author["error_code"],"http_500")
+        live,archive=[urlsplit(line.split()[1]) for line in wire.read_text().splitlines() if line.startswith("GET ")]
+        self.assertEqual(live.path,archive.path)
+        self.assertNotIn("cursor",parse_qs(live.query))
+        self.assertEqual(parse_qs(archive.query)["cursor"],["older+/="])
 
     def test_fxtwitter_rate_limit_bound_and_unsolicited_no_content_after_restart(self):
         now=datetime.now(timezone.utc)
@@ -472,16 +512,26 @@ class ProviderReadTest(unittest.TestCase):
             scheduler=Scheduler(lib)
             item=scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",
                 settings={"accounts":[{"author_url":"https://x.com/Fixture"}]}))
-            scheduler.poll(LOCAL_OWNER,item["id"])
+            result=scheduler.poll(LOCAL_OWNER,item["id"])
+            self.assertEqual(result["error_code"],"http_404")
+            self.assertTrue(result["authors"][0]["privacy_unknown"])
+            self.assertFalse(result["authors"][0]["protected"])
             run,=scheduler.live_polls.view("reference",item["generation"])
-            step=run["steps"][-1]
-            self.assertEqual(step["number"],2)
-            self.assertEqual(run["response_id"],step["response_id"])
-            self.assertNotEqual(step["last_response_id"],step["response_id"])
-            self.assertEqual(len(operations(lib,LOCAL_OWNER)["operations"]["http_failures"]),2)
-            for rid in (step["last_response_id"],step["response_id"]):
+            timeline,=(step for step in run["steps"] if step["phase"]=="timeline")
+            profile,=(step for step in run["steps"] if step["phase"]=="profile")
+            self.assertEqual(timeline["number"],2)
+            self.assertNotEqual(timeline["last_response_id"],timeline["response_id"])
+            self.assertEqual(run["response_id"],timeline["response_id"])
+            # Neither privacy probe should overwrite the failed timeline's response.
+            links=[(timeline["last_response_id"],"/2/profile/{handle}/statuses"),
+                   (timeline["response_id"],"/2/profile/{handle}/statuses"),
+                   (profile["last_response_id"],"/2/profile/{handle}"),
+                   (profile["response_id"],"/2/search/users")]
+            failures=operations(lib,LOCAL_OWNER)["operations"]["http_failures"]
+            self.assertCountEqual([f["id"] for f in failures],[rid for rid,_ in links])
+            for rid,endpoint in links:
                 record=connector_http_failure(lib,LOCAL_OWNER,"reference",rid)
-                self.assertEqual(record["status"],404)
+                self.assertEqual((record["status"],record["endpoint"]),(404,endpoint))
                 self.assertIn("Missing timeline instructions",record["body_json"])
                 self.assertNotIn("private-page",record["body_json"])
 
