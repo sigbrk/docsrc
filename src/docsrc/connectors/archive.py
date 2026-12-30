@@ -1217,6 +1217,10 @@ class ArchiveManager:
             latest.setdefault("paused_at",latest["last_step_at"])
         with self.db:
             self._record_cadence(row,adapter)
+            # A lookup can finish saving the last item after its buffered
+            # page becomes current. Commit its progress with the saved count.
+            if settled and pipeline.advance_frontier(latest):
+                self._record_history(row,latest)
             self.db.execute("""UPDATE connector_archives SET status=?,state=?
                 WHERE instance_id=? AND source_key=? AND job_id=? AND revision=?""",
                 (status,encoded(latest),row["instance_id"],row["source_key"],row["job_id"],row["revision"]))
@@ -1398,8 +1402,15 @@ class ArchiveManager:
             original=history_request_id(state["pending"][0]) if parallel and state["pending"] else None
             baseline=state["counts"].copy()
             prior_focal=state.get("focal_only",0)
-            if active and (not backend or not original):
+            if active and not backend:
                 continue
+            if active and not original:
+                # With the old page drained, prepare() can promote the next
+                # page synchronously. Its lookup claims follow their request
+                # IDs across promotion. Never race a cursor owner or profile check.
+                if (not state.get("prefetched") or state.get("check_profile")
+                        or pipeline.HEAD in active or pipeline.PAGE in active):
+                    continue
             if not active and definition.kind=="twitter" and not state.get("joined") and not state.get("search_until"):
                 with self.db:
                     if self._join_history(connector,definition,config,publication,state):

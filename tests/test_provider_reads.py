@@ -101,6 +101,20 @@ class ProviderReadTest(unittest.TestCase):
         self.markers = self.root / "pids"
         self.markers.mkdir()
 
+    def test_writer_wait_respects_next_job_deadline(self):
+        dispatch=WriterDispatch()
+        self.addCleanup(dispatch.close)
+        with patch.object(time,"monotonic",return_value=10),patch.object(dispatch.ready,"wait") as wait:
+            dispatch.tick(10.012)
+            self.assertAlmostEqual(wait.call_args.args[0],.012)
+            wait.reset_mock()
+            dispatch.tick(10)
+            wait.assert_not_called()
+            job=dispatch.submit(lambda:42)
+            dispatch.tick(10.04)
+            self.assertEqual(job.result(),42)
+            wait.assert_not_called()
+
     def test_removed_connector_reaps_active_provider_read(self):
         state=self.root/"state"
         initialize(state,self.root/"notes")

@@ -12,7 +12,7 @@ from math import ceil
 from pathlib import Path
 from urllib.error import HTTPError
 
-from docsrc.acquisition import backend_rates, twex
+from docsrc.acquisition import backend_rates, pacing, twex
 from .reddit import retry_reset_seconds
 from .watch_schedule import stamp
 
@@ -282,9 +282,15 @@ def limits(db, provider, now):
     # backend has already spent the response time inside that interval.
     if interval and state.get("finished") and not config["start_spacing"] and (state["level"] or config["concurrency"] == 1):
         gate=max(gate,stamp(datetime.fromisoformat(state["finished"])+timedelta(seconds=interval)))
-    endpoint_next_at = {name: stamp(datetime.fromisoformat(start)+timedelta(seconds=3600/hourly))
-                        for name,hourly in config["endpoints"].items()
-                        if (start:=state.get("endpoint_starts",{}).get(name))}
+    # The durable reservation can precede dispatch. Don't spend a shared
+    # worker waiting for a search when an ordinary lookup could start now.
+    endpoint_next_at = {}
+    for name,hourly in config["endpoints"].items():
+        gap = 3600/hourly
+        if start:=state.get("endpoint_starts",{}).get(name):
+            endpoint_next_at[name]=stamp(datetime.fromisoformat(start)+timedelta(seconds=gap))
+        if remaining:=pacing.endpoint_wait(state_path(db),provider,name,gap):
+            endpoint_next_at[name]=max(endpoint_next_at.get(name,""),stamp(now+timedelta(seconds=remaining)))
     configured = data["requests_per_hour"]
     effective = min(configured,3600/interval) if interval else configured
     return dict(configured_per_hour=configured, effective_per_hour=0 if blocked else round(effective,2),

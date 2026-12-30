@@ -223,6 +223,11 @@ class WriterDispatch:
                 interrupted.set_exception(LeaseLost("connector was removed"))
                 self.active[lane]=(steps,reply,interrupted,reads,owner)
 
+    def tick(self, wake_at: float) -> None:
+        self.ready.clear()
+        if not self.run_one() and (remaining:=wake_at-time.monotonic())>0:
+            self.ready.wait(remaining)
+
     def run_one(self):
         if self.draining is not None and self.draining.done():
             self.draining=None
@@ -560,15 +565,15 @@ def serve(state: Path,port: int=8765, *, lan: str | None=None, authentication: s
                 running={}
                 next_transfer_cleanup=0.0
                 transfer_cleanup_job=None
+                wake_at=0.0
                 while not stop:
-                    # Wake on submission or I/O completion. The timeout also
-                    # drives periodic checks when every worker is idle.
-                    dispatch.ready.clear()
-                    if not dispatch.run_one():
-                        dispatch.ready.wait(0.05)
+                    dispatch.tick(wake_at)
                     if stop:
                         break
                     now=time.monotonic()
+                    # Keep periodic maintenance responsive, but wake sooner for
+                    # a paced request or the next step of a completed job.
+                    wake_at=now+0.05
                     if now>=next_transfer_cleanup and (transfer_cleanup_job is None or transfer_cleanup_job.done()):
                         if transfer_cleanup_job is not None:
                             report_lane("transfer cleanup",transfer_cleanup_job.exception())
@@ -614,6 +619,8 @@ def serve(state: Path,port: int=8765, *, lan: str | None=None, authentication: s
                                 running[lane]=dispatch.submit(work,network=True,lane=lane)
                             except Conflict:
                                 next_run[lane]=now+1
+                        if lane not in running:
+                            wake_at=min(wake_at,next_run[lane])
                     if now>=next_semantic:
                         try:
                             semantic_scheduler.tick()

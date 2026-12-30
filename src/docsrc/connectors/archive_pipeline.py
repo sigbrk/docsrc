@@ -86,6 +86,8 @@ def accept_lookup(adapter,state,key,result,failure,settled=None):
         return
 
 
-def advance_frontier(state):
+def advance_frontier(state) -> bool:
     if not state["pending"] and (oldest:=state.pop("settled_oldest",None)):
         state["oldest_at"]=min(oldest,state.get("oldest_at") or oldest,key=datetime.fromisoformat)
+        return True
+    return False

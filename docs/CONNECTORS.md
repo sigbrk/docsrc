@@ -7,7 +7,7 @@ Each backend gets its own pool of up to four recurring poll workers, or up to 64
 
 Background workers commit each live poll and archive step and report whether work ran. Dashboard refreshes read the latest committed state and calculate connector and author statistics on demand. Manual polls and CLI commands still return detailed results. The same scheduling path handles resumed archives and new jobs.
 
-History adapters can opt into same-source concurrency with `prepare_lookup(state, entry, backend)` and `accept_lookup(state, entry, result, failure)`. Prepare an independent read using a private copy of the entry. The writer matches the result to the original listing occurrence by request ID. Only ordered processing at the front of the queue can settle an item, advance the active page, or perform admission and Save. An adapter with page lookahead also declares `prefetch_backend` and supplies `prefetch(state)`. Only one continuation request can own the page cursor at a time.
+History adapters can opt into same-source concurrency with `prepare_lookup(state, entry, backend)` and `accept_lookup(state, entry, result, failure)`. Prepare an independent read using a private copy of the entry. The writer matches the result to the original listing occurrence by request ID. Independent items may settle out of order. Only the writer advances the active page, after its pending items have settled. Lookups already in progress for the next buffered page keep their claims when it becomes active. An adapter with page lookahead also declares `prefetch_backend` and supplies `prefetch(state)`. Only one continuation request can own the page cursor at a time.
 
 ### Shared request scheduling
 
@@ -700,7 +700,8 @@ and, for dated searches, the previous search. Network transit and traffic
 from other installations can affect the intervals the provider observes.
 Running archives use the current settings without a checkpoint change.
 The search limit applies across live reconciliation and historical date ranges.
-Ordinary pages can use available capacity while search waits. History receives
+The next search slot accounts for time between reserving a search and
+dispatching it. Ordinary lookups can use available capacity while search waits. History receives
 10% by default plus elapsed unused live slots. At Starter rates this gives
 72 allocated requests out of 720 per hour. Set **Archive allocation** to 33%
 for roughly one archive request in three when both queues can run. This

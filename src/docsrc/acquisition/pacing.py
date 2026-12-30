@@ -74,6 +74,14 @@ def _wait(delay, on_defer):
     sleep(delay)
 
 
+def endpoint_wait(installation, service: str, endpoint: str, gap: float) -> float:
+    """Nonblocking scheduling hint. Dispatch still enforces the interval."""
+    with _lock:
+        group = _slots.get((installation, service, endpoint))
+    sent = group.sent if group else None
+    return max(0.0, sent + gap - time.monotonic()) if sent is not None else 0.0
+
+
 def has_capacity(installation, service, concurrency):
     """Nonblocking hint for speculative work. request() still owns admission."""
     with _lock:
