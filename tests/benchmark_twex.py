@@ -14,6 +14,8 @@ configured pace. Compare matching cases starting at 1580 ms with no recent
 measurements using --seeds 12 --unavailable .01 --compare mini-open fx-open
 pubmed-open reddit-open youtube-open mini-tight fx-tight pubmed-tight
 reddit-tight youtube-tight. The tight cases impose a 1520 ms service minimum.
+With --jitter 60 --middle-jitter 120 the service sees doubled jitter for
+the middle third of the run. Only the simulated service knows this schedule.
 Compare mini-recover and mini-boundary for a 1300 ms service minimum.
 To isolate larger recovery steps after a burst, use --minutes 5 --compare
 mini-rebound fx-rebound pubmed-rebound reddit-rebound youtube-rebound.
@@ -107,7 +109,7 @@ def after_burst(case: TwexTest, provider: str, instance: str, learned_ms: int) -
 
 
 def loaded(chance: float, *, faster=False, minutes=120, seed=0, jitter_ms=0,
-           provider="twexapi", learned_ms=1300, minimum_ms=1300, latencies=LATENCIES_MS,
+           middle_jitter_ms=None, provider="twexapi", learned_ms=1300, minimum_ms=1300, latencies=LATENCIES_MS,
            report=True, retry_after=0, unavailable=0., every_503=0, slowdown=False, rebound=False):
     """Simulate overlapping reads, including responses arriving out of order.
 
@@ -184,7 +186,10 @@ def loaded(chance: float, *, faster=False, minutes=120, seed=0, jitter_ms=0,
             error = None
             # Vary one-way delay within the observed round trip. A later
             # write can arrive too close to a previously delayed request.
-            arrival = start + timedelta(milliseconds=network.uniform(0, jitter_ms))
+            jitter = jitter_ms
+            if middle_jitter_ms is not None and minutes * 60 / 3 <= clock() < 2 * minutes * 60 / 3:
+                jitter = middle_jitter_ms
+            arrival = start + timedelta(milliseconds=network.uniform(0, jitter))
             draw = noise.random()
             random_reject = draw < chance
             if random_reject or (accepted and arrival - accepted < timedelta(milliseconds=minimum)):
@@ -244,11 +249,12 @@ for _case in ("mini-headroom", "fx-headroom", "pubmed-headroom", "reddit", "yout
 
 
 def compare(name: str, chance: float, minutes: int, seeds: int, jitter_ms: int, retry_after: int,
-            unavailable: float, every_503: int, seed_offset: int = 0):
+            unavailable: float, every_503: int, seed_offset: int = 0, middle_jitter_ms: int | None = None):
     provider, learned, floor, delays = CASES[name]
     results = [loaded(chance, provider=provider, learned_ms=learned, minimum_ms=floor,
                       latencies=delays, seed=i, minutes=minutes, jitter_ms=jitter_ms, report=False,
                       retry_after=retry_after, unavailable=unavailable, every_503=every_503,
+                      middle_jitter_ms=middle_jitter_ms,
                       slowdown=name=="mini-slowdown", rebound=name.endswith("-rebound"))
                for i in range(seed_offset, seed_offset + seeds)]
     good, limited, gap, failures, confirmed, final = zip(*results)
@@ -256,7 +262,8 @@ def compare(name: str, chance: float, minutes: int, seeds: int, jitter_ms: int, 
     gain = f" first gain {sum(times)/len(times):.2f} min ({len(times)}/{seeds})" if times else ""
     pattern = f"1/{every_503}" if every_503 else f"{unavailable:.1%}"
     hint = f" Retry-After {retry_after}s" if retry_after else ""
-    print(f"{name:14} {chance:5.1%} 429 + {pattern} 503 {jitter_ms:3} ms{hint} {sum(good)/(seeds*minutes):6.2f} OK/min "
+    jitter = f"{jitter_ms:3}" if middle_jitter_ms is None else f"{jitter_ms}/{middle_jitter_ms}/{jitter_ms}"
+    print(f"{name:14} {chance:5.1%} 429 + {pattern} 503 {jitter} ms{hint} {sum(good)/(seeds*minutes):6.2f} OK/min "
           f"{sum(limited):4} 429s {sum(gap):4} from spacing {sum(failures):4} 503s{gain}   final ms {final}", flush=True)
 
 
@@ -272,9 +279,12 @@ if __name__ == "__main__":
     errors.add_argument("--unavailable", type=float, default=0, help="Fraction of requests with independent 503s")
     errors.add_argument("--every-503", type=int, default=0, help="Return a 503 every N requests")
     parser.add_argument("--jitter", type=int, default=60)
+    parser.add_argument("--middle-jitter", type=int,
+                        help="Change one-way jitter (ms) for the middle third of each comparison run")
     parser.add_argument("--retry-after", type=int, default=0, help="Seconds requested on every comparison 429 (0 omits header)")
     args = parser.parse_args()
     if (args.minutes <= 0 or args.seeds <= 0 or args.seed_offset < 0 or args.jitter < 0 or args.retry_after < 0
+            or (args.middle_jitter is not None and args.middle_jitter < 0)
             or args.every_503 < 0 or not (0 <= args.unavailable <= 1)
             or not all(0 <= n <= 1 - args.unavailable for n in args.noise)):
         parser.error("Use positive minutes and seeds, nonnegative seed offset and delays, and noise probabilities from 0 to 1.")
@@ -282,7 +292,7 @@ if __name__ == "__main__":
         for name in args.compare or CASES:
             for chance in args.noise:
                 compare(name, chance, args.minutes, args.seeds, args.jitter, args.retry_after,
-                        args.unavailable, args.every_503, args.seed_offset)
+                        args.unavailable, args.every_503, args.seed_offset, args.middle_jitter)
         raise SystemExit
     print(" min jitter seed    OK 429s OK/min last10 final_ms")
     for minimum, jitter in [(1000, 0), (1037, 0), (1000, 20), (1000, 60)]:

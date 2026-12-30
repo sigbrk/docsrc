@@ -8,7 +8,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 import json
-from math import ceil
+from math import ceil, sqrt
 from pathlib import Path
 from urllib.error import HTTPError
 
@@ -347,6 +347,54 @@ class _Spacing:
     trial_loss: float = 0
     misses: list[int] = field(default_factory=list)
     burst_bound: int | None = None
+    close_gaps: list[list[int]] = field(default_factory=list)
+    widening: int = 0
+
+    def check_jitter(self, rule: Policy, settings: dict, now: int, health: dict,
+                     sample: pacing.Sample, limited: bool) -> int:
+        """Infer timing pressure from inconsistent outcomes at similar write gaps.
+
+        We cannot see one-way network delay. A single throttle, a run of
+        failures without successes, and slow or idle starts cannot measure it.
+        """
+        if self.widening or not sample.near_interval(slack_ms=2 * rule.spacing_step_ms):
+            return 0
+        gap = sample.gap_ms
+        spread = rule.burst_steps * rule.spacing_step_ms
+        cutoff = now - health["window_seconds"]
+        self.close_gaps = [b for b in self.close_gaps if cutoff < b[0] <= now and abs(b[1] - gap) <= spread]
+        self.close_gaps.append([now, gap, int(limited)])
+        self.close_gaps = self.close_gaps[-settings["probe_samples"]:]
+        if not limited or not self.settled or self.eligible or self.margin >= rule.burst_steps:
+            return 0
+        count = len(self.close_gaps)
+        throttles = sum(b[2] for b in self.close_gaps)
+        if min(throttles, count - throttles) < rule.recovery_successes:
+            return 0
+        # A short unlucky run after a pace change can be misleading.
+        # Require excess throttling both at nearby gaps and across the
+        # health window. Use two binomial standard deviations as a noise
+        # filter, not as a confidence guarantee for correlated requests.
+        p = settings["probe_pause_percent"] / 100
+        for n, hits in ((count, throttles), (health["samples"], health["throttles"])):
+            if hits < n * p + 2 * sqrt(n * p * (1 - p)):
+                return 0
+        # Budget a fraction of the missed slots above the healthy rate.
+        # Spend at most one fine range, including any existing burst margin.
+        lost_ms = gap * (throttles / count - settings["probe_resume_percent"] / 100)
+        steps = ceil(lost_ms / (rule.recovery_successes * rule.spacing_step_ms))
+        # A confirmed adjustment leaves at least a full burst margin
+        # below the new speed. Never stack another on the same bound.
+        return min(rule.fine_steps - self.margin, max(rule.burst_steps + 1, steps))
+
+    def confirm_wider(self, rule: Policy) -> None:
+        self.rejected = self.working.pop()
+        steps = self.rejected + self.widening
+        self.working = [s for s in self.working if s > steps] + [steps]
+        self.margin = self.widening - 1
+        self.widening = self.steady = self.revisit_remaining = 0
+        self.baseline_loss = 0
+        self.probe_windows = rule.max_probe_windows
 
     def health(self, now: datetime, settings: dict, interval: float, *, status: int | None = None) -> dict:
         """Keep at most 24 time buckets per backend. Reading telemetry never adds a sample."""
@@ -522,7 +570,13 @@ class _Spacing:
         self.exploring = False
         self.trial_loss = 0
         self.misses.clear()
-        if self.probe is not None:
+        if self.widening:
+            # The wider trial also failed. Don't fall back to a faster
+            # interval or immediately revisit the displaced speed.
+            self.rejected = self.working[-1] + self.widening
+            self.working = [s for s in self.working if s > self.rejected]
+            self.widening = 0
+        elif self.probe is not None:
             if retest:
                 self.probe_delay = min(self.probe_delay * 2, rule.max_probe_windows)
             self.revisit = False
@@ -690,6 +744,8 @@ def _recovery_goal(rule: Policy, spacing: _Spacing | None) -> int:
 
 def _interval(rule, data, state, interval, spacing):
     if spacing and spacing.working:
+        if spacing.widening:
+            return spacing.seconds(rule, spacing.working[-1] + spacing.widening)
         return spacing.seconds(rule, spacing.probe if spacing.probe is not None else spacing.working[-1])
     if not state["level"]:
         return interval
@@ -706,6 +762,8 @@ def _recover(rule: Policy, state: dict, spacing: _Spacing | None, interval: floa
              sample: pacing.Sample | None, verified: int | None) -> None:
     # Sparse polls and searches waiting on a separate endpoint limit don't
     # demonstrate that a faster account-wide interval is sustainable.
+    if spacing and spacing.widening and (not sample or not sample.near_interval()):
+        return
     if spacing and (spacing.accelerated or spacing.exploring) and sample is None:
         return
     if interval and spacing and spacing.probe is not None and sample:
@@ -722,6 +780,8 @@ def _recover(rule: Policy, state: dict, spacing: _Spacing | None, interval: floa
     state["successes"] = 0
     if spacing:
         if spacing.rechecking:
+            if spacing.widening:
+                spacing.confirm_wider(rule)
             spacing.rechecking = False
             spacing.throttles = 0
             if spacing.settled:
@@ -780,8 +840,12 @@ def observe(db, provider, now, instance_id, error=None, *, sample: pacing.Sample
     if current and rule.spacing_step_ms and limited and not spacing:
         # Recheck an hourly-only provider's unpaced setting directly.
         spacing = _Spacing(hourly, revisit=not interval)
-    if current and not cooling and spacing and sample and (limited or unavailable or error is None):
-        spacing.health(now, config["automatic"] | config["overrides"], interval, status=error.code if error else 200)
+    widening = 0
+    if (current and rule.spacing_step_ms and not cooling and spacing and sample
+            and (limited or unavailable or error is None)):
+        health = spacing.health(now, settings, interval, status=error.code if error else 200)
+        if interval and not unavailable:
+            widening = spacing.check_jitter(rule, settings, int(now.timestamp()), health, sample, limited)
     if limited:
         # Charge the cooldown even if the observation belongs to an older
         # experiment. Only the active trial can change the learned pace.
@@ -800,7 +864,13 @@ def observe(db, provider, now, instance_id, error=None, *, sample: pacing.Sample
                 if sample and sample.near_interval():
                     keep_trial = spacing.tolerate(rule, interval, state["successes"], delay)
                 spacing.throttles = level
-                if not keep_trial:
+                # A burst still takes the normal rollback path. Only
+                # interspersed rejections qualify for a measured widening.
+                if widening and level == 1:
+                    spacing.close_gaps.clear()
+                    spacing.widening = widening
+                    spacing.rechecking = True
+                elif not keep_trial:
                     spacing.reject(rule, interval, sample, loss=max(delay, interval), successes=state["successes"])
             if not spacing or not spacing.working:
                 state["level"] = min(6, state["level"] + 1)
@@ -891,7 +961,8 @@ def limits(db, provider, now):
         probe["accelerated"] = spacing.accelerated or (spacing.settled and not spacing.rechecking and target is not None)
         probe["exploring"] = spacing.exploring
         probe["confirmation_windows"] = spacing.probe_windows
-        if spacing.settled and spacing.working[-1]:
+        probe["jitter_margin_ms"] = spacing.widening * rule.spacing_step_ms
+        if spacing.settled and spacing.working[-1] and not spacing.widening:
             goal = spacing.retest_goal(rule, interval, settings.get("probe_minutes"), target)
             probe.update(steady=spacing.steady, retest_successes=goal)
     return dict(configured_per_hour=configured, effective_per_hour=0 if blocked else round(effective,2),

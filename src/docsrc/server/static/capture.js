@@ -3710,12 +3710,12 @@ function editArchiveQuota(q,label,pollOnly=false){
     setting("probe_window_minutes","Error window",[1,2,4,8,16,32,60]," min",
       "Recent requests used to decide whether to test a faster pace. Slow rates extend the window to fit the sample.");
     setting("probe_samples","Minimum sample",[1,2,4,8,16,32,48,64,128,256,512]," requests",
-      "Minimum responses in the error window before retesting a learned spacing.");
+      "Minimum responses in the error window before retesting a learned spacing. Fewer than eight leaves too few samples to test a wider interval for jitter.");
     const percents=[1,2,4,5,8,10,16,20,25,32,50,64,100];
     setting("probe_resume_percent","Resume probing below",percents,"%",
       "Resume testing when the share of HTTP 429 and server errors falls below this value. Choose a lower value than the pause threshold.");
     setting("probe_pause_percent","Pause probing at",percents,"%",
-      "At or above this error rate, stop testing faster intervals and use the last working spacing. Provider cooldowns always apply.");
+      "At or above this error rate, stop testing faster intervals. Frequent 429s mixed with successes at similar send gaps can trigger a wider spacing test. Current spacing includes that increase. Provider cooldowns always apply.");
   }
   const share=pollOnly?{read:()=>0}:choiceSlider(form,"Archive allocation",[0,1,2,5,10,15,20,25,30,33,40,50,75,100],q.share_percent,v=>v+"%");
   const summary=quietText(form,"");
@@ -7088,7 +7088,8 @@ function backendRates(body,b,item){
   const windowText=probe&&(probe.window_seconds%60?probe.window_seconds+" s":(probe.window_seconds/60)+" min");
   const milliseconds=seconds=>seconds==null?"—":formatNumber(seconds*1000)+" ms";
   const learning=spacing&&spacing.status!=="learned";
-  const pace=probe?.exploring?"Exploring":probe?.accelerated?"Accelerated":probe?.confirmation_windows>1?"Cautious":"Normal";
+  const pace=probe?.jitter_margin_ms?"Testing +"+formatNumber(probe.jitter_margin_ms)+" ms":
+    probe?.exploring?"Exploring":probe?.accelerated?"Accelerated":probe?.confirmation_windows>1?"Cautious":"Normal";
   const progress=probe?.retest_successes==null?"":probe.steady>=probe.retest_successes?
     " · Success target met":" · "+formatNumber(probe.steady)+" / "+formatNumber(probe.retest_successes)+" to retest";
   const fallback=twexFallback(auto,manual?.requests_per_hour,manual?.endpoints?.search);

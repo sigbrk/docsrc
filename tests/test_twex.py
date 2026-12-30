@@ -729,6 +729,119 @@ class TwexTest(unittest.TestCase):
             return rate_limits.limits(self.db,"twexapi",self.now)
         return attempt
 
+    def test_mixed_throttles_widen_only_after_measured_pressure_on_all_fixed_hosts(self):
+        instance=self.configure(enabled=False)["id"]
+        archive.set_quota(self.db,"twexapi",self.now,None,50,plan="mini")
+        for provider,host in twex.backend_rates.API_HOSTS.items():
+            with self.subTest(provider=provider):
+                config=rate_limits.configuration(self.db,provider)
+                policy=rate_limits.policy(provider)
+                steps=round((1.58-config["interval_seconds"])*1000/policy.spacing_step_ms)
+                with self.db:
+                    state=rate_limits._state(self.db,provider)
+                    state["spacing"]=dict(hourly=config["requests_per_hour"],working=[steps+28,steps+1,steps],
+                                          rejected=steps-1)
+                    rate_limits._record(self.db,provider,instance,state)
+
+                def send(limited=False,*,gap=None,hint=None):
+                    rate=rate_limits.limits(self.db,provider,self.now)
+                    interval=rate["interval_seconds"]
+                    self.now=max(self.now+timedelta(seconds=interval),datetime.fromisoformat(rate["next_at"]))
+                    headers={"Retry-After":str(hint)} if hint else {}
+                    error=HTTPError("https://"+host,429,"limited",headers,None) if limited else None
+                    sample=pacing.Sample(interval,{"write_gap_ms":gap or round(interval*1000)},rate["throttle_epoch"])
+                    rate_limits.observe(self.db,provider,self.now,instance,error,sample=sample)
+                    return rate_limits.limits(self.db,provider,self.now)
+
+                # Each rejection is separated by enough successes to reset
+                # the cooldown. Together they still show a noisy interval.
+                for i in range(4):
+                    for _ in range(3):
+                        self.assertAlmostEqual(send()["interval_seconds"],1.58)
+                    rate=send(True,hint=17 if i==3 else None)
+                wider=rate["interval_seconds"]
+                self.assertGreater(wider,1.58)
+                self.assertLessEqual(round(wider*1000),1660)
+                self.assertEqual(rate["pause_until"],archive.stamp(self.now+timedelta(seconds=17)))
+                self.assertAlmostEqual(rate["spacing"]["working_seconds"],1.58)
+                self.assertEqual(rate["probe"]["jitter_margin_ms"],round(1000*(wider-1.58)))
+                self.assertEqual(send(gap=18000)["successes"],0)
+                for _ in range(policy.recovery_successes):
+                    rate=send()
+                self.assertAlmostEqual(rate["spacing"]["working_seconds"],wider)
+                self.assertAlmostEqual(rate["spacing"]["rejected_seconds"],1.58)
+                self.assertEqual(rate["spacing"]["status"],"learned")
+                # The same pattern at the new bound cannot stack a second margin.
+                for _ in range(4):
+                    for _ in range(3):
+                        send()
+                    self.assertAlmostEqual(send(True)["interval_seconds"],wider)
+                for _ in range(policy.recovery_successes):
+                    send()
+                for _ in range(policy.probe_successes*policy.max_probe_windows):
+                    rate=send()
+                    if rate["interval_seconds"] < wider:
+                        break
+                self.assertAlmostEqual(rate["interval_seconds"],wider-policy.spacing_step_ms/1000)
+
+    def test_jitter_response_scales_with_pressure_and_requires_fresh_mixed_gaps(self):
+        rule=rate_limits.policy("twexapi")
+        settings=twex.backend_rates.PROBE_DEFAULTS
+
+        health=dict(window_seconds=120,samples=16,throttles=4)
+
+        def measure(good,*,pause=None,history=health):
+            spacing=rate_limits._Spacing(3600,working=[60],rejected=59)
+            tuning=settings if pause is None else settings|{"probe_pause_percent":pause}
+            sample=pacing.Sample(1.3,{"dispatch_gap_ms":1300})
+            for i,limited in enumerate(([False]*good+[True])*4):
+                margin=spacing.check_jitter(rule,tuning,i,history,sample,limited)
+            return margin
+
+        self.assertEqual(measure(3,history=health|{"samples":65}),0)
+        self.assertEqual(measure(0),0)
+        self.assertEqual(measure(6),0)
+        self.assertEqual(measure(3,pause=25),0)
+        self.assertGreater(measure(3),0)
+        self.assertLess(measure(3),measure(2))
+        self.assertEqual(measure(2),rule.fine_steps)
+        spacing=rate_limits._Spacing(3600,working=[60],rejected=59)
+        sample=pacing.Sample(1.3,{"write_gap_ms":1300})
+        for t in range(100):
+            spacing.check_jitter(rule,settings,t,health,sample,False)
+        self.assertEqual(len(spacing.close_gaps),settings["probe_samples"])
+        spacing.check_jitter(rule,settings,300,health,sample,True)
+        self.assertEqual(len(spacing.close_gaps),1)
+        spacing.check_jitter(rule,settings,301,health,pacing.Sample(1.4,{"write_gap_ms":1400}),False)
+        self.assertEqual(len(spacing.close_gaps),1)
+
+    def test_failed_wider_interval_cannot_restore_a_faster_fallback(self):
+        attempt=self.learned_mini()
+        for _ in range(4):
+            for _ in range(3):
+                attempt()
+            rate=attempt(True)
+        self.assertGreater(rate["probe"]["jitter_margin_ms"],0)
+        failed=attempt(True)
+        self.assertEqual(failed["pause_until"],archive.stamp(self.now+timedelta(seconds=10)))
+        self.assertEqual(failed["probe"]["jitter_margin_ms"],0)
+        self.assertAlmostEqual(failed["spacing"]["rejected_seconds"],rate["interval_seconds"])
+        self.assertGreater(failed["interval_seconds"],rate["interval_seconds"])
+
+    def test_jitter_evidence_excludes_idle_stale_and_unavailable_requests(self):
+        attempt=self.learned_mini()
+        for i in range(6):
+            for _ in range(4):
+                attempt()
+            attempt(unavailable=True)
+            attempt(True,epoch=999)
+            rate=attempt(True,gap=6000)
+            self.assertEqual(rate["interval_seconds"],1.3)
+        for _ in range(4):
+            attempt()
+        self.now+=timedelta(minutes=5)
+        self.assertEqual(attempt(True)["interval_seconds"],1.3)
+
     def test_regular_service_errors_cannot_freeze_a_faster_trial(self):
         attempt=self.learned_mini()
         for i in range(450):

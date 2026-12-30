@@ -761,6 +761,26 @@ leaves up to 30 ms above a repeatedly rejected spacing or a speed where
 a cooldown would cost more than the possible gain over a full fine test.
 The next periodic test can reclaim that margin.
 
+Mixed outcomes at similar send gaps can indicate network jitter even
+when each 429 is separated by several successes. Docsrc checks for excess
+429s both across the error window and among recent starts within 10 ms
+of their targets and 30 ms of the latest gap. **Minimum sample** limits
+how many such observations Docsrc keeps per backend. This group needs
+at least four successes and four 429s, so a sample size below eight
+disables this adjustment. In both groups the 429 count must reach the
+count expected at **Pause probing at** plus two binomial standard deviations.
+Closely repeated 429s still trigger the ordinary burst rollback. The client
+cannot see server arrival times or tell what caused an individual rejection.
+
+At an established pace, this signal can trigger a wider spacing test.
+Docsrc budgets a quarter of the time lost to rejections above **Resume
+probing below**, rounded up to 5 ms steps. It leaves more than the normal
+30 ms burst margin and spends at most 80 ms including any existing margin.
+Four successful starts within 10% of the new target confirm it. The new
+margin cannot stack at the same bound. A failed test drops faster fallbacks.
+A confirmed adjustment starts cautious probing, so a healthy run can earn
+a faster retest. Retry instructions and account limits still apply.
+
 **Faster spacing test** defaults to **Auto · Adaptive** on TwexAPI, FxTwitter,
 PubMed, Reddit and YouTube. Each backend keeps its own measurements. A manual
 choice (1 to 240 minutes) still sets a minimum amount of successful traffic at
@@ -811,6 +831,10 @@ At a learned interval above the configured minimum, it also shows how many
 qualifying successes count toward the next retest. Meeting the target still
 requires a healthy error window before the test can start.
 
+- **Testing +… ms** shows the extra time under evaluation when similar
+  send gaps have produced both successes and frequent throttles. **Current
+  spacing** includes the increase. **Last working spacing** stays unchanged
+  until the test succeeds.
 - **Normal** starts with a 5 ms retest. A profitable retest can open 20 ms
   and then 40 ms steps. After a full step pays off, the next reduction can
   grow to 80 ms, using a quarter of the remaining gap to size the increase.

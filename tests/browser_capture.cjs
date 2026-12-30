@@ -2487,6 +2487,12 @@ async function assertArchiveHttpInspector(page,publication){
              fact("Probe pace")!=="Normal"||fact("Probe health")!=="Healthy · 50 requests in 2 min"||fact("Probe errors")!=="4% · 1 × 429 · 1 × 5xx"||
              fact("Last working spacing")!==formatNumber(1040)+" ms"||fact("Spacing status")!=="Testing · 7 / 32 successes")
             throw Error("Live spacing test missing or rounded");
+          Object.assign(b.rate,{interval_seconds:1.1,successes:1,recovery_successes:4});
+          b.rate.spacing.status="rechecking";
+          b.rate.probe.jitter_margin_ms=60;
+          if(ready!==layout()||fact("Probe pace")!=="Testing +60 ms"||fact("Current spacing")!==formatNumber(1100)+" ms"||
+             fact("Last working spacing")!==formatNumber(1040)+" ms")throw Error("Wider spacing test missing or shifted");
+          b.rate.probe.jitter_margin_ms=0;
           b.rate.probe.accelerated=true;
           if(ready!==layout()||fact("Probe pace")!=="Accelerated")throw Error("Accelerated probe missing or shifted");
           b.rate.probe.accelerated=false;
