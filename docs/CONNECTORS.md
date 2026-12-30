@@ -778,10 +778,14 @@ when each 429 is separated by several successes. Docsrc checks for excess
 of their targets and 30 ms of the latest gap. **Minimum sample** limits
 how many such observations Docsrc keeps per backend. This group needs
 at least four successes and four 429s, so a sample size below eight
-disables this adjustment. In both groups the 429 count must reach the
-count expected at **Pause probing at** plus two binomial standard deviations.
-Closely repeated 429s still trigger the ordinary burst rollback. The client
-cannot see server arrival times or tell what caused an individual rejection.
+disables this adjustment. Both groups must reach **Pause probing at**
+on 429s alone. Docsrc normally requires two binomial standard deviations
+above that threshold. During cautious recovery with probing paused, after
+at least 32 similar gaps, it measures the two deviations from **Resume
+probing below** instead. This lets a noisy fallback adjust sooner while
+keeping the pause threshold as a minimum. Closely repeated 429s still
+trigger the ordinary burst rollback. The client cannot see server arrival
+times or tell what caused an individual rejection.
 
 At an established pace, this signal can trigger a wider spacing test.
 Docsrc budgets a quarter of the time lost to rejections above **Resume
@@ -790,6 +794,8 @@ probing below**, rounded up to 5 ms steps. It leaves more than the normal
 Four successful starts within 10% of the new target confirm it. The new
 margin cannot stack at the same bound. A later 5 ms failure preserves
 the evidence of jitter so the next trial cannot jump across that range.
+A temporary hold after a failed speed test leaves the working pace
+unchanged, so it does not count as a confirmed jitter adjustment.
 A failed widening test drops faster fallbacks.
 A confirmed adjustment starts cautious probing, so a healthy run can earn
 a faster retest. Retry instructions and account limits still apply.
@@ -838,6 +844,9 @@ Repeated failed retests double the minimum up to eight times. After a
 successful test, Docsrc carries forward at least 75% of the previous
 estimated background loss. This keeps a single lucky run from making
 ordinary intermittent errors look like a sudden decline in throughput.
+When a trial uses more than two thirds of configured capacity and reduces
+spacing by more than 5 ms, a second 429 before 16 successes ends the trial.
+This avoids accepting an unreliable pace based on the potential time saving.
 
 With **Auto**, sustained traffic can retire an old retest penalty before
 the displayed count is reached. This requires a healthy error window and
@@ -846,8 +855,15 @@ Docsrc checks for 32 qualifying successes (64 during cautious recovery)
 and 32 recent gaps within 10 ms of the target, or the configured minimum
 sample if smaller. Estimated losses from throttling and timing overruns
 must also stay below **Pause probing at** as a share of the time budget
-for those successes. A protected margin, burst or pending recheck prevents
-early retirement. Manual retest durations and cooldowns still apply.
+for those successes. A burst, confirmed jitter margin or pending recheck
+prevents early retirement. Manual retest durations and cooldowns still apply.
+
+When a failed jump leaves at least 60 ms between the working and rejected
+intervals, a fallback meeting those conditions can test up to half that
+distance. This leaves at least 30 ms above the failed interval. For
+example, after a failed move from 1,570 ms to 1,490 ms, Docsrc can try
+1,530 ms. It keeps the previous working interval until the new pace
+improves time per success.
 
 **Probe pace** shows how quickly Docsrc is willing to try a shorter interval.
 At a learned interval above the configured minimum, it also shows how many

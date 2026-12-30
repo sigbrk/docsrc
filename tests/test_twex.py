@@ -784,6 +784,43 @@ class TwexTest(unittest.TestCase):
                         break
                 self.assertAlmostEqual(rate["interval_seconds"],wider-policy.spacing_step_ms/1000)
 
+    def test_cautious_fallback_can_detect_jitter_inside_a_failed_jump(self):
+        attempt=self.learned_mini(steps=116)
+        with self.db:
+            state=rate_limits._state(self.db,"twexapi")
+            # The trial at 1.5 s failed. Holding 1.58 s while we wait to
+            # retest has not established that 1.58 s is safe from jitter.
+            state["spacing"].update(rejected=100,margin=15,probe_windows=8)
+            rate_limits._record(self.db,"twexapi","reference-twitter",state)
+        for _ in range(6):
+            for _ in range(7):
+                self.assertAlmostEqual(attempt()["interval_seconds"],1.58)
+            rate=attempt(True)
+        self.assertEqual((rate["probe"]["samples"],rate["probe"]["throttles"]),(48,6))
+        self.assertFalse(rate["probe"]["eligible"])
+        self.assertAlmostEqual(rate["spacing"]["working_seconds"],1.58)
+        self.assertEqual(rate["probe"]["jitter_margin_ms"],35)
+        for _ in range(4):
+            rate=attempt()
+        self.assertAlmostEqual(rate["interval_seconds"],1.615)
+        self.assertAlmostEqual(rate["spacing"]["working_seconds"],1.615)
+        self.assertAlmostEqual(rate["spacing"]["rejected_seconds"],1.58)
+        self.assertEqual(rate["spacing"]["status"],"learned")
+
+    def test_cautious_jitter_signal_still_requires_throttles_in_both_windows(self):
+        rule=rate_limits.policy("twexapi")
+        settings=twex.backend_rates.PROBE_DEFAULTS
+        for pause,throttles,unavailable in ((15,6,6),(8,2,10)):
+            with self.subTest(pause=pause,throttles=throttles):
+                spacing=rate_limits._Spacing(3600,working=[116],rejected=100,margin=15,probe_windows=8,
+                                             eligible=False)
+                health=dict(window_seconds=120,samples=96,throttles=throttles+6,unavailable=unavailable)
+                sample=pacing.Sample(1.58,{"write_gap_ms":1580})
+                for i in range(48):
+                    widening=spacing.check_jitter(rule,settings|{"probe_pause_percent":pause},i,
+                                                  health,sample,i%8==7)
+                    self.assertEqual(widening,0)
+
     def test_jitter_response_scales_with_pressure_and_requires_fresh_mixed_gaps(self):
         rule=rate_limits.policy("twexapi")
         settings=twex.backend_rates.PROBE_DEFAULTS
@@ -1049,6 +1086,46 @@ class TwexTest(unittest.TestCase):
             spacing.retest(rule,1.765,None,settings=twex.backend_rates.PROBE_DEFAULTS)
         self.assertIsNone(spacing.probe)
         self.assertEqual(spacing.burst_bound,141)
+
+    def test_second_early_throttle_on_a_jump_near_capacity_ends_the_trial(self):
+        for provider in twex.backend_rates.API_HOSTS:
+            rule=rate_limits.policy(provider)
+            for pace,step,successes,tolerated in ((1.41,16,12,False),(1.41,16,16,True),
+                                                   (1.61,16,12,True),(1.41,1,12,True)):
+                with self.subTest(provider=provider,pace=pace,step=step,successes=successes):
+                    trial=round((pace-rule.minimum(3600))*1000/rule.spacing_step_ms)
+                    spacing=rate_limits._Spacing(3600,working=[trial+step],probe=trial,rejected=None,
+                                                 exploring=True,baseline_loss=2*pace)
+                    self.assertTrue(spacing.tolerate(rule,pace,6,1))
+                    self.assertEqual(spacing.tolerate(rule,pace,successes,1),tolerated)
+
+    def test_healthy_fallback_can_try_half_a_wide_failed_step(self):
+        rule=rate_limits.policy("twexapi")
+        settings=twex.backend_rates.PROBE_DEFAULTS
+        for distance,loss,burst,expected in ((16,0,None,106),(12,6,None,108),(10,0,None,None),
+                                             (16,9,None,None),(16,0,98,None)):
+            with self.subTest(distance=distance,loss=loss,burst=burst):
+                spacing=rate_limits._Spacing(3600,working=[114],probe=114-distance,rejected=None,
+                                             exploring=True,eligible=True,misses=[5])
+                spacing.reject(rule,spacing.seconds(rule,spacing.probe),None,loss=1.5,successes=10)
+                self.assertTrue(spacing.settled)
+                self.assertEqual(spacing.probe_windows,8)
+                spacing.burst_bound=burst
+                spacing.baseline_loss=loss
+                spacing.close_gaps=[[i,1570,0] for i in range(48)]
+                for _ in range(63):
+                    spacing.retest(rule,1.57,None,settings=settings)
+                self.assertIsNone(spacing.probe)
+                spacing.retest(rule,1.57,None,settings=settings)
+                self.assertEqual(spacing.probe,expected)
+                self.assertEqual(spacing.working[-1],114)
+                self.assertEqual(spacing.rejected,114-distance)
+                if expected is not None:
+                    self.assertTrue(spacing.exploring)
+                    pace=spacing.seconds(rule,expected)
+                    spacing.reject(rule,pace,None,loss=pace)
+                    self.assertTrue(spacing.settled)
+                    self.assertEqual((spacing.working[-1],spacing.rejected),(114,expected))
 
     def test_profitable_exploration_with_a_miss_scales_only_while_room_remains(self):
         rule=rate_limits.policy("twexapi")

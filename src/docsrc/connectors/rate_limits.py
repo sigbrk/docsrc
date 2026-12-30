@@ -365,7 +365,10 @@ class _Spacing:
         self.close_gaps = [b for b in self.close_gaps if cutoff < b[0] <= now and abs(b[1] - gap) <= spread]
         self.close_gaps.append([now, gap, int(limited)])
         self.close_gaps = self.close_gaps[-settings["probe_samples"]:]
-        if not limited or not self.settled or self.eligible or self.margin >= rule.burst_steps:
+        # A failed jump can hold the entire untested range for a retest.
+        # Only a burst or a confirmed widening has already paid for jitter.
+        protected = self.margin if self.burst_bound is not None else 0
+        if not limited or not self.settled or self.eligible or protected >= rule.burst_steps:
             return 0
         count = len(self.close_gaps)
         throttles = sum(b[2] for b in self.close_gaps)
@@ -375,17 +378,23 @@ class _Spacing:
         # Require excess throttling both at nearby gaps and across the
         # health window. Use two binomial standard deviations as a noise
         # filter, not as a confidence guarantee for correlated requests.
-        p = settings["probe_pause_percent"] / 100
+        pause = settings["probe_pause_percent"] / 100
+        resume = settings["probe_resume_percent"] / 100
+        # When a trial has already failed and probing is on hold, compare
+        # a full trial of close gaps with the healthy rate. Both groups
+        # must still meet the pause threshold on throttles alone.
+        cautious = self.eligible is False and self.probe_windows > 1 and count >= rule.probe_successes
+        p = resume if cautious else pause
         for n, hits in ((count, throttles), (health["samples"], health["throttles"])):
-            if hits < n * p + 2 * sqrt(n * p * (1 - p)):
+            if hits < max(n * pause, n * p + 2 * sqrt(n * p * (1 - p))):
                 return 0
         # Budget a fraction of the missed slots above the healthy rate.
         # Spend at most one fine range, including any existing burst margin.
-        lost_ms = gap * (throttles / count - settings["probe_resume_percent"] / 100)
+        lost_ms = gap * (throttles / count - resume)
         steps = ceil(lost_ms / (rule.recovery_successes * rule.spacing_step_ms))
         # A confirmed adjustment leaves at least a full burst margin
         # below the new speed. Never stack another on the same bound.
-        return min(rule.fine_steps - self.margin, max(rule.burst_steps + 1, steps))
+        return min(rule.fine_steps - protected, max(rule.burst_steps + 1, steps))
 
     def confirm_wider(self, rule: Policy) -> None:
         self.rejected = self.working.pop()
@@ -458,8 +467,13 @@ class _Spacing:
             return False
         previous = self.seconds(rule, self.working[-1])
         budget = rule.probe_successes * (previous - interval) + self.baseline_loss
-        if self.misses and successes - self.misses[-1] < 2:
-            return False
+        if self.misses:
+            if successes - self.misses[-1] < 2:
+                return False
+            # Don't let a large theoretical saving buy a second early
+            # throttle when the new pace has little room for jitter.
+            if step > 1 and successes < rule.probe_successes // 2 and not self.has_room(rule, interval):
+                return False
         if (self.trial_loss + loss > budget + max(interval, rule.first_retry_seconds or 0)
                 or self.trial_loss + loss >= rule.max_probe_windows * budget):
             return False
@@ -490,6 +504,9 @@ class _Spacing:
             return 1
         # Aim to save one request slot over a full trial, on the fine grid.
         steps = ceil(interval * 1000 / (rule.probe_successes * rule.spacing_step_ms))
+        if self.margin:
+            # Split the untested gap and leave room above the rejection.
+            steps = min(steps, (self.margin + 1) // 2)
         return min(rule.fine_steps, steps, self.working[-1])
 
     def retest_goal(self, rule: Policy, interval: float, minutes: int | None, target: int | None = None) -> int:
@@ -502,8 +519,12 @@ class _Spacing:
 
     def earned_retest(self, rule: Policy, interval: float, settings: dict) -> bool:
         """Expire old trial costs only under sustained load with apparent headroom."""
-        if (not self.eligible or not self.has_room(rule, interval) or self.margin
+        if (not self.eligible or not self.has_room(rule, interval)
                 or self.burst_bound is not None or self.revisit_remaining):
+            return False
+        # Inside a failed jump require enough room for a burst margin
+        # on both sides of the midpoint.
+        if self.margin and self.margin + 1 < 2 * rule.burst_steps:
             return False
         # A cautious fallback needs a second window. Check both the recent
         # wire gaps and the cost of throttling over the whole steady run.
