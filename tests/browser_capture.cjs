@@ -2521,6 +2521,17 @@ async function assertArchiveHttpInspector(page,publication){
       await backendTabs.getByRole("button",{name:"FxTwitter",exact:true}).click();
       for(const field of ["Actual rate · 60 s","Average latency","Active workers","Concurrency status"])
         await card.getByText(field,{exact:true}).first().waitFor({timeout:4000});
+      const recoveryText=await page.evaluate(()=>{
+        const body=document.createElement("div");
+        backendRates(body,{id:"twexapi",rate:{workers:{starts_per_second:.05,starts_60s:3,
+          samples:6,latency_ms:4369,active:0,ceiling:32,reason:"provider_recovery",
+          recovery_cause:503,recovery_remaining:4},concurrency:1,configured_per_hour:10800,
+          effective_per_hour:10800}}, {});
+        return body.textContent;
+      });
+      assert.match(recoveryText,/0\.05 req\/s · 3 starts/);
+      assert.match(recoveryText,/6 samples/);
+      assert.match(recoveryText,/Provider 503 · 4 successful requests to recover/);
       const fxLimits=page.getByRole("dialog",{name:"FxTwitter archive quota"});
       const fxEdit=card.getByRole("button",{name:"Edit request limit"});
       await fxEdit.click();

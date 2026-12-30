@@ -32,6 +32,8 @@ class _Load:
         self.starts = deque()
         self.latencies = deque(maxlen=32)
         self.active = self.peak = self.completed = self.recovery = 0
+        self.generation = 0
+        self.recovery_cause = None
         self.width = None
         self.last = None
 
@@ -54,13 +56,14 @@ class _Load:
                   "learning" if len(self.latencies) < 4 else
                   "limited_demand" if target > width and self.peak < width else
                   "adjusting" if target != width else "latency")
-        return dict(active=self.active, starts_per_second=round(len(self.starts)/60, 3),
+        return dict(active=self.active, starts_60s=len(self.starts),
+                    recovery_remaining=self.recovery, recovery_cause=self.recovery_cause,
+                    starts_per_second=round(len(self.starts)/60, 3),
                     latency_ms=round(mean*1000) if mean is not None else None,
                     samples=len(self.latencies), ceiling=ceiling, automatic=width,
                     target=target, reason=reason, qps=qps)
 
     def finish(self, settings: dict, started: float, error: BaseException | None, duration: float | None):
-        self.active -= 1
         self.last = perf_counter()
         width = self.width or settings["automatic"]
         if error is not None:
@@ -68,6 +71,9 @@ class _Load:
             if isinstance(error, HTTPError) and error.code != 429 and error.code < 500:
                 return
             if isinstance(error, OSError):
+                # Only requests dispatched after this reduction can judge it.
+                self.generation += 1
+                self.recovery_cause = (error.code if isinstance(error, HTTPError) else "transport")
                 self.width = max(1, width // 2)
                 self.recovery = 8
                 self.completed = self.peak = 0
@@ -75,6 +81,8 @@ class _Load:
         self.latencies.append(self.last - started if duration is None else duration)
         self.completed += 1
         self.recovery = max(0, self.recovery - 1)
+        if not self.recovery:
+            self.recovery_cause = None
         if self.completed < 4:
             return
         target = self.target(settings["qps"])
@@ -95,6 +103,17 @@ _loads = defaultdict(_Load)
 _attempt = ContextVar("backend_attempt", default=None)
 
 
+def dispatched():
+    """Count transport starts, excluding slots rejected by the writer's final check."""
+    if (attempt := _attempt.get()) is not None:
+        with _lock:
+            load = attempt["load"]
+            started = perf_counter()
+            load.starts.append(started)
+            attempt.update(started=started, generation=load.generation)
+            load.peak = max(load.peak, load.active)
+
+
 def measured_latency(seconds: float):
     # Prefer transport timing over the whole slot, which includes writer work.
     if (attempt := _attempt.get()) is not None:
@@ -111,11 +130,8 @@ def failed(error: BaseException):
 def measure(state, provider, settings):
     with _lock:
         load = _loads[state, provider]
-        started = perf_counter()
-        load.starts.append(started)
         load.active += 1
-        load.peak = max(load.peak, load.active)
-    attempt = {}
+    attempt = {"load": load}
     token = _attempt.set(attempt)
     try:
         yield
@@ -125,7 +141,9 @@ def measure(state, provider, settings):
     finally:
         _attempt.reset(token)
         with _lock:
-            load.finish(settings, started, attempt.get("error"), attempt.get("duration"))
+            load.active -= 1
+            if attempt.get("generation") == load.generation:
+                load.finish(settings, attempt["started"], attempt.get("error"), attempt.get("duration"))
 
 
 def overrides(state, provider):

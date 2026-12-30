@@ -7038,14 +7038,18 @@ function backendRates(body,b,item){
   const auto=r.automatic,manual=r.overrides,w=r.workers;
   const fallback=twexFallback(auto,manual?.requests_per_hour,manual?.endpoints?.search);
   if(fallback)quietText(body,fallback+". Choose Edit request limit → Plan preset.").classList.add("warning-text");
-  const reason={manual:"Manual setting",provider_recovery:"Provider recovery",resource_ceiling:"Worker ceiling",
+  const reason={manual:"Manual setting",resource_ceiling:"Worker ceiling",
     limited_demand:"Spare capacity",adjusting:"Adjusting",learning:"Learning latency",latency:"Based on latency"};
+  const status=w?.reason==="provider_recovery"
+    ? (w.recovery_cause==="transport"?"Transport error":"Provider "+w.recovery_cause)+" · "+
+      plural(w.recovery_remaining,"successful request")+" to recover"
+    : w&&(reason[w.reason]||humanLabel(w.reason));
   connectorFacts(body,[
     ...(w?[
-      ["Actual rate · 60 s",Number(w.starts_per_second.toFixed(3))+" req/s"],
-      ["Average latency",w.latency_ms==null?"—":formatNumber(w.latency_ms)+" ms · "+plural(w.samples,"request")],
+      ["Actual rate · 60 s",Number(w.starts_per_second.toFixed(3))+" req/s · "+plural(w.starts_60s,"start")],
+      ["Average latency",w.latency_ms==null?"—":formatNumber(w.latency_ms)+" ms · "+plural(w.samples,"sample")],
       ["Active workers",w.active+" / "+r.concurrency],
-      ["Concurrency status",reason[w.reason]||humanLabel(w.reason)],
+      ["Concurrency status",status],
       ["Automatic worker ceiling",manual?.concurrency?"Manual override":String(w.ceiling)]
     ]:[]),
     [manual?.plan?"Selected plan":"Automatic rate",manual?.plan?humanLabel(manual.plan):auto?.requests_per_hour?rateText(auto.requests_per_hour):"—"],
@@ -7061,7 +7065,7 @@ function backendRates(body,b,item){
     ["Minimum request gap",r.interval_seconds?Number(r.interval_seconds.toFixed(2))+" s":"None"],
     ["Concurrent requests",r.concurrency+(manual?.concurrency?" · Manual":" · Auto")],
     ["Rate status",r.reason?humanLabel(r.reason):"Normal"],
-    ["Recovery",r.level?r.successes+" / "+r.recovery_successes+" successes":"—"],
+    ["Rate recovery",r.level?r.successes+" / "+r.recovery_successes+" successes":"—"],
     ["Next request",b.next_at>item.status_at?slotStamp(b.next_at):"Now"]]);
   if(b.id==="twitter"&&manual?.requests_per_hour<auto?.requests_per_hour)
     quietText(body,"This manual cap includes thread and post lookups. Set Hourly request limit to Auto for "+

@@ -345,6 +345,8 @@ def fetch(url: str, limit: int, allowed_host: str, *, content_type: str | tuple[
                 or isinstance(content_type, tuple) or cookie_header is not None
                 or not re.fullmatch(r"[!-~]{1,8192}", bearer or "")):
             raise ValueError("invalid authenticated API request")
+    from . import backend_rates
+    backend_rates.dispatched()
     if read := isolated_read.get():
         return read(url=url, limit=limit, allowed_host=allowed_host, content_type=content_type,
                     allow_redirects=allow_redirects, http_errors=http_errors, capture_error_json=capture_error_json,

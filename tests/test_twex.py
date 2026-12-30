@@ -8,6 +8,7 @@ from unittest.mock import patch
 from urllib.error import HTTPError
 
 from docsrc.acquisition import twex, pacing
+from docsrc.acquisition.network import fetch as network_fetch
 from docsrc.connectors import archive, rate_limits, twitter_coverage, twitter_freshness, twitter_schedule
 from docsrc.connectors.base import ScheduleDefinition
 from docsrc.connectors.scheduler import Scheduler, recover_interrupted_polls
@@ -534,6 +535,64 @@ class TwexTest(unittest.TestCase):
         self.assertEqual(rate_limits.live_gate(self.db,"twexapi",self.now),gate)
         self.assertEqual(archive.quota_view(self.db,"twexapi",self.now)["available_at"],gate)
 
+    def test_concurrent_failures_reduce_workers_once(self):
+        from contextlib import ExitStack
+        from docsrc.acquisition import backend_rates
+        for provider in ("twitter","twexapi"):
+            def workers():
+                return backend_rates.resolve(self.state,provider,dict(requests_per_hour=10800),{})["workers"]
+            def read(fail):
+                if fail:
+                    raise HTTPError("https://fixture.invalid",503,"",{},None)
+                return b"ok"
+            def dispatch(fail):
+                token=twex.network.isolated_read.set(lambda **kw:read(fail))
+                try:
+                    network_fetch("https://fixture.invalid/",100,"fixture.invalid")
+                finally:
+                    twex.network.isolated_read.reset(token)
+            with ExitStack() as stack:
+                for _ in range(5):
+                    stack.enter_context(backend_rates.measure(self.state,provider,workers()))
+                    try:
+                        dispatch(True)
+                    except HTTPError as exc:
+                        backend_rates.failed(exc)
+            self.assertEqual(workers()["automatic"],2)
+            self.assertEqual(workers()["starts_60s"],5)
+            self.assertEqual(workers()["recovery_cause"],503)
+            self.assertEqual(workers()["recovery_remaining"],8)
+            for _ in range(8):
+                with backend_rates.measure(self.state,provider,workers()):
+                    dispatch(False)
+            self.assertEqual(workers()["recovery_remaining"],0)
+            with self.assertRaises(HTTPError),backend_rates.measure(self.state,provider,workers()):
+                dispatch(True)
+            self.assertEqual(workers()["automatic"],1)
+
+    def test_start_window_is_independent_of_latency_samples(self):
+        from docsrc.acquisition import backend_rates
+        def rate():
+            return twex._rates(self.state)
+        with patch.object(backend_rates,"perf_counter",return_value=0.) as clock:
+            for start in (0,10,20,30,40,50):
+                clock.return_value=start
+                with pacing.request(self.state,"twexapi",rate):
+                    backend_rates.dispatched()
+                    backend_rates.measured_latency(4.369)
+            clock.return_value=80
+            metrics=rate()["workers"]
+            self.assertEqual((metrics["starts_60s"],metrics["starts_per_second"]),(3,.05))
+            self.assertEqual((metrics["samples"],metrics["latency_ms"]),(6,4369))
+
+    def test_worker_starts_exclude_cancelled_slots(self):
+        from docsrc.acquisition import backend_rates
+        def rate():
+            return twex._rates(self.state)
+        with self.assertRaises(rate_limits.Deferred),pacing.request(self.state,"twexapi",rate):
+            raise rate_limits.Deferred("later")
+        self.assertEqual(rate()["workers"]["starts_per_second"],0)
+
     def test_adaptive_workers_follow_demand_and_preserve_manual_limits(self):
         from docsrc.acquisition import backend_rates
         from docsrc.server.runtime import backend_workers
@@ -551,6 +610,7 @@ class TwexTest(unittest.TestCase):
                         ctx=Context()
                         slot=pacing.request(self.state,provider,rate)
                         ctx.run(slot.__enter__)
+                        ctx.run(backend_rates.dispatched)
                         stack.callback(ctx.run,slot.__exit__,None,None,None)
                     self.assertEqual(rate()["workers"]["active"],rate()["concurrency"])
                     clock.return_value+=delay
@@ -569,6 +629,7 @@ class TwexTest(unittest.TestCase):
                 for status in (503,429):
                     before=rate()["concurrency"]
                     with self.assertRaises(HTTPError),pacing.request(self.state,provider,rate):
+                        backend_rates.dispatched()
                         raise HTTPError("https://fixture.invalid",status,"",{},None)
                     self.assertLess(rate()["concurrency"],before)
                 for _ in range(24):
@@ -594,6 +655,7 @@ class TwexTest(unittest.TestCase):
             for _ in range(8):
                 with pacing.request(self.state,"twexapi",rate):
                     with pacing.request(self.state,"twexapi",rate):
+                        backend_rates.dispatched()
                         backend_rates.measured_latency(2)
                         clock.return_value+=5
             # Slow but serial demand should not cause expansion.
@@ -603,6 +665,7 @@ class TwexTest(unittest.TestCase):
             self.assertEqual(metrics["starts_per_second"],round(8/60,3))
             for status,expected in ((404,8),(503,4)):
                 with pacing.request(self.state,"twexapi",rate):
+                    backend_rates.dispatched()
                     backend_rates.failed(HTTPError("https://fixture.invalid",status,"",{},None))
                 self.assertEqual(rate()["concurrency"],expected)
                 self.assertEqual(rate()["workers"]["samples"],8)
