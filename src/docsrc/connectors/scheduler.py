@@ -3015,13 +3015,13 @@ class Scheduler:
 
         def finish(error):
             self._fence(lease,deadline=False)
-            rate_limits.observe(self.db,provider,self.clock(),lease.instance_id,error)
+            rate_limits.observe(self.db,provider,self.clock(),lease.instance_id,error,sample=sample)
 
         group=rate_limits.policy(provider).endpoint_group
         endpoint=group(url) if group else None
         with pacing.request(self.library.installation.state,provider,lambda: mutate(check),endpoint=endpoint,
                             activity=lease.live.transport if lease.live else None,
-                            on_defer=lambda delay:rate_limits.defer(self.clock(),delay,provider)):
+                            on_defer=lambda delay:rate_limits.defer(self.clock(),delay,provider)) as sample:
             mutate(lambda: check(reserve=True))
             try:
                 yield
@@ -3755,8 +3755,12 @@ class Scheduler:
         if prior.get("exhausted"):
             twex._update(state,next_check=_stamp(now+timedelta(days=1)))
         archive.live_attempt(self.db,"twexapi",now)
+        def balance():
+            # Account checks also share the scheduler's learned HTTP spacing.
+            with pacing.request(state,"twexapi",rate):
+                return twex.fetch(state,twex.BALANCE,twex.BALANCE_BYTES,twex.HOST)
         try:
-            yield IO(lambda:twex.fetch(state,twex.BALANCE,twex.BALANCE_BYTES,twex.HOST),deadline=time.monotonic()+60)
+            yield IO(balance,deadline=time.monotonic()+60)
         except (OSError,ProviderResponseError) as error:
             rate_limits.observe(self.db,"twexapi",self.clock(),None,error)
             detail=getattr(error,"twex_note",None) or "Could not read the TwexAPI balance. Check the key and retry."

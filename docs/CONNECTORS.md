@@ -15,7 +15,7 @@ All scheduled provider requests use the same backend policy for live discovery a
 
 **Telemetry** shows the configured hourly ceiling and the effective rate after pacing and backoff. The effective rate is a ceiling, with zero indicating a cooldown or exhausted budget. Actual traffic depends on demand and response time. Choose **Edit request limit** on the backend’s Telemetry tab to set the hourly ceiling, concurrent requests and any additional endpoint limits. **Scheduler → Edit archive quota** opens the same controls for historical backends. Each slider starts at Auto. **Use automatic limits** clears rate and concurrency overrides when saved and leaves the archive allocation unchanged. Overrides apply installation-wide and persist in `backend-rates.json` in the state directory. Existing custom hourly caps are retained. Changing a limit preserves charged attempts and outstanding cooldowns. The archive share restricts historical traffic within the combined hourly limit. A zero share leaves polling enabled.
 
-A 429 pauses only the affected backend. The scheduler respects Retry-After, TwexAPI retry hints and Reddit reset headers up to seven days. Consecutive throttles increase the delay exponentially. After the pause, requests resume with a longer minimum gap. Four consecutive successful requests reduce backoff by one level. TwexAPI approaches its configured rate in smaller steps after the first four successes at the final backoff level. Provider errors, cooldowns and rate adjustments survive restarts. Local processing of already acquired data spends no request budget.
+A 429 pauses only the affected backend. The scheduler respects Retry-After, TwexAPI retry hints and Reddit reset headers up to seven days. Consecutive throttles increase the delay exponentially. After the pause, requests resume with a longer minimum gap. Most backends reduce backoff by one level after four consecutive successes. TwexAPI uses queued work to learn a sustainable interval and remembers rejected speeds. Provider errors, cooldowns and rate adjustments survive restarts. Local processing of already acquired data spends no request budget.
 
 **Telemetry → Overview** keeps the combined progress ladder, source coverage and intake totals. The comparison shows request outcomes for the current UTC hour and the preceding 23 hourly buckets. Quota counters cover the installation for the current hour. A backend view shows its own chart, preceding seven-day baseline, latency, errors and up to 20 recent requests. The counters start when this instrumentation is installed. A fallback request is charged to its actual service. The first failure remains in the ladder and error history even when the fallback succeeds.
 
@@ -698,13 +698,27 @@ TwexAPI polling and historical archives reuse idle HTTPS connections for
 the same API key when the server supports it. Each request still takes a
 provider slot. A broken connection never causes a transparent retry.
 
-After a 429, **Rate recovery** shows successes toward the next speed increase.
-On Mini, the first cooldown is followed by a two-second gap. Four successes
-reduce the gap to 1.25 seconds, then 8, 16, 32 and 64 consecutive successes
-reduce it to 1.125, 1.0625, 1.03125 and finally 1 second. Other plans use the same
-proportions. A 429 during this ramp or within five minutes of reaching full
-speed doubles the success target at the last accepted step, up to 16 times
-the original target. The search limit still applies independently.
+**Telemetry → TwexAPI → Current spacing** shows the minimum time between
+account request starts in milliseconds. The actual gap can be longer when
+work is scarce, workers are busy or an endpoint has its own limit. **Spacing
+status** shows progress toward the next change. **Last working spacing**
+and **Rejected spacing** show the bounds of the search.
+
+After the first 429, Docsrc honors the cooldown and starts conservatively
+(two seconds on Mini). It uses normal requests from live polling and existing
+archives to find a working interval. Four successes allow a large step
+toward the rejected speed. Within 80 ms, it tests 5 ms reductions, requiring
+32 successes near each test interval before trying the next one. A 429
+returns the scheduler to the last working interval after cooldown. If that
+also fails, it falls back again. Consecutive rejections extend the cooldown.
+
+At **Learned**, Docsrc holds the fastest confirmed spacing one step above
+the rejected interval. For example, if 1,040 ms worked and 1,035 ms failed,
+it stays at 1,040 ms. Another 429 can move it to a slower interval. The
+scheduler keeps this history across restarts, balance checks and archive
+share changes while the configured hourly limit stays the same. Automatic
+worker counts and the separate advanced search limit still apply. Learning
+never sends extra requests or raises the configured rate.
 
 For a 429, open the failed result under **Telemetry → TwexAPI → Recent requests**.
 Dispatch times include the start of connection setup. The HTTP write gap

@@ -122,7 +122,7 @@ def transport():
         yield
         return
     if dispatch := attempt["dispatch"]:
-        attempt["gaps"] = dispatch()
+        attempt["gaps"].update(dispatch())
     dispatched()
     activity = attempt["activity"]
     with activity(attempt["provider"]) if activity else nullcontext():
@@ -158,10 +158,10 @@ def measure(state, provider, settings, dispatch=None, activity=None):
     with _lock:
         load = _loads[state, provider]
         load.active += 1
-    attempt = dict(load=load, provider=provider, dispatch=dispatch, activity=activity)
+    attempt = dict(load=load, provider=provider, dispatch=dispatch, activity=activity, gaps={})
     token = _attempt.set(attempt)
     try:
-        yield
+        yield attempt["gaps"]
     except BaseException as exc:
         attempt.setdefault("error", exc)
         raise

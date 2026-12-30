@@ -2479,6 +2479,17 @@ async function assertArchiveHttpInspector(page,publication){
           b.rate.automatic.reported_per_minute=999;
           b.next_at="2099-01-01T00:00:00Z";
           if(ready!==layout())throw Error("Rate fields shifted during backoff");
+          const fact=label=>[...panel.querySelectorAll("dt")].find(dt=>dt.innerText===label)?.nextElementSibling.innerText;
+          Object.assign(b.rate,{interval_seconds:1.035,level:0,successes:7,recovery_successes:32,
+            spacing:{status:"testing",working_seconds:1.04,rejected_seconds:1}});
+          if(ready!==layout()||fact("Current spacing")!==formatNumber(1035)+" ms"||
+             fact("Last working spacing")!==formatNumber(1040)+" ms"||fact("Spacing status")!=="Testing · 7 / 32 successes")
+            throw Error("Live spacing test missing or rounded");
+          Object.assign(b.rate,{interval_seconds:1.04,successes:0,
+            spacing:{status:"learned",working_seconds:1.04,rejected_seconds:1.035}});
+          if(ready!==layout()||fact("Current spacing")!==formatNumber(1040)+" ms"||
+             fact("Rejected spacing")!==formatNumber(1035)+" ms"||fact("Spacing status")!=="Learned")
+            throw Error("Learned spacing did not refresh");
         }finally{panel.remove();}
       });
       await page.goBack();

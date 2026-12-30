@@ -1546,6 +1546,7 @@ class ArchiveManager:
                             deadline=time.monotonic()+definition.budget.seconds if task.provider_request else None
                             live.step("archive_request" if task.provider_request else "archive_render")
                             work=task.work
+                            sample=None
                             if task.provider_request:
                                 def check():
                                     instant=self.clock()
@@ -1560,9 +1561,10 @@ class ArchiveManager:
                                         return rate
                                     return dict(rate,interval_seconds=rate["configured_interval_seconds"])
                                 def work():
+                                    nonlocal sample
                                     with request_slots.request(self.library.installation.state,provider,
                                                                lambda:mutate(check),endpoint=task.endpoint,activity=live.transport,
-                                                               on_defer=lambda delay:rate_limits.defer(self.clock(),delay)):
+                                                               on_defer=lambda delay:rate_limits.defer(self.clock(),delay)) as sample:
                                         mutate(check)
                                         return task.work()
                             result = yield IO(live.wrap(work),deadline=deadline,connector_generation=row["generation"],
@@ -1581,7 +1583,7 @@ class ArchiveManager:
                         except Exception as error:
                             provider_failure=task.provider_request
                             if provider_failure and self.matches(row,background=slot!=pipeline.HEAD):
-                                rate_limits.observe(self.db,provider,self.clock(),row["instance_id"],error)
+                                rate_limits.observe(self.db,provider,self.clock(),row["instance_id"],error,sample=sample)
                             raise
                         if result[0] in ("packet", "focal_packet"):
                             from docsrc.core.file_work import prepare_save
@@ -1592,7 +1594,8 @@ class ArchiveManager:
                         self.library.require_promotion_fence(scope)
                         if task.provider_request:
                             # A handled failure can return a fallback checkpoint.
-                            rate_limits.observe(self.db,provider,self.clock(),row["instance_id"],live.throttle or live.last_failure)
+                            rate_limits.observe(self.db,provider,self.clock(),row["instance_id"],
+                                                live.throttle or live.last_failure,sample=sample)
                         phase="processing"
                         if "updated_options" in row:
                             state["options"]=row["updated_options"]

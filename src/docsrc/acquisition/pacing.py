@@ -1,6 +1,7 @@
 """Installation-local request slots. Only I/O workers wait here."""
 from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
+from dataclasses import dataclass
 import fcntl
 from struct import Struct
 from tempfile import NamedTemporaryFile
@@ -9,6 +10,18 @@ import time
 from time import sleep
 
 from . import backend_rates
+
+
+@dataclass(frozen=True)
+class Sample:
+    """The admitted interval and transport measurements for this request."""
+    interval_seconds: float
+    gaps: dict
+
+    def near_interval(self) -> bool:
+        gap = self.gaps.get("write_gap_ms", self.gaps.get("dispatch_gap_ms"))
+        target = self.interval_seconds * 1000
+        return gap is not None and round(target) <= gap <= target * 1.1
 
 
 class _Slots:
@@ -178,8 +191,9 @@ def request(installation, service, interval, concurrency=1, *, endpoint=None, on
     try:
         def dispatch():
             return _space_dispatch(slots, group, rate, endpoint_gap, on_defer)
-        with backend_rates.measure(installation, service, workers, dispatch, activity) if workers else nullcontext():
-            yield
+        measurement = backend_rates.measure(installation, service, workers, dispatch, activity) if workers else nullcontext()
+        with measurement as gaps:
+            yield Sample(rate, gaps) if gaps is not None else None
     finally:
         send_limits.reset(limits_token)
         _active.reset(token)

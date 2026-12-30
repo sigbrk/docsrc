@@ -4,7 +4,7 @@ Only the writer changes counters. Rate state lives alongside the originating
 connector's runtime, with an installation-wide sequence per backend.
 """
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 import json
@@ -27,7 +27,8 @@ class Policy:
     max_retry: int = 300
     multiplier: int = 2
     recovery_successes: int = 4
-    recovery_steps: int = 0
+    spacing_step_ms: int = 0
+    probe_successes: int = 32
     legacy_hourly: int | None = None
     detect: Callable | None = None
     endpoint_group: Callable | None = None
@@ -38,7 +39,7 @@ DEFAULT = Policy()
 POLICIES = {
     "twitter": Policy(7200, 50, interval=.5, concurrency=4, initial_retry=300, max_retry=1800,
                       legacy_hourly=120),
-    "twexapi": Policy(3600 // twex.STARTER_GAP, 10, recovery_steps=4, detect=twex.detected_rates,
+    "twexapi": Policy(3600 // twex.STARTER_GAP, 10, spacing_step_ms=5, detect=twex.detected_rates,
                       endpoint_group=twex.endpoint_group),
     "substack": Policy(120, 10, initial_retry=300, max_retry=1800),
     "reddit": Policy(reset_hint=retry_reset_seconds),
@@ -228,46 +229,108 @@ def retry_delay(provider, error, now, level):
     return min(7*86400, max(delay, hint, retry_after_seconds(error, now), getattr(error,"retry_seconds",0)))
 
 
-def _recovery_goal(rule: Policy, state: dict) -> int:
-    if not rule.recovery_steps or state["level"] != 1:
-        return rule.recovery_successes
-    step = state.get("ramp", 0)
-    holds = state.get("holds", {}).get(str(step), 0)
-    return rule.recovery_successes * rule.multiplier ** (step + holds)
+@dataclass
+class _Spacing:
+    """A bracket above the configured minimum, in whole steps.
+
+    Keep successful probes in descending order so a later rejection can
+    undo even a previously accepted speed increase. The coarse search
+    shrinks the remaining range geometrically, bounding the history.
+    """
+    hourly: int
+    rejected: int = 0
+    throttles: int = 0
+    working: list[int] = field(default_factory=list)
+    probe: int | None = None
+
+    @property
+    def settled(self) -> bool:
+        return bool(self.working and self.working[-1] == self.rejected + 1)
+
+    def seconds(self, rule: Policy, steps: int) -> float:
+        return 3600 / self.hourly + steps * rule.spacing_step_ms / 1000
+
+    def reject(self, rule: Policy, interval: float) -> None:
+        self.throttles += 1
+        if self.probe is not None:
+            self.rejected = self.probe
+            self.probe = None
+        elif self.working:
+            self.rejected = self.working.pop()
+        else:
+            # The first exponential retry may itself be too fast. Keep it
+            # below the next probe even when it falls between grid points.
+            excess_us = round((interval - 3600 / self.hourly) * 1_000_000)
+            self.rejected = max(self.rejected, excess_us // (rule.spacing_step_ms * 1000))
+
+    def advance(self, rule: Policy, interval: float) -> None:
+        if not self.working:
+            # Establish a conservative upper bound after exponential backoff.
+            excess = (interval - 3600 / self.hourly) * 1000
+            self.working.append(max(self.rejected + 1, ceil(excess / rule.spacing_step_ms)))
+        elif self.probe is not None:
+            self.working.append(self.probe)
+        distance = self.working[-1] - self.rejected
+        if distance <= 1:
+            self.probe = None
+        elif distance <= 16:
+            self.probe = self.working[-1] - 1
+        else:
+            self.probe = self.rejected + ceil(distance / 4)
+
+    def view(self, rule: Policy) -> dict:
+        status = ("learned" if self.settled else "testing" if self.probe is not None else
+                  "restoring" if self.working else "backoff")
+        return dict(status=status, working_seconds=self.seconds(rule, self.working[-1]) if self.working else None,
+                    rejected_seconds=self.seconds(rule, self.rejected))
 
 
-def _throttled(rule: Policy, state: dict, now: datetime) -> None:
-    # A failed probe is a new throttle. Count consecutive failures during
-    # the slower exponential backoff separately from those probes.
-    if rule.recovery_steps:
-        step = state.pop("ramp", 0)
-        recovered = state.pop("recovered_at", None)
-        if recovered:
-            if now - datetime.fromisoformat(recovered) <= timedelta(seconds=rule.max_retry):
-                step = rule.recovery_steps + 1
-            else:
-                state.pop("holds", None)
-        if step:
-            # Double the required successes at the last stable rate only.
-            holds = state.setdefault("holds", {})
-            last = str(step - 1)
-            holds[last] = min(rule.recovery_steps, holds.get(last, 0) + 1)
-            state["level"] = 0
-    state.update(level=min(6, state["level"] + 1), successes=0)
+def _spacing(state: dict, hourly: int) -> _Spacing | None:
+    value = state.get("spacing")
+    if value and value["hourly"] == hourly:
+        return _Spacing(**value)
+    return None
 
 
-def _interval(rule, data, state, interval):
+def _recovery_goal(rule: Policy, spacing: _Spacing | None) -> int:
+    # Require more evidence before accepting each fine adjustment.
+    if spacing and spacing.probe is not None and spacing.working[-1] - spacing.probe == 1:
+        return rule.probe_successes
+    return rule.recovery_successes
+
+
+def _interval(rule, data, state, interval, spacing):
+    if spacing and spacing.working:
+        return spacing.seconds(rule, spacing.probe or spacing.working[-1])
     if not state["level"]:
         return interval
     base = max(interval, 3600 / data["requests_per_hour"])
-    factor = rule.multiplier ** state["level"]
-    if step := state.get("ramp"):
-        # Reduce the excess gap progressively, relative to the current plan.
-        factor = 1 + 1 / (rule.recovery_successes * rule.multiplier ** (step - 1))
-    return max(interval, min(rule.max_retry, base * factor))
+    gap = max(interval, min(rule.max_retry, base * rule.multiplier ** state["level"]))
+    if spacing:
+        gap = max(gap, spacing.seconds(rule, spacing.rejected + 1))
+    return gap
 
 
-def observe(db, provider, now, instance_id, error=None):
+def _recover(rule: Policy, state: dict, spacing: _Spacing | None, interval: float,
+             sample: pacing.Sample | None) -> None:
+    # Sparse polls and searches waiting on a separate endpoint limit don't
+    # demonstrate that a faster account-wide interval is sustainable.
+    if spacing and spacing.probe is not None and sample and not sample.near_interval():
+        return
+    state["successes"] += 1
+    if state["successes"] < _recovery_goal(rule, spacing):
+        return
+    state["successes"] = 0
+    if spacing:
+        # The first successful backoff interval brackets the search. Do
+        # not step down through any intervening levels that already failed.
+        state["level"] = 0
+        spacing.advance(rule, interval)
+    else:
+        state["level"] -= 1
+
+
+def observe(db, provider, now, instance_id, error=None, *, sample: pacing.Sample | None = None):
     """One outcome per attempted request, including failures recovered by fallback."""
     rule = policy(provider)
     state = _state(db, provider)
@@ -275,25 +338,39 @@ def observe(db, provider, now, instance_id, error=None):
     if not limited and not state["level"] and not rule.interval and not rule.detect:
         return
     data = quota(db, provider, now)
+    hourly = data["requests_per_hour"]
+    spacing = _spacing(state, hourly)
+    interval = _interval(rule, data, state, 3600 / hourly, spacing)
+    # An overlapping response may belong to an earlier test or a different
+    # plan. Always honor its cooldown, but don't judge the new speed by it.
+    current = not rule.spacing_step_ms or sample is None or sample.interval_seconds == interval
     if limited:
-        _throttled(rule, state, now)
-        delay = retry_delay(provider, error, now, state["level"])
+        if current:
+            if rule.spacing_step_ms:
+                spacing = spacing or _Spacing(hourly)
+                spacing.reject(rule, interval)
+            if not spacing or not spacing.working:
+                state["level"] = min(6, state["level"] + 1)
+            state["successes"] = 0
+        # Rolling back to a working interval must not shorten the cooldown
+        # if the provider rejects that interval on the very next request.
+        level = max(state["level"], spacing.throttles if spacing else 0)
+        delay = retry_delay(provider, error, now, level)
         error.backoff_seconds = delay
         until = stamp(now + timedelta(seconds=delay))
         data["pause_until"] = max(until, data["pause_until"] or until)
-    elif error is not None:
+    elif current and error is not None:
         state["successes"] = 0
-    elif state["level"] and not (rule.recovery_steps and (data["pause_until"] or "") > stamp(now)):
-        # A sibling can finish during cooldown. It never tested the new pace.
-        state["successes"] += 1
-        if state["successes"] >= _recovery_goal(rule, state):
-            state["successes"] = 0
-            if state["level"] == 1 and state.get("ramp", 0) < rule.recovery_steps:
-                state["ramp"] = state.get("ramp", 0) + 1
-            else:
-                state["level"] -= 1
-                if state.pop("ramp", None):
-                    state["recovered_at"] = stamp(now)
+    elif current and not (rule.spacing_step_ms and (data["pause_until"] or "") > stamp(now)):
+        if spacing:
+            spacing.throttles = 0
+        if state["level"] or (spacing and not spacing.settled):
+            _recover(rule, state, spacing, interval, sample)
+    if rule.spacing_step_ms:
+        for key in ("ramp", "holds", "recovered_at", "spacing"):
+            state.pop(key, None)
+        if spacing:
+            state["spacing"] = asdict(spacing)
     state["finished"] = stamp(now)
     with db:
         if limited:
@@ -308,7 +385,8 @@ def limits(db, provider, now):
     state = _state(db,provider)
     rule = policy(provider)
     current = stamp(now)
-    interval = _interval(rule,data,state,config["interval_seconds"])
+    spacing = _spacing(state, data["requests_per_hour"])
+    interval = _interval(rule,data,state,config["interval_seconds"],spacing)
     pause = data["pause_until"]
     blocked = pause if pause and pause > current else None
     reason = "cooldown" if blocked else None
@@ -340,7 +418,8 @@ def limits(db, provider, now):
                 automatic=config["automatic"], overrides=config["overrides"], endpoints=config["endpoints"],
                 endpoint_next_at=endpoint_next_at, attempts=data["live_attempts"]+data["archive_attempts"],
                 reason=reason or ("adaptive_backoff" if state["level"] else None),
-                level=state["level"], successes=state["successes"], recovery_successes=_recovery_goal(rule, state),
+                level=state["level"], successes=state["successes"], recovery_successes=_recovery_goal(rule, spacing),
+                spacing=spacing.view(rule) if spacing else None,
                 next_at=gate, blocked_until=blocked, pause_until=pause if pause and pause>current else None)
 
 

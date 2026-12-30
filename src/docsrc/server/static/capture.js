@@ -7056,6 +7056,9 @@ function backendRates(body,b,item){
   const r=b.rate;
   if(!r)return;
   const auto=r.automatic,manual=r.overrides,w=r.workers;
+  const twex=b.id==="twexapi",spacing=r.spacing;
+  const milliseconds=seconds=>seconds==null?"—":formatNumber(seconds*1000)+" ms";
+  const learning=spacing&&spacing.status!=="learned";
   const fallback=twexFallback(auto,manual?.requests_per_hour,manual?.endpoints?.search);
   if(fallback)quietText(body,fallback+". Choose Edit request limit → Plan preset.").classList.add("warning-text");
   const reason={manual:"Manual setting",resource_ceiling:"Worker ceiling",
@@ -7082,10 +7085,16 @@ function backendRates(body,b,item){
       ["Next "+name+" slot",r.endpoint_next_at?.[name]>item.status_at?slotStamp(r.endpoint_next_at[name]):"Now"]]),
     ...(!b.quota?[["Requests this hour",formatNumber(r.attempts)]]:[]),
     ["Configured page gap",r.page_gap_seconds?Number(r.page_gap_seconds.toFixed(3))+" s":"—"],
-    ["Minimum request gap",r.interval_seconds?Number(r.interval_seconds.toFixed(2))+" s":"None"],
+    twex?["Current spacing",milliseconds(r.interval_seconds)]:
+      ["Minimum request gap",r.interval_seconds?Number(r.interval_seconds.toFixed(2))+" s":"None"],
     ["Concurrent requests",r.concurrency+(manual?.concurrency?" · Manual":" · Auto")],
     ["Rate status",r.reason==="cooldown"&&r.pause_until?"Cooldown until "+pollTime(r.pause_until):r.reason?humanLabel(r.reason):"Normal"],
-    ["Rate recovery",r.level?r.successes+" / "+r.recovery_successes+" successes":"—"],
+    ...(twex?[
+      ["Spacing status",humanLabel(spacing?.status||(r.level?"backoff":"configured"))+
+        (learning||r.level?" · "+r.successes+" / "+r.recovery_successes+" successes":"")],
+      ["Last working spacing",milliseconds(spacing?.working_seconds)],
+      ["Rejected spacing",milliseconds(spacing?.rejected_seconds)]
+    ]:[["Rate recovery",r.level?r.successes+" / "+r.recovery_successes+" successes":"—"]]),
     ["Next request",b.next_at>item.status_at?slotStamp(b.next_at):"Now"]]);
   if(b.id==="twitter"&&manual?.requests_per_hour<auto?.requests_per_hour)
     quietText(body,"This manual cap includes thread and post lookups. Set Hourly request limit to Auto for "+
