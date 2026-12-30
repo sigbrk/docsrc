@@ -384,7 +384,7 @@ with open_installation(Path(sys.argv[1])) as (install,db):
             self.assertEqual(manual["rate"]["concurrency"],1)
             self.assertEqual(manual["available_at"],archive.stamp(NOW+timedelta(seconds=30)))
 
-    def test_fx_eight_workers_and_ten_pages_are_opt_in(self):
+    def test_fx_manual_workers_and_ten_pages_are_opt_in(self):
         with open_installation(self.root) as (i,db):
             s=self.scheduler(Library(i,db))
             item=self.configure(s,archive_buffer_pages=10)
@@ -392,7 +392,7 @@ with open_installation(Path(sys.argv[1])) as (install,db):
             archive.set_quota(db,"twitter",NOW,None,50,concurrency=8)
             self.assertEqual(archive.quota_view(db,"twitter",NOW)["rate"]["concurrency"],8)
             with self.assertRaises(ValueError):
-                archive.set_quota(db,"twitter",NOW,None,50,concurrency=9)
+                archive.set_quota(db,"twitter",NOW,None,50,concurrency=65)
 
     def test_archive_borrows_only_elapsed_unused_live_slots(self):
         with open_installation(self.root) as (i,db):

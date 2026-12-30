@@ -3,13 +3,13 @@ Normative adapter contract. See [design](DESIGN.md).
 
 ## 1. Connector scheduling and optional adapters
 
-Each backend gets its own pool of up to four recurring poll workers, or up to eight for FxTwitter and TwexAPI. A backend supporting archive lookahead also has one worker restricted to listing evidence while the poll workers are occupied. All workers share the backend’s request slots. A watch-list adapter with several services declares `backends` (stable service IDs and display names), `backend_hosts` (request hosts mapped to service IDs), and `backend_selector(config, installation)` (returns a function of account and schedule state). Use `backend_aliases` for settings whose public values differ from service IDs. Archive steps specify their actual service in `quota_provider`. A dynamic backend registers a `Policy.detect` callback returning hourly capacity, concurrency and optional endpoint ceilings. Map live request URLs with `Policy.endpoint_group` and use the same group in `HistoricalStep.endpoint`. Each backend schedules live and historical work independently. Live polling gets the first turn and history gets regular turns during sustained catch-up. Requests can overlap across backends, including within a single watch list. One SQLite writer serializes reservations, receipts and checkpoints.
+Each backend gets its own pool of up to four recurring poll workers, or up to 64 for FxTwitter and TwexAPI. The service starts threads on demand. A backend supporting archive lookahead also has one worker restricted to listing evidence while the poll workers are occupied. All workers share the backend’s request slots. A watch-list adapter with several services declares `backends` (stable service IDs and display names), `backend_hosts` (request hosts mapped to service IDs), and `backend_selector(config, installation)` (returns a function of account and schedule state). Use `backend_aliases` for settings whose public values differ from service IDs. Archive steps specify their actual service in `quota_provider`. A dynamic backend registers a `Policy.detect` callback returning hourly capacity, concurrency and optional endpoint ceilings. Map live request URLs with `Policy.endpoint_group` and use the same group in `HistoricalStep.endpoint`. Each backend schedules live and historical work independently. Live polling gets the first turn and history gets regular turns during sustained catch-up. Requests can overlap across backends, including within a single watch list. One SQLite writer serializes reservations, receipts and checkpoints.
 
 History adapters can opt into same-source concurrency with `prepare_lookup(state, entry, backend)` and `accept_lookup(state, entry, result, failure)`. Prepare an independent read using a private copy of the entry. The writer matches the result to the original listing occurrence by request ID. Only ordered processing at the front of the queue can settle an item, advance the active page, or perform admission and Save. An adapter with page lookahead also declares `prefetch_backend` and supplies `prefetch(state)`. Only one continuation request can own the page cursor at a time.
 
 ### Shared request scheduling
 
-All scheduled provider requests use the same backend policy for live discovery and supported history jobs. Each backend has its own concurrency limit, UTC hourly counter, minimum spacing and cooldown across collections. Manual polls also respect these limits. The default limit for RSS, YouTube, Reddit and PubMed is 3,600 requests/hour. PubMed waits at least 350 ms between requests. Substack defaults to 120 requests/hour. FxTwitter defaults to 7,200 requests/hour with at least half a second between starts, four concurrent requests and a separate profile page gap. The former automatic 120/hour quota upgrades on use. Explicit overrides saved in the rate editor remain in effect. TwexAPI starts at 720 requests/hour and adjusts to the account plan on a successful balance check. These are local safety settings. Source polling intervals and the FxTwitter timeline gap can further reduce traffic.
+All scheduled provider requests use the same backend policy for live discovery and supported history jobs. Each backend has its own concurrency limit, UTC hourly counter, minimum spacing and cooldown across collections. Manual polls also respect these limits. The default limit for RSS, YouTube, Reddit and PubMed is 3,600 requests/hour. PubMed waits at least 350 ms between requests. Substack defaults to 120 requests/hour. FxTwitter defaults to 7,200 requests/hour with at least half a second between starts, automatic concurrency and a separate profile page gap. The former automatic 120/hour quota upgrades on use. Explicit overrides saved in the rate editor remain in effect. TwexAPI starts at 720 requests/hour and adjusts to the account plan on a successful balance check. These are local safety settings. Source polling intervals and the FxTwitter timeline gap can further reduce traffic.
 
 **Telemetry** shows the configured hourly ceiling and the effective rate after pacing and backoff. The effective rate is a ceiling, with zero indicating a cooldown or exhausted budget. Actual traffic depends on demand and response time. Choose **Edit request limit** on the backend’s Telemetry tab to set the hourly ceiling, concurrent requests and any additional endpoint limits. **Scheduler → Edit archive quota** opens the same controls for historical backends. Each slider starts at Auto. **Use automatic limits** clears rate and concurrency overrides when saved and leaves the archive allocation unchanged. Overrides apply installation-wide and persist in `backend-rates.json` in the state directory. Existing custom hourly caps are retained. Changing a limit preserves charged attempts and outstanding cooldowns. The archive share restricts historical traffic within the combined hourly limit. A zero share leaves polling enabled.
 
@@ -489,7 +489,7 @@ The service can fetch threads and statuses for different posts from the same
 author concurrently. Each post follows its own chain of parent requests in order.
 **Telemetry → Edit request limit → Concurrent requests** bounds the work across
 all authors on that backend. Setting it to one serializes that backend.
-FxTwitter defaults to four workers and a 50% hourly archive allocation.
+FxTwitter defaults to automatic concurrency and a 50% hourly archive allocation.
 Under contention at least nine out of ten FxTwitter turns go to live polls.
 Explicit quota overrides remain in effect. On the author card, **Historical
 archive** shows posts settled and provider requests reserved over the last
@@ -650,12 +650,31 @@ TwexAPI and choose **Save**. Presets set manual overrides for the request
 rate, search ceiling and concurrency. The archive allocation stays unchanged.
 Choose **Automatic** to follow balance checks again.
 
-Request spacing is measured between starts. Starter has one in-flight request.
-Mini allows two independent requests to overlap, with starts at least one
-second apart. Automatic concurrency allows 1.5 seconds per request at the
-detected rate, rounded up to at most eight in flight. Basic and Standard
-allow eight simultaneous requests with starts at least 200 ms apart.
-Saved manual settings still apply. Pages in a cursor chain still run in order.
+**Telemetry → FxTwitter or TwexAPI → Edit request limit** controls each
+backend across all collections. Leave **Concurrent requests** on Auto to adapt.
+**Automatic worker ceiling** defaults to 32 per backend and can be raised to 64.
+The service reserves a finite number of scheduling slots per backend to bound
+thread and provider subprocess use. A manual concurrency value overrides
+the automatic ceiling. Saved values, including concurrency set by a plan
+preset, stay fixed until changed. Choosing **Use automatic limits** clears
+manual rates and concurrency while retaining the resource ceiling and archive share.
+
+Automatic mode starts with 1.5 seconds of overlap at the configured start rate,
+subject to provider pacing. After four successful requests, it targets the
+request rate times mean latency plus 20% headroom, rounded up. Every four
+successes it adjusts by one worker, growing only if all slots were used.
+A transport failure, HTTP 429 or server error halves the automatic width.
+Eight successful requests are required before it can grow again.
+Rate limits, cooldowns, live priority and ordered page checkpoints still apply.
+For example, Basic and Standard initially allow eight simultaneous requests
+with starts at least 200 ms apart. At two seconds average latency, sustained
+demand can raise that to twelve without changing request spacing.
+
+The backend's **Telemetry** tab shows starts per second over the last minute,
+average latency of up to 32 successful requests, occupied request slots
+against current concurrency and the reason for the current setting.
+These measurements reset after five idle minutes or a service restart.
+Running archives use the current settings without a checkpoint change.
 The search limit applies across live reconciliation and historical date ranges.
 Ordinary pages can use available capacity while search waits. History receives
 10% by default plus elapsed unused live slots. At Starter rates this gives

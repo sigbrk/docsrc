@@ -2519,6 +2519,8 @@ async function assertArchiveHttpInspector(page,publication){
       });
       await providerView(card,"telemetry");
       await backendTabs.getByRole("button",{name:"FxTwitter",exact:true}).click();
+      for(const field of ["Actual rate · 60 s","Average latency","Active workers","Concurrency status"])
+        await card.getByText(field,{exact:true}).first().waitFor({timeout:4000});
       const fxLimits=page.getByRole("dialog",{name:"FxTwitter archive quota"});
       const fxEdit=card.getByRole("button",{name:"Edit request limit"});
       await fxEdit.click();
@@ -2539,7 +2541,12 @@ async function assertArchiveHttpInspector(page,publication){
       await editLimits.click();
       const plan=limits.getByLabel("Plan preset");
       assert.equal(await plan.inputValue(),"auto");
+      const ceiling=limits.getByRole("slider",{name:"Automatic worker ceiling"});
+      await ceiling.press("End");
+      await ceiling.press("ArrowLeft");
+      assert.equal(await ceiling.getAttribute("aria-valuetext"),"48");
       await plan.selectOption("mini");
+      assert.ok(await ceiling.isDisabled());
       const allocation=limits.getByRole("slider",{name:"Archive allocation"});
       await allocation.press("Home");
       for(let i=0;i<9;i++)await allocation.press("ArrowRight");
@@ -2552,6 +2559,7 @@ async function assertArchiveHttpInspector(page,publication){
       await card.getByText(/^720\/h · 0.2\/s · Manual$/).waitFor();
       await editLimits.click();
       assert.equal(await plan.inputValue(),"mini");
+      assert.equal(await ceiling.getAttribute("aria-valuetext"),"48");
       assert.equal(await allocation.getAttribute("aria-valuetext"),"33%");
       await limits.getByRole("button",{name:"Use automatic limits"}).click();
       for(const label of ["Hourly request limit","Concurrent requests","Search request limit"]){
@@ -2561,7 +2569,7 @@ async function assertArchiveHttpInspector(page,publication){
       }
       await limits.getByRole("button",{name:"Save",exact:true}).click();
       await limits.waitFor({state:"hidden"});
-      await card.getByText("8 · Manual",{exact:true}).waitFor();
+      await card.getByText("64 · Manual",{exact:true}).waitFor();
       await editLimits.click();
       await limits.getByRole("button",{name:"Use automatic limits"}).click();
       await limits.getByRole("button",{name:"Save",exact:true}).click();

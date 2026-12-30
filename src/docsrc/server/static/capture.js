@@ -3681,8 +3681,13 @@ function editArchiveQuota(q,label,pollOnly=false){
   const rateSlider=(label,current,defaultValue)=>limitSlider(label,rates,current,
     v=>v==null?"Auto · "+rateText(defaultValue):rateText(v));
   const capacity=rateSlider("Hourly request limit",manual.requests_per_hour,auto.requests_per_hour);
-  const parallel=limitSlider("Concurrent requests",["twitter","twexapi"].includes(q.provider)?[1,2,3,4,5,6,7,8]:[1,2,3,4],manual.concurrency,
+  const workers=q.rate.workers;
+  const widths=workers?[1,2,3,4,5,6,7,8,12,16,24,32,48,workers.maximum,...presets.map(p=>p.values[1])]:[1,2,3,4];
+  const parallel=limitSlider("Concurrent requests",widths,manual.concurrency,
     v=>v==null?"Auto · "+auto.concurrency:String(v));
+  const ceiling=workers&&limitSlider("Automatic worker ceiling",widths,manual.worker_ceiling,
+    v=>v==null?"Default · "+workers.default_ceiling:String(v));
+  if(ceiling)help(ceiling.input,"Limits automatic concurrency across live and archive requests. A manual Concurrent requests value takes precedence.");
   const endpoints=Object.entries(auto.endpoints||{}).map(([name,value])=>
     [name,rateSlider(humanLabel(name)+" request limit",manual.endpoints?.[name],value)]);
   const share=pollOnly?{read:()=>0}:choiceSlider(form,"Archive allocation",[0,1,2,5,10,15,20,25,30,33,40,50,75,100],q.share_percent,v=>v+"%");
@@ -3691,12 +3696,14 @@ function editArchiveQuota(q,label,pollOnly=false){
   const update=()=>{
     if(preset)preset.value=controls.every(s=>s.read()==null)?"auto":
       presets.find(p=>p.values.every((v,i)=>v===controls[i].read()))?.key||"";
+    if(ceiling)ceiling.input.disabled=parallel.read()!=null;
     const hourly=capacity.read()??auto.requests_per_hour;
     const effective=q.rate.dynamic?hourly:Math.min(hourly,q.provider_pacing_limit??hourly);
     const notes=[];
     if(!pollOnly)notes.push(formatNumber(Math.floor(effective*share.read()/100))+" allocated archive requests per hour");
-    if(share.read()>=50)notes.push("Live and archive requests alternate when both are ready");
-    else if(share.read()>0)notes.push("About 1 in "+Number((100/share.read()).toFixed(1))+" request starts goes to archival when both are ready");
+    const contested=Math.min(q.contested_max_percent??100,share.read());
+    if(contested>=50)notes.push("Live and archive requests alternate when both are ready");
+    else if(share.read()>0)notes.push("About 1 in "+Number((100/contested).toFixed(1))+" request starts goes to archival when both are ready");
     if(effective<hourly)notes.push("Provider pacing limits capacity to "+formatNumber(effective)+"/h");
     if((q.rate.dynamic&&hourly>auto.requests_per_hour)||endpoints.some(([name,s])=>s.read()>auto.endpoints[name]))
       notes.push("Above the automatic rate. Check your plan to avoid throttling.");
@@ -3727,7 +3734,7 @@ function editArchiveQuota(q,label,pollOnly=false){
     save.disabled=true;error.textContent="";
     try{
       await call("/api/v2/connectors/archive-quota",{provider:q.provider,requests_per_hour:capacity.read(),share_percent:share.read(),
-        concurrency:parallel.read(),endpoints:Object.fromEntries(endpoints.map(([name,s])=>[name,s.read()]))});
+        concurrency:parallel.read(),worker_ceiling:ceiling?.read(),endpoints:Object.fromEntries(endpoints.map(([name,s])=>[name,s.read()]))});
       dialog.close();await refreshConnectors();
     }catch(e){error.textContent=actionFailure("Save archive quota",e,{subject:{title:connectorProviderName(q.provider)},area:"Connectors"});save.disabled=false;}
   };
@@ -7020,8 +7027,17 @@ function syncLivePolls(items){
 function backendRates(body,b,item){
   const r=b.rate;
   if(!r)return;
-  const auto=r.automatic,manual=r.overrides;
+  const auto=r.automatic,manual=r.overrides,w=r.workers;
+  const reason={manual:"Manual setting",provider_recovery:"Provider recovery",resource_ceiling:"Worker ceiling",
+    limited_demand:"Spare capacity",adjusting:"Adjusting",learning:"Learning latency",latency:"Based on latency"};
   connectorFacts(body,[
+    ...(w?[
+      ["Actual rate · 60 s",Number(w.starts_per_second.toFixed(3))+" req/s"],
+      ["Average latency",w.latency_ms==null?"—":formatNumber(w.latency_ms)+" ms · "+plural(w.samples,"request")],
+      ["Active workers",w.active+" / "+r.concurrency],
+      ["Concurrency status",reason[w.reason]||humanLabel(w.reason)],
+      ["Automatic worker ceiling",manual?.concurrency?"Manual override":String(w.ceiling)]
+    ]:[]),
     ["Automatic rate",auto?.requests_per_hour?rateText(auto.requests_per_hour):"—"],
     ...(b.id==="twexapi"||auto&&"tier" in auto?[["Detected plan",auto?.tier?humanLabel(auto.tier):manual?.requests_per_hour?"Unknown · Manual limits":"Unknown · Starter defaults"],
       ["Reported limit",auto?.reported_per_minute?formatNumber(auto.reported_per_minute)+"/min":"—"]]:[]),

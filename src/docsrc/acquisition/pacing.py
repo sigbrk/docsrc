@@ -5,6 +5,8 @@ from threading import Condition, Lock
 import time
 from time import sleep
 
+from . import backend_rates
+
 
 class _Slots:
     def __init__(self):
@@ -63,10 +65,12 @@ def request(installation, service, interval, concurrency=1, *, endpoint=None, on
                 _wait(delay, on_defer)
         with slots.gate:
             start_spacing = False
+            workers = None
             while True:
                 rate = interval() if callable(interval) else interval
                 if isinstance(rate, dict):
                     start_spacing = rate.get("start_spacing", False)
+                    workers = rate.get("workers")
                     concurrency = rate["concurrency"]
                     rate = rate["interval_seconds"]
                 if slots.running < concurrency:
@@ -81,7 +85,8 @@ def request(installation, service, interval, concurrency=1, *, endpoint=None, on
             slots.running += 1
     token = _active.set(key)
     try:
-        yield
+        with backend_rates.measure(installation, service, workers) if workers else nullcontext():
+            yield
     finally:
         _active.reset(token)
         with slots.gate:

@@ -37,14 +37,8 @@ TIERS = {"starter": (.2, .1), "mini": (1, .2), "lite": (3, .5), "basic": (5, 1),
 STARTER_GAP = 5
 
 
-def _concurrency(hourly):
-    # Allow up to 1.5 seconds of overlapping work at the detected start rate.
-    # The shared provider and endpoint gates still pace every request.
-    return min(backend_rates.MAX_WORKERS, ceil(1.5 * hourly / 3600))
-
-
 PLAN_RATES = {
-    name: dict(requests_per_hour=int(qps*3600), concurrency=_concurrency(qps*3600),
+    name: dict(requests_per_hour=int(qps*3600), concurrency=backend_rates.initial_width(qps),
                endpoints={"search": int(search*3600)})
     for name,(qps,search) in TIERS.items()
 }
@@ -59,7 +53,7 @@ def detected_rates(state):
     if rpm:
         hourly = min(hourly, rpm * 60)
     return dict(tier=tier, reported_per_minute=rpm, requests_per_hour=hourly,
-                concurrency=_concurrency(hourly), start_spacing=True, presets=PLAN_RATES,
+                concurrency=backend_rates.initial_width(hourly / 3600), start_spacing=True, presets=PLAN_RATES,
                 endpoints={"search": int(search * 3600)})
 
 

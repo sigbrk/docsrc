@@ -357,6 +357,7 @@ class ArchiveQuotaInput(Strict):
     provider: str=Field(pattern=r"^[a-z][a-z0-9_]{0,62}$")
     requests_per_hour: int | None=Field(ge=1,le=MAX_HOURLY)
     concurrency: int | None=Field(default=None,ge=1,le=MAX_WORKERS)
+    worker_ceiling: int | None=Field(default=None,ge=1,le=MAX_WORKERS)
     endpoints: dict[str,int | None] | None=None
     share_percent: int=Field(ge=0,le=100)
 
@@ -1395,7 +1396,7 @@ class Handler(BaseHTTPRequestHandler):
             scheduler._owner(actor,collection)
             m=self._model(ArchiveQuotaInput)
             self._json(200,archive.set_quota(lib.db,m.provider,scheduler.clock(),m.requests_per_hour,m.share_percent,
-                                               concurrency=m.concurrency,endpoints=m.endpoints))
+                                               concurrency=m.concurrency,endpoints=m.endpoints,worker_ceiling=m.worker_ceiling))
             return
         if path=="/api/v2/connectors" and not post:
             from docsrc.core.source_directory import source_choices, endpoint_profiles

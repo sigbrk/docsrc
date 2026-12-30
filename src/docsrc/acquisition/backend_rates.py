@@ -1,13 +1,21 @@
 """Installation-local rate overrides shared by the writer and acquisition workers."""
+from collections import defaultdict, deque
+from contextlib import contextmanager
+from contextvars import ContextVar
 import json
+from math import ceil
 import os
 from threading import RLock
+from time import perf_counter
+from urllib.error import HTTPError
 from uuid import uuid4
 
 from docsrc.core.commands import IntegrityError
 from docsrc.core.filesystem import fsync_dir, read_regular, write_new
 
-MAX_WORKERS = 8
+MAX_WORKERS = 64
+DEFAULT_CEILING = 32
+ADAPTIVE = ("twitter", "twexapi")
 MAX_HOURLY = 72_000
 _FILE = "backend-rates.json"
 _lock = RLock()
@@ -15,7 +23,109 @@ _cache = {}
 
 
 def worker_limit(provider: str) -> int:
-    return MAX_WORKERS if provider in ("twitter", "twexapi") else 4
+    return MAX_WORKERS if provider in ADAPTIVE else 4
+
+
+class _Load:
+    """Process-local observations. Never hold this lock while waiting for a slot."""
+    def __init__(self):
+        self.starts = deque()
+        self.latencies = deque(maxlen=32)
+        self.active = self.peak = self.completed = self.recovery = 0
+        self.width = None
+        self.last = None
+
+    def target(self, qps: float) -> int:
+        if len(self.latencies) < 4:
+            return initial_width(qps)
+        return max(1, ceil(1.2 * qps * sum(self.latencies) / len(self.latencies)))
+
+    def snapshot(self, qps: float, ceiling: int, manual: int | None) -> dict:
+        now = perf_counter()
+        while self.starts and self.starts[0] <= now - 60:
+            self.starts.popleft()
+        if not self.active and self.last is not None and now - self.last > 300:
+            self.__init__()
+        mean = sum(self.latencies) / len(self.latencies) if self.latencies else None
+        target = self.target(qps)
+        width = min(ceiling, self.width or target)
+        reason = ("manual" if manual else "provider_recovery" if self.recovery else
+                  "resource_ceiling" if target > ceiling and width == ceiling else
+                  "learning" if len(self.latencies) < 4 else
+                  "limited_demand" if target > width and self.peak < width else
+                  "adjusting" if target != width else "latency")
+        return dict(active=self.active, starts_per_second=round(len(self.starts)/60, 3),
+                    latency_ms=round(mean*1000) if mean is not None else None,
+                    samples=len(self.latencies), ceiling=ceiling, automatic=width,
+                    target=target, reason=reason, qps=qps)
+
+    def finish(self, settings: dict, started: float, error: BaseException | None, duration: float | None):
+        self.active -= 1
+        self.last = perf_counter()
+        width = self.width or settings["automatic"]
+        if error is not None:
+            # Missing/private posts are not evidence of provider overload.
+            if isinstance(error, HTTPError) and error.code != 429 and error.code < 500:
+                return
+            if isinstance(error, OSError):
+                self.width = max(1, width // 2)
+                self.recovery = 8
+                self.completed = self.peak = 0
+            return
+        self.latencies.append(self.last - started if duration is None else duration)
+        self.completed += 1
+        self.recovery = max(0, self.recovery - 1)
+        if self.completed < 4:
+            return
+        target = self.target(settings["qps"])
+        if target < width:
+            width -= 1
+        elif target > width and self.peak >= width and not self.recovery:
+            width += 1
+        self.width = min(width, settings["ceiling"])
+        self.completed = 0
+        self.peak = self.active
+
+
+def initial_width(qps: float) -> int:
+    return min(MAX_WORKERS, max(1, ceil(1.5 * qps)))
+
+
+_loads = defaultdict(_Load)
+_attempt = ContextVar("backend_attempt", default=None)
+
+
+def measured_latency(seconds: float):
+    # Prefer transport timing over the whole slot, which includes writer work.
+    if (attempt := _attempt.get()) is not None:
+        attempt["duration"] = seconds
+
+
+def failed(error: BaseException):
+    # The adapter may handle a failed response and return a fallback plan.
+    if (attempt := _attempt.get()) is not None:
+        attempt["error"] = error
+
+
+@contextmanager
+def measure(state, provider, settings):
+    with _lock:
+        load = _loads[state, provider]
+        started = perf_counter()
+        load.starts.append(started)
+        load.active += 1
+        load.peak = max(load.peak, load.active)
+    attempt = {}
+    token = _attempt.set(attempt)
+    try:
+        yield
+    except BaseException as exc:
+        attempt.setdefault("error", exc)
+        raise
+    finally:
+        _attempt.reset(token)
+        with _lock:
+            load.finish(settings, started, attempt.get("error"), attempt.get("duration"))
 
 
 def overrides(state, provider):
@@ -46,13 +156,22 @@ def save(state, provider, settings):
             tmp.unlink(missing_ok=True)
 
 
-def resolve(state, provider, defaults, manual=None):
+def resolve(state, provider, defaults, manual=None, *, minimum_gap=0):
     """Resolve a provider's detected limits and optional per-endpoint ceilings."""
     if manual is None:
         manual = overrides(state, provider)
     hourly = manual.get("requests_per_hour") or defaults["requests_per_hour"]
     width = manual.get("concurrency") or defaults.get("concurrency", 1)
+    extra = {}
+    if provider in ADAPTIVE:
+        ceiling = manual.get("worker_ceiling") or DEFAULT_CEILING
+        qps = 1 / max(3600 / hourly, minimum_gap)
+        with _lock:
+            workers = _loads[state, provider].snapshot(qps, ceiling, manual.get("concurrency"))
+        width = manual.get("concurrency") or workers["automatic"]
+        defaults = dict(defaults, concurrency=workers["automatic"])
+        extra["workers"] = dict(workers, maximum=MAX_WORKERS, default_ceiling=DEFAULT_CEILING)
     endpoints = {name: min(hourly, manual.get("endpoints", {}).get(name) or limit)
                  for name, limit in defaults.get("endpoints", {}).items()}
     return dict(requests_per_hour=hourly, concurrency=width, endpoints=endpoints,
-                automatic=defaults, overrides=manual, start_spacing=defaults.get("start_spacing", False))
+                automatic=defaults, overrides=manual, **extra, start_spacing=defaults.get("start_spacing", False))

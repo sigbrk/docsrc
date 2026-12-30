@@ -534,6 +534,82 @@ class TwexTest(unittest.TestCase):
         self.assertEqual(rate_limits.live_gate(self.db,"twexapi",self.now),gate)
         self.assertEqual(archive.quota_view(self.db,"twexapi",self.now)["available_at"],gate)
 
+    def test_adaptive_workers_follow_demand_and_preserve_manual_limits(self):
+        from docsrc.acquisition import backend_rates
+        from docsrc.server.runtime import backend_workers
+        from contextlib import ExitStack
+        from contextvars import Context
+        self.configure()
+        for provider,hourly in [("twitter",7200),("twexapi",18000)]:
+            self.assertIn(47,backend_workers(provider))
+            archive.set_quota(self.db,provider,self.now,hourly,50,worker_ceiling=12)
+            def rate():
+                return rate_limits.limits(self.db,provider,self.now)
+            def batch(delay):
+                with ExitStack() as stack:
+                    for _ in range(rate()["concurrency"]):
+                        ctx=Context()
+                        slot=pacing.request(self.state,provider,rate)
+                        ctx.run(slot.__enter__)
+                        stack.callback(ctx.run,slot.__exit__,None,None,None)
+                    self.assertEqual(rate()["workers"]["active"],rate()["concurrency"])
+                    clock.return_value+=delay
+            with patch.object(backend_rates,"perf_counter",return_value=0.) as clock:
+                start=rate()["concurrency"]
+                batch(6)
+                batch(6)
+                self.assertGreater(rate()["concurrency"],start)
+                for _ in range(10):
+                    batch(6)
+                self.assertEqual(rate()["concurrency"],12)
+                self.assertEqual(rate()["workers"]["reason"],"resource_ceiling")
+                self.assertEqual(rate()["workers"]["latency_ms"],6000)
+                self.assertGreater(rate()["workers"]["starts_per_second"],0)
+                self.assertEqual(rate()["workers"]["active"],0)
+                for status in (503,429):
+                    before=rate()["concurrency"]
+                    with self.assertRaises(HTTPError),pacing.request(self.state,provider,rate):
+                        raise HTTPError("https://fixture.invalid",status,"",{},None)
+                    self.assertLess(rate()["concurrency"],before)
+                for _ in range(24):
+                    batch(.1)
+                self.assertLess(rate()["concurrency"],start)
+                self.assertTrue(rate()["start_spacing"])  # single automatic slot still uses start-to-start pacing
+                archive.set_quota(self.db,provider,self.now,hourly,50,concurrency=16,worker_ceiling=4)
+                backend_rates._cache.clear()
+                batch(4)
+                self.assertEqual(rate()["concurrency"],16)
+                self.assertEqual(rate()["workers"]["reason"],"manual")
+                self.assertEqual(rate()["workers"]["ceiling"],4)
+                clock.return_value+=61
+                self.assertEqual(rate()["workers"]["starts_per_second"],0)
+
+    def test_adaptive_uses_transport_duration_and_handles_fallback_once(self):
+        from docsrc.acquisition import backend_rates
+        self.configure()
+        twex._update(self.state,tier="basic")
+        def rate():
+            return rate_limits.limits(self.db,"twexapi",self.now)
+        with patch.object(backend_rates,"perf_counter",return_value=10.) as clock:
+            for _ in range(8):
+                with pacing.request(self.state,"twexapi",rate):
+                    with pacing.request(self.state,"twexapi",rate):
+                        backend_rates.measured_latency(2)
+                        clock.return_value+=5
+            # Slow but serial demand should not cause expansion.
+            self.assertEqual(rate()["concurrency"],8)
+            metrics=rate()["workers"]
+            self.assertEqual((metrics["samples"],metrics["latency_ms"],metrics["target"]),(8,2000,12))
+            self.assertEqual(metrics["starts_per_second"],round(8/60,3))
+            for status,expected in ((404,8),(503,4)):
+                with pacing.request(self.state,"twexapi",rate):
+                    backend_rates.failed(HTTPError("https://fixture.invalid",status,"",{},None))
+                self.assertEqual(rate()["concurrency"],expected)
+                self.assertEqual(rate()["workers"]["samples"],8)
+            clock.return_value+=301
+            self.assertEqual(rate()["workers"]["samples"],0)
+            self.assertEqual(rate()["concurrency"],8)
+
     def test_balance_changes_pacing_without_resetting_usage(self):
         self.configure()
         self.assertTrue(archive.reserve(self.db,"twexapi",self.now))
@@ -584,7 +660,7 @@ class TwexTest(unittest.TestCase):
         self.assertEqual(rate["blocked_until"],archive.stamp(self.now+timedelta(seconds=180)))
         self.assertEqual(rate["effective_per_hour"],0)
         self.assertEqual(rate["level"],1)
-        for args in [dict(concurrency=9),dict(endpoints={"bad":100}),dict(endpoints={"search":0})]:
+        for args in [dict(concurrency=65),dict(endpoints={"bad":100}),dict(endpoints={"search":0})]:
             with self.assertRaises(ValueError):
                 archive.set_quota(self.db,"twexapi",self.now,None,20,**args)
 

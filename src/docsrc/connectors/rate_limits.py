@@ -80,7 +80,11 @@ def configuration(db, provider, manual=None, *, stored=None):
                 stored = row[0] if row else rule.requests_per_hour
             if stored not in (rule.requests_per_hour, rule.legacy_hourly):
                 manual = dict(manual, requests_per_hour=stored)
-    rate = backend_rates.resolve(state, provider, defaults, manual)
+    rate = backend_rates.resolve(state, provider, defaults, manual, minimum_gap=rule.interval)
+    if provider == "twitter" and not manual.get("concurrency"):
+        # Shrinking to one automatic worker must not add response latency
+        # to the gap between starts. Manual serial pacing stays unchanged.
+        rate["start_spacing"] = True
     rate["dynamic"] = bool(rule.detect)
     rate["interval_seconds"] = max(rule.interval, 3600 / rate["requests_per_hour"] if rule.detect else 0)
     return rate
@@ -168,7 +172,7 @@ def _record(db, provider, instance_id, state):
         WHERE instance_id=?""", ('$.rate_limits."' + provider + '"',json.dumps(state),instance_id))
 
 
-def _turn_increment(provider,share):
+def turn_increment(provider,share):
     # Fx's high lookup allowance must not take half the scarce live
     # profile turns. At saturation retain the original 9:1 priority.
     return min(share,10 if provider=="twitter" else 50)
@@ -183,7 +187,7 @@ def archive_turn(db, provider, now, *, data=None):
         return False
     state = _state(db, provider)
     return (state.get("archive_share") == share and
-            state.get("archive_weight", 0) >= 100 - _turn_increment(provider,share))
+            state.get("archive_weight", 0) >= 100 - turn_increment(provider,share))
 
 
 def note_start(db, provider, instance_id, now, endpoint, *, archive=False, share=0):
@@ -199,7 +203,7 @@ def note_start(db, provider, instance_id, now, endpoint, *, archive=False, share
             state["archive_share"] = share
             # A high hourly allowance can use idle capacity, but history
             # never preempts two live requests in a row under contention.
-            increment = _turn_increment(provider,share)
+            increment = turn_increment(provider,share)
             cost = 100 - increment
             if archive:
                 weight = max(0, weight - cost)
@@ -283,7 +287,7 @@ def limits(db, provider, now):
     effective = min(configured,3600/interval) if interval else configured
     return dict(configured_per_hour=configured, effective_per_hour=0 if blocked else round(effective,2),
                 interval_seconds=interval, configured_interval_seconds=config["interval_seconds"], concurrency=config["concurrency"],
-                start_spacing=config["start_spacing"],
+                start_spacing=config["start_spacing"], workers=config.get("workers"),
                 automatic=config["automatic"], overrides=config["overrides"], endpoints=config["endpoints"],
                 endpoint_next_at=endpoint_next_at, attempts=data["live_attempts"]+data["archive_attempts"],
                 reason=reason or ("adaptive_backoff" if state["level"] else None),

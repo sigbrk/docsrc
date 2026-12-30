@@ -14,6 +14,7 @@ from urllib.error import HTTPError
 from urllib.parse import urlsplit
 from uuid import uuid4
 
+from docsrc.acquisition import backend_rates
 from docsrc.acquisition.network import Redirect, failure_detail
 from docsrc.acquisition.provider_read import request_observer
 from docsrc.core.models import fingerprint
@@ -301,6 +302,7 @@ class LivePoll:
         try:
             yield
         except HTTPError as exc:
+            backend_rates.failed(exc)
             if exc.code==429:
                 self.throttle=exc
             response = self._diagnostic(exc)
@@ -312,6 +314,7 @@ class LivePoll:
             self._response(entry, started, redirected=True)
             raise
         except Exception as exc:
+            backend_rates.failed(exc)
             detail = failure_detail(exc) if isinstance(exc, (OSError, ValueError)) else "Request failed"
             response = self._diagnostic(exc)
             if response:
@@ -335,6 +338,7 @@ class LivePoll:
     def api_error(self, error: HTTPError):
         # The transport succeeded. Annotate that exact request with the
         # provider's embedded status without inventing a second HTTP call.
+        backend_rates.failed(error)
         if error.code==429:
             self.throttle=error
         response = self._diagnostic(error)
@@ -394,7 +398,9 @@ class LivePoll:
             if self.id not in self.owner.active or self.steps.get(slot) is not entry:
                 return
             self.last_failure = dict(response_id=response["id"], at=response["at"]) if response else None
+            elapsed = time.monotonic()-started
+            backend_rates.measured_latency(elapsed)
             self.steps[slot] = dict(entry, ended_at=self.owner.now(),
-                duration_ms=round((time.monotonic()-started)*1000), **fields)
+                duration_ms=round(elapsed*1000), **fields)
             attempt = self._attempt(self.steps[slot])
         self.mutate(lambda: self.owner.persist(self.key, response, attempt))

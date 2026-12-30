@@ -341,7 +341,8 @@ def quota_view(db, provider, now, *, endpoint=None, idle_slot=False):
     available,reason=max(delays,key=lambda delay:(delay[0],delay[1]=="hourly_cutoff"))
     if not limit:
         reason="allocation_too_small" if data["share_percent"] else "allocation_disabled"
-    return {**data, "rate": config, "archive_limit": limit, "effective_requests_per_hour": capacity,
+    return {**data, "rate": config, "contested_max_percent": rate_limits.turn_increment(provider,100),
+            "archive_limit": limit, "effective_requests_per_hour": capacity,
             "provider_pacing_limit": pacing_capacity, "available_at": available, "wait_reason":reason}
 
 
@@ -369,11 +370,13 @@ def pacing_changed(db, provider, old_limit, now):
     wake_waiters(db,provider,now)
 
 
-def set_quota(db, provider, now, requests_per_hour, share_percent, *, concurrency=None, endpoints=None):
+def set_quota(db, provider, now, requests_per_hour, share_percent, *, concurrency=None, endpoints=None, worker_ceiling=None):
     def valid(value, maximum):
         return value is None or type(value) is int and 1 <= value <= maximum
     if (provider not in backend_lanes() or (provider not in QUOTA_PROVIDERS and share_percent)
             or not valid(requests_per_hour, backend_rates.MAX_HOURLY)
+            or (worker_ceiling is not None and (provider not in backend_rates.ADAPTIVE
+                or not valid(worker_ceiling, backend_rates.MAX_WORKERS)))
             or not valid(concurrency, backend_rates.worker_limit(provider))
             or type(share_percent) is not int or not 0 <= share_percent <= 100):
         raise ValueError("Invalid request capacity, concurrency or archive share.")
@@ -383,6 +386,8 @@ def set_quota(db, provider, now, requests_per_hour, share_percent, *, concurrenc
             k not in allowed or not valid(v, backend_rates.MAX_HOURLY) for k,v in endpoints.items())):
         raise ValueError("Invalid endpoint limit.")
     manual = dict(requests_per_hour=requests_per_hour, concurrency=concurrency, endpoints=endpoints or {})
+    if worker_ceiling is not None:
+        manual["worker_ceiling"] = worker_ceiling
     config = rate_limits.configuration(db, provider, manual)
     hourly = config["requests_per_hour"]
     capacity = hourly if config["dynamic"] else min(hourly, old["provider_pacing_limit"])
