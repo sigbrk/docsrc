@@ -1237,9 +1237,17 @@ const desk=(()=>{
         kind==="twitter"?sourceEndpointName(twitterEndpoint(s)):connectorHandle(s)||s.endpoint],
       ["Status",s=>s.queued_addition?"Queued":s.protected?"Protected":s.error_code?"Failed":s.pending_batch?"Pending":!s.enabled||!item.enabled?"Paused":
         s.backend_active||item.progress?.account===s.author_url&&["discovering","admitting"].includes(item.progress.phase)?"Polling":s.overdue_seconds>0?"Live poll overdue":s.live_status==="initial_backfill"?"Initial backfill":"Enabled"],
+      ...(kind==="twitter"?[
+        ["Freshness",s=>freshnessInfo(s).label],
+        ["Tier",s=>xPollTier(s)],
+      ]:[]),
+      ["Latest post",s=>s.discovery?.latest_published_at],
       ["Last live check",s=>s.live_checked_at],
       ["Next live poll",s=>s.live_due_at],
-      ["Latest post",s=>s.discovery?.latest_published_at],
+      ...(kind==="twitter"?[
+        ["Next freshness check",s=>s.configured_backend!=="twexapi"&&!s.queued_addition&&!s.protected&&
+          (s.error_code||s.freshness?.status==="suspected")?nextTwexVerification(item,s):null],
+      ]:[]),
       ["Historical coverage",historySummary],
       ["Discovered",s=>s.intake_progress?.discovered??s.acceptance?.discovered],
       ["Accepted",s=>s.acceptance?.discovered?s.acceptance.accepted/s.acceptance.discovered:null],
@@ -1248,11 +1256,6 @@ const desk=(()=>{
       ["Failures",s=>s.failure_count],
       ["Routing",s=>humanLabel(sourceRouting(s,item).mode||"")],
     ];
-    if(kind==="twitter")columns.splice(2,0,
-      ["Freshness",s=>freshnessInfo(s).label],
-      ["Next freshness check",s=>s.configured_backend!=="twexapi"&&!s.queued_addition&&!s.protected&&
-        (s.error_code||s.freshness?.status==="suspected")?nextTwexVerification(item,s):null],
-      ["Tier",s=>xPollTier(s)]);
     if(item.backend_telemetry?.length>1){
       const label=id=>id==="adaptive"?"Adaptive":item.backend_telemetry.find(b=>b.id===id)?.label||"—";
       columns.splice(2,0,["Backend",s=>label(s.configured_backend)+(s.backend_override?" · override":" · default")],

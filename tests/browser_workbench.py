@@ -1476,6 +1476,11 @@ def check_next_freshness(page, origin):
     expect(table.locator("tbody tr")).to_have_count(3)
     heading = table.get_by_role("columnheader",name="Next freshness check",exact=True)
     expect(heading).to_be_visible()
+    headers = table.locator("thead .table-sort").all_text_contents()
+    tier = headers.index("Tier")
+    assert headers[tier:tier+5] == [
+        "Tier","Latest post","Last live check","Next live poll","Next freshness check"
+    ], headers
     index = heading.evaluate("th => th.cellIndex + 1")
     cells = table.locator(f"tbody td:nth-child({index})")
     def cell(author):
