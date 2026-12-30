@@ -2555,7 +2555,7 @@ async function assertArchiveHttpInspector(page,publication){
       });
       await providerView(card,"telemetry");
       await backendTabs.getByRole("button",{name:"FxTwitter",exact:true}).click();
-      for(const field of ["Actual rate · 60 s","Average latency","Active workers","Concurrency status"])
+      for(const field of ["Actual rate · 60 s","Average latency","Active workers","Concurrency status","Current spacing","Spacing status"])
         await card.getByText(field,{exact:true}).first().waitFor({timeout:4000});
       const recoveryText=await page.evaluate(()=>{
         const body=document.createElement("div");
@@ -2571,6 +2571,10 @@ async function assertArchiveHttpInspector(page,publication){
       const fxLimits=page.getByRole("dialog",{name:"FxTwitter archive quota"});
       const fxEdit=card.getByRole("button",{name:"Edit request limit"});
       await fxEdit.click();
+      const fxProbe=fxLimits.getByRole("slider",{name:"Faster spacing test"});
+      assert.equal(await fxProbe.getAttribute("aria-valuetext"),"Default · 8 min");
+      assert.equal(await fxLimits.getByRole("slider",{name:"First 429 cooldown"}).count(),0);
+      await fxProbe.press("End");
       const fxHourly=fxLimits.getByRole("slider",{name:"Hourly request limit"});
       await fxHourly.press("Home");
       for(let i=0;i<8;i++)await fxHourly.press("ArrowRight");
@@ -2578,7 +2582,9 @@ async function assertArchiveHttpInspector(page,publication){
       await fxLimits.getByRole("button",{name:"Save",exact:true}).click();
       await card.getByText(/This manual cap includes thread/).waitFor({timeout:4000});
       await fxEdit.click();
+      assert.equal(await fxProbe.getAttribute("aria-valuetext"),"240 min");
       await fxLimits.getByRole("button",{name:"Use automatic limits"}).click();
+      assert.equal(await fxProbe.getAttribute("aria-valuetext"),"Default · 8 min");
       assert.match(await fxHourly.getAttribute("aria-valuetext"),/^Auto · 7,?200/);
       await fxLimits.getByRole("button",{name:"Save",exact:true}).click();
       await card.getByText(/7,?200\/h .*Auto/).first().waitFor({timeout:4000});
@@ -2591,7 +2597,7 @@ async function assertArchiveHttpInspector(page,publication){
       const firstRetry=limits.getByRole("slider",{name:"First 429 cooldown"});
       const probe=limits.getByRole("slider",{name:"Faster spacing test"});
       assert.equal(await firstRetry.getAttribute("aria-valuetext"),"Default · 1 s");
-      assert.equal(await probe.getAttribute("aria-valuetext"),"Default · 30 min");
+      assert.equal(await probe.getAttribute("aria-valuetext"),"Default · 8 min");
       await firstRetry.press("ArrowRight");
       await firstRetry.press("ArrowRight");
       await probe.press("End");
@@ -2628,7 +2634,7 @@ async function assertArchiveHttpInspector(page,publication){
       assert.equal(await allocation.getAttribute("aria-valuetext"),"33%");
       await limits.getByRole("button",{name:"Use automatic limits"}).click();
       assert.equal(await firstRetry.getAttribute("aria-valuetext"),"Default · 1 s");
-      assert.equal(await probe.getAttribute("aria-valuetext"),"Default · 30 min");
+      assert.equal(await probe.getAttribute("aria-valuetext"),"Default · 8 min");
       for(const label of ["Hourly request limit","Concurrent requests","Search request limit"]){
         const slider=limits.getByRole("slider",{name:label});
         assert.match(await slider.getAttribute("aria-valuetext"),/^Auto/);

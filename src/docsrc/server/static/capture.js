@@ -3699,7 +3699,7 @@ function editArchiveQuota(q,label,pollOnly=false){
   if(firstRetry)help(firstRetry.input,"Wait after one throttle. A longer provider instruction takes priority. Repeated throttles increase the wait to 10 seconds and then double it.");
   const probe=auto.probe_minutes&&limitSlider("Faster spacing test",[1,2,4,8,15,30,60,120,240],manual.probe_minutes,
     v=>v==null?"Default · "+auto.probe_minutes+" min":v+" min");
-  if(probe)help(probe.input,"After this much successful traffic at the learned pace, try 5 ms faster using queued requests. A failed test doubles the wait up to eight times the setting.");
+  if(probe)help(probe.input,"After this much successful traffic at the learned pace, try 5 ms faster with queued requests. Success opens 20–40 ms steps. A failed retest doubles the waiting period up to eight times the setting.");
   const share=pollOnly?{read:()=>0}:choiceSlider(form,"Archive allocation",[0,1,2,5,10,15,20,25,30,33,40,50,75,100],q.share_percent,v=>v+"%");
   const summary=quietText(form,"");
   const controls=[capacity,...endpoints.map(([,slider])=>slider)];
@@ -7063,7 +7063,7 @@ function backendRates(body,b,item){
   const r=b.rate;
   if(!r)return;
   const auto=r.automatic,manual=r.overrides,w=r.workers;
-  const twex=b.id==="twexapi",spacing=r.spacing;
+  const adaptive=!!auto?.probe_minutes,spacing=r.spacing;
   const milliseconds=seconds=>seconds==null?"—":formatNumber(seconds*1000)+" ms";
   const learning=spacing&&spacing.status!=="learned";
   const fallback=twexFallback(auto,manual?.requests_per_hour,manual?.endpoints?.search);
@@ -7092,11 +7092,11 @@ function backendRates(body,b,item){
       ["Next "+name+" slot",r.endpoint_next_at?.[name]>item.status_at?slotStamp(r.endpoint_next_at[name]):"Now"]]),
     ...(!b.quota?[["Requests this hour",formatNumber(r.attempts)]]:[]),
     ["Configured page gap",r.page_gap_seconds?Number(r.page_gap_seconds.toFixed(3))+" s":"—"],
-    twex?["Current spacing",milliseconds(r.interval_seconds)]:
+    adaptive?["Current spacing",milliseconds(r.interval_seconds)]:
       ["Minimum request gap",r.interval_seconds?Number(r.interval_seconds.toFixed(2))+" s":"None"],
     ["Concurrent requests",r.concurrency+(manual?.concurrency?" · Manual":" · Auto")],
     ["Rate status",r.reason==="cooldown"&&r.pause_until?"Cooldown until "+pollTime(r.pause_until):r.reason?humanLabel(r.reason):"Normal"],
-    ...(twex?[
+    ...(adaptive?[
       ["Spacing status",humanLabel(spacing?.status||(r.level?"backoff":"configured"))+
         (learning||r.level?" · "+r.successes+" / "+r.recovery_successes+" successes":"")],
       ["Last working spacing",milliseconds(spacing?.working_seconds)],

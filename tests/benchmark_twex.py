@@ -1,8 +1,9 @@
-"""Offline TwexAPI Mini pacing benchmark. Run with python tests/benchmark_twex.py.
+"""Offline provider pacing benchmark. Run with python tests/benchmark_twex.py.
+Use --compare for all fixed API backends, --help for paired run settings.
 
 Exercise the real writer, reservations and rate observer on a disposable
 installation. Only time and the provider are simulated. No API key is used.
-The most variable cold start and the 4% noise runs use six paired seeds.
+Comparison runs default to four paired seeds, one simulated hour each.
 The gap column counts rejections due to arrivals being too close together
 after excluding independently injected rejections.
 Compare revisions with this same script and the desired src on PYTHONPATH.
@@ -66,10 +67,12 @@ LATENCIES_MS = (860, 1250, 1040, 1470, 1330, 2070, 1460, 1170, 610, 790,
                 870, 1590, 1910, 1210, 940, 1480, 3400, 1700, 980, 870)
 
 
-def loaded(chance: float, *, faster=False, minutes=120, seed=0, jitter_ms=0) -> float:
+def loaded(chance: float, *, faster=False, minutes=120, seed=0, jitter_ms=0,
+           provider="twexapi", learned_ms=1300, minimum_ms=1300, latencies=LATENCIES_MS,
+           report=True):
     """Simulate overlapping reads, including responses arriving out of order.
 
-    Start at a previously learned 1.3 s. Reject faster arrivals and inject
+    Start at a learned interval or at the configured rate. Reject faster arrivals and inject
     independent 429s. In the faster case the lower bound falls by 20 ms
     after 20 minutes. Only the request path is measured, without Save costs.
     """
@@ -77,11 +80,15 @@ def loaded(chance: float, *, faster=False, minutes=120, seed=0, jitter_ms=0) -> 
     case.setUp()
     try:
         instance = case.configure(enabled=False)["id"]
-        archive.set_quota(case.db, "twexapi", NOW, None, 50, plan="mini")
-        with case.db:
-            state = rate_limits._state(case.db, "twexapi")
-            state["spacing"] = dict(hourly=3600, rejected=59, working=[200, 88, 66, 65, 64, 63, 62, 61, 60])
-            rate_limits._record(case.db, "twexapi", instance, state)
+        if provider == "twexapi":
+            archive.set_quota(case.db, provider, NOW, None, 50, plan="mini")
+            if learned_ms:
+                steps = (learned_ms - 1000) // 5
+                with case.db:
+                    state = rate_limits._state(case.db, provider)
+                    state["spacing"] = dict(hourly=3600, rejected=steps-1,
+                                            working=[200, steps+28, *range(steps+6, steps-1, -1)])
+                    rate_limits._record(case.db, provider, instance, state)
         def clock():
             return (case.now - NOW).total_seconds()
 
@@ -94,28 +101,31 @@ def loaded(chance: float, *, faster=False, minutes=120, seed=0, jitter_ms=0) -> 
         active = []
         good = limited = recent = count = 0
         while True:
-            rate = rate_limits.limits(case.db, "twexapi", case.now)
+            rate = rate_limits.limits(case.db, provider, case.now)
             start = datetime.fromisoformat(rate["next_at"])
             if active and (len(active) >= rate["concurrency"] or active[0][0] <= start or start >= stop):
                 case.now, _, context, slot, sample, error = heappop(active)
                 if error:
                     context.run(backend_rates.failed, error)
                 context.run(slot.__exit__, None, None, None)
-                rate_limits.observe(case.db, "twexapi", case.now, instance, error, sample=sample)
+                rate_limits.observe(case.db, provider, case.now, instance, error, sample=sample)
                 continue
             if start >= stop:
                 break
             case.now = start
-            if not archive.reserve(case.db, "twexapi", start, instance):
-                raise AssertionError("unexpected archive deferral")
+            if provider == "twexapi":
+                if not archive.reserve(case.db, provider, start, instance):
+                    raise AssertionError("unexpected archive deferral")
+            else:
+                archive.live_attempt(case.db, provider, start, instance, track_window=False, lookup=True)
             context = Context()
-            slot = pacing.request(case.state, "twexapi", rate)
+            slot = pacing.request(case.state, provider, rate)
             sample = context.run(slot.__enter__)
             context.run(backend_rates.dispatched)
             if sent:
                 context.run(backend_rates.measured_write, {"write_gap_ms": round((start - sent).total_seconds()*1000)})
             sent = start
-            minimum = 1280 if faster and clock() >= 1200 else 1300
+            minimum = minimum_ms - 20 if faster and clock() >= 1200 else minimum_ms
             error = None
             # Vary one-way delay within the observed round trip. A later
             # write can arrive too close to a previously delayed request.
@@ -130,8 +140,10 @@ def loaded(chance: float, *, faster=False, minutes=120, seed=0, jitter_ms=0) -> 
                 good += 1
                 recent += stop - start <= timedelta(minutes=10)
             count += 1
-            end = start + timedelta(milliseconds=latency.choice(LATENCIES_MS))
+            end = start + timedelta(milliseconds=latency.choice(latencies))
             heappush(active, (end, count, context, slot, sample, error))
+        if not report:
+            return good, limited, compressed, round(rate['interval_seconds']*1000)
         print(f"{chance:5.1%} {str(faster):6} {jitter_ms:6} {seed:4} {good:5} {limited:4} {compressed:4} {good/minutes:6.2f} "
               f"{recent/10:6.2f} {rate['interval_seconds']*1000:8.2f}", flush=True)
         return good / minutes
@@ -139,7 +151,47 @@ def loaded(chance: float, *, faster=False, minutes=120, seed=0, jitter_ms=0) -> 
         case.doCleanups()
 
 
+# Representative sensitivity tests, not provider guarantees. The Fx latency
+# mix includes the 5.3 s delays seen on slow profile requests. The remaining
+# feed/API timings are synthetic. All cases use saturated queues.
+FX_LATENCIES_MS = (590, 800, 970, 1100, 1300, 1550, 1920, 2600, 3800, 5300)
+CASES = {
+    "mini-recover": ("twexapi", 1580, 1300, LATENCIES_MS),
+    "mini-steady": ("twexapi", 1300, 1300, LATENCIES_MS),
+    "fx-lookup": ("twitter", 0, 500, FX_LATENCIES_MS),
+    "fx-headroom": ("twitter", 0, 0, FX_LATENCIES_MS),
+    "pubmed": ("pubmed", 0, 350, (280, 310, 450, 670, 820, 1150)),
+    "reddit": ("reddit", 0, 0, (390, 640, 910, 1190, 1450, 2600)),
+    "youtube": ("youtube", 0, 0, (380, 580, 810, 1190, 1600, 2350)),
+}
+
+
+def compare(name: str, chance: float, minutes: int, seeds: int, jitter_ms: int):
+    provider, learned, floor, delays = CASES[name]
+    results = [loaded(chance, provider=provider, learned_ms=learned, minimum_ms=floor,
+                      latencies=delays, seed=i, minutes=minutes, jitter_ms=jitter_ms, report=False)
+               for i in range(seeds)]
+    good, limited, gap, final = zip(*results)
+    print(f"{name:14} {chance:5.1%} {jitter_ms:3} ms {sum(good)/(seeds*minutes):6.2f} OK/min "
+          f"{sum(limited):4} 429s {sum(gap):4} from spacing   final ms {final}", flush=True)
+
+
 if __name__ == "__main__":
+    import argparse
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--compare", nargs="*", choices=CASES)
+    parser.add_argument("--minutes", type=int, default=60)
+    parser.add_argument("--seeds", type=int, default=4)
+    parser.add_argument("--noise", type=float, nargs="+", default=[.04])
+    parser.add_argument("--jitter", type=int, default=60)
+    args = parser.parse_args()
+    if args.minutes <= 0 or args.seeds <= 0 or args.jitter < 0 or not all(0 <= n <= 1 for n in args.noise):
+        parser.error("Use positive minutes and seeds, nonnegative jitter and noise probabilities from 0 to 1.")
+    if args.compare is not None:
+        for name in args.compare or CASES:
+            for chance in args.noise:
+                compare(name, chance, args.minutes, args.seeds, args.jitter)
+        raise SystemExit
     print(" min jitter seed    OK 429s OK/min last10 final_ms")
     for minimum, jitter in [(1000, 0), (1037, 0), (1000, 20), (1000, 60)]:
         simulate(minimum, jitter)

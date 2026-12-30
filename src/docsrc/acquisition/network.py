@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from contextvars import ContextVar
+from hashlib import sha256
 from http.client import HTTPConnection, HTTPSConnection, HTTPException, HTTPResponse
 import ipaddress
 import json
@@ -321,12 +322,30 @@ def _capture_error(error: HTTPError, response: HTTPResponse, connection: socket.
         error.body_note = "Could not finish reading the error response."
 
 
-class TwexSession:
+def reusable(*, url, allowed_host, bearer, content_type, cookie_header, allow_redirects, **kwargs) -> bool:
+    from .backend_rates import API_HOSTS
+    return (allowed_host in API_HOSTS.values() and not allow_redirects and cookie_header is None
+            and not isinstance(content_type, tuple) and urlsplit(url).scheme == "https"
+            and (allowed_host != API_HOSTS["twexapi"] or bool(bearer))
+            and (allowed_host != API_HOSTS["youtube"] or urlsplit(url).path == "/feeds/videos.xml"))
+
+
+def session_key(host: str, bearer: str | None) -> tuple[str, bytes]:
+    return host, sha256((bearer or "").encode()).digest()
+
+
+class ProviderSession:
     """One verified HTTPS connection, owned exclusively by one isolated worker."""
     connection: HTTPSConnection | None = None
     timing: dict | None = None
 
-    def take(self, timeout: float) -> HTTPSConnection | None:
+    key: tuple[str, bytes] | None = None
+
+    def take(self, timeout: float, key: tuple[str, bytes]) -> HTTPSConnection | None:
+        if self.key is not None and self.key != key:
+            self.close()
+            raise ValueError("provider session origin or credential changed")
+        self.key = key
         conn, self.connection = self.connection, None
         if conn is not None:
             sock = conn.sock
@@ -350,7 +369,7 @@ def fetch(url: str, limit: int, allowed_host: str, *, content_type: str | tuple[
           user_agent: str = "Docsrc/0.1", accept: str = "*/*",
           timeout: float = DEFAULT_TIMEOUT, read_seconds: float = DEFAULT_READ_SECONDS,
           cookie_header: str | None = None, bearer: str | None = None,
-          json_body: dict | list | None = None, _session: TwexSession | None = None) -> bytes | tuple[str, bytes]:
+          json_body: dict | list | None = None, _session: ProviderSession | None = None) -> bytes | tuple[str, bytes]:
     if limit <= 0 or not 0 < timeout <= 60 or not 0 < read_seconds <= 180:
         raise ValueError("invalid response budget")
     target = urlsplit(url)
@@ -367,7 +386,10 @@ def fetch(url: str, limit: int, allowed_host: str, *, content_type: str | tuple[
     if cookie_header is not None and (target.scheme != "https" or allow_redirects
             or isinstance(content_type, tuple) or not re.fullmatch(r"[ -~]{1,8192}", cookie_header)):
         raise ValueError("invalid credentialed request")
-    if bearer is not None or json_body is not None or _session is not None:
+    if _session is not None and not reusable(url=url, allowed_host=allowed_host, bearer=bearer,
+            content_type=content_type, cookie_header=cookie_header, allow_redirects=allow_redirects):
+        raise ValueError("invalid provider session")
+    if bearer is not None or json_body is not None:
         if (allowed_host != "api.twexapi.io" or target.scheme != "https" or allow_redirects
                 or isinstance(content_type, tuple) or cookie_header is not None
                 or not re.fullmatch(r"[!-~]{1,8192}", bearer or "")):
@@ -380,7 +402,7 @@ def fetch(url: str, limit: int, allowed_host: str, *, content_type: str | tuple[
                         user_agent=user_agent, accept=accept, timeout=timeout, read_seconds=read_seconds,
                         cookie_header=cookie_header, bearer=bearer, json_body=json_body)
     with backend_rates.transport():
-        conn = _session.take(timeout) if _session else None
+        conn = _session.take(timeout, session_key(allowed_host, bearer)) if _session else None
         if _session:
             _session.timing = {"connection_reused": conn is not None}
         if conn is None:

@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 from contextvars import ContextVar
-from hashlib import sha256
 import json
 import signal
 import socket
@@ -39,11 +38,11 @@ def transport_seconds(request: dict) -> float:
 _FRAME = Struct("!Q")
 
 
-class _TwexWorker:
+class _ProviderWorker:
     """A private, sequential request channel. Only the child owns a TLS socket."""
 
-    def __init__(self, credential: bytes):
-        self.credential = credential
+    def __init__(self, key: tuple[str, bytes]):
+        self.key = key
         self.channel, child = socket.socketpair()
         try:
             with child:
@@ -85,26 +84,30 @@ class _TwexWorker:
         return bytes(output)
 
 
-class TwexPool:
-    """Per writer or offline command. Reuse only idle workers of the same credential."""
+class ProviderPool:
+    """Per writer or offline command. Reuse only idle workers of the same origin and credential."""
 
     def __init__(self):
         self.condition = Condition()
-        self.idle: list[tuple[float, _TwexWorker]] = []
+        self.idle: list[tuple[float, _ProviderWorker]] = []
         self.reaper: Thread | None = None
         self.closed = False
 
     def read(self, request: dict, seconds: float, cancelled: Event) -> bytes | tuple[str, bytes]:
         deadline = time.monotonic() + seconds
-        credential = sha256(request["bearer"].encode()).digest()
+        key = network.session_key(request["allowed_host"], request["bearer"])
+        worker = None
         with self.condition:
-            expires, worker = self.idle.pop() if self.idle else (0, None)
-        if worker and (worker.credential != credential or expires <= time.monotonic()
+            for index in reversed(range(len(self.idle))):
+                if self.idle[index][1].key[0] == key[0]:
+                    expires, worker = self.idle.pop(index)
+                    break
+        if worker and (worker.key != key or expires <= time.monotonic()
                        or worker.process.poll() is not None):
             worker.close()
             worker = None
         if worker is None:
-            worker = _TwexWorker(credential)
+            worker = _ProviderWorker(key)
         try:
             output = worker.exchange(request, deadline, cancelled)
             result = _response(output, request["url"], request["limit"])
@@ -117,7 +120,7 @@ class TwexPool:
             # caller's existing provider slots bound parallel connections.
             self.idle.append((time.monotonic() + request["timeout"], worker))
             if self.reaper is None:
-                self.reaper = Thread(target=self._reap, name="docsrc-twex-idle", daemon=True)
+                self.reaper = Thread(target=self._reap, name="docsrc-provider-idle", daemon=True)
                 self.reaper.start()
             self.condition.notify()
         return result
@@ -149,7 +152,7 @@ class TwexPool:
 class ProviderReads:
     """One step may make several sequential requests under one poll deadline."""
 
-    def __init__(self, deadline: float | None, pool: TwexPool | None = None):
+    def __init__(self, deadline: float | None, pool: ProviderPool | None = None):
         self.pool = pool
         self.deadline = deadline
         self.cancelled = Event()
@@ -186,7 +189,7 @@ class ProviderReads:
             request = dict(request, send_limits=limits)
         self.in_transport.set()
         try:
-            if self.pool and request["allowed_host"] == "api.twexapi.io" and request["bearer"]:
+            if self.pool and network.reusable(**request):
                 return self.pool.read(request, seconds, self.cancelled)
             output = bounded_stdout(_WORKER, input_bytes=json.dumps(request).encode("ascii"),
                                     timeout=seconds, limit=request["limit"] + _METADATA_BYTES,
@@ -250,7 +253,7 @@ def main() -> None:
             signal.setitimer(signal.ITIMER_REAL, transport_seconds(request))
             if request.pop("keep_alive", False):
                 if session is None:
-                    session = network.TwexSession()
+                    session = network.ProviderSession()
                 request["_session"] = session
             _serve(request)
             del request, line

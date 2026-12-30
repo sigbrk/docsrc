@@ -15,7 +15,7 @@ All scheduled provider requests use the same backend policy for live discovery a
 
 **Telemetry** shows the configured hourly ceiling and the effective rate after pacing and backoff. The effective rate is a ceiling, with zero indicating a cooldown or exhausted budget. Actual traffic depends on demand and response time. Choose **Edit request limit** on the backend’s Telemetry tab to set the hourly ceiling, concurrent requests and any additional endpoint limits. **Scheduler → Edit archive quota** opens the same controls for historical backends. Each slider starts at Auto. **Use automatic limits** clears rate and concurrency overrides when saved and leaves the archive allocation unchanged. Overrides apply installation-wide and persist in `backend-rates.json` in the state directory. Existing custom hourly caps are retained. Changing a limit preserves charged attempts and outstanding cooldowns. The archive share restricts historical traffic within the combined hourly limit. A zero share leaves polling enabled.
 
-A 429 pauses only the affected backend. The scheduler respects Retry-After, TwexAPI retry hints and Reddit reset headers up to seven days. Consecutive throttles increase the delay exponentially. Most backends resume with a longer minimum gap and reduce backoff by one level after four consecutive successes. TwexAPI uses queued work to learn a sustainable interval and remembers rejected speeds. Provider errors, cooldowns and rate adjustments survive restarts. Local processing of already acquired data spends no request budget.
+A 429 pauses only the affected backend. The scheduler respects Retry-After, TwexAPI retry hints and Reddit reset headers up to seven days. Consecutive throttles increase the delay exponentially. FxTwitter, TwexAPI, PubMed, Arctic Shift (Reddit) and YouTube feeds share a spacing algorithm. Each learns independently from queued requests and remembers rejected speeds. The provider's minimum interval, hourly cutoff, endpoint limits and retry rules still apply. FxTwitter starts with a five-minute cooldown and TwexAPI defaults to one second. RSS and Substack span multiple publishers and keep their existing backoff without learning a shared speed. Provider errors, cooldowns and rate adjustments survive restarts. Local processing of already acquired data spends no request budget.
 
 **Telemetry → Overview** keeps the combined progress ladder, source coverage and intake totals. The comparison shows request outcomes for the current UTC hour and the preceding 23 hourly buckets. Quota counters cover the installation for the current hour. A backend view shows its own chart, preceding seven-day baseline, latency, errors and up to 20 recent requests. The counters start when this instrumentation is installed. A fallback request is charged to its actual service. The first failure remains in the ladder and error history even when the fallback succeeds.
 
@@ -679,14 +679,14 @@ the resource ceiling and archive share.
 
 Automatic mode starts with 1.5 seconds of overlap at the configured start rate,
 subject to provider pacing. After four successful requests, it targets the
-request rate times mean latency plus 20% headroom, rounded up. For TwexAPI,
+request rate times mean latency plus 20% headroom, rounded up. For both X backends,
 if the second slowest of the last 32 successful requests took longer than
 that latency allowance, Docsrc uses that duration to cover recurring delays.
 Every four successes it adjusts by one worker, growing only if all slots
 were used.
-A transport failure, a server error or an FxTwitter 429 halves the automatic
+A transport failure or server error halves the automatic
 width. Eight successful requests are required before it can grow again.
-A TwexAPI 429 pauses starts across the account and leaves concurrency alone.
+A 429 pauses starts on the affected backend and leaves concurrency alone.
 This lets slow requests overlap once the cooldown expires.
 Rate limits, cooldowns, live priority and ordered page checkpoints still apply.
 For example, Basic and Standard initially allow eight simultaneous requests
@@ -697,14 +697,15 @@ The backend's **Telemetry** tab shows starts per second over the last minute,
 average latency of up to 32 successful requests, occupied request slots
 against current concurrency and the reason for the current setting.
 These measurements reset after five idle minutes or a service restart.
-For X requests, Docsrc checks provider and search spacing again after
+For fixed API and feed hosts, Docsrc checks provider and endpoint spacing again after
 connecting, immediately before sending HTTP requests. This prevents faster
-connections from catching up with slower ones. During recovery, TwexAPI
-counts response time toward the longer interval between starts. The full
+connections from catching up with slower ones. Automatic start spacing
+counts response time toward the longer interval during recovery. The full
 cooldown and any longer retry instruction still apply.
 
-TwexAPI polling and historical archives reuse idle HTTPS connections for
-the same API key when the server supports it. Each request still takes a
+The five backends with learned spacing reuse idle HTTPS connections for
+the same host and credential when supported. Subscriber sessions, redirects
+and media downloads are excluded. Each request still takes a
 provider slot. A broken connection never causes a transparent retry.
 When a threaded archive has queued work and a free slot, the service can
 let the next request start before committing a post if the previous save
@@ -716,13 +717,13 @@ waiting for response headers. The overall request deadline still applies.
 If the search times out and the archive buffer is empty, request starts can
 drop to zero until the scheduled retry. The retry keeps the same date window.
 
-**Telemetry → TwexAPI → Current spacing** shows the minimum time between
-account request starts in milliseconds. The actual gap can be longer when
+**Telemetry → backend → Current spacing** shows the minimum time between
+request starts in milliseconds. The actual gap can be longer when
 work is scarce, workers are busy or an endpoint has its own limit. **Spacing
 status** shows progress toward the next change. **Last working spacing**
 and **Rejected spacing** show the bounds of the search.
 
-Under **Edit request limit**, **First 429 cooldown** sets the initial wait
+For TwexAPI, **Edit request limit → First 429 cooldown** sets the initial wait
 from 1 to 10 seconds (default 1). Longer provider retry instructions take
 priority, up to seven days. Repeated 429s increase the wait to 10 seconds,
 then double it up to five minutes. Each request must also clear the account
@@ -731,7 +732,7 @@ and search spacing limits.
 Without a working interval, Docsrc starts conservatively after a rejection
 (two seconds between starts on Mini). Four successes allow a large step
 toward the rejected speed. Within 80 ms of the lower bound, Docsrc tests
-5 ms reductions. Each reduction requires 32 successes with measured gaps
+5 ms reductions. Each reduction requires at least 32 successes with measured gaps
 no more than 10 ms above the test interval. A jump of more than 80 ms that
 lands in this range also needs all 32 successes. A rejected test
 returns to the last working spacing. A late response from an earlier test
@@ -745,19 +746,29 @@ between 429s are enough to avoid escalating the cooldown. A second rejection
 near the target with fewer intervening successes moves traffic to a slower
 interval. After four successes there, Docsrc rechecks the displaced speed.
 Repeated rejection during that recheck or another burst within the next
-four successful starts near that speed triggers a new search. Docsrc then
-leaves up to 30 ms above the rejected spacing before trying nearby speeds
-again. The next periodic test can reclaim that margin.
+four qualifying starts triggers a new search. When the slower fallback is
+within 80 ms, this observation window lasts 32 qualifying starts. Docsrc
+leaves up to 30 ms above a repeatedly rejected spacing or a speed where
+a cooldown would cost more than the possible gain over a full fine test.
+The next periodic test can reclaim that margin.
 
 **Faster spacing test** sets how much successful traffic to accumulate at
-the learned pace before trying 5 ms faster (1 to 240 minutes, default 30).
-Docsrc counts at least 32 successes with measured gaps within 10% of the
-target. Idle time and widely spaced searches do not count. A failed test
-doubles the wait between tests up to eight times the setting. A successful
-test allows further 5 ms reductions down to the configured minimum.
-For example, at 1,300 ms the default requires 1,385 qualifying successes
-before trying 1,295 ms. If that test fails, traffic returns to 1,300 ms
-after the cooldown and the next test needs an hour of successful traffic.
+the learned pace before trying 5 ms faster (1 to 240 minutes, default 8).
+Existing explicit choices still apply. Docsrc counts at least 32 successes
+with measured gaps within 10% of the target. Idle time and widely spaced
+searches do not count. At 1,300 ms the default takes 370 qualifying successes
+before trying 1,295 ms. A failed retest restores 1,300 ms after cooldown and
+doubles the next wait to 16 minutes of successful traffic, up to eight times
+the setting. A successful retest can open 20 ms and then 40 ms steps.
+Near a recent burst or after a marginal result, adjustments stay at 5 ms.
+
+The scheduler compares time saved per success with the cost of lost slots
+and cooldowns at the previous pace. A trial can retain progress through
+one isolated 429, or two separated misses when the previous pace also had
+losses or the gain covers them. A marginal result can raise the confirmation
+target from 32 to as many as 256 successes. A cluster, a third miss or a
+cooldown that exceeds the trial's budget ends the test early. The provider's
+retry instructions always apply. No synthetic requests are sent.
 
 The scheduler keeps this history across restarts, balance checks and archive
 share changes while the configured hourly limit stays the same. Learning

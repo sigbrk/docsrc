@@ -25,7 +25,7 @@ from docsrc.acquisition.model_download import model_download_consent
 from docsrc.connectors.registry import backend_lanes
 from docsrc.connectors import archive, rate_limits
 from docsrc.acquisition.backend_rates import MAX_WORKERS, worker_limit
-from docsrc.acquisition.provider_read import ProviderReads, TwexPool
+from docsrc.acquisition.provider_read import ProviderReads, ProviderPool
 from docsrc.core.collections import local_installation_actor
 from docsrc.connectors.scheduler import Scheduler,LeaseLost,recover_interrupted_polls
 from docsrc.connectors.live import LivePolls
@@ -118,7 +118,7 @@ class WriterDispatch:
         # One spare for an adapter stalled outside the HTTP transport.
         # Stalled provider reads are killed and reaped in their own lane.
         self.draining=None
-        self.twex_pool=TwexPool()
+        self.provider_pool=ProviderPool()
         self.executor=ThreadPoolExecutor(max_workers=len(self.network_queues)+1,thread_name_prefix="docsrc-io")
 
     def submit(self,work,*,network=False,lane="interactive"):
@@ -174,7 +174,7 @@ class WriterDispatch:
             reads=None
             context=copy_context()
             if pending.deadline is not None or lane in ("poll","recurring") or lane.startswith(("backend:","poll:")):
-                reads=ProviderReads(pending.deadline,self.twex_pool)
+                reads=ProviderReads(pending.deadline,self.provider_pool)
                 future=self.executor.submit(context.run,reads.run,pending.work)
             else:
                 future=self.executor.submit(context.run,pending.work)
@@ -311,7 +311,7 @@ class WriterDispatch:
                 reads.cancelled.set()
         # File workers must finish before their workflow releases scratch.
         self.executor.shutdown(wait=True,cancel_futures=True)
-        self.twex_pool.close()
+        self.provider_pool.close()
         for steps,reply,_,_,_ in self.active.values():
             steps.close()
             reply.set_exception(Conflict("service stopping; inspect interrupted operation"))

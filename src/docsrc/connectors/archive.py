@@ -398,8 +398,8 @@ def set_quota(db, provider, now, requests_per_hour, share_percent, *, concurrenc
     for key,value,maximum in (("probe_minutes",probe_minutes,backend_rates.MAX_PROBE_MINUTES),
                               ("first_retry_seconds",first_retry_seconds,backend_rates.MAX_FIRST_RETRY_SECONDS)):
         if value is not None:
-            if provider!="twexapi" or not valid(value,maximum):
-                raise ValueError("Invalid TwexAPI retry or probe interval.")
+            if old["rate"]["automatic"].get(key) is None or not valid(value,maximum):
+                raise ValueError("Invalid backend retry or probe interval.")
             manual[key]=value
     if worker_ceiling is not None:
         manual["worker_ceiling"] = worker_ceiling
@@ -455,7 +455,7 @@ class ArchiveManager:
         self.active_rows = {}  # borrowed by the writer to extend a running scan
 
     def _accept(self, adapter, state, result, provider):
-        if provider != "twexapi" or result[0] not in ("packet", "focal_packet"):
+        if provider not in backend_rates.ADAPTIVE or result[0] not in ("packet", "focal_packet"):
             return adapter.accept(state, result)
         start = time.monotonic()
         packet = adapter.accept(state, result)
@@ -1585,7 +1585,7 @@ class ArchiveManager:
                                     if rate["pause_until"]:
                                         raise rate_limits.Deferred(rate["pause_until"])
                                     # A delayed transport may have started after its reservation.
-                                    if rate["start_spacing"]:
+                                    if rate["start_spacing"] or rate["spacing"]:
                                         return rate
                                     return dict(rate,interval_seconds=rate["configured_interval_seconds"])
                                 def work():
@@ -1618,7 +1618,7 @@ class ArchiveManager:
                             yield from prepare_save(self.library, scope, result[1])
                             # Only the service can dispatch a sibling while this
                             # claim is suspended. Recheck ownership after any wait.
-                            if (backend == "twexapi" and file_work.get() is not None and not task.provider_request
+                            if (backend in backend_rates.ADAPTIVE and file_work.get() is not None and not task.provider_request
                                     and publication.include_thread and len(state["pending"]) > 1
                                     and (duration := self.save_seconds.get(backend))):
                                 rate = rate_limits.limits(self.db, backend, self.clock())

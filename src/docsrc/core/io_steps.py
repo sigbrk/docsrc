@@ -8,7 +8,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Callable, Any
 
-from docsrc.acquisition.provider_read import ProviderReads, TwexPool
+from docsrc.acquisition.provider_read import ProviderReads, ProviderPool
 
 
 @dataclass(frozen=True)
@@ -24,7 +24,7 @@ class IO:
 
 def run_inline(steps, *, provider_reads: bool = False):
     """Drive the same workflow for offline commands."""
-    pool=TwexPool() if provider_reads else None
+    pool=ProviderPool() if provider_reads else None
     try:
         pending=next(steps)
         while True:

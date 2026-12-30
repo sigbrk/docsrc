@@ -16,6 +16,15 @@ from docsrc.core.filesystem import fsync_dir, read_regular, write_new
 
 MAX_WORKERS = 64
 DEFAULT_CEILING = 32
+# One request budget and one trusted HTTPS origin per provider. Publisher
+# feeds and subscriber sessions must never train a cross-origin pace.
+API_HOSTS = {
+    "twitter": "api.fxtwitter.com",
+    "twexapi": "api.twexapi.io",
+    "pubmed": "eutils.ncbi.nlm.nih.gov",
+    "reddit": "arctic-shift.photon-reddit.com",
+    "youtube": "www.youtube.com",
+}
 ADAPTIVE = ("twitter", "twexapi")
 MAX_HOURLY = 72_000
 MAX_PROBE_MINUTES = 240
@@ -41,22 +50,22 @@ class _Load:
         self.width = None
         self.last = None
 
-    def target(self, provider: str, qps: float) -> int:
+    def target(self, qps: float) -> int:
         if len(self.latencies) < 4:
             return initial_width(qps)
         # Cover recurring slow responses without scaling to a single outlier.
         mean = sum(self.latencies) / len(self.latencies)
-        tail = sorted(self.latencies)[-2] if provider == "twexapi" else 0
+        tail = sorted(self.latencies)[-2]
         return max(1, ceil(qps * max(1.2 * mean, tail)))
 
-    def snapshot(self, provider: str, qps: float, ceiling: int, manual: int | None) -> dict:
+    def snapshot(self, qps: float, ceiling: int, manual: int | None) -> dict:
         now = perf_counter()
         while self.starts and self.starts[0] <= now - 60:
             self.starts.popleft()
         if not self.active and self.last is not None and now - self.last > 300:
             self.__init__()
         mean = sum(self.latencies) / len(self.latencies) if self.latencies else None
-        target = self.target(provider, qps)
+        target = self.target(qps)
         width = min(ceiling, self.width or target)
         reason = ("manual" if manual else "provider_recovery" if self.recovery else
                   "resource_ceiling" if target > ceiling and width == ceiling else
@@ -70,17 +79,15 @@ class _Load:
                     samples=len(self.latencies), ceiling=ceiling, automatic=width,
                     target=target, reason=reason, qps=qps)
 
-    def finish(self, provider: str, settings: dict, started: float, error: BaseException | None,
+    def finish(self, settings: dict, started: float, error: BaseException | None,
                duration: float | None):
         self.last = perf_counter()
         width = self.width or settings["automatic"]
         if error is not None:
-            # TwexAPI accounts for 429s at the shared start gate. Reducing
+            # The learner accounts for 429s at the shared start gate. Reducing
             # width as well prevents overlapping slow reads at that pace.
-            if provider == "twexapi" and isinstance(error, HTTPError) and error.code == 429:
-                return
             # Missing/private posts are not evidence of provider overload.
-            if isinstance(error, HTTPError) and error.code != 429 and error.code < 500:
+            if isinstance(error, HTTPError) and error.code < 500:
                 return
             if isinstance(error, OSError):
                 # Only requests dispatched after this reduction can judge it.
@@ -97,7 +104,7 @@ class _Load:
             self.recovery_cause = None
         if self.completed < 4:
             return
-        target = self.target(provider, settings["qps"])
+        target = self.target(settings["qps"])
         if target < width:
             width -= 1
         elif target > width and self.peak >= width and not self.recovery:
@@ -140,6 +147,8 @@ def dispatched():
             load = attempt["load"]
             started = perf_counter()
             load.starts.append(started)
+            while load.starts[0] <= started - 60:
+                load.starts.popleft()
             if load.on_start is not None:
                 load.on_start.set()
                 load.on_start = None
@@ -202,8 +211,8 @@ def measure(state, provider, settings, dispatch=None, activity=None):
         _attempt.reset(token)
         with _lock:
             load.active -= 1
-            if attempt.get("generation") == load.generation:
-                load.finish(provider, settings, attempt["started"], attempt.get("error"), attempt.get("duration"))
+            if settings and attempt.get("generation") == load.generation:
+                load.finish(settings, attempt["started"], attempt.get("error"), attempt.get("duration"))
 
 
 def overrides(state, provider):
@@ -245,7 +254,7 @@ def resolve(state, provider, defaults, manual=None, *, minimum_gap=0):
         ceiling = manual.get("worker_ceiling") or DEFAULT_CEILING
         qps = 1 / max(3600 / hourly, minimum_gap)
         with _lock:
-            workers = _loads[state, provider].snapshot(provider, qps, ceiling, manual.get("concurrency"))
+            workers = _loads[state, provider].snapshot(qps, ceiling, manual.get("concurrency"))
         width = manual.get("concurrency") or workers["automatic"]
         defaults = dict(defaults, concurrency=workers["automatic"])
         extra["workers"] = dict(workers, maximum=MAX_WORKERS, default_ceiling=DEFAULT_CEILING)

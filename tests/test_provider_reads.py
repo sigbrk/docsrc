@@ -71,10 +71,16 @@ if sys.argv[3] == "timing":
             print(sent, file=output)
         return result
     http.client.HTTPConnection.request = record
-provider_read.main()
 if sys.argv[3] == "wire":
-    with Path(sys.argv[1]).open("ab") as output:
-        output.write(peer.recv(65536))
+    import http.client
+    original = http.client.HTTPConnection.request
+    def record(*args, **kwargs):
+        result = original(*args, **kwargs)
+        with Path(sys.argv[1]).open("ab") as output:
+            output.write(peer.recv(65536))
+        return result
+    http.client.HTTPConnection.request = record
+provider_read.main()
 """
 
 
@@ -330,7 +336,7 @@ write = http.client.HTTPConnection.request
 def respond(self, method, path, body, headers):
     write(self, method, path, body, headers)
     wire = peer.recv(65536)
-    assert b"Authorization: Bearer " in wire
+    assert (b"Authorization: Bearer " in wire) == (self.host == "api.twexapi.io")
     event(path)
     if path == "/no-headers":
         return
@@ -351,11 +357,11 @@ provider_read.main()
         self.enterContext(patch.object(provider_read, "_WORKER", [sys.executable, "-P", "-c", child, str(trace)]))
         dispatch = WriterDispatch()
         self.addCleanup(dispatch.close)
-        def send(path, key="test-key", *, lane="poll", timeout=8, work=None, deadline=None):
+        def send(path, key="test-key", *, host=twex.HOST, lane="poll", timeout=8, work=None, deadline=None):
             def step():
                 def fetch():
-                    return network.fetch(twex.BASE+path, 4096, twex.HOST, bearer=key,
-                                         http_errors=True, json_body={}, timeout=timeout)
+                    auth = dict(bearer=key, json_body={}) if host == twex.HOST else {}
+                    return network.fetch("https://"+host+path, 4096, host, http_errors=True, timeout=timeout, **auth)
                 return (yield IO(lambda: work(fetch) if work else fetch(), deadline=deadline))
             job = dispatch.submit(step, network=True, lane=lane)
             drive(dispatch, job.done)
@@ -383,6 +389,19 @@ provider_read.main()
         for pid in {int(e[1]) for e in events}:
             with self.assertRaises(ProcessLookupError):
                 os.kill(pid, 0)
+
+    def test_shared_pool_partitions_hosts_and_credentials(self):
+        dispatch, send, trace = self.twex_service()
+        send("/thread")
+        for host in ("api.fxtwitter.com", "eutils.ncbi.nlm.nih.gov", "arctic-shift.photon-reddit.com", "www.youtube.com"):
+            send("/feeds/videos.xml", host=host)
+            send("/feeds/videos.xml", host=host)
+        send("/again")
+        send("/rotated", "other-key")
+        dispatch.close()
+        events = [line.split()[0] for line in trace.read_text().splitlines()]
+        self.assertEqual(events.count("connect"), 6)
+        self.assertEqual(events[-3:], ["/again", "connect", "/rotated"])
 
     def test_twex_reused_connection_obeys_deadline_and_idle_expiry(self):
         dispatch, send, trace = self.twex_service()
