@@ -47,7 +47,7 @@ from docsrc.core.library import Library, packet_fingerprint
 from docsrc.core.models import AcquisitionRequest, AdmissionPolicy, DocumentPacket, DocumentIdentity, ResearchPriority, fingerprint
 from docsrc.core.prepared import encode_packets, encode_request, decode_packet, decode_request
 from docsrc.core.retention import identity_digest, request_revoked, require_no_deletion, suppressed
-from docsrc.acquisition import pacing, twex
+from docsrc.acquisition import backend_rates, pacing, twex
 from . import twitter_bulk
 from .base import Discovery, Fetcher, PollContext, PollLimits, PollResult, PollBudgetExceeded, ScheduleDefinition, SourceConnector, scoped_fetch
 from .http_diagnostics import current_http_reference, http_failure, record_http_failure, MAX_ACTIVITY_ERRORS
@@ -1022,6 +1022,8 @@ class Scheduler:
                 if len(services)==1:
                     data.update(sources=len(view.get("authors",[None])),active=active)
                 rate=rate_limits.limits(self.db,service,now)
+                if service in backend_rates.API_HOSTS:
+                    rate["start_timing"]=backend_rates.start_timing(self.library.installation.state,service,rate["interval_seconds"])
                 data.update(next_at=rate.pop("next_at"),pause_until=rate["pause_until"],rate=rate)
                 if len(services)==1:
                     view.update(provider_next_at=data["next_at"],provider_pause_until=data["pause_until"])

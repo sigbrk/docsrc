@@ -17,6 +17,13 @@ reddit-tight youtube-tight. The tight cases impose a 1520 ms service minimum.
 With --jitter 60 --middle-jitter 120 the service sees doubled jitter for
 the middle third of the run. Only the simulated service knows this schedule.
 Compare mini-recover and mini-boundary for a 1300 ms service minimum.
+The five -penalty cases start at 1705 ms with a rejection at 1700 ms and
+the full 256-success wait. The service floor is 1300 ms. Append -tight
+for 1520 ms, -edge for 1645 ms or -open for the unpressured backend floor.
+Run both revisions with --seeds 64 --seed-offset 700 --minutes 60 --noise .04
+--unavailable .01 --jitter 60 --compare mini-penalty fx-penalty pubmed-penalty
+reddit-penalty youtube-penalty and repeat with --jitter 120. Divide the 429
+counts by the number of seeds to compare mean rejections per hour.
 To isolate larger recovery steps after a burst, use --minutes 5 --compare
 mini-rebound fx-rebound pubmed-rebound reddit-rebound youtube-rebound.
 For a provider-directed wait, add --retry-after 30 to --compare fx-lookup.
@@ -108,7 +115,20 @@ def after_burst(case: TwexTest, provider: str, instance: str, learned_ms: int) -
     assert datetime.fromisoformat(rate["next_at"]) <= NOW and round(1000*rate["interval_seconds"]) == learned_ms+140
 
 
-def loaded(chance: float, *, faster=False, minutes=120, seed=0, jitter_ms=0,
+def learned_spacing(rule, hourly: int, learned_ms: int, penalty: bool) -> dict:
+    step = rule.spacing_step_ms
+    floor_ms = round(rule.minimum(hourly) * 1000)
+    steps = (learned_ms - floor_ms) // step
+    spacing = dict(hourly=hourly, rejected=steps-1,
+                   working=[(2000-floor_ms)//step, steps+28, *range(steps+6, steps-1, -1)])
+    if penalty:
+        # Normal confirmation speed, maximum repeat delay and missed-slot debt.
+        spacing.update(probe_delay=rule.max_probe_windows,
+                       retry_samples=rule.probe_successes * rule.max_probe_windows)
+    return spacing
+
+
+def loaded(chance: float, *, faster=False, minutes=120, seed=0, jitter_ms=0, penalty=False,
            middle_jitter_ms=None, provider="twexapi", learned_ms=1300, minimum_ms=1300, latencies=LATENCIES_MS,
            report=True, retry_after=0, unavailable=0., every_503=0, slowdown=False, rebound=False):
     """Simulate overlapping reads, including responses arriving out of order.
@@ -127,13 +147,10 @@ def loaded(chance: float, *, faster=False, minutes=120, seed=0, jitter_ms=0,
             after_burst(case, provider, instance, learned_ms)
         elif learned_ms:
             config = rate_limits.configuration(case.db, provider)
-            step = rate_limits.policy(provider).spacing_step_ms
-            floor_ms = round(config["interval_seconds"] * 1000)
-            steps = (learned_ms - floor_ms) // step
             with case.db:
                 state = rate_limits._state(case.db, provider)
-                state["spacing"] = dict(hourly=config["requests_per_hour"], rejected=steps-1,
-                                        working=[(2000-floor_ms)//step, steps+28, *range(steps+6, steps-1, -1)])
+                state["spacing"] = learned_spacing(rate_limits.policy(provider), config["requests_per_hour"],
+                                                   learned_ms, penalty)
                 rate_limits._record(case.db, provider, instance, state)
         def clock():
             return (case.now - NOW).total_seconds()
@@ -246,6 +263,8 @@ for _case in ("mini-headroom", "fx-headroom", "pubmed-headroom", "reddit", "yout
     # cannot see whether the provider has room or sits one jitter span away.
     CASES[_prefix+"-open"] = (_provider, 1580, _floor, _delays)
     CASES[_prefix+"-tight"] = (_provider, 1580, 1520, _delays)
+    for suffix, minimum in (("", 1300), ("-tight", 1520), ("-edge", 1645), ("-open", _floor)):
+        CASES[_prefix+"-penalty"+suffix] = (_provider, 1705, minimum, _delays)
 
 
 def compare(name: str, chance: float, minutes: int, seeds: int, jitter_ms: int, retry_after: int,
@@ -254,7 +273,7 @@ def compare(name: str, chance: float, minutes: int, seeds: int, jitter_ms: int, 
     results = [loaded(chance, provider=provider, learned_ms=learned, minimum_ms=floor,
                       latencies=delays, seed=i, minutes=minutes, jitter_ms=jitter_ms, report=False,
                       retry_after=retry_after, unavailable=unavailable, every_503=every_503,
-                      middle_jitter_ms=middle_jitter_ms,
+                      middle_jitter_ms=middle_jitter_ms, penalty="-penalty" in name,
                       slowdown=name=="mini-slowdown", rebound=name.endswith("-rebound"))
                for i in range(seed_offset, seed_offset + seeds)]
     good, limited, gap, failures, confirmed, final = zip(*results)

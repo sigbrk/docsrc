@@ -723,6 +723,17 @@ work is scarce, workers are busy or an endpoint has its own limit. **Spacing
 status** shows progress toward the next change. **Last working spacing**
 and **Rejected spacing** show the bounds of the search.
 
+The same panel measures actual starts over the last 60 seconds in this
+service process. **Mean start gap** uses pairs of starts inside the
+window. **Longest start gap** includes the visible portion of gaps that
+cross either end of the window. **Time beyond spacing** sums time past
+each request's minimum start interval, using the current target for an
+unfinished gap. **Of which idle** counts the part of that excess after
+all earlier dispatched requests have finished. This can include cooldowns,
+an empty queue, endpoint limits or local processing. Check recent errors
+and the archive buffer alongside these figures. An interval can look
+normal again while an earlier pause still depresses the 60-second rate.
+
 On each backend that learns spacing, **Edit request limit → First 429 cooldown**
 sets the initial wait from 1 to 10 seconds (default 1). Longer provider retry
 instructions take priority, up to seven days. A second consecutive throttle
@@ -777,7 +788,9 @@ Docsrc budgets a quarter of the time lost to rejections above **Resume
 probing below**, rounded up to 5 ms steps. It leaves more than the normal
 30 ms burst margin and spends at most 80 ms including any existing margin.
 Four successful starts within 10% of the new target confirm it. The new
-margin cannot stack at the same bound. A failed test drops faster fallbacks.
+margin cannot stack at the same bound. A later 5 ms failure preserves
+the evidence of jitter so the next trial cannot jump across that range.
+A failed widening test drops faster fallbacks.
 A confirmed adjustment starts cautious probing, so a healthy run can earn
 a faster retest. Retry instructions and account limits still apply.
 
@@ -826,6 +839,16 @@ successful test, Docsrc carries forward at least 75% of the previous
 estimated background loss. This keeps a single lucky run from making
 ordinary intermittent errors look like a sudden decline in throughput.
 
+With **Auto**, sustained traffic can retire an old retest penalty before
+the displayed count is reached. This requires a healthy error window and
+at least one third of configured capacity unused at the learned spacing.
+Docsrc checks for 32 qualifying successes (64 during cautious recovery)
+and 32 recent gaps within 10 ms of the target, or the configured minimum
+sample if smaller. Estimated losses from throttling and timing overruns
+must also stay below **Pause probing at** as a share of the time budget
+for those successes. A protected margin, burst or pending recheck prevents
+early retirement. Manual retest durations and cooldowns still apply.
+
 **Probe pace** shows how quickly Docsrc is willing to try a shorter interval.
 At a learned interval above the configured minimum, it also shows how many
 qualifying successes count toward the next retest. Meeting the target still
@@ -845,14 +868,19 @@ requires a healthy error window before the test can start.
   established recently. In automatic mode, a healthy queue using at most
   two thirds of its configured capacity can try a larger first step. Docsrc
   compares spacing with both the hourly budget and any per-request minimum.
-  It waits for the usual retest target and avoids larger steps during
-  burst recovery, cautious probing and extended waits.
+  It can start once the normal retest target is met or the queue earns
+  the early retest described above.
   The first step aims to save one request slot over 32 successes, rounded
   up to the next 5 ms increment and capped at 80 ms. For example, on a
   plan allowing one request per second, Docsrc can test 1,530 ms from
   1,580 ms. A trial still has to improve time per success before it
   replaces the working pace. A failed first test restores the prior bounds.
-  If the test succeeds, Docsrc continues exploring until a trial fails,
+  After a 256-request penalty at 1,705 ms, a healthy run can
+  reopen testing at 1,650 ms. An early rejection or closely repeated misses
+  protect the failed range against another jump. While headroom remains,
+  an isolated throttle can still allow a profitable trial to advance.
+  Exploratory steps over 80 ms require a confirmed full 80 ms step and
+  an error window free of 429s. Exploration ends when a trial fails,
   health pauses probing or the configured minimum is reached. All tests
   use ordinary queued requests.
 - **Accelerated** can recover from a slowdown when recent requests
@@ -868,9 +896,9 @@ requires a healthy error window before the test can start.
   cautious probes and extended waits after failed retests. A manual retest
   duration also disables it.
 - **Cautious** applies after an early exploratory failure or a failed
-  follow-up test when the fallback is within 80 ms. Docsrc keeps serving
-  requests at the proven pace for at least 128 qualifying successes. The
-  next 5 ms test needs at least 64 successes. Another failure raises those
+  follow-up test when the fallback is within 80 ms. Unless traffic earns
+  an early retest, the proven pace holds for at least 128 qualifying successes.
+  The next 5 ms test needs at least 64 successes. Another failure raises those
   targets to 256 and 128. Docsrc can apply these higher targets immediately
   after reopening a range if an exploratory step or a reduction over 30 ms
   fails within the first four successes or after multiple missed slots.

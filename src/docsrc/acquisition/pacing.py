@@ -205,7 +205,8 @@ def request(installation, service, interval, concurrency=1, *, endpoint=None, on
         def dispatch():
             return _space_dispatch(slots, group, rate, endpoint_gap, on_defer)
         measured = workers or (epoch is not None and service in backend_rates.API_HOSTS)
-        measurement = backend_rates.measure(installation, service, workers, dispatch, activity) if measured else nullcontext()
+        measurement = (backend_rates.measure(installation, service, workers, dispatch, activity, interval=rate)
+                       if measured else nullcontext())
         with measurement as gaps:
             yield Sample(rate, gaps, epoch) if gaps is not None else None
     finally:

@@ -392,6 +392,9 @@ class _Spacing:
         steps = self.rejected + self.widening
         self.working = [s for s in self.working if s > steps] + [steps]
         self.margin = self.widening - 1
+        # A fine retest can replace the immediate rejection and consume
+        # the margin. Keep the measured boundary through that change.
+        self.burst_bound = self.rejected
         self.widening = self.steady = self.revisit_remaining = 0
         self.baseline_loss = 0
         self.probe_windows = rule.max_probe_windows
@@ -497,8 +500,20 @@ class _Spacing:
         return max(rule.probe_successes * max(self.probe_delay, self.probe_windows), self.retry_samples,
                    ceil(60 * (minutes or 0) * self.probe_delay / interval))
 
+    def earned_retest(self, rule: Policy, interval: float, settings: dict) -> bool:
+        """Expire old trial costs only under sustained load with apparent headroom."""
+        if (not self.eligible or not self.has_room(rule, interval) or self.margin
+                or self.burst_bound is not None or self.revisit_remaining):
+            return False
+        # A cautious fallback needs a second window. Check both the recent
+        # wire gaps and the cost of throttling over the whole steady run.
+        windows = 2 if self.probe_windows > 1 else 1
+        return (self.steady >= windows * rule.probe_successes
+                and len(self.close_gaps) >= min(rule.probe_successes, settings["probe_samples"])
+                and 100 * self.baseline_loss < settings["probe_pause_percent"] * self.steady * interval)
+
     def retest(self, rule: Policy, interval: float, minutes: int | None, overrun: float = 0,
-               verified: int | None = None) -> None:
+               verified: int | None = None, *, settings: dict | None = None) -> None:
         # Count time actually exercised at this pace. Idle hours, cooldowns
         # and slower search-only traffic cannot trigger a faster test.
         if self.revisit_remaining:
@@ -507,6 +522,11 @@ class _Spacing:
             return
         self.steady += 1
         self.baseline_loss += overrun
+        if not minutes and settings and self.earned_retest(rule, interval, settings):
+            # Drop both waits together. Keep the working and rejected bounds
+            # until the ordinary confirmation and profitability checks pass.
+            self.probe_delay = self.probe_windows = 1
+            self.retry_samples = 0
         target = None if minutes else self.faster_target(rule, verified)
         if self.eligible and self.steady >= self.retest_goal(rule, interval, minutes, target):
             # Normalize losses to one probe window and bound the influence
@@ -567,6 +587,10 @@ class _Spacing:
             if self.eligible and not self.misses and loss <= max(interval, rule.first_retry_seconds or 0):
                 saving = max(saving, 4 * rule.spacing_step_ms / 1000)
             self.retry_samples = min(rule.max_probe_windows * rule.probe_successes, ceil(max(0, excess) / saving))
+            # A fast rejection or clustered misses on a speculative step
+            # are fresh evidence against jumping across this region again.
+            if self.exploring and (successes < 2 or (self.misses and early)):
+                self.burst_bound = self.probe
         self.exploring = False
         self.trial_loss = 0
         self.misses.clear()
@@ -640,11 +664,18 @@ class _Spacing:
             # remaining gap. Stay within the fine range unless far above plan.
             if interval > 2 * rule.minimum(self.hourly):
                 stride = max(stride, self.probe // 4)
+                # Require a full stride and a window without throttles
+                # before a speculative search can jump past the fine range.
+                if self.exploring and (self.working[-1] - self.probe < rule.fine_steps
+                                       or any(b[2] for b in self.window)):
+                    stride = min(stride, rule.fine_steps)
             elif self.working[-1] - self.probe >= stride:
                 stride = max(stride, min(rule.fine_steps, self.probe // 4))
-        # A health pause can discard the trial. Resuming at the fallback
-        # should neither skip the fine step nor count as confirming it.
-        if self.accelerated or self.probe_windows > 1 or (self.misses and self.trial_loss > self.baseline_loss):
+        # A profitable exploratory step can absorb isolated background
+        # misses while there is still room. Near the limit, move one step.
+        marginal = self.misses and self.trial_loss > self.baseline_loss
+        if (self.accelerated or self.probe_windows > 1
+                or (marginal and not (self.exploring and self.has_room(rule, interval)))):
             stride = 1
         self.accelerated = False
         if confirmed:
@@ -888,8 +919,9 @@ def observe(db, provider, now, instance_id, error=None, *, sample: pacing.Sample
             spacing.throttles = 0
         if spacing and spacing.settled and not spacing.rechecking:
             if not interval or (sample and sample.near_interval()):
-                overrun = sample.overrun if interval and sample.near_interval(slack_ms=2 * rule.spacing_step_ms) else 0
-                spacing.retest(rule, interval, config["overrides"].get("probe_minutes"), overrun, verified)
+                close = interval and sample.near_interval(slack_ms=2 * rule.spacing_step_ms)
+                spacing.retest(rule, interval, settings.get("probe_minutes"), sample.overrun if close else 0,
+                               verified, settings=settings if close else None)
         elif state["level"] or spacing:
             # A health hold suspends new tests. Recovery at the fallback
             # and validation of a displaced working speed must still finish.

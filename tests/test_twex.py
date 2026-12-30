@@ -978,6 +978,94 @@ class TwexTest(unittest.TestCase):
         self.assertEqual(rate["interval_seconds"],2)
         self.assertEqual(rate["pause_until"],archive.stamp(self.now+timedelta(seconds=10)))
 
+    def test_healthy_loaded_pace_reopens_a_penalized_range_across_backends(self):
+        instance=self.configure(enabled=False)["id"]
+        archive.set_quota(self.db,"twexapi",self.now,None,50,plan="mini")
+        for provider in twex.backend_rates.API_HOSTS:
+            with self.subTest(provider=provider):
+                config=rate_limits.configuration(self.db,provider)
+                steps=round((1.705-config["interval_seconds"])*200)
+                with self.db:
+                    state=rate_limits._state(self.db,provider)
+                    state["spacing"]=dict(hourly=config["requests_per_hour"],working=[steps+28,steps],
+                                          rejected=steps-1,probe_delay=8,retry_samples=256)
+                    rate_limits._record(self.db,provider,instance,state)
+                def rate():
+                    return rate_limits.limits(self.db,provider,self.now)
+                def success(gap):
+                    self.now+=timedelta(milliseconds=gap)
+                    sample=pacing.Sample(1.705,{"write_gap_ms":gap})
+                    rate_limits.observe(self.db,provider,self.now,instance,sample=sample)
+                self.assertEqual(rate()["probe"]["retest_successes"],256)
+                for _ in range(47):
+                    success(1705)
+                self.assertAlmostEqual(rate()["interval_seconds"],1.705)
+                success(1705)
+                trial=rate()
+                self.assertAlmostEqual(trial["interval_seconds"],1.65)
+                self.assertTrue(trial["probe"]["exploring"])
+                self.assertEqual(trial["recovery_successes"],32)
+                self.assertAlmostEqual(trial["spacing"]["working_seconds"],1.705)
+                self.assertAlmostEqual(trial["spacing"]["rejected_seconds"],1.7)
+
+    def test_retest_credit_requires_timely_healthy_traffic_and_respects_safety_bounds(self):
+        rule=rate_limits.policy("twexapi")
+        settings=twex.backend_rates.PROBE_DEFAULTS
+        recent=[[t,1705,0] for t in range(32)]
+        for changes,minutes in ((dict(close_gaps=recent[:-1]),None),(dict(eligible=False),None),
+                                (dict(baseline_loss=12),None),(dict(burst_bound=132),None),
+                                (dict(margin=1,rejected=139),None),(dict(revisit_remaining=4),None),
+                                (dict(probe_windows=4),None),({},1)):
+            with self.subTest(changes=changes,minutes=minutes):
+                state=dict(working=[141],rejected=140,probe_delay=8,retry_samples=256,eligible=True,
+                           steady=47,close_gaps=recent)
+                spacing=rate_limits._Spacing(3600,**(state|changes))
+                spacing.retest(rule,1.705,minutes,settings=settings)
+                self.assertIsNone(spacing.probe)
+                self.assertEqual((spacing.probe_delay,spacing.retry_samples),(8,256))
+
+        spacing=rate_limits._Spacing(3600,working=[141],rejected=140,probe_delay=8,retry_samples=256,
+                                     eligible=True,steady=63,close_gaps=recent,probe_windows=4)
+        spacing.retest(rule,1.705,None,settings=settings)
+        self.assertEqual((spacing.probe,spacing.probe_windows,spacing.probe_delay,spacing.retry_samples),(130,1,1,0))
+        spacing.reject(rule,1.65,None,loss=1.65)
+        self.assertEqual((spacing.working[-1],spacing.rejected,spacing.burst_bound),(141,140,130))
+        for _ in range(64):
+            spacing.retest(rule,1.705,None,settings=settings)
+        self.assertIsNone(spacing.probe)
+
+    def test_confirmed_jitter_bound_survives_a_failed_fine_retest(self):
+        rule=rate_limits.policy("twexapi")
+        spacing=rate_limits._Spacing(3600,working=[200,141],rejected=140,widening=12)
+        spacing.confirm_wider(rule)
+        # A later 5 ms failure replaces the immediate rejected interval.
+        # It must not erase the earlier evidence of timing pressure.
+        spacing.probe=152
+        spacing.reject(rule,1.76,None,loss=1.76)
+        self.assertEqual((spacing.rejected,spacing.margin),(152,0))
+        spacing.eligible=True
+        spacing.close_gaps=[[i,1765,0] for i in range(48)]
+        for _ in range(64):
+            spacing.retest(rule,1.765,None,settings=twex.backend_rates.PROBE_DEFAULTS)
+        self.assertIsNone(spacing.probe)
+        self.assertEqual(spacing.burst_bound,141)
+
+    def test_profitable_exploration_with_a_miss_scales_only_while_room_remains(self):
+        rule=rate_limits.policy("twexapi")
+        for trial,expected in ((130,16),(90,1)):
+            spacing=rate_limits._Spacing(3600,working=[trial+11],rejected=trial+10,probe=trial,exploring=True,
+                                         misses=[10],trial_loss=1.65,eligible=True)
+            spacing.advance(rule,spacing.seconds(rule,trial),32,None)
+            self.assertEqual(spacing.working[-1],trial)
+            self.assertEqual(spacing.probe,trial-expected)
+
+        rule=rate_limits.policy("reddit")
+        for stride,throttles,expected in ((11,0,16),(16,1,16),(16,0,80)):
+            spacing=rate_limits._Spacing(3600,working=[320+stride],rejected=None,probe=320,exploring=True,
+                                         window=[[0,48,throttles,0]],eligible=True)
+            spacing.advance(rule,1.6,32,None)
+            self.assertEqual(spacing.probe,320-expected)
+
     def test_explore_unmeasured_headroom_across_backends(self):
         instance=self.configure(enabled=False)["id"]
         archive.set_quota(self.db,"twexapi",self.now,None,50,plan="mini")
@@ -1748,6 +1836,55 @@ class TwexTest(unittest.TestCase):
             with self.assertRaises(HTTPError),backend_rates.measure(self.state,provider,workers()):
                 dispatch(True)
             self.assertEqual(workers()["automatic"],1)
+
+    def test_rolling_start_gaps_use_each_admission_and_only_completed_pairs(self):
+        from docsrc.acquisition import backend_rates
+        self.configure(enabled=False)
+        with patch.object(backend_rates,"perf_counter",return_value=0.) as clock:
+            for provider in backend_rates.API_HOSTS:
+                with self.subTest(provider=provider):
+                    def send(start,interval,end):
+                        clock.return_value=start
+                        with backend_rates.measure(self.state,provider,None,interval=interval):
+                            backend_rates.dispatched()
+                            clock.return_value=end
+                    send(0,1.7,2.2)
+                    send(3,1.7,3.6)
+                    send(4.8,1.5,5)
+                    # An admission without a dispatch contributes no start.
+                    with backend_rates.measure(self.state,provider,None):
+                        pass
+                    timing=backend_rates.start_timing(self.state,provider,1.5)
+                    self.assertEqual(timing,dict(starts=3,mean_ms=2400,longest_ms=3000,
+                                                 excess_ms=1600,idle_excess_ms=1100))
+                    clock.return_value=60
+                    self.assertEqual(backend_rates.start_timing(self.state,provider,1.5),
+                                     dict(starts=2,mean_ms=1800,longest_ms=55200,excess_ms=55300,idle_excess_ms=54800))
+                    clock.return_value=64
+                    self.assertEqual(backend_rates.start_timing(self.state,provider,1.5),
+                                     dict(starts=1,longest_ms=59200,excess_ms=58000,idle_excess_ms=58000))
+            view=self.s.list(LOCAL_OWNER)[0]
+            for service in view["backend_telemetry"]:
+                self.assertEqual(service["rate"]["start_timing"]["starts"],1)
+
+    def test_idle_gap_entering_the_rate_window_counts_even_if_later_starts_are_on_time(self):
+        from docsrc.acquisition import backend_rates
+        self.learned_mini(steps=141)
+        with patch.object(backend_rates,"perf_counter",return_value=0.) as clock:
+            rate=rate_limits.limits(self.db,"twexapi",self.now)
+            for start in [-5.35]+[15.82+i*1.705 for i in range(26)]:
+                clock.return_value=start
+                with pacing.request(self.state,"twexapi",rate):
+                    backend_rates.dispatched()
+                    clock.return_value+=1.17
+            clock.return_value=60
+            view=self.s.list(LOCAL_OWNER)[0]
+            current=next(b["rate"] for b in view["backend_telemetry"] if b["id"]=="twexapi")
+            self.assertEqual(current["workers"]["starts_60s"],26)
+            timing=current["start_timing"]
+            self.assertEqual(self.debug(view)["backends"]["twexapi"]["rate"]["start_timing"],timing)
+            self.assertEqual(timing,dict(starts=26,mean_ms=1705,longest_ms=15820,
+                                         excess_ms=15820,idle_excess_ms=15820))
 
     def test_start_window_is_independent_of_latency_samples(self):
         from docsrc.acquisition import backend_rates

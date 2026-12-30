@@ -8,6 +8,7 @@ from math import ceil
 import os
 from threading import Event, RLock
 from time import perf_counter
+from typing import NamedTuple
 from urllib.error import HTTPError
 from uuid import uuid4
 
@@ -41,10 +42,19 @@ def worker_limit(provider: str) -> int:
     return MAX_WORKERS if provider in ADAPTIVE else 4
 
 
+class _Start(NamedTuple):
+    at: float
+    interval: float
+    idle_since: float | None
+
+
 class _Load:
     """Process-local observations. Never hold this lock while waiting for a slot."""
     def __init__(self):
-        self.starts = deque()
+        self.starts: deque[_Start] = deque()
+        self.prior = None
+        self.in_flight = 0
+        self.idle_since = None
         self.on_start = None
         self.latencies = deque(maxlen=32)
         self.active = self.peak = self.completed = self.recovery = 0
@@ -61,10 +71,13 @@ class _Load:
         tail = sorted(self.latencies)[-2]
         return max(1, ceil(qps * max(1.2 * mean, tail)))
 
+    def trim(self, now: float):
+        while self.starts and self.starts[0].at <= now - 60:
+            self.prior = self.starts.popleft()
+
     def snapshot(self, qps: float, ceiling: int, manual: int | None) -> dict:
         now = perf_counter()
-        while self.starts and self.starts[0] <= now - 60:
-            self.starts.popleft()
+        self.trim(now)
         if not self.active and self.last is not None and now - self.last > 300:
             self.__init__()
         mean = sum(self.latencies) / len(self.latencies) if self.latencies else None
@@ -125,6 +138,37 @@ _loads = defaultdict(_Load)
 _attempt = ContextVar("backend_attempt", default=None)
 
 
+def start_timing(state, provider: str, interval: float) -> dict:
+    """Summarize the rolling rate window outside the admission path."""
+    with _lock:
+        load = _loads[state, provider]
+        now = perf_counter()
+        load.trim(now)
+        starts = tuple(load.starts)
+        previous = load.prior
+        end = _Start(now, interval, load.idle_since)
+    timing = dict(starts=len(starts))
+    if len(starts) >= 2:
+        timing["mean_ms"] = round((starts[-1].at - starts[0].at) * 1000 / (len(starts) - 1))
+    # A cooldown can span the window boundary or still be in progress.
+    # Include only its overlap. Don't infer activity before the first start.
+    if previous is None and not starts:
+        return timing
+    longest = excess = idle = 0.
+    for current in (*starts, end):
+        if previous is not None:
+            longest = max(longest, current.at - max(now - 60, previous.at))
+            # Each dispatch can have a different target. Use the current
+            # target for the open gap, never for past pairs.
+            late = max(0., current.at - max(now - 60, previous.at + current.interval))
+            excess += late
+            if current.idle_since is not None:
+                idle += min(late, current.at - current.idle_since)
+        previous = current
+    timing.update(longest_ms=round(longest*1000), excess_ms=round(excess*1000), idle_excess_ms=round(idle*1000))
+    return timing
+
+
 def before_save(state, provider: str, rate: dict, duration: float) -> Callable[[], bool] | None:
     """Yield the writer if this save is likely to block the next start."""
     interval = rate["interval_seconds"]
@@ -132,7 +176,7 @@ def before_save(state, provider: str, rate: dict, duration: float) -> Callable[[
         load = _loads[state, provider]
         if not load.starts or load.active >= rate["concurrency"] or rate["blocked_until"]:
             return None
-        remaining = load.starts[-1] + interval - perf_counter()
+        remaining = load.starts[-1].at + interval - perf_counter()
         if not 0 < remaining < duration:
             return None
         if load.on_start is None:
@@ -149,9 +193,11 @@ def dispatched():
         with _lock:
             load = attempt["load"]
             started = perf_counter()
-            load.starts.append(started)
-            while load.starts[0] <= started - 60:
-                load.starts.popleft()
+            load.trim(started)
+            load.starts.append(_Start(started, attempt["interval"], load.idle_since))
+            load.idle_since = None
+            if "started" not in attempt:
+                load.in_flight += 1
             if load.on_start is not None:
                 load.on_start.set()
                 load.on_start = None
@@ -199,11 +245,11 @@ def failed(error: BaseException):
 
 
 @contextmanager
-def measure(state, provider, settings, dispatch=None, activity=None):
+def measure(state, provider, settings, dispatch=None, activity=None, *, interval=0.):
     with _lock:
         load = _loads[state, provider]
         load.active += 1
-    attempt = dict(load=load, provider=provider, dispatch=dispatch, activity=activity, gaps={})
+    attempt = dict(load=load, provider=provider, dispatch=dispatch, activity=activity, gaps={}, interval=interval)
     token = _attempt.set(attempt)
     try:
         yield attempt["gaps"]
@@ -214,6 +260,10 @@ def measure(state, provider, settings, dispatch=None, activity=None):
         _attempt.reset(token)
         with _lock:
             load.active -= 1
+            if "started" in attempt:
+                load.in_flight -= 1
+                if not load.in_flight:
+                    load.idle_since = perf_counter()
             if settings and attempt.get("generation") == load.generation:
                 load.finish(settings, attempt["started"], attempt.get("error"), attempt.get("duration"))
 

@@ -2480,6 +2480,13 @@ async function assertArchiveHttpInspector(page,publication){
           b.next_at="2099-01-01T00:00:00Z";
           if(ready!==layout())throw Error("Rate fields shifted during backoff");
           const fact=label=>[...panel.querySelectorAll("dt")].find(dt=>dt.innerText===label)?.nextElementSibling.innerText;
+          b.rate.start_timing={starts:26,mean_ms:2300,longest_ms:11290,excess_ms:15000,idle_excess_ms:7600};
+          if(ready!==layout()||fact("Mean start gap · 60 s")!==formatNumber(2300)+" ms"||
+             fact("Longest start gap · 60 s")!==formatNumber(11290)+" ms"||
+             fact("Time beyond spacing · 60 s")!==formatNumber(15000)+" ms"||
+             fact("Of which idle · 60 s")!==formatNumber(7600)+" ms")throw Error("Start timing missing or shifted");
+          b.rate.start_timing={starts:1};
+          if(ready!==layout()||fact("Time beyond spacing · 60 s")!=="—")throw Error("Stale start timing");
           Object.assign(b.rate,{interval_seconds:1.035,level:0,successes:7,recovery_successes:32,
             probe:{samples:50,minimum:48,window_seconds:120,eligible:true,throttles:1,unavailable:1,confirmation_windows:1},
             spacing:{status:"testing",working_seconds:1.04,rejected_seconds:1}});

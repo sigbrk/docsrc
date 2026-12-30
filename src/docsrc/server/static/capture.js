@@ -7081,7 +7081,8 @@ function backendRates(body,b,item){
   const r=b.rate;
   if(!r)return;
   const auto=r.automatic,manual=r.overrides,w=r.workers;
-  const adaptive=!!auto?.probe_window_minutes,spacing=r.spacing,probe=r.probe;
+  const adaptive=!!auto?.probe_window_minutes,spacing=r.spacing,probe=r.probe,timing=r.start_timing;
+  const gapText=ms=>ms==null?"—":formatNumber(ms)+" ms";
   const errors=probe?.samples?(probe.throttles+probe.unavailable)*100/probe.samples:null;
   const health=probe?.eligible===false?"Paused":probe?.eligible?"Healthy":
     probe?.samples>=probe?.minimum?"Waiting for lower errors":"Sampling";
@@ -7129,7 +7130,11 @@ function backendRates(body,b,item){
       ["Rejected spacing",milliseconds(spacing?.rejected_seconds)],
       ["Probe pace",probe?.confirmation_windows?pace+progress:"—"],
       ["Probe health",probe?health+" · "+plural(probe.samples,"request")+" in "+windowText:"—"],
-      ["Probe errors",errors==null?"—":Number(errors.toFixed(1))+"% · "+probe.throttles+" × 429 · "+probe.unavailable+" × 5xx"]
+      ["Probe errors",errors==null?"—":Number(errors.toFixed(1))+"% · "+probe.throttles+" × 429 · "+probe.unavailable+" × 5xx"],
+      ["Mean start gap · 60 s",gapText(timing?.mean_ms)],
+      ["Longest start gap · 60 s",gapText(timing?.longest_ms)],
+      ["Time beyond spacing · 60 s",gapText(timing?.excess_ms)],
+      ["Of which idle · 60 s",gapText(timing?.idle_excess_ms)]
     ]:[["Rate recovery",r.level?r.successes+" / "+r.recovery_successes+" successes":"—"]]),
     ["Next request",b.next_at>item.status_at?slotStamp(b.next_at):"Now"]]);
   if(b.id==="twitter"&&manual?.requests_per_hour<auto?.requests_per_hour)
