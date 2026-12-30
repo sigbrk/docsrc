@@ -10,7 +10,7 @@ import time
 from typing import Any, Callable, Protocol
 from urllib.error import HTTPError
 
-from . import network
+from . import network, pacing
 
 
 class RequestObserver(Protocol):
@@ -67,6 +67,8 @@ class ProviderReads:
         from docsrc.core.commands import CoreError
         from .native_io import bounded_stdout
 
+        if limits := pacing.send_limits.get():
+            request = dict(request, send_limits=limits)
         self.in_transport.set()
         try:
             output = bounded_stdout(_WORKER, input_bytes=json.dumps(request).encode("ascii"),
@@ -126,6 +128,7 @@ def main() -> None:
     if isinstance(request["content_type"], list):
         request["content_type"] = tuple(request["content_type"])
     body = b""
+    token = pacing.send_limits.set(request.pop("send_limits", ()))
     try:
         result = network.fetch(**request)
     except HTTPError as error:
@@ -151,6 +154,8 @@ def main() -> None:
             body = result
             if isinstance(result, network.ProviderBody):
                 meta["headers"] = result.headers
+    finally:
+        pacing.send_limits.reset(token)
     line = json.dumps({**meta, "length": len(body)}).encode("ascii") + b"\n"
     if len(line) > _METADATA_BYTES:
         raise ValueError("invalid provider metadata")

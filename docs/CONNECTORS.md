@@ -688,8 +688,12 @@ The backend's **Telemetry** tab shows starts per second over the last minute,
 average latency of up to 32 successful requests, occupied request slots
 against current concurrency and the reason for the current setting.
 These measurements reset after five idle minutes or a service restart.
-Docsrc enforces both the provider and search intervals at transport dispatch
-as well as during scheduling. For a 429, open the failed result under
+For X requests, Docsrc checks provider and search spacing again after
+connecting, immediately before sending HTTP requests. This prevents faster
+connections from catching up with slower ones. During recovery, TwexAPI
+counts response time toward the longer interval between starts. The full
+cooldown and any longer retry instruction still apply.
+For a 429, open the failed result under
 **Telemetry → TwexAPI → Recent requests**. When available, the details
 include the elapsed time since the previous local dispatch to that provider
 and, for dated searches, the previous search. Network transit and traffic

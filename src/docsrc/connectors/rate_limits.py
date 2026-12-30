@@ -278,7 +278,9 @@ def limits(db, provider, now):
     gate = blocked or current
     if interval and state.get("started"):
         gate=max(gate,stamp(datetime.fromisoformat(state["started"])+timedelta(seconds=interval)))
-    if interval and state.get("finished") and (state["level"] or (config["concurrency"] == 1 and not config["start_spacing"])):
+    # A throttle lengthens the interval between starts. A start-paced
+    # backend has already spent the response time inside that interval.
+    if interval and state.get("finished") and not config["start_spacing"] and (state["level"] or config["concurrency"] == 1):
         gate=max(gate,stamp(datetime.fromisoformat(state["finished"])+timedelta(seconds=interval)))
     endpoint_next_at = {name: stamp(datetime.fromisoformat(start)+timedelta(seconds=3600/hourly))
                         for name,hourly in config["endpoints"].items()
@@ -296,8 +298,11 @@ def limits(db, provider, now):
 
 
 def worker_gap(rate,now):
+    # Preserve the full recovery gap at dispatch, even if the writer
+    # reservation and the actual request started at different times.
+    if rate["start_spacing"]:
+        return rate["interval_seconds"]
     # An earlier poll may have already waited out the entire interval.
-    # The monotonic slot itself subtracts time since the last response.
     return rate["interval_seconds"] if rate["next_at"]>stamp(now) else rate["configured_interval_seconds"]
 
 

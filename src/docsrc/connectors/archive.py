@@ -1544,8 +1544,9 @@ class ArchiveManager:
                                     # when a different worker consumed the last slot.
                                     if rate["pause_until"]:
                                         raise rate_limits.Deferred(rate["pause_until"])
-                                    # The writer already waited out any adaptive gap
-                                    # before reserving. Only space actual worker starts.
+                                    # A delayed transport may have started after its reservation.
+                                    if rate["start_spacing"]:
+                                        return rate
                                     return dict(rate,interval_seconds=rate["configured_interval_seconds"])
                                 def work():
                                     with request_slots.request(self.library.installation.state,provider,

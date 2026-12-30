@@ -1,6 +1,9 @@
 """Installation-local request slots. Only I/O workers wait here."""
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
+import fcntl
+from struct import Struct
+from tempfile import NamedTemporaryFile
 from threading import Condition, Lock
 import time
 from time import sleep
@@ -15,11 +18,50 @@ class _Slots:
         self.last = None
         self.dispatch = Lock()
         self.sent = None
+        self.clock_file = None
+
+    def send_limit(self, gap: float) -> tuple[str, float]:
+        # Created under the dispatch lock. Only a monotonic timestamp crosses
+        # between disposable HTTP workers. The parent owns the file lifetime.
+        if self.clock_file is None:
+            self.clock_file = NamedTemporaryFile(prefix="docsrc-pacing-")
+        return self.clock_file.name, gap
 
 
 _slots = {}
 _lock = Lock()
 _active = ContextVar("provider_slot", default=None)
+send_limits = ContextVar("http_send_limits", default=())
+_timestamp = Struct("d")
+
+
+@contextmanager
+def sending():
+    """Space HTTP writes after connection setup. Never lock the response wait."""
+    limits = send_limits.get()
+    if not limits:
+        yield
+        return
+    with ExitStack() as stack:
+        clocks = []
+        # Take the endpoint first. A waiting search must not block threads.
+        for path, gap in limits:
+            clock = stack.enter_context(open(path, "r+b", buffering=0))
+            fcntl.flock(clock, fcntl.LOCK_EX)
+            if previous := clock.read(_timestamp.size):
+                delay = _timestamp.unpack(previous)[0] + gap - time.monotonic()
+                if delay > 0:
+                    _wait(delay, None)
+            clocks.append(clock)
+        try:
+            yield
+        finally:
+            # Timestamp the completed write. A process can be descheduled
+            # between permission to send and the socket write itself.
+            sent = _timestamp.pack(time.monotonic())
+            for clock in clocks:
+                clock.seek(0)
+                clock.write(sent)
 
 
 def _wait(delay, on_defer):
@@ -61,6 +103,10 @@ def _space_dispatch(slots, group, gap, endpoint_gap, on_defer):
                 delay = slots.sent + gap - time.monotonic()
                 if delay > 0:
                     _wait(delay, on_defer)
+            limits = [group.send_limit(endpoint_gap)] if group and endpoint_gap else []
+            if gap:
+                limits.append(slots.send_limit(gap))
+            send_limits.set(tuple(limits))
             sent = time.monotonic()
             gaps = {}
             if slots.sent is not None:
@@ -115,12 +161,14 @@ def request(installation, service, interval, concurrency=1, *, endpoint=None, on
                 group.last = slots.last
             slots.running += 1
     token = _active.set(key)
+    limits_token = send_limits.set(())
     try:
         def dispatch():
             return _space_dispatch(slots, group, rate, endpoint_gap, on_defer)
         with backend_rates.measure(installation, service, workers, dispatch, activity) if workers else nullcontext():
             yield
     finally:
+        send_limits.reset(limits_token)
         _active.reset(token)
         with slots.gate:
             slots.running -= 1

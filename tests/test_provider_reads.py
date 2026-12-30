@@ -40,6 +40,8 @@ def hang(*args, **kwargs):
     raise AssertionError("DNS stub survived the test")
 def connect(*args, **kwargs):
     global peer
+    if sys.argv[3] == "timing" and not Path(sys.argv[1]).exists():
+        time.sleep(.35)
     client, peer = socket.socketpair()
     if sys.argv[3] == "hold":
         root=Path(sys.argv[1])
@@ -57,6 +59,18 @@ if sys.argv[2]:
     network.connect_public = connect
 else:
     socket.getaddrinfo = hang
+if sys.argv[3] == "timing":
+    import http.client
+    original = http.client.HTTPConnection.request
+    def record(*args, **kwargs):
+        if not Path(sys.argv[1]).exists():
+            time.sleep(.08)  # variable delay between starting and writing the request
+        sent = time.monotonic()
+        result = original(*args, **kwargs)
+        with Path(sys.argv[1]).open("a") as output:
+            print(sent, file=output)
+        return result
+    http.client.HTTPConnection.request = record
 provider_read.main()
 if sys.argv[3] == "wire":
     with Path(sys.argv[1]).open("ab") as output:
@@ -279,6 +293,22 @@ class ProviderReadTest(unittest.TestCase):
         self.assertNotIn("Set-Cookie", error.headers)
         self.assertIn("[redacted] [redacted]", error.body_json)
         self.assertNotIn("secret", error.body_json)
+
+    def test_twex_http_writes_remain_spaced_after_variable_connection_times(self):
+        from docsrc.acquisition import backend_rates, pacing, twex
+        # The first child takes longer to connect. Measuring only parent process
+        # launches would put both the next thread and search too close together.
+        times=self.root/"writes"
+        response=b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{}"
+        backend_rates.save(self.root,"twexapi",{"requests_per_hour":7200,"endpoints":{"search":2880}})
+        with patch.object(provider_read,"_WORKER",[sys.executable,"-P","-c",CHILD,str(times),response.hex(),"timing"]):
+            for url in (twex.SEARCH,twex.THREAD,twex.SEARCH):
+                with pacing.request(self.root,"twexapi",lambda:twex._rates(self.root),endpoint=twex.endpoint_group(url)):
+                    provider_read.ProviderReads(None).run(lambda:network.fetch(url,4096,twex.HOST))
+        first,thread,second=map(float,times.read_text().splitlines())
+        self.assertGreaterEqual(thread-first,.5)
+        self.assertGreaterEqual(second-thread,.5)
+        self.assertGreaterEqual(second-first,1.25)
 
     def test_twex_throttle_on_wire(self):
         from docsrc.acquisition import twex

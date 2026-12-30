@@ -535,6 +535,35 @@ class TwexTest(unittest.TestCase):
         self.assertEqual(rate_limits.live_gate(self.db,"twexapi",self.now),gate)
         self.assertEqual(archive.quota_view(self.db,"twexapi",self.now)["available_at"],gate)
 
+    def test_twex_recovery_spaces_starts_without_adding_response_latency(self):
+        item=self.configure(enabled=False)
+        archive.set_quota(self.db,"twexapi",self.now,None,50,plan="mini")
+        def start(endpoint=None):
+            return archive.reserve(self.db,"twexapi",self.now,item["id"],endpoint)
+        self.assertTrue(start())
+        error=HTTPError(twex.THREAD,429,"limited",{"Retry-After":"17"},None)
+        rate_limits.observe(self.db,"twexapi",self.now,item["id"],error)
+        self.now+=timedelta(seconds=16)
+        self.assertFalse(start())
+        self.now+=timedelta(seconds=1)
+        self.assertTrue(start("search"))
+        retry=self.now
+        self.now+=timedelta(seconds=1.444)
+        rate_limits.observe(self.db,"twexapi",self.now,item["id"])
+        # Verify both lanes' deadlines from a separate dashboard reader.
+        from docsrc.core.installation import open_read_snapshot
+        with open_read_snapshot(self.state) as (_,db):
+            rate=rate_limits.limits(db,"twexapi",self.now)
+            self.assertEqual((rate["interval_seconds"],rate["successes"]),(2,1))
+            gate=archive.stamp(retry+timedelta(seconds=2))
+            self.assertEqual(rate["next_at"],gate)
+            self.assertEqual(archive.quota_view(db,"twexapi",self.now)["available_at"],gate)
+            self.assertEqual(archive.quota_view(db,"twexapi",self.now,endpoint="search")["available_at"],
+                             archive.stamp(retry+timedelta(seconds=5)))
+        self.assertFalse(start())
+        self.now=retry+timedelta(seconds=2)
+        self.assertTrue(start())
+
     def test_concurrent_failures_reduce_workers_once(self):
         from contextlib import ExitStack
         from docsrc.acquisition import backend_rates

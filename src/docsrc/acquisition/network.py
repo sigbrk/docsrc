@@ -345,7 +345,7 @@ def fetch(url: str, limit: int, allowed_host: str, *, content_type: str | tuple[
                 or isinstance(content_type, tuple) or cookie_header is not None
                 or not re.fullmatch(r"[!-~]{1,8192}", bearer or "")):
             raise ValueError("invalid authenticated API request")
-    from . import backend_rates
+    from . import backend_rates, pacing
     if read := isolated_read.get():
         with backend_rates.transport():
             return read(url=url, limit=limit, allowed_host=allowed_host, content_type=content_type,
@@ -357,20 +357,21 @@ def fetch(url: str, limit: int, allowed_host: str, *, content_type: str | tuple[
         conn = (HTTPConnection if plain_http else HTTPSConnection)(allowed_host, timeout=timeout)
         conn.sock = secured
         try:
-            conn.request(
-                "POST" if json_body is not None else "GET",
-                (target.path or "/") + ("?" + target.query if target.query else ""),
-                body=json.dumps(json_body).encode() if json_body is not None else None,
-                headers={
-                    **({"Authorization": "Bearer " + bearer} if bearer else {}),
-                    **({"Content-Type": "application/json"} if json_body is not None else {}),
-                    "Accept-Encoding": "identity",
-                    "User-Agent": user_agent,
-                    "Accept": accept,
-                    "Connection": "close",
-                    **({"Cookie": cookie_header} if cookie_header is not None else {}),
-                },
-            )
+            with pacing.sending():
+                conn.request(
+                    "POST" if json_body is not None else "GET",
+                    (target.path or "/") + ("?" + target.query if target.query else ""),
+                    body=json.dumps(json_body).encode() if json_body is not None else None,
+                    headers={
+                        **({"Authorization": "Bearer " + bearer} if bearer else {}),
+                        **({"Content-Type": "application/json"} if json_body is not None else {}),
+                        "Accept-Encoding": "identity",
+                        "User-Agent": user_agent,
+                        "Accept": accept,
+                        "Connection": "close",
+                        **({"Cookie": cookie_header} if cookie_header is not None else {}),
+                    },
+                )
             res = conn.getresponse()
             if (allow_redirects or isinstance(content_type, tuple)) and res.status in {301, 302, 303, 307, 308}:
                 location = res.getheader("Location")
