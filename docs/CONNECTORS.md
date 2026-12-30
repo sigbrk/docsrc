@@ -9,7 +9,7 @@ History adapters can opt into same-source concurrency with `prepare_lookup(state
 
 ### Shared request scheduling
 
-All scheduled provider requests use the same backend policy for live discovery and supported history jobs. Each backend has its own concurrency limit, UTC hourly counter, minimum spacing and cooldown across collections. Manual polls also respect these limits. The default limit for RSS, YouTube, Reddit and PubMed is 3,600 requests/hour. PubMed waits at least 350 ms between requests. Substack defaults to 120 requests/hour. FxTwitter defaults to 7,200 requests/hour with at least half a second between starts, automatic concurrency and a separate profile page gap. The former automatic 120/hour quota upgrades on use. Explicit overrides saved in the rate editor remain in effect. TwexAPI starts at 720 requests/hour and adjusts to the account plan on a successful balance check. These are local safety settings. Source polling intervals and the FxTwitter timeline gap can further reduce traffic.
+All scheduled provider requests use the same backend policy for live discovery and supported history jobs. Each backend has its own concurrency limit, UTC hourly counter, minimum spacing and cooldown across collections. Manual polls also respect these limits. The default limit for RSS, YouTube, Reddit and PubMed is 3,600 requests/hour. PubMed waits at least 350 ms between requests. Substack defaults to 120 requests/hour. FxTwitter defaults to 7,200 requests/hour with at least half a second between starts, automatic concurrency and a separate profile page gap. The former automatic 120/hour quota upgrades on use. Explicit overrides saved in the rate editor remain in effect. TwexAPI starts at 720 requests/hour. Automatic limits follow a recognized plan when the balance response includes one. These are local safety settings. Source polling intervals and the FxTwitter timeline gap can further reduce traffic.
 
 **Telemetry** shows the configured hourly ceiling and the effective rate after pacing and backoff. The effective rate is a ceiling, with zero indicating a cooldown or exhausted budget. Actual traffic depends on demand and response time. Choose **Edit request limit** on the backend’s Telemetry tab to set the hourly ceiling, concurrent requests and any additional endpoint limits. **Scheduler → Edit archive quota** opens the same controls for historical backends. Each slider starts at Auto. **Use automatic limits** clears rate and concurrency overrides when saved and leaves the archive allocation unchanged. Overrides apply installation-wide and persist in `backend-rates.json` in the state directory. Existing custom hourly caps are retained. Changing a limit preserves charged attempts and outstanding cooldowns. The archive share restricts historical traffic within the combined hourly limit. A zero share leaves polling enabled.
 
@@ -633,7 +633,7 @@ pause the job for review. A page containing only filtered reposts is legitimate.
 **Scheduler** tracks separate live and historical attempts, archive allocations,
 cutoffs and HTTP 429 cooldowns for FxTwitter and TwexAPI. A balance check counts
 against TwexAPI. A failed request and its fallback count against their respective
-backends. Existing X quota settings stay with FxTwitter. Each successful balance check refreshes the [TwexAPI plan limits](https://docs.twexapi.io/guides/rate-limits).
+backends. Existing X quota settings stay with FxTwitter. Balance checks can supply a tier for [TwexAPI plan limits](https://docs.twexapi.io/guides/rate-limits), but a credits-only response leaves the tier unknown.
 Docsrc uses the lower of the published rate and the reported per-minute limit.
 A missing or unrecognized tier uses Starter limits. Credit balance alone does
 not identify a plan. After a top-up, **Check balance now** refreshes the rate
@@ -652,17 +652,21 @@ for a custom arrangement. Provider cooldowns still apply.
 
 If the account plan is missing, open **Connectors → X / Twitter → Telemetry →
 TwexAPI → Edit request limit → Plan preset**. Select the plan confirmed by
-TwexAPI and choose **Save**. Presets set manual overrides for the request
-rate, search ceiling and concurrency. The archive allocation stays unchanged.
-Choose **Automatic** to follow balance checks again.
+TwexAPI and choose **Save**. The selected plan and its request and search
+limits survive balance checks and service restarts. Mini allows one request
+per second, including at most one search every five seconds. Plan selection
+leaves concurrency, the worker ceiling and archive allocation unchanged.
+Changing either rate switches to custom limits. Choose **Automatic** to
+follow balance checks again. Telemetry and the editor identify any limits
+using Starter defaults because the plan is unknown.
 
 **Telemetry → FxTwitter or TwexAPI → Edit request limit** controls each
 backend across all collections. Leave **Concurrent requests** on Auto to adapt.
 **Automatic worker ceiling** defaults to 32 per backend and can be raised to 64.
 The service reserves a finite number of scheduling slots per backend to bound
 thread and provider subprocess use. A manual concurrency value overrides
-the automatic ceiling. Saved values, including concurrency set by a plan
-preset, stay fixed until changed. Choosing **Use automatic limits** clears
+the automatic ceiling. Existing manual values stay fixed until changed,
+including worker counts saved by earlier versions of the plan editor. Choosing **Use automatic limits** clears
 manual rates and concurrency while retaining the resource ceiling and archive share.
 
 Automatic mode starts with 1.5 seconds of overlap at the configured start rate,

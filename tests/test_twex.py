@@ -638,6 +638,34 @@ class TwexTest(unittest.TestCase):
         self.assertEqual(balance("unknown",6000)["requests_per_hour"],720)
         self.assertEqual(archive.quota(self.db,"twitter",self.now)["requests_per_hour"],7200)
 
+    def test_plan_selection_survives_balance_and_restart(self):
+        from docsrc.acquisition import backend_rates
+        self.configure()
+        for provider,plan in [("twitter","mini"),("twexapi","invalid")]:
+            with self.assertRaises(ValueError):
+                archive.set_quota(self.db,provider,self.now,None,50,plan=plan)
+        archive.set_quota(self.db,"twexapi",self.now,None,50,plan="mini",worker_ceiling=12)
+        for data in (800000,{"credits":700000,"tier":"standard"},600000):
+            with patch.object(twex.network,"fetch",return_value=json.dumps({"data":data}).encode()):
+                self.balance_check()
+            backend_rates._cache.pop(self.state,None)
+            backend_rates._loads.pop((self.state,"twexapi"),None)
+            twex.usage._cache.pop(self.state,None)
+            self.s=Scheduler(self.s.library,get=self.fx,clock=lambda:self.now)
+            r=archive.quota_view(self.db,"twexapi",self.now)["rate"]
+            self.assertEqual(r["overrides"]["plan"],"mini")
+            self.assertIsNone(r["overrides"]["concurrency"])
+            self.assertEqual(r["workers"]["ceiling"],12)
+            self.assertEqual((r["requests_per_hour"],r["endpoints"]["search"]),(3600,720))
+            self.assertEqual(twex._rates(self.state)["interval_seconds"],1)
+        for plan in ("business","scale"):
+            archive.set_quota(self.db,"twexapi",self.now,None,50,plan=plan,concurrency=6)
+            r=twex._rates(self.state)
+            self.assertEqual((r["overrides"]["plan"],r["concurrency"]),(plan,6))
+        archive.set_quota(self.db,"twexapi",self.now,None,50)
+        self.assertNotIn("plan",twex._rates(self.state)["overrides"])
+        self.assertEqual(twex._rates(self.state)["interval_seconds"],5)
+
     def test_manual_limits_survive_restart_and_reset_under_cooldown(self):
         from docsrc.acquisition import backend_rates
         item=self.configure()

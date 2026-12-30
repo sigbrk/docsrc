@@ -2545,8 +2545,11 @@ async function assertArchiveHttpInspector(page,publication){
       await ceiling.press("End");
       await ceiling.press("ArrowLeft");
       assert.equal(await ceiling.getAttribute("aria-valuetext"),"48");
+      await limits.getByText(/Plan unknown · Using Starter limits/).waitFor({timeout:3000});
       await plan.selectOption("mini");
-      assert.ok(await ceiling.isDisabled());
+      assert.ok(await ceiling.isEnabled());
+      assert.match(await limits.getByRole("slider",{name:"Concurrent requests"}).getAttribute("aria-valuetext"),/^Auto/);
+      assert.equal(await limits.getByText(/Plan unknown/).count(),0);
       const allocation=limits.getByRole("slider",{name:"Archive allocation"});
       await allocation.press("Home");
       for(let i=0;i<9;i++)await allocation.press("ArrowRight");
@@ -2554,11 +2557,17 @@ async function assertArchiveHttpInspector(page,publication){
       await limits.getByText(/About 1 in 3 request starts/).waitFor();
       await limits.getByRole("button",{name:"Save",exact:true}).click();
       await limits.waitFor({state:"hidden"});
-      await card.getByText("2 · Manual",{exact:true}).waitFor();
+      await card.getByText("Mini",{exact:true}).waitFor({timeout:4000});
+      assert.equal(await card.getByText(/Plan unknown · Using Starter limits/).count(),0);
       await card.getByText(/^3,?600\/h · 1\/s · Manual$/).waitFor();
       await card.getByText(/^720\/h · 0.2\/s · Manual$/).waitFor();
       await editLimits.click();
       assert.equal(await plan.inputValue(),"mini");
+      const parallel=limits.getByRole("slider",{name:"Concurrent requests"});
+      assert.match(await parallel.getAttribute("aria-valuetext"),/^Auto/);
+      await parallel.press("End");
+      assert.equal(await plan.inputValue(),"mini");
+      assert.ok(await ceiling.isDisabled());
       assert.equal(await ceiling.getAttribute("aria-valuetext"),"48");
       assert.equal(await allocation.getAttribute("aria-valuetext"),"33%");
       await limits.getByRole("button",{name:"Use automatic limits"}).click();
@@ -2574,7 +2583,7 @@ async function assertArchiveHttpInspector(page,publication){
       await limits.getByRole("button",{name:"Use automatic limits"}).click();
       await limits.getByRole("button",{name:"Save",exact:true}).click();
       await limits.waitFor({state:"hidden"});
-      await card.getByText("1 · Auto",{exact:true}).waitFor();
+      await card.getByText(/Plan unknown · Using Starter limits/).waitFor({timeout:4000});
       await backendTabs.getByRole("button",{name:"Overview",exact:true}).click();
       const checkFailure=async control=>{
         await control.click({timeout:4000});

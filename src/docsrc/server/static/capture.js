@@ -3642,6 +3642,11 @@ function renderConnectorSchedulerContent(status,stale=false){
 function rateText(hourly){
   return formatNumber(hourly)+"/h"+(hourly>=360?" · "+Number((hourly/3600).toFixed(3))+"/s":"");
 }
+function twexFallback(auto,hourly,search){
+  if(!auto?.presets||auto.tier||hourly&&search)return "";
+  const limits=hourly?"the Starter search limit":search?"the Starter hourly limit":"Starter limits";
+  return "Plan unknown · Using "+limits;
+}
 function editArchiveQuota(q,label,pollOnly=false){
   const scope=undoScope();
   const dialog=append(document.body,"dialog","");dialog.className="dashboard-dialog-wide";
@@ -3649,24 +3654,18 @@ function editArchiveQuota(q,label,pollOnly=false){
   dialog.setAttribute("aria-label",title);
   append(dialog,"h3",title);
   const twitter=q.provider==="twitter"||q.provider==="twexapi";
-  quietText(dialog,(pollOnly?"The hourly limit applies across all collections.":"Live and archive requests share this hourly limit across all collections. The archive share sets the hourly allocation. FxTwitter gives live polling at least nine of every ten contested turns.")+
+  quietText(dialog,(pollOnly?"The hourly limit applies across all collections.":"Live and archive requests share this hourly limit across all collections. The archive share sets the hourly allocation.")+
+    (q.provider==="twitter"?" FxTwitter gives live polling at least nine of every ten contested turns.":"")+
     (twitter?" X history can also use unused live request slots.":""));
   const form=append(dialog,"form","");form.className="form-grid";
   const auto=q.rate.automatic,manual=q.rate.overrides;
-  // Only limits are saved. Group plans with identical limits so reopening
-  // the editor never appears to select a different plan.
-  const presets=[];
-  const presetValues=plan=>[plan.requests_per_hour,plan.concurrency,...Object.keys(auto.endpoints||{}).map(name=>plan.endpoints[name])];
-  for(const [key,plan] of Object.entries(auto.presets||{})){
-    const values=presetValues(plan);
-    const match=presets.find(p=>p.values.every((v,i)=>v===values[i]));
-    if(match)match.label+=" / "+humanLabel(key);
-    else presets.push({key,label:humanLabel(key),values});
-  }
+  const presets=Object.entries(auto.presets||{});
+  let selected=manual.plan;
+  const presetValues=plan=>[plan.requests_per_hour,...Object.keys(auto.endpoints||{}).map(name=>plan.endpoints[name])];
   const preset=presets.length?connectorControl(form,"Plan preset","",{choices:[
-    ["","Custom limits"],["auto","Automatic"],...presets.map(({key,label,values})=>
-      [key,label+" · "+values[0]/3600+" QPS"])]}):null;
-  if(preset)quietText(form,"Select the plan shown in your provider dashboard. A preset sets the hourly limit, search limit and concurrency. QPS counts request starts per second.");
+    ["","Custom limits"],["auto","Automatic"],...presets.map(([key,plan])=>
+      [key,humanLabel(key)+" · "+plan.requests_per_hour/3600+" QPS"])]}):null;
+  const planNote=preset&&quietText(form,"");
   const rates=[null,1,5,10,20,30,60,120,240,360,480,720,960,1800,3600,7200,10800,14400,18000,28800,36000,54000,72000];
   function limitSlider(label,choices,current,display){
     const values=[null,...new Set([...choices,current].filter(v=>v!=null).sort((a,b)=>a-b))];
@@ -3682,9 +3681,9 @@ function editArchiveQuota(q,label,pollOnly=false){
     v=>v==null?"Auto · "+rateText(defaultValue):rateText(v));
   const capacity=rateSlider("Hourly request limit",manual.requests_per_hour,auto.requests_per_hour);
   const workers=q.rate.workers;
-  const widths=workers?[1,2,3,4,5,6,7,8,12,16,24,32,48,workers.maximum,...presets.map(p=>p.values[1])]:[1,2,3,4];
+  const widths=workers?[1,2,3,4,5,6,7,8,12,16,24,32,48,workers.maximum]:[1,2,3,4];
   const parallel=limitSlider("Concurrent requests",widths,manual.concurrency,
-    v=>v==null?"Auto · "+auto.concurrency:String(v));
+    v=>v==null?(workers?"Auto · Adaptive":"Auto · "+auto.concurrency):String(v));
   const ceiling=workers&&limitSlider("Automatic worker ceiling",widths,manual.worker_ceiling,
     v=>v==null?"Default · "+workers.default_ceiling:String(v));
   if(ceiling)help(ceiling.input,"Limits automatic concurrency across live and archive requests. A manual Concurrent requests value takes precedence.");
@@ -3692,10 +3691,17 @@ function editArchiveQuota(q,label,pollOnly=false){
     [name,rateSlider(humanLabel(name)+" request limit",manual.endpoints?.[name],value)]);
   const share=pollOnly?{read:()=>0}:choiceSlider(form,"Archive allocation",[0,1,2,5,10,15,20,25,30,33,40,50,75,100],q.share_percent,v=>v+"%");
   const summary=quietText(form,"");
-  const controls=[capacity,parallel,...endpoints.map(([,slider])=>slider)];
+  const controls=[capacity,...endpoints.map(([,slider])=>slider)];
   const update=()=>{
-    if(preset)preset.value=controls.every(s=>s.read()==null)?"auto":
-      presets.find(p=>p.values.every((v,i)=>v===controls[i].read()))?.key||"";
+    if(preset){
+      const plan=auto.presets[selected];
+      preset.value=controls.every(s=>s.read()==null)?"auto":
+        plan&&presetValues(plan).every((v,i)=>v===controls[i].read())?selected:"";
+      const fallback=twexFallback(auto,capacity.read(),endpoints.find(([name])=>name==="search")?.[1].read());
+      planNote.classList.toggle("warning-text",!!fallback);
+      planNote.textContent=fallback?fallback+". Choose the plan shown on your TwexAPI dashboard.":
+        "A preset sets the hourly and search limits. Concurrent requests can adjust automatically.";
+    }
     if(ceiling)ceiling.input.disabled=parallel.read()!=null;
     const hourly=capacity.read()??auto.requests_per_hour;
     const effective=q.rate.dynamic?hourly:Math.min(hourly,q.provider_pacing_limit??hourly);
@@ -3705,24 +3711,26 @@ function editArchiveQuota(q,label,pollOnly=false){
     if(contested>=50)notes.push("Live and archive requests alternate when both are ready");
     else if(share.read()>0)notes.push("About 1 in "+Number((100/contested).toFixed(1))+" request starts goes to archival when both are ready");
     if(effective<hourly)notes.push("Provider pacing limits capacity to "+formatNumber(effective)+"/h");
-    if((q.rate.dynamic&&hourly>auto.requests_per_hour)||endpoints.some(([name,s])=>s.read()>auto.endpoints[name]))
+    if((!preset?.value||auto.tier)&&((q.rate.dynamic&&hourly>auto.requests_per_hour)||endpoints.some(([name,s])=>s.read()>auto.endpoints[name])))
       notes.push("Above the automatic rate. Check your plan to avoid throttling.");
     summary.textContent=notes.join(" · ");
   };
-  for(const control of [...controls,share])control.input?.addEventListener("input",update);
+  for(const control of [...controls,parallel,share])control.input?.addEventListener("input",update);
   update();
   quietText(form,(twitter?"Concurrency applies across sources and independent X archive lookups. Pages stay in order. ":
     "Concurrency applies across sources. ")+"Cooldowns still apply."+
     (endpoints.length?" Endpoint limits also count toward the hourly limit.":""));
-  const applyLimits=plan=>{
+  const applyLimits=key=>{
+    selected=key;
+    const plan=auto.presets?.[key];
     const targets=plan?presetValues(plan):controls.map(()=>null);
     controls.forEach((slider,index)=>slider.set(targets[index]));
   };
   if(preset){
     preset.options[0].disabled=true;
-    preset.onchange=()=>applyLimits(auto.presets[preset.value]);
+    preset.onchange=()=>applyLimits(preset.value);
   }
-  const reset=button(form,"Use automatic limits",()=>applyLimits(null),"quiet");
+  const reset=button(form,"Use automatic limits",()=>{applyLimits(null);parallel.set(null);},"quiet");
   reset.type="button";
   const error=quietText(form,"");error.className="warning-text";
   const footer=panelActions(form);
@@ -3734,7 +3742,7 @@ function editArchiveQuota(q,label,pollOnly=false){
     save.disabled=true;error.textContent="";
     try{
       await call("/api/v2/connectors/archive-quota",{provider:q.provider,requests_per_hour:capacity.read(),share_percent:share.read(),
-        concurrency:parallel.read(),worker_ceiling:ceiling?.read(),endpoints:Object.fromEntries(endpoints.map(([name,s])=>[name,s.read()]))});
+        plan:auto.presets?.[preset?.value]?preset.value:null,concurrency:parallel.read(),worker_ceiling:ceiling?.read(),endpoints:Object.fromEntries(endpoints.map(([name,s])=>[name,s.read()]))});
       dialog.close();await refreshConnectors();
     }catch(e){error.textContent=actionFailure("Save archive quota",e,{subject:{title:connectorProviderName(q.provider)},area:"Connectors"});save.disabled=false;}
   };
@@ -7028,6 +7036,8 @@ function backendRates(body,b,item){
   const r=b.rate;
   if(!r)return;
   const auto=r.automatic,manual=r.overrides,w=r.workers;
+  const fallback=twexFallback(auto,manual?.requests_per_hour,manual?.endpoints?.search);
+  if(fallback)quietText(body,fallback+". Choose Edit request limit → Plan preset.").classList.add("warning-text");
   const reason={manual:"Manual setting",provider_recovery:"Provider recovery",resource_ceiling:"Worker ceiling",
     limited_demand:"Spare capacity",adjusting:"Adjusting",learning:"Learning latency",latency:"Based on latency"};
   connectorFacts(body,[
@@ -7038,8 +7048,8 @@ function backendRates(body,b,item){
       ["Concurrency status",reason[w.reason]||humanLabel(w.reason)],
       ["Automatic worker ceiling",manual?.concurrency?"Manual override":String(w.ceiling)]
     ]:[]),
-    ["Automatic rate",auto?.requests_per_hour?rateText(auto.requests_per_hour):"—"],
-    ...(b.id==="twexapi"||auto&&"tier" in auto?[["Detected plan",auto?.tier?humanLabel(auto.tier):manual?.requests_per_hour?"Unknown · Manual limits":"Unknown · Starter defaults"],
+    [manual?.plan?"Selected plan":"Automatic rate",manual?.plan?humanLabel(manual.plan):auto?.requests_per_hour?rateText(auto.requests_per_hour):"—"],
+    ...(b.id==="twexapi"||auto&&"tier" in auto?[["Detected plan",auto?.tier?humanLabel(auto.tier):"Unknown"],
       ["Reported limit",auto?.reported_per_minute?formatNumber(auto.reported_per_minute)+"/min":"—"]]:[]),
     ["Configured rate",rateText(r.configured_per_hour)+(manual?.requests_per_hour?" · Manual":" · Auto")],
     ["Effective rate",rateText(r.effective_per_hour)],
@@ -7053,8 +7063,6 @@ function backendRates(body,b,item){
     ["Rate status",r.reason?humanLabel(r.reason):"Normal"],
     ["Recovery",r.level?r.successes+" / "+r.recovery_successes+" successes":"—"],
     ["Next request",b.next_at>item.status_at?slotStamp(b.next_at):"Now"]]);
-  if(auto?.presets&&!auto.tier&&!manual?.requests_per_hour)
-    quietText(body,"No plan detected. Using Starter limits. For Mini (1 QPS) or another plan, choose Edit request limit → Plan preset.");
   if(b.id==="twitter"&&manual?.requests_per_hour<auto?.requests_per_hour)
     quietText(body,"This manual cap includes thread and post lookups. Set Hourly request limit to Auto for "+
       formatNumber(auto.requests_per_hour)+" requests per hour. The profile page gap stays in effect.");
@@ -7087,7 +7095,7 @@ function backendTelemetry(row,item,before){
     body.replaceChildren();
     if(!b){
       tableRows(body,"Backend comparison",["Backend","Status","Configured / effective per hour","Requests · 24h","Success","Live / archive · this hour","Next live slot","Credits"],
-        services.map(s=>[s.label,state(s),s.rate?s.rate.configured_per_hour+" / "+s.rate.effective_per_hour:"—",s.counts.requests||0,rate(s.counts),
+        services.map(s=>[s.label,[state(s),twexFallback(s.rate?.automatic,s.rate?.overrides?.requests_per_hour,s.rate?.overrides?.endpoints?.search)].filter(Boolean).join(" · "),s.rate?s.rate.configured_per_hour+" / "+s.rate.effective_per_hour:"—",s.counts.requests||0,rate(s.counts),
           s.quota?s.quota.live_attempts+" / "+s.quota.archive_attempts:"—",
           s.next_at>item.status_at?slotStamp(s.next_at):"Now",item[s.id]?.credits??"—"])).classList.add("backend-comparison");
       const routed=(item.authors||[]).filter(a=>a.routing);

@@ -38,7 +38,7 @@ STARTER_GAP = 5
 
 
 PLAN_RATES = {
-    name: dict(requests_per_hour=int(qps*3600), concurrency=backend_rates.initial_width(qps),
+    name: dict(requests_per_hour=int(qps*3600),
                endpoints={"search": int(search*3600)})
     for name,(qps,search) in TIERS.items()
 }
