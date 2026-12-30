@@ -13,6 +13,8 @@ class _Slots:
         self.gate = Condition()
         self.running = 0
         self.last = None
+        self.dispatch = Lock()
+        self.sent = None
 
 
 _slots = {}
@@ -45,8 +47,34 @@ def has_capacity(installation, service, concurrency):
         slots.gate.release()
 
 
+def _space_dispatch(slots, group, gap, endpoint_gap, on_defer):
+    # The writer, credential checks and diagnostics can take different amounts
+    # of time after admission. Space actual transport submissions too. Never
+    # hold the global dispatch lock during an endpoint wait or a network read.
+    with group.dispatch if group else nullcontext():
+        if group and group.sent is not None:
+            delay = group.sent + endpoint_gap - time.monotonic()
+            if delay > 0:
+                _wait(delay, on_defer)
+        with slots.dispatch:
+            if slots.sent is not None:
+                delay = slots.sent + gap - time.monotonic()
+                if delay > 0:
+                    _wait(delay, on_defer)
+            sent = time.monotonic()
+            gaps = {}
+            if slots.sent is not None:
+                gaps["dispatch_gap_ms"] = round((sent - slots.sent) * 1000)
+            slots.sent = sent
+            if group:
+                if endpoint_gap and group.sent is not None:
+                    gaps["search_gap_ms"] = round((sent - group.sent) * 1000)
+                group.sent = sent
+            return gaps
+
+
 @contextmanager
-def request(installation, service, interval, concurrency=1, *, endpoint=None, on_defer=None):
+def request(installation, service, interval, concurrency=1, *, endpoint=None, on_defer=None, activity=None):
     key = (installation, service)
     # Standalone acquisition can enter the same guard as its calling poll.
     if _active.get() == key:
@@ -66,11 +94,14 @@ def request(installation, service, interval, concurrency=1, *, endpoint=None, on
         with slots.gate:
             start_spacing = False
             workers = None
+            endpoint_gap = 0
             while True:
                 rate = interval() if callable(interval) else interval
                 if isinstance(rate, dict):
                     start_spacing = rate.get("start_spacing", False)
                     workers = rate.get("workers")
+                    if group and (hourly := rate["endpoints"].get(endpoint)):
+                        endpoint_gap = 3600 / hourly
                     concurrency = rate["concurrency"]
                     rate = rate["interval_seconds"]
                 if slots.running < concurrency:
@@ -85,7 +116,9 @@ def request(installation, service, interval, concurrency=1, *, endpoint=None, on
             slots.running += 1
     token = _active.set(key)
     try:
-        with backend_rates.measure(installation, service, workers) if workers else nullcontext():
+        def dispatch():
+            return _space_dispatch(slots, group, rate, endpoint_gap, on_defer)
+        with backend_rates.measure(installation, service, workers, dispatch, activity) if workers else nullcontext():
             yield
     finally:
         _active.reset(token)

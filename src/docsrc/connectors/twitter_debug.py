@@ -178,7 +178,7 @@ def author_debug(scheduler,actor,collection,*,generation,source_ref,started_at):
             last_page resumed_from searched_to restored_backfill replay_pause replay_page options target_reached dated
             shared_backfill search search_buffer account_joined join_estimated recovery has_paused_archive recovery_history verification_pending cursor_restarted
             counts pending queued_pages queued_items pagination_pause narrowed_search paid_retries waiting_for_quota pages focal_only skipped_failed wait
-            can_skip search_before""")
+            can_skip search_before throughput""")
         archive["fallback_error"]=_failure(source["archive"].get("fallback_error"))
         archive["checkpoint"]=_checkpoint(json.loads(job["state"]))
     backends={}
@@ -189,7 +189,7 @@ def author_debug(scheduler,actor,collection,*,generation,source_ref,started_at):
         backends[service["id"]]=info
     handle="@"+key.rsplit("/",1)[1]
     cutoff=max(started_at,http_failure_cutoff(scheduler.clock()))
-    errors=[_pick(e,"id at lane host endpoint status http_status api_status cf_ray content_type content_length")
+    errors=[_pick(e,"id at lane host endpoint status http_status api_status cf_ray content_type content_length dispatch_gap_ms search_gap_ms retry_after_seconds")
             for e in root.get("http_failures",[])
             if (e.get("source") or "").lower()==handle and e["at"]>=cutoff]
     return {
@@ -208,7 +208,7 @@ def author_debug(scheduler,actor,collection,*,generation,source_ref,started_at):
             overdue_seconds coverage_lag_seconds coverage due_at provider_next_at provider_pause_until
             last_attempt last_success last_completed_end error_code failure_count window_begin window_end
             window_summary counts page intake_failures timeline_checked timeline_success discovery pending_batch
-            batch_digest backfill_queued_pages batching rate_per_day interval_seconds freshness live_totals"""),
+            batch_digest backfill_queued_pages batching rate_per_day interval_seconds freshness live_totals live_requests"""),
             **_pick(state,"""last_timeline_backend adaptive_paid fallback_pending routing posting
                 page_capacity poll_cost shared_head backfill_end freshness_catchup"""),
             "last_error":_failure(source.get("last_poll_error")),

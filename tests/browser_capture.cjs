@@ -1907,7 +1907,7 @@ async function assertArchiveHttpInspector(page,publication){
         status:"completed",include_replies:true,scanned:4,counts:{saved:4},estimated_credits:60}];
       await page.route("**/connectors/errors/"+throttle.response_id,route=>route.fulfill({json:{
         id:throttle.response_id,host:"api.twexapi.io",kind:"twitter",lane:"archive",status:429,
-        body_text:"Rate limit exceeded. Retry after 12 seconds.",retry_after_seconds:12,at:failure.at}}));
+        body_text:"Rate limit exceeded. Retry after 12 seconds.",dispatch_gap_ms:1100,search_gap_ms:5100,retry_after_seconds:12,at:failure.at}}));
       await page.route("**/connectors/errors/"+failure.response_id,route=>route.fulfill({json:{
         id:failure.response_id,host:"api.twexapi.io",kind:"twitter",lane:"archive",status:401,
         endpoint:"/twitter/tweets-replies/page",body_note:"TwexAPI rejected authentication.",at:failure.at}}));
@@ -2206,10 +2206,20 @@ async function assertArchiveHttpInspector(page,publication){
         let reply;
         try{
           item.enabled=true;
+          source.live_requests={in_flight:{twitter:1},peak_60s:1};
+          source.archive.throughput={in_flight:{twexapi:2,twitter:1},peak_60s:4,posts:10,requests:7,workers:5};
           source.archive.search_buffer={used:2,limit:3,state:"ready"};
           source.archive.options={hybrid_threads:true};
           source.archive.wait={reason:"live_slots_reserved",backend:"twitter",endpoint:"lookup"};
           redraw();
+          const traffic=()=>[...panel.querySelectorAll(".sheet-pair dt")].filter(dt=>dt.textContent==="Requests in flight")
+            .map(dt=>dt.nextElementSibling.textContent);
+          if(traffic().join("|")!=="1 FxTwitter · Peak 1 (60 s)|2 TwexAPI + 1 FxTwitter · Peak 4 (60 s)")
+            throw Error("Missing concurrent requests "+traffic());
+          source.archive.throughput.in_flight={};
+          redraw();
+          if(traffic()[1]!=="0 · Peak 4 (60 s)"||!get(".sheet-pair .buffer-slots")?.closest("dd").textContent.includes("2 / 3 pages"))
+            throw Error("Stale request count or misplaced buffer");
           get(".sheet-tabs button:nth-child(3)").click();
           get(".author-coverage button").click();
           const headline=".author-coverage .sheet-title";
@@ -2437,7 +2447,7 @@ async function assertArchiveHttpInspector(page,publication){
         const copy=structuredClone(connectorItems);
         const clock=Date.now();
         if(compactTime(clock+3000000,clock,true)!=="in 50 min"||compactTime(clock-5000,clock)!=="5 sec ago"||
-            compactTime(clock-1000,clock,true)!=="Now")throw Error("Wrong relative time");
+            compactTime(clock+400,clock,true)!=="in <1 sec"||compactTime(clock-1000,clock,true)!=="Now")throw Error("Wrong relative time");
         for(const service of copy[0].backend_telemetry){
           service.next_at="2099-12-31T23:59:00Z";service.active=false;
           service.counts.requests=900000;
@@ -2539,7 +2549,7 @@ async function assertArchiveHttpInspector(page,publication){
           effective_per_hour:10800}}, {});
         return body.textContent;
       });
-      assert.match(recoveryText,/0\.05 req\/s · 3 starts/);
+      assert.match(recoveryText,/0\.05\/s · 3 starts/);
       assert.match(recoveryText,/6 samples/);
       assert.match(recoveryText,/Provider 503 · 4 successful requests to recover/);
       const fxLimits=page.getByRole("dialog",{name:"FxTwitter archive quota"});
@@ -2721,6 +2731,8 @@ async function assertArchiveHttpInspector(page,publication){
         const modal=page.getByRole("dialog",{name:"HTTP 429 response details"});
         await modal.getByText("Rate limit exceeded. Retry after 12 seconds.").waitFor({timeout:4000});
         await modal.getByText("HTTP status",{exact:true}).waitFor({timeout:4000});
+        await modal.getByText("1.1 s",{exact:true}).waitFor({timeout:4000});
+        await modal.getByText("5.1 s",{exact:true}).waitFor({timeout:4000});
         await page.keyboard.press("Escape");
       };
       await checkThrottle(card.getByRole("button",{name:/TwexAPI · Provider rate-limit cooldown/}));

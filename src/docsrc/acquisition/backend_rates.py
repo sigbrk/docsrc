@@ -1,6 +1,6 @@
 """Installation-local rate overrides shared by the writer and acquisition workers."""
 from collections import defaultdict, deque
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 import json
 from math import ceil
@@ -114,24 +114,45 @@ def dispatched():
             load.peak = max(load.peak, load.active)
 
 
+@contextmanager
+def transport():
+    """Track provider I/O only, excluding slot waits and processing after a read."""
+    attempt = _attempt.get()
+    if attempt is None:
+        yield
+        return
+    if dispatch := attempt["dispatch"]:
+        attempt["gaps"] = dispatch()
+    dispatched()
+    activity = attempt["activity"]
+    with activity(attempt["provider"]) if activity else nullcontext():
+        try:
+            yield
+        finally:
+            # The outer observer also includes pacing and writer time.
+            attempt["duration"] = perf_counter() - attempt["started"]
+
+
 def measured_latency(seconds: float):
     # Prefer transport timing over the whole slot, which includes writer work.
     if (attempt := _attempt.get()) is not None:
-        attempt["duration"] = seconds
+        attempt.setdefault("duration", seconds)
 
 
 def failed(error: BaseException):
     # The adapter may handle a failed response and return a fallback plan.
     if (attempt := _attempt.get()) is not None:
         attempt["error"] = error
+        if isinstance(error, HTTPError) and error.code == 429:
+            error.dispatch_gaps = attempt.get("gaps", {})
 
 
 @contextmanager
-def measure(state, provider, settings):
+def measure(state, provider, settings, dispatch=None, activity=None):
     with _lock:
         load = _loads[state, provider]
         load.active += 1
-    attempt = {"load": load}
+    attempt = dict(load=load, provider=provider, dispatch=dispatch, activity=activity)
     token = _attempt.set(attempt)
     try:
         yield

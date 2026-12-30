@@ -6,7 +6,6 @@ Credentials are never persisted there.
 """
 from __future__ import annotations
 
-from collections import Counter, deque
 from datetime import datetime, timedelta, timezone
 import json
 import time
@@ -447,25 +446,6 @@ class ArchiveManager:
         self.flights = {}  # writer-only claims, never persisted as progress
         self.active_rows = {}  # borrowed by the writer to extend a running scan
 
-        self.activity=deque()
-        self.rates=Counter()
-
-    def _activity(self,job,now,event=None):
-        # Rolling minute of work in this service process. No post data retained.
-        while self.activity and self.activity[0][0]<=now-timedelta(minutes=1):
-            _,key=self.activity.popleft()
-            self.rates[key]-=1
-            if not self.rates[key]:
-                del self.rates[key]
-        if event:
-            key=(job,event)
-            self.activity.append((now,key))
-            self.rates[key]+=1
-            return
-        slots=next((slots for k,slots in self.flights.items() if k[0]==job),{})
-        return dict(posts=self.rates[job,"post"],requests=self.rates[job,"request"],
-                    workers=len(slots),listing=pipeline.PAGE in slots)
-
     def row(self, instance_id, source_key):
         return self.db.execute("SELECT * FROM connector_archives WHERE instance_id=? AND source_key=?",
                                (instance_id, source_key)).fetchone()
@@ -682,7 +662,7 @@ class ArchiveManager:
             reason=fields["status"]
         elif fields["pagination_pause"]:
             reason="pagination_paused"
-        elif any(job[0]==fields["job_id"] and pipeline.PAGE in slots for job,slots in self.flights.items()):
+        elif fields["throughput"]["listing"]:
             reason="fetching"
         elif not enabled or fields["prefetch_failed"] or fields["needs_join_date"]:
             reason="draining"
@@ -830,9 +810,9 @@ class ArchiveManager:
             blocking={"reason":"staging_capacity","until":row["due_at"]}
             if isinstance(capacity,str):  # Older checkpoints stored only a flag.
                 blocking["capacity"]=json.loads(capacity)
-        self._search_buffer(instance_id,fields,config,account,budget,now,blocking)
         if instance_id.endswith("-twitter"):
-            fields["throughput"]=self._activity(row["job_id"],now)
+            fields["throughput"]=self.scheduler.live_polls.traffic(row["job_id"])
+        self._search_buffer(instance_id,fields,config,account,budget,now,blocking)
         error=current_http_reference(json.loads(row["last_error"]),now) if row["last_error"] else None
         if (error and error.get("code")=="budget_exceeded" and
                 (error.get("detail") or "").startswith(("Archive page limit reached (","Historical publication page limit reached."))):
@@ -1227,7 +1207,7 @@ class ArchiveManager:
         else:
             pipeline.accept_lookup(adapter,latest,slot,result,live.last_failure,settled)
             if settled:
-                self._activity(row["job_id"],self.clock(),"post")
+                self.scheduler.live_polls.archive_post(row["job_id"])
         latest["last_step_at"]=stamp(self.clock())
         status=current["status"]
         prior_retry=latest.get("narrowed_search")
@@ -1425,6 +1405,7 @@ class ArchiveManager:
             def start():
                 run=self.scheduler.live_polls.start(scope,row["generation"],definition.kind,row["source_key"],"archive",mutate=mutate)
                 run.listing=row.get("listing",False)
+                run.archive_job=row["job_id"]
                 if definition.kind=="twitter":
                     run.step("archive_prepare",workload="recovery" if recovery else "archive",
                              lookahead=slot==pipeline.PAGE,during_live_intake=overlap,
@@ -1539,7 +1520,6 @@ class ArchiveManager:
                                         fallback_reason=state.get("fallback_reason"),fallback_error=fallback)
                             continue
                         if task.provider_request and definition.kind=="twitter":
-                            self._activity(row["job_id"],at,"request")
                             state["last_backend"]="twexapi" if provider=="twexapi" else "fxtwitter"
                             state["quota_provider"]=provider
                         # Bounded provider requests or shared producer rendering
@@ -1563,7 +1543,7 @@ class ArchiveManager:
                                     return dict(rate,interval_seconds=rate["configured_interval_seconds"])
                                 def work():
                                     with request_slots.request(self.library.installation.state,provider,
-                                                               lambda:mutate(check),endpoint=task.endpoint,
+                                                               lambda:mutate(check),endpoint=task.endpoint,activity=live.transport,
                                                                on_defer=lambda delay:rate_limits.defer(self.clock(),delay)):
                                         mutate(check)
                                         return task.work()
@@ -1719,7 +1699,7 @@ class ArchiveManager:
                     if original:
                         latest=json.loads(self.row(row["instance_id"],row["source_key"])["state"])
                         if state["counts"]!=baseline:
-                            self._activity(row["job_id"],self.clock(),"post")
+                            self.scheduler.live_polls.archive_post(row["job_id"])
                         pipeline.merge_head(state,latest,original,baseline)
                         if "focal_only" in latest:
                             state["focal_only"]=state.get("focal_only",0)+latest["focal_only"]-prior_focal

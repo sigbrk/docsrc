@@ -346,13 +346,14 @@ def fetch(url: str, limit: int, allowed_host: str, *, content_type: str | tuple[
                 or not re.fullmatch(r"[!-~]{1,8192}", bearer or "")):
             raise ValueError("invalid authenticated API request")
     from . import backend_rates
-    backend_rates.dispatched()
     if read := isolated_read.get():
-        return read(url=url, limit=limit, allowed_host=allowed_host, content_type=content_type,
-                    allow_redirects=allow_redirects, http_errors=http_errors, capture_error_json=capture_error_json,
-                    user_agent=user_agent, accept=accept, timeout=timeout, read_seconds=read_seconds,
-                    cookie_header=cookie_header, bearer=bearer, json_body=json_body)
-    with connect_public(allowed_host, port=80 if plain_http else 443, timeout=timeout, tls=not plain_http) as secured:
+        with backend_rates.transport():
+            return read(url=url, limit=limit, allowed_host=allowed_host, content_type=content_type,
+                        allow_redirects=allow_redirects, http_errors=http_errors, capture_error_json=capture_error_json,
+                        user_agent=user_agent, accept=accept, timeout=timeout, read_seconds=read_seconds,
+                        cookie_header=cookie_header, bearer=bearer, json_body=json_body)
+    with backend_rates.transport(), connect_public(
+            allowed_host, port=80 if plain_http else 443, timeout=timeout, tls=not plain_http) as secured:
         conn = (HTTPConnection if plain_http else HTTPSConnection)(allowed_host, timeout=timeout)
         conn.sock = secured
         try:

@@ -2118,6 +2118,30 @@ runtime.serve(root,0,authentication="required")""")
                                 (job["job_id"],)).fetchone()[0]
         self.assertEqual(json.loads(recorded),failure)
 
+    def test_author_request_count_while_live_transport_is_blocked(self):
+        from concurrent.futures import ThreadPoolExecutor
+        self.start_poll_fixture(b'HTTP/1.1 429 Too Many Requests\r\nConnection: close\r\n\r\n',"hold")
+        base="/api/v2/collections/reference/connectors"
+        item=self.owner_call("POST",base+"/configure",{"definition":{"kind":"twitter",
+            "settings":{"accounts":[{"author_url":"https://x.com/Fixture"},{"author_url":"https://x.com/Other"}]}}})
+        with ThreadPoolExecutor(max_workers=1) as workers:
+            poll=workers.submit(self.owner_call,"POST",base+"/"+item["id"]+"/actions",
+                {"action":"poll","revision":item["revision"],"generation":item["generation"],
+                 "author_url":"https://x.com/Fixture"})
+            try:
+                deadline=time.monotonic()+5
+                while not (self.state/"waiting").exists() and not poll.done() and time.monotonic()<deadline:
+                    time.sleep(.01)
+                self.assertFalse(poll.done())
+                active,other=self.owner_call("GET",base+"/status")["items"][0]["authors"]
+                self.assertEqual(active["live_requests"]["in_flight"],{"twitter":1})
+                self.assertEqual(other["live_requests"]["in_flight"],{})
+            finally:
+                (self.state/"release").touch()
+            poll.result(timeout=5)
+        done=self.owner_call("GET",base+"/status")["items"][0]["authors"][0]["live_requests"]
+        self.assertEqual((done["in_flight"],done["peak_60s"]),({},1))
+
     def test_fxtwitter_api_failure_has_one_redacted_record_across_restart(self):
         self.start_poll_fixture(b'HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n'
             b'{"code":500,"message":"Upstream timeline lookup failed","error":{"token":"private-token"},'

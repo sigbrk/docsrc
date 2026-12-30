@@ -895,7 +895,7 @@ function compactTime(value,now=Date.now(),slot=false){
   if(slot&&delta<=0)return "Now";
   if(!slot&&delta<=-86400000)return absoluteDate(value);
   const seconds=Math.abs(delta)/1000;
-  if(seconds<1)return "Now";
+  if(seconds<1)return slot&&delta>0?"in <1 sec":"Now";
   const [scale,unit]=seconds<60?[1,"sec"]:seconds<3600?[60,"min"]:seconds<86400?[3600,"h"]:[86400,"d"];
   const duration=Math.max(1,Math.floor(seconds/scale))+" "+unit;
   return delta>0?"in "+duration:duration+" ago";
@@ -1944,6 +1944,8 @@ function connectorFailureDialog(error,record){
     ...(record.subscriber_request!==undefined?[["Access",record.subscriber_request?"Subscriber session":"Public"]]:[]),
     ...(record.content_type?[["Response type",record.content_type]]:[]),
     ...(record.content_length!==undefined?[["Response length",formatNumber(record.content_length)+" bytes"]]:[]),
+    ...(record.dispatch_gap_ms!=null?[["Since previous provider request",record.dispatch_gap_ms/1000+" s"]]:[]),
+    ...(record.search_gap_ms!=null?[["Since previous search",record.search_gap_ms/1000+" s"]]:[]),
     ...(record.retry_after_seconds!==undefined?[["Retry after",formatNumber(record.retry_after_seconds)+" seconds"]]:[]),
     ...(record.retry_after_at?[["Retry after",dateStamp(record.retry_after_at)]]:[]),
     ...(record.cloudflare_ray?[["Cloudflare Ray ID",record.cloudflare_ray]]:[])]);
@@ -7061,7 +7063,7 @@ function backendRates(body,b,item){
     : w&&(reason[w.reason]||humanLabel(w.reason));
   connectorFacts(body,[
     ...(w?[
-      ["Actual rate · 60 s",Number(w.starts_per_second.toFixed(3))+" req/s · "+plural(w.starts_60s,"start")],
+      ["Actual rate · 60 s",Number(w.starts_per_second.toFixed(3))+"/s · "+plural(w.starts_60s,"start")],
       ["Average latency",w.latency_ms==null?"—":formatNumber(w.latency_ms)+" ms · "+plural(w.samples,"sample")],
       ["Active workers",w.active+" / "+r.concurrency],
       ["Concurrency status",status],
@@ -7079,7 +7081,7 @@ function backendRates(body,b,item){
     ["Configured page gap",r.page_gap_seconds?Number(r.page_gap_seconds.toFixed(3))+" s":"—"],
     ["Minimum request gap",r.interval_seconds?Number(r.interval_seconds.toFixed(2))+" s":"None"],
     ["Concurrent requests",r.concurrency+(manual?.concurrency?" · Manual":" · Auto")],
-    ["Rate status",r.reason?humanLabel(r.reason):"Normal"],
+    ["Rate status",r.reason==="cooldown"&&r.pause_until?"Cooldown until "+pollTime(r.pause_until):r.reason?humanLabel(r.reason):"Normal"],
     ["Rate recovery",r.level?r.successes+" / "+r.recovery_successes+" successes":"—"],
     ["Next request",b.next_at>item.status_at?slotStamp(b.next_at):"Now"]]);
   if(b.id==="twitter"&&manual?.requests_per_hour<auto?.requests_per_hour)
@@ -7725,6 +7727,15 @@ function postingPattern(parent,key,f,now){
     (f.pattern_source==="polling"?"Live polling · At least "+plural(f.pattern_days,"day")+" of exposure per hour.":
       "Publication history · "+plural(f.pattern_days,"day")+"."));
 }
+function requestActivity(card,traffic){
+  if(!traffic?.in_flight)return;
+  const row=append(card.querySelector(".sheet-rows"),"div","");
+  append(row,"dt","Requests in flight");
+  const counts=traffic.in_flight;
+  const current=["twexapi","twitter"].filter(id=>counts[id]).map(id=>formatNumber(counts[id])+" "+timelineProvider(id));
+  append(row,"dd",(current.join(" + ")||"0")+" · Peak "+formatNumber(traffic.peak_60s)+" (60 s)");
+  row.title="Current provider requests for this author and the highest simultaneous count in the last 60 seconds. Excludes queued work, media downloads and local processing.";
+}
 function authorSnapshot(parent,title,status,tone,value,note,metrics){
   const column=append(parent,"section","");
   column.className="sheet-block";
@@ -7823,6 +7834,7 @@ function inspectXAuthor(panel,card,item,source,{poll,pause,remove,tier,status,in
       ["Next TwexAPI verification",nextTwexVerification(item,source)],
       ["Recent activity",source.rate_per_day==null?"—":formatNumber(Math.round(source.rate_per_day*10)/10)+" posts / day"],
       ["Timeline / threads",[timelineProvider(source.effective_backend)||"—",threadPreference(source.thread_policy)].filter(Boolean).join(" / ")]]);
+  requestActivity(live,source.live_requests);
   live.querySelector(".sheet-value").title=liveCheckHelp(source);
   live.querySelector(".sheet-rows dd").title=info.reason;
   if(fx)live.querySelector(".sheet-rows").children[2].title="FxTwitter needs to return a newer eligible post or match the newest post IDs confirmed by TwexAPI.";
@@ -7881,13 +7893,13 @@ function inspectXAuthor(panel,card,item,source,{poll,pause,remove,tier,status,in
     segments.className="buffer-slots";segments.setAttribute("aria-hidden","true");
     for(let i=0;i<b.limit;i++)append(segments,"i","").className=i<b.used?"filled":"";
   }
+  requestActivity(archive,job?.throughput);
   if(running&&job.throughput){
     const t=job.throughput;
     const activity=source.protected?"Private account":held||job.wait||job.last_error||job.pagination_pause?archiveProgressStatus(item,job):
       t.listing?"Fetching page":t.workers?"Processing posts":b?.state==="waiting"?archiveBufferState(job):"Awaiting dispatch";
-    const line=quietText(archive,formatNumber(t.posts)+" posts/min · "+formatNumber(t.requests)+" requests/min · "+
-      plural(t.workers,"worker")+" active · "+activity);
-    line.title="Last 60 seconds since service start. Posts include known and skipped items. Requests count provider reservations across both backends, excluding media.";
+    const line=quietText(archive,formatNumber(t.posts)+" posts/min · "+formatNumber(t.requests)+" requests/min · "+activity);
+    line.title="Last 60 seconds since service start. Posts include known and skipped items. Requests count starts across both backends, excluding media.";
   }
   if(details){
     const tools=details.querySelector(".panel-actions");

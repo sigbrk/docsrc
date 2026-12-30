@@ -769,6 +769,91 @@ class TwexTest(unittest.TestCase):
         twex._update(self.state,tier="business")
         self.assertTrue(archive.reserve(self.db,"twexapi",self.now,item["id"],"search"))
 
+    def test_mini_transport_spacing_after_delayed_reservations(self):
+        archive.set_quota(self.db,"twexapi",self.now,None,50,plan="mini")
+        def advance(delay):
+            clock.return_value+=delay
+        starts=[]
+        def read(**kw):
+            starts.append(clock.return_value)
+            advance(.05)
+            return b"ok"
+        token=twex.network.isolated_read.set(read)
+        self.addCleanup(twex.network.isolated_read.reset,token)
+        with patch.object(pacing.time,"monotonic",return_value=0.) as clock, patch.object(pacing,"sleep",advance), \
+                patch.object(twex.backend_rates,"perf_counter",side_effect=lambda:clock.return_value):
+            for url,delay in [(twex.SEARCH,.8),(twex.THREAD,0),(twex.SEARCH,0)]:
+                with pacing.request(self.state,"twexapi",lambda:twex._rates(self.state),endpoint=twex.endpoint_group(url)):
+                    advance(delay)  # writer work between slot admission and submission
+                    before=clock.return_value
+                    network_fetch(url,100,twex.HOST)
+                    twex.backend_rates.measured_latency(clock.return_value-before)
+            self.assertEqual(twex._rates(self.state)["workers"]["latency_ms"],50)
+        self.assertAlmostEqual(starts[1]-starts[0],1)
+        self.assertAlmostEqual(starts[2]-starts[0],5)
+
+    def test_search_throttle_reports_dispatch_spacing_and_gate(self):
+        from docsrc.acquisition.provider_read import ProviderReads
+        self.start_buffered_search()
+        archive.set_quota(self.db,"twexapi",self.now,None,50,plan="mini")
+        calls=[]
+        def read(request,seconds):
+            calls.append(request["url"])
+            if len(calls)>1:
+                raise HTTPError(twex.SEARCH,429,"",{"Retry-After":"34"},None)
+            return json.dumps({"data":[tweet("82")],"has_next_page":True,"next_cursor":"more"}).encode()
+        with patch.object(twex.network,"fetch",network_fetch),patch.object(ProviderReads,"_read",side_effect=read), \
+                patch.object(pacing.time,"monotonic",return_value=pacing.time.monotonic()+10) as clock:
+            self.archive_slice("twexapi")
+            clock.return_value+=5.125
+            job=self.archive_slice("twexapi")
+        self.assertEqual(calls,[twex.SEARCH,twex.SEARCH])
+        self.assertEqual(job["throughput"]["requests"],2)
+        self.assertEqual(job["throughput"]["peak_60s"],1)
+        record=json.loads(self.s._row(self.stalled["id"])["counts"])["http_failures"][-1]
+        self.assertEqual((record["dispatch_gap_ms"],record["search_gap_ms"]),(5125,5125))
+        service=next(b for b in self.s.list(LOCAL_OWNER)[0]["backend_telemetry"] if b["id"]=="twexapi")
+        self.assertEqual(service["rate"]["reason"],"cooldown")
+        self.assertEqual(service["rate"]["endpoint_next_at"]["search"],service["next_at"])
+        self.assertEqual(service["next_at"],archive.stamp(self.now+timedelta(seconds=34)))
+
+    def test_live_and_archive_inflight_across_status_readers(self):
+        from contextlib import ExitStack
+        from contextvars import Context
+        self.start_buffered_search()
+        item=self.stalled
+        archive.set_quota(self.db,"twexapi",self.now,None,50,plan="mini")
+        reader=Scheduler(self.s.library,live_polls=self.s.live_polls,clock=lambda:self.now)
+        def status():
+            source=reader.list(LOCAL_OWNER)[0]["authors"][0]
+            return source["live_requests"],source["archive"]["throughput"]
+        def start(origin):
+            run=self.s.live_polls.start("reference",item["generation"],"twitter","https://x.com/fixture",origin)
+            self.addCleanup(run.finish,"complete")
+            if origin=="archive":
+                run.archive_job=item["authors"][0]["archive"]["job_id"]
+            return run
+        def check(live,archive):
+            current,history=status()
+            self.assertEqual(current["in_flight"],live)
+            self.assertEqual(history["in_flight"],archive)
+        with ExitStack() as stack:
+            for origin,provider in [("archive","twexapi"),("archive","twexapi"),("manual","twitter")]:
+                run=start(origin)
+                ctx=Context()
+                slot=pacing.request(self.state,provider,lambda: rate_limits.limits(self.db,provider,self.now),
+                                    activity=run.transport)
+                ctx.run(slot.__enter__)
+                stack.callback(ctx.run,slot.__exit__,None,None,None)
+                transport=twex.backend_rates.transport()
+                ctx.run(transport.__enter__)
+                stack.callback(ctx.run,transport.__exit__,None,None,None)
+            check({"twitter":1},{"twexapi":2})
+        check({},{})
+        self.assertEqual(status()[1]["peak_60s"],2)
+        self.now+=timedelta(seconds=61)
+        self.assertEqual(status()[1]["peak_60s"],0)
+
     def test_shared_endpoint_spacing_across_requests(self):
         rate={"interval_seconds":.1,"concurrency":2,"endpoints":{"search":3600}}
         with patch.object(pacing.time,"monotonic",side_effect=[0,0,.2,.2,.3,1,1]), patch.object(pacing,"sleep") as wait:

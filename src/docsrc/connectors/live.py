@@ -1,9 +1,9 @@
 """Installation-local poll timelines, independent of durable scheduler state."""
 from __future__ import annotations
 
-from collections import OrderedDict, deque
+from collections import Counter, OrderedDict, deque
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 import os
 import sqlite3
@@ -40,6 +40,10 @@ class LivePolls:
         self.loaded = db is None
         self.lock = Lock()
         self.active: dict[str, LivePoll] = {}
+        # The status reader and scheduler share this registry, not their
+        # ArchiveManager instances. Keep only the last minute of activity.
+        self.events = deque()
+        self.totals = {}
         if registry is None:
             from .registry import CONNECTORS
             registry = CONNECTORS
@@ -48,6 +52,37 @@ class LivePolls:
         # Index the same immutable snapshots without growing the runtime
         # row rewritten on every request. Only ship the inspected source.
         self.sources: OrderedDict[tuple[str, str, str], deque] = OrderedDict()
+
+    def _trim(self, now):
+        while self.events and self.events[0][0] <= now - timedelta(minutes=1):
+            _, key, event = self.events.popleft()
+            counts = self.totals[key]
+            counts[event] -= 1
+            if not counts[event]:
+                del counts[event]
+            if not counts:
+                del self.totals[key]
+
+    def _record(self, key, event):
+        now = self.clock()
+        self._trim(now)
+        self.events.append((now, key, event))
+        self.totals.setdefault(key, Counter())[event] += 1
+
+    def archive_post(self, job):
+        with self.lock:
+            self._record(job, "post")
+
+    def traffic(self, key):
+        with self.lock:
+            self._trim(self.clock())
+            counts = self.totals.get(key, Counter())
+            runs = [r for r in self.active.values() if r.traffic_key == key]
+            active = Counter(r.in_flight for r in runs if r.in_flight)
+            peak = max((n for n in counts if isinstance(n, int)), default=0)
+            return dict(in_flight=dict(active), peak_60s=max(peak, active.total()),
+                        posts=counts["post"], requests=counts["request"],
+                        workers=len(runs), listing=any(r.listing for r in runs))
 
     def _remember(self, key, run):
         if ref := run.get("source_ref"):
@@ -204,6 +239,28 @@ class LivePoll:
         self.last_failure = None
         self.throttle = None
         self.listing = False
+        self.archive_job = None
+        self.in_flight = None
+
+    @property
+    def traffic_key(self):
+        return self.archive_job or (self.key[1], self.info.get("source_ref"))
+
+    @contextmanager
+    def transport(self, provider):
+        key = self.traffic_key
+        with self.owner.lock:
+            self.in_flight = provider
+            self.owner._record(key, "request")
+        try:
+            yield
+        finally:
+            with self.owner.lock:
+                # Measure just before each completion. A long-running request
+                # can overlap this window even if it started before it.
+                peak = sum(1 for r in self.owner.active.values() if r.in_flight and r.traffic_key == key)
+                self.owner._record(key, peak)
+                self.in_flight = None
 
     def fallback(self, reason, target):
         self.mutate(lambda: self.step("fallback", detail=reason, target=target, failure=self.last_failure))

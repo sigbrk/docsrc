@@ -497,9 +497,11 @@ author concurrently. Each post follows its own chain of parent requests in order
 all authors on that backend. Setting it to one serializes that backend.
 FxTwitter defaults to automatic concurrency and a 50% hourly archive allocation.
 Under contention at least nine out of ten FxTwitter turns go to live polls.
-Explicit quota overrides remain in effect. On the author card, **Historical
-archive** shows posts settled and provider requests reserved over the last
-60 seconds, active workers and current work or wait reason. These live
+Explicit quota overrides remain in effect. The author card shows **Requests in flight**
+under **Live monitoring** and **Historical archive**. Each counts active requests
+by provider for that author and shows the peak concurrent count over the last
+60 seconds. Queue waits, media and local processing are excluded. The archive
+also shows posts settled and provider requests started in that minute. These
 counters reset on service restart. Cumulative archive counts persist.
 During timeline or dated search archival, Docsrc can use spare TwexAPI slots to
 buffer upcoming pages behind the active page. Each page respects the connector byte
@@ -684,6 +686,12 @@ The backend's **Telemetry** tab shows starts per second over the last minute,
 average latency of up to 32 successful requests, occupied request slots
 against current concurrency and the reason for the current setting.
 These measurements reset after five idle minutes or a service restart.
+Docsrc enforces both the provider and search intervals at transport dispatch
+as well as during scheduling. For a 429, open the failed result under
+**Telemetry → TwexAPI → Recent requests**. When available, the details
+include the elapsed time since the previous local dispatch to that provider
+and, for dated searches, the previous search. Network transit and traffic
+from other installations can affect the intervals the provider observes.
 Running archives use the current settings without a checkpoint change.
 The search limit applies across live reconciliation and historical date ranges.
 Ordinary pages can use available capacity while search waits. History receives

@@ -922,6 +922,7 @@ class Scheduler:
                         source["privacy_due_at"]=member.get("privacy_due_at")
                     source["privacy_unknown"]=member.get("privacy_unknown",False)
                     source["thread_policy"]=config.lookup_policy(account)
+                    source["live_requests"]=self.live_polls.traffic((row["generation"],source["source_ref"]))
                     if config.adaptive(account):
                         source["routing"]=member.get("routing",{})
                     source["verify_since"]=member.get("verify_since")
@@ -1023,6 +1024,11 @@ class Scheduler:
                     data["quota"]=archive.quota_view(self.db,service,now)
                 if definition["kind"]=="twitter":
                     data["next_at"],data["pause_until"]=timings.get(service) or ts.provider_timing(self.db,now,service)
+                    # A free endpoint slot cannot override a shared cooldown.
+                    if data["next_at"]>view["status_at"]:
+                        for endpoint in rate["endpoints"]:
+                            times=rate["endpoint_next_at"]
+                            times[endpoint]=max(data["next_at"],times.get(endpoint,""))
                     data["backoff_until"]=ts.provider_backoff(self.db,now,service)
                     rate["page_gap_seconds"]=ts.provider_pacing(self.db,service).page_gap_seconds
                     rate["effective_per_hour"]=min(rate["effective_per_hour"],data["quota"]["provider_pacing_limit"])
@@ -3010,6 +3016,7 @@ class Scheduler:
         group=rate_limits.policy(provider).endpoint_group
         endpoint=group(url) if group else None
         with pacing.request(self.library.installation.state,provider,lambda: mutate(check),endpoint=endpoint,
+                            activity=lease.live.transport if lease.live else None,
                             on_defer=lambda delay:rate_limits.defer(self.clock(),delay,provider)):
             mutate(lambda: check(reserve=True))
             try:

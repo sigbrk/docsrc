@@ -61,6 +61,10 @@ def http_failure(error, provider, source_key, lane, at, *, request_url=None, aut
         response.response_id = uuid4().hex
     result = {"id":response.response_id, "at":at, "lane":lane, "status":response.code,
               "host":request.hostname, "source":source.hostname}
+    if response.code == 429:
+        for name, gap in getattr(response, "dispatch_gaps", {}).items():
+            if name in ("dispatch_gap_ms", "search_gap_ms") and type(gap) is int and gap >= 0:
+                result[name] = gap
     if provider == "twitter" and re.fullmatch(r"/[A-Za-z0-9_]{1,15}", source.path):
         result["source"] = "@" + source.path[1:]
     if provider == "reddit" and re.fullmatch(r"/user/[a-z0-9_-]{3,20}", source.path):
