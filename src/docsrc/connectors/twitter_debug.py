@@ -189,7 +189,7 @@ def author_debug(scheduler,actor,collection,*,generation,source_ref,started_at):
         backends[service["id"]]=info
     handle="@"+key.rsplit("/",1)[1]
     cutoff=max(started_at,http_failure_cutoff(scheduler.clock()))
-    errors=[_pick(e,"id at lane host endpoint status http_status api_status cf_ray content_type content_length dispatch_gap_ms search_gap_ms retry_after_seconds")
+    errors=[_pick(e,"id at lane host endpoint status http_status api_status cf_ray content_type content_length dispatch_gap_ms search_gap_ms write_gap_ms search_write_gap_ms connection_reused retry_after_seconds")
             for e in root.get("http_failures",[])
             if (e.get("source") or "").lower()==handle and e["at"]>=cutoff]
     return {

@@ -564,6 +564,73 @@ class TwexTest(unittest.TestCase):
         self.now=retry+timedelta(seconds=2)
         self.assertTrue(start())
 
+    def test_twex_recovery_probes_faster_rates_and_relearns_after_another_429(self):
+        item=self.configure(enabled=False)
+        archive.set_quota(self.db,"twexapi",self.now,None,50,plan="mini")
+        def rate():
+            return rate_limits.limits(self.db,"twexapi",self.now)
+        def finish(*,limited=False):
+            self.now=datetime.fromisoformat(rate()["next_at"])
+            self.assertTrue(archive.reserve(self.db,"twexapi",self.now,item["id"]))
+            error=HTTPError(twex.THREAD,429,"limited",{},None) if limited else None
+            rate_limits.observe(self.db,"twexapi",self.now,item["id"],error)
+        def stage(interval,goal):
+            current=rate()
+            self.assertEqual((current["interval_seconds"],current["recovery_successes"]),(interval,goal))
+            self.assertEqual(current["successes"],0)
+            for _ in range(goal):
+                finish()
+        finish(limited=True)
+        stage(2,4)
+        # The old controller went straight back to the rejected one-second gap.
+        stage(1.25,8)
+        self.assertEqual(rate()["interval_seconds"],1.125)
+        finish(limited=True)
+        self.assertEqual(rate()["reason"],"cooldown")
+        stage(2,4)
+        self.s=Scheduler(self.s.library,get=self.fx,clock=lambda:self.now)
+        view=self.s.list(LOCAL_OWNER)[0]
+        current=next(b["rate"] for b in view["backend_telemetry"] if b["id"]=="twexapi")
+        self.assertEqual((current["configured_per_hour"],current["effective_per_hour"]),(3600,2880))
+        self.assertEqual(current["overrides"]["plan"],"mini")
+        self.assertIsNone(current["overrides"]["concurrency"])
+        self.assertEqual(current["endpoints"]["search"],720)
+        gate=archive.stamp(self.now+timedelta(seconds=1.25))
+        self.assertEqual(archive.quota_view(self.db,"twexapi",self.now)["available_at"],gate)
+        self.assertEqual(rate_limits.live_gate(self.db,"twexapi",self.now),gate)
+        stage(1.25,16)  # spend longer at the last accepted speed
+        stage(1.125,16)
+        stage(1.0625,32)
+        stage(1.03125,64)
+        self.assertEqual((rate()["interval_seconds"],rate()["level"],rate()["reason"]),(1,0,None))
+        # Rejection immediately upon returning to full speed should also teach the controller.
+        finish(limited=True)
+        stage(2,4)
+        stage(1.25,16)
+        stage(1.125,16)
+        stage(1.0625,32)
+        stage(1.03125,128)
+        # A later isolated throttle must not carry over those longer holds.
+        self.now+=timedelta(minutes=6)
+        finish(limited=True)
+        stage(2,4)
+        stage(1.25,8)
+        self.assertEqual(rate()["interval_seconds"],1.125)
+
+    def test_twex_only_post_cooldown_successes_recover_the_rate(self):
+        item=self.configure(enabled=False)
+        archive.set_quota(self.db,"twexapi",self.now,None,50,plan="mini")
+        error=HTTPError(twex.THREAD,429,"limited",{"Retry-After":"23"},None)
+        rate_limits.observe(self.db,"twexapi",self.now,item["id"],error)
+        self.now+=timedelta(seconds=.1)
+        rate_limits.observe(self.db,"twexapi",self.now,item["id"])
+        rate=rate_limits.limits(self.db,"twexapi",self.now)
+        self.assertEqual(rate["successes"],0)
+        self.assertEqual(rate["blocked_until"],archive.stamp(NOW+timedelta(seconds=23)))
+        rate_limits.observe(self.db,"twexapi",self.now,item["id"],error)
+        rate=rate_limits.limits(self.db,"twexapi",self.now)
+        self.assertEqual((rate["interval_seconds"],rate["level"]),(4,2))
+
     def test_concurrent_failures_reduce_workers_once(self):
         from contextlib import ExitStack
         from docsrc.acquisition import backend_rates

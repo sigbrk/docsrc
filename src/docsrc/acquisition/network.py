@@ -8,6 +8,7 @@ import json
 import os
 from ipaddress import ip_address
 import re
+import select
 import socket
 import ssl
 import time
@@ -317,13 +318,36 @@ def _capture_error(error: HTTPError, response: HTTPResponse, connection: socket.
         error.body_note = "Could not finish reading the error response."
 
 
+class TwexSession:
+    """One verified HTTPS connection, owned exclusively by one isolated worker."""
+    connection: HTTPSConnection | None = None
+    timing: dict | None = None
+
+    def take(self, timeout: float) -> HTTPSConnection | None:
+        conn, self.connection = self.connection, None
+        if conn is not None:
+            sock = conn.sock
+            # Idle connections should have no unread bytes. Retire on EOF,
+            # unexpected data or TLS shutdown before attempting a new write.
+            if sock is not None and not select.select([sock], [], [], 0)[0]:
+                sock.settimeout(timeout)
+                return conn
+            conn.close()
+        return None
+
+    def close(self) -> None:
+        if self.connection is not None:
+            self.connection.close()
+            self.connection = None
+
+
 def fetch(url: str, limit: int, allowed_host: str, *, content_type: str | tuple[str, ...] | None = None,
           allow_redirects: bool = False, http_errors: bool = False,
           capture_error_json: bool = False,
           user_agent: str = "Docsrc/0.1", accept: str = "*/*",
           timeout: float = 8, read_seconds: float = 15,
           cookie_header: str | None = None, bearer: str | None = None,
-          json_body: dict | list | None = None) -> bytes | tuple[str, bytes]:
+          json_body: dict | list | None = None, _session: TwexSession | None = None) -> bytes | tuple[str, bytes]:
     if limit <= 0 or not 0 < timeout <= 60 or not 0 < read_seconds <= 180:
         raise ValueError("invalid response budget")
     target = urlsplit(url)
@@ -340,7 +364,7 @@ def fetch(url: str, limit: int, allowed_host: str, *, content_type: str | tuple[
     if cookie_header is not None and (target.scheme != "https" or allow_redirects
             or isinstance(content_type, tuple) or not re.fullmatch(r"[ -~]{1,8192}", cookie_header)):
         raise ValueError("invalid credentialed request")
-    if bearer is not None or json_body is not None:
+    if bearer is not None or json_body is not None or _session is not None:
         if (allowed_host != "api.twexapi.io" or target.scheme != "https" or allow_redirects
                 or isinstance(content_type, tuple) or cookie_header is not None
                 or not re.fullmatch(r"[!-~]{1,8192}", bearer or "")):
@@ -352,12 +376,21 @@ def fetch(url: str, limit: int, allowed_host: str, *, content_type: str | tuple[
                         allow_redirects=allow_redirects, http_errors=http_errors, capture_error_json=capture_error_json,
                         user_agent=user_agent, accept=accept, timeout=timeout, read_seconds=read_seconds,
                         cookie_header=cookie_header, bearer=bearer, json_body=json_body)
-    with backend_rates.transport(), connect_public(
-            allowed_host, port=80 if plain_http else 443, timeout=timeout, tls=not plain_http) as secured:
-        conn = (HTTPConnection if plain_http else HTTPSConnection)(allowed_host, timeout=timeout)
-        conn.sock = secured
+    with backend_rates.transport():
+        conn = _session.take(timeout) if _session else None
+        if _session:
+            _session.timing = {"connection_reused": conn is not None}
+        if conn is None:
+            conn = (HTTPConnection if plain_http else HTTPSConnection)(allowed_host, timeout=timeout)
+            # Never allow http.client to reconnect outside public-address validation.
+            conn.auto_open = False
+            conn.sock = connect_public(allowed_host, port=80 if plain_http else 443,
+                                       timeout=timeout, tls=not plain_http)
+        secured = conn.sock
         try:
-            with pacing.sending():
+            with pacing.sending() as gaps:
+                if _session:
+                    _session.timing.update(gaps)
                 conn.request(
                     "POST" if json_body is not None else "GET",
                     (target.path or "/") + ("?" + target.query if target.query else ""),
@@ -368,7 +401,7 @@ def fetch(url: str, limit: int, allowed_host: str, *, content_type: str | tuple[
                         "Accept-Encoding": "identity",
                         "User-Agent": user_agent,
                         "Accept": accept,
-                        "Connection": "close",
+                        **({} if _session else {"Connection": "close"}),
                         **({"Cookie": cookie_header} if cookie_header is not None else {}),
                     },
                 )
@@ -393,6 +426,9 @@ def fetch(url: str, limit: int, allowed_host: str, *, content_type: str | tuple[
             if content_type and media not in allowed:
                 raise UnsupportedMedia("unsupported provider media type")
             body = _read_body(res, secured, allowed_host, limit, timeout, read_seconds)
+            if (_session and conn.sock is not None and not res.will_close and res.isclosed()
+                    and (res.chunked or res.length == 0)):
+                _session.connection = conn
             if capture_error_json and allowed_host == "api.fxtwitter.com" and not typed:
                 return ProviderBody(body, provider_headers(res.headers))
             return (media, body) if typed else body
@@ -401,4 +437,5 @@ def fetch(url: str, limit: int, allowed_host: str, *, content_type: str | tuple[
         except (OSError, HTTPException) as exc:
             raise NetworkFailure(f"{allowed_host}: {failure_detail(exc)}") from exc
         finally:
-            conn.close()
+            if not _session or _session.connection is not conn:
+                conn.close()

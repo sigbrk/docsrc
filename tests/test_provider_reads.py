@@ -308,6 +308,142 @@ class ProviderReadTest(unittest.TestCase):
         self.assertIn("[redacted] [redacted]", error.body_json)
         self.assertNotIn("secret", error.body_json)
 
+    def twex_service(self):
+        from docsrc.acquisition import twex
+        trace = self.root / "transport"
+        child = r"""
+import http.client, os, socket, sys, time
+from pathlib import Path
+from docsrc.acquisition import network, provider_read
+log = Path(sys.argv[1])
+def event(tag):
+    with log.open("a") as out:
+        print(tag, os.getpid(), time.monotonic(), file=out)
+def connect(host, **kwargs):
+    global peer
+    event("connect")
+    client, peer = socket.socketpair()
+    return client
+network.connect_public = connect
+write = http.client.HTTPConnection.request
+def respond(self, method, path, body, headers):
+    write(self, method, path, body, headers)
+    wire = peer.recv(65536)
+    assert b"Authorization: Bearer " in wire
+    event(path)
+    if path == "/stall":
+        time.sleep(30)
+    elif path == "/drop":
+        peer.close()
+    elif path == "/limit":
+        peer.sendall(b"HTTP/1.1 429 Limited\r\nRetry-After: 5\r\nContent-Length: 0\r\n\r\n")
+    else:
+        close = b"Connection: close\r\n" if path == "/close" else b""
+        peer.sendall(b"HTTP/1.1 200 OK\r\n"+close+b"Content-Length: 2\r\n\r\n{}")
+        if path == "/stale":
+            peer.close()
+http.client.HTTPConnection.request = respond
+provider_read.main()
+"""
+        self.enterContext(patch.object(provider_read, "_WORKER", [sys.executable, "-P", "-c", child, str(trace)]))
+        dispatch = WriterDispatch()
+        self.addCleanup(dispatch.close)
+        def send(path, key="test-key", *, lane="poll", timeout=8, work=None, deadline=None):
+            def step():
+                def fetch():
+                    return network.fetch(twex.BASE+path, 4096, twex.HOST, bearer=key,
+                                         http_errors=True, json_body={}, timeout=timeout)
+                return (yield IO(lambda: work(fetch) if work else fetch(), deadline=deadline))
+            job = dispatch.submit(step, network=True, lane=lane)
+            drive(dispatch, job.done)
+            return job.result()
+        return dispatch, send, trace
+
+    def test_twex_reuses_only_healthy_connections_with_the_same_credential(self):
+        dispatch, send, trace = self.twex_service()
+        for path in ("/thread", "/search", "/close", "/stale", "/thread"):
+            self.assertEqual(send(path, lane="backend:twexapi" if path == "/thread" else "poll"), b"{}")
+        self.assertEqual(send("/rotated", "other-key"), b"{}")
+        dispatch.close()
+        events = [line.split() for line in trace.read_text().splitlines()]
+        self.assertEqual([e[0] for e in events], [
+            "connect", "/thread", "/search", "/close", "connect", "/stale", "connect", "/thread",
+            "connect", "/rotated"])
+        for pid in {int(e[1]) for e in events}:
+            with self.assertRaises(ProcessLookupError):
+                os.kill(pid, 0)
+
+    def test_twex_reused_connection_obeys_deadline_and_idle_expiry(self):
+        dispatch, send, trace = self.twex_service()
+        self.assertEqual(send("/ok"), b"{}")
+        with self.assertRaises(TimeoutError):
+            send("/stall", deadline=time.monotonic() + .4)
+        events = trace.read_text().splitlines()
+        self.assertEqual([e.split()[0] for e in events], ["connect", "/ok", "/stall"])
+        with self.assertRaises(ProcessLookupError):
+            os.kill(int(events[-1].split()[1]), 0)
+        self.assertEqual(send("/new", timeout=.1), b"{}")
+        pid = int(trace.read_text().splitlines()[-1].split()[1])
+        def reaped():
+            try:
+                os.kill(pid, 0)
+                return False
+            except ProcessLookupError:
+                return True
+        drive(dispatch, reaped)
+
+    def test_twex_shutdown_reaps_active_and_idle_workers(self):
+        from docsrc.acquisition import twex
+        dispatch, send, trace = self.twex_service()
+        self.assertEqual(send("/warm"), b"{}")
+        def step():
+            return (yield IO(lambda: network.fetch(twex.BASE+"/stall", 4096, twex.HOST, bearer="test-key")))
+        stalled = dispatch.submit(step, network=True, lane="poll")
+        drive(dispatch, lambda: "/stall" in trace.read_text())
+        self.assertEqual(send("/other", lane="backend:twexapi"), b"{}")
+        dispatch.close()
+        self.assertIsInstance(stalled.exception(), Conflict)
+        pids = {int(line.split()[1]) for line in trace.read_text().splitlines()}
+        self.assertEqual(len(pids), 2)
+        for pid in pids:
+            with self.assertRaises(ProcessLookupError):
+                os.kill(pid, 0)
+
+    def test_twex_throttle_reports_actual_spacing_on_reused_socket(self):
+        from docsrc.acquisition import backend_rates, pacing, twex
+        from docsrc.connectors.http_diagnostics import http_failure
+        _, send, trace = self.twex_service()
+        backend_rates.save(self.root, "twexapi", {"requests_per_hour": 36000, "endpoints": {"search": 12000}})
+        def attempt(fetch):
+            with pacing.request(self.root, "twexapi", lambda: twex._rates(self.root), endpoint="search"):
+                try:
+                    return fetch()
+                except HTTPError as error:
+                    backend_rates.failed(error)
+                    raise
+        send("/first", work=attempt)
+        with self.assertRaises(HTTPError) as caught:
+            send("/limit", work=attempt)
+        failure = http_failure(caught.exception, "twitter", "https://x.com/Fixture", "archive", "now")
+        self.assertTrue(failure["connection_reused"])
+        self.assertGreaterEqual(failure["write_gap_ms"], 300)
+        self.assertEqual(failure["search_write_gap_ms"], failure["write_gap_ms"])
+        first, second = [float(e.split()[2]) for e in trace.read_text().splitlines()[1:]]
+        self.assertAlmostEqual(failure["write_gap_ms"], (second-first)*1000, delta=20)
+
+    def test_twex_failed_reuse_never_replays_a_paid_request(self):
+        dispatch, send, trace = self.twex_service()
+        self.assertEqual(send("/first"), b"{}")
+        with self.assertRaises(network.NetworkFailure):
+            send("/drop")
+        with self.assertRaises(HTTPError) as caught:
+            send("/limit")
+        self.assertEqual(caught.exception.code, 429)
+        self.assertEqual(caught.exception.headers["Retry-After"], "5")
+        self.assertEqual(send("/last"), b"{}")
+        self.assertEqual([line.split()[0] for line in trace.read_text().splitlines()],
+                         ["connect", "/first", "/drop", "connect", "/limit", "connect", "/last"])
+
     def test_twex_http_writes_remain_spaced_after_variable_connection_times(self):
         from docsrc.acquisition import backend_rates, pacing, twex
         # The first child takes longer to connect. Measuring only parent process

@@ -1,6 +1,6 @@
 """Use the host's existing certificate authority, not an interpreter bundle.
 
-A per-request SSLContext keeps the normal certificate and hostname checks
+A per-connection SSLContext keeps the normal certificate and hostname checks
 and avoids process-wide monkeypatches to ssl. No fallback to unverified TLS.
 """
 from __future__ import annotations

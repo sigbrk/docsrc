@@ -133,6 +133,12 @@ def transport():
             attempt["duration"] = perf_counter() - attempt["started"]
 
 
+def measured_write(timing: dict) -> None:
+    """Keep child socket timing alongside the earlier parent dispatch."""
+    if (attempt := _attempt.get()) is not None:
+        attempt.setdefault("gaps", {}).update(timing)
+
+
 def measured_latency(seconds: float):
     # Prefer transport timing over the whole slot, which includes writer work.
     if (attempt := _attempt.get()) is not None:

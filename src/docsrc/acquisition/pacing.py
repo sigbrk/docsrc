@@ -22,7 +22,7 @@ class _Slots:
 
     def send_limit(self, gap: float) -> tuple[str, float]:
         # Created under the dispatch lock. Only a monotonic timestamp crosses
-        # between disposable HTTP workers. The parent owns the file lifetime.
+        # between isolated HTTP workers. The parent owns the file lifetime.
         if self.clock_file is None:
             self.clock_file = NamedTemporaryFile(prefix="docsrc-pacing-")
         return self.clock_file.name, gap
@@ -40,21 +40,26 @@ def sending():
     """Space HTTP writes after connection setup. Never lock the response wait."""
     limits = send_limits.get()
     if not limits:
-        yield
+        yield {}
         return
     with ExitStack() as stack:
         clocks = []
+        previous_writes = {}
         # Take the endpoint first. A waiting search must not block threads.
         for path, gap in limits:
             clock = stack.enter_context(open(path, "r+b", buffering=0))
             fcntl.flock(clock, fcntl.LOCK_EX)
             if previous := clock.read(_timestamp.size):
-                delay = _timestamp.unpack(previous)[0] + gap - time.monotonic()
+                last, = _timestamp.unpack(previous)
+                name = "write_gap_ms" if path == limits[-1][0] else "search_write_gap_ms"
+                previous_writes[name] = last
+                delay = last + gap - time.monotonic()
                 if delay > 0:
                     _wait(delay, None)
             clocks.append(clock)
         try:
-            yield
+            now = time.monotonic()
+            yield {key: round((now - last) * 1000) for key, last in previous_writes.items()}
         finally:
             # Timestamp the completed write. A process can be descheduled
             # between permission to send and the socket write itself.

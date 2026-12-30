@@ -1,16 +1,20 @@
-"""Cancellable connector GETs. Only the transport runs in a fresh interpreter."""
+"""Cancellable connector reads. Only the transport runs in an isolated interpreter."""
 from __future__ import annotations
 
 from contextvars import ContextVar
+from hashlib import sha256
 import json
 import signal
+import socket
+from struct import Struct
+import subprocess
 import sys
-from threading import Event
+from threading import Condition, Event, Thread
 import time
 from typing import Any, Callable, Protocol
 from urllib.error import HTTPError
 
-from . import network, pacing
+from . import backend_rates, network, pacing
 
 
 class RequestObserver(Protocol):
@@ -32,10 +36,121 @@ def _transport_seconds(request: dict) -> float:
     return 3 * request["timeout"] + request["read_seconds"]
 
 
-class ProviderReads:
-    """One step may make several sequential GETs under one poll deadline."""
+_FRAME = Struct("!Q")
 
-    def __init__(self, deadline: float | None):
+
+class _TwexWorker:
+    """A private, sequential request channel. Only the child owns a TLS socket."""
+
+    def __init__(self, credential: bytes):
+        self.credential = credential
+        self.channel, child = socket.socketpair()
+        try:
+            with child:
+                self.process = subprocess.Popen(_WORKER, stdin=child, stdout=child, stderr=subprocess.DEVNULL,
+                                                start_new_session=True)
+        except BaseException:
+            self.channel.close()
+            raise
+
+    def close(self) -> None:
+        self.channel.close()
+        self.process.kill()
+        self.process.wait()
+
+    def exchange(self, request: dict, deadline: float, cancelled: Event) -> bytes:
+        def transfer(data: bytes | bytearray, *, reading: bool):
+            pending = memoryview(data)
+            while pending:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or cancelled.is_set():
+                    raise TimeoutError
+                self.channel.settimeout(min(.25, remaining))
+                try:
+                    count = self.channel.recv_into(pending) if reading else self.channel.send(pending)
+                except TimeoutError:
+                    continue
+                if not count:
+                    raise OSError("provider worker disconnected")
+                pending = pending[count:]
+
+        transfer(json.dumps(dict(request, keep_alive=True)).encode("ascii") + b"\n", reading=False)
+        prefix = bytearray(_FRAME.size)
+        transfer(prefix, reading=True)
+        length, = _FRAME.unpack(prefix)
+        if length > request["limit"] + _METADATA_BYTES:
+            raise OSError("oversized provider response")
+        output = bytearray(length)
+        transfer(output, reading=True)
+        return bytes(output)
+
+
+class TwexPool:
+    """Per writer or offline command. Reuse only idle workers of the same credential."""
+
+    def __init__(self):
+        self.condition = Condition()
+        self.idle: list[tuple[float, _TwexWorker]] = []
+        self.reaper: Thread | None = None
+        self.closed = False
+
+    def read(self, request: dict, seconds: float, cancelled: Event) -> bytes | tuple[str, bytes]:
+        deadline = time.monotonic() + seconds
+        credential = sha256(request["bearer"].encode()).digest()
+        with self.condition:
+            expires, worker = self.idle.pop() if self.idle else (0, None)
+        if worker and (worker.credential != credential or expires <= time.monotonic()
+                       or worker.process.poll() is not None):
+            worker.close()
+            worker = None
+        if worker is None:
+            worker = _TwexWorker(credential)
+        try:
+            output = worker.exchange(request, deadline, cancelled)
+            result = _response(output, request["url"], request["limit"])
+        except BaseException:
+            # The provider may already have charged this request. Never replay it.
+            worker.close()
+            raise
+        with self.condition:
+            # Bound idle lifetime by the transport's own socket timeout. The
+            # caller's existing provider slots bound parallel connections.
+            self.idle.append((time.monotonic() + request["timeout"], worker))
+            if self.reaper is None:
+                self.reaper = Thread(target=self._reap, name="docsrc-twex-idle", daemon=True)
+                self.reaper.start()
+            self.condition.notify()
+        return result
+
+    def _reap(self) -> None:
+        while True:
+            with self.condition:
+                if not self.idle:
+                    if self.closed:
+                        return
+                    self.condition.wait()
+                    continue
+                expires, worker = min(self.idle, key=lambda pair: pair[0])
+                if not self.closed and (delay := expires - time.monotonic()) > 0:
+                    self.condition.wait(delay)
+                    continue
+                self.idle.remove((expires, worker))
+            worker.close()
+
+    def close(self) -> None:
+        # Called after all active reads have returned or been cancelled.
+        with self.condition:
+            self.closed = True
+            self.condition.notify()
+        if self.reaper:
+            self.reaper.join()
+
+
+class ProviderReads:
+    """One step may make several sequential requests under one poll deadline."""
+
+    def __init__(self, deadline: float | None, pool: TwexPool | None = None):
+        self.pool = pool
         self.deadline = deadline
         self.cancelled = Event()
         self.in_transport = Event()
@@ -71,6 +186,8 @@ class ProviderReads:
             request = dict(request, send_limits=limits)
         self.in_transport.set()
         try:
+            if self.pool and request["allowed_host"] == "api.twexapi.io" and request["bearer"]:
+                return self.pool.read(request, seconds, self.cancelled)
             output = bounded_stdout(_WORKER, input_bytes=json.dumps(request).encode("ascii"),
                                     timeout=seconds, limit=request["limit"] + _METADATA_BYTES,
                                     cancelled=self.cancelled)
@@ -78,6 +195,8 @@ class ProviderReads:
             if self.deadline is not None and time.monotonic() >= self.deadline:
                 self.cancelled.set()
             raise TimeoutError("provider read timed out") from None
+        except (HTTPError, network.NetworkFailure):
+            raise
         except (CoreError, OSError):
             raise network.NetworkFailure("provider read worker failed") from None
         finally:
@@ -93,6 +212,8 @@ def _response(output: bytes, url: str, limit: int) -> bytes | tuple[str, bytes]:
             raise ValueError
     except (ValueError, RecursionError):
         raise network.NetworkFailure("invalid provider read worker response") from None
+    if timing := meta.get("timing"):
+        backend_rates.measured_write(timing)
     kind = meta.get("kind")
     if kind == "ok":
         body = output[end + 1:]
@@ -120,11 +241,29 @@ def _response(output: bytes, url: str, limit: int) -> bytes | tuple[str, bytes]:
 
 def main() -> None:
     """Private pipe protocol. No request, cookie or provider output in argv or logs."""
-    request = json.load(sys.stdin.buffer)
-    # The parent normally kills and reaps us. Bound orphan lifetime too
-    # if the service itself is killed while libc is inside getaddrinfo.
     signal.signal(signal.SIGALRM, signal.SIG_DFL)
-    signal.setitimer(signal.ITIMER_REAL, _transport_seconds(request))
+    session = None
+    try:
+        for line in sys.stdin.buffer:
+            request = json.loads(line)
+            # Bound orphan lifetime even while libc is inside getaddrinfo.
+            signal.setitimer(signal.ITIMER_REAL, _transport_seconds(request))
+            if request.pop("keep_alive", False):
+                if session is None:
+                    session = network.TwexSession()
+                request["_session"] = session
+            _serve(request)
+            del request, line
+            sys.stdout.buffer.flush()
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            if session is None:
+                break
+    finally:
+        if session:
+            session.close()
+
+
+def _serve(request: dict) -> None:
     if isinstance(request["content_type"], list):
         request["content_type"] = tuple(request["content_type"])
     body = b""
@@ -156,9 +295,13 @@ def main() -> None:
                 meta["headers"] = result.headers
     finally:
         pacing.send_limits.reset(token)
+    if session := request.get("_session"):
+        meta["timing"] = session.timing
     line = json.dumps({**meta, "length": len(body)}).encode("ascii") + b"\n"
     if len(line) > _METADATA_BYTES:
         raise ValueError("invalid provider metadata")
+    if "_session" in request:
+        sys.stdout.buffer.write(_FRAME.pack(len(line) + len(body)))
     sys.stdout.buffer.write(line)
     sys.stdout.buffer.write(body)
 

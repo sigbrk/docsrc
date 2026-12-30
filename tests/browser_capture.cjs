@@ -1907,7 +1907,8 @@ async function assertArchiveHttpInspector(page,publication){
         status:"completed",include_replies:true,scanned:4,counts:{saved:4},estimated_credits:60}];
       await page.route("**/connectors/errors/"+throttle.response_id,route=>route.fulfill({json:{
         id:throttle.response_id,host:"api.twexapi.io",kind:"twitter",lane:"archive",status:429,
-        body_text:"Rate limit exceeded. Retry after 12 seconds.",dispatch_gap_ms:1100,search_gap_ms:5100,retry_after_seconds:12,at:failure.at}}));
+        body_text:"Rate limit exceeded. Retry after 12 seconds.",dispatch_gap_ms:1100,search_gap_ms:5100,
+        write_gap_ms:1012,search_write_gap_ms:5023,connection_reused:true,retry_after_seconds:12,at:failure.at}}));
       await page.route("**/connectors/errors/"+failure.response_id,route=>route.fulfill({json:{
         id:failure.response_id,host:"api.twexapi.io",kind:"twitter",lane:"archive",status:401,
         endpoint:"/twitter/tweets-replies/page",body_note:"TwexAPI rejected authentication.",at:failure.at}}));
@@ -2733,6 +2734,9 @@ async function assertArchiveHttpInspector(page,publication){
         await modal.getByText("HTTP status",{exact:true}).waitFor({timeout:4000});
         await modal.getByText("1.1 s",{exact:true}).waitFor({timeout:4000});
         await modal.getByText("5.1 s",{exact:true}).waitFor({timeout:4000});
+        await modal.getByText("Reused",{exact:true}).waitFor({timeout:4000});
+        await modal.getByText("1.012 s",{exact:true}).waitFor({timeout:4000});
+        await modal.getByText("5.023 s",{exact:true}).waitFor({timeout:4000});
         await page.keyboard.press("Escape");
       };
       await checkThrottle(card.getByRole("button",{name:/TwexAPI · Provider rate-limit cooldown/}));

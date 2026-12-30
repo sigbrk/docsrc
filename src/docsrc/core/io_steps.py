@@ -8,7 +8,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Callable, Any
 
-from docsrc.acquisition.provider_read import ProviderReads
+from docsrc.acquisition.provider_read import ProviderReads, TwexPool
 
 
 @dataclass(frozen=True)
@@ -24,6 +24,7 @@ class IO:
 
 def run_inline(steps, *, provider_reads: bool = False):
     """Drive the same workflow for offline commands."""
+    pool=TwexPool() if provider_reads else None
     try:
         pending=next(steps)
         while True:
@@ -31,7 +32,7 @@ def run_inline(steps, *, provider_reads: bool = False):
                 raise TypeError("expected an I/O step")
             try:
                 # Offline polls must expire without service writer ticks.
-                result=ProviderReads(pending.deadline).run(pending.work) if provider_reads else pending.work()
+                result=ProviderReads(pending.deadline,pool).run(pending.work) if provider_reads else pending.work()
             except Exception as exc:
                 pending=steps.throw(exc)
             else:
@@ -39,4 +40,6 @@ def run_inline(steps, *, provider_reads: bool = False):
     except StopIteration as done:
         return done.value
     finally:
+        if pool:
+            pool.close()
         steps.close()

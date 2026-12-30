@@ -63,7 +63,10 @@ def http_failure(error, provider, source_key, lane, at, *, request_url=None, aut
               "host":request.hostname, "source":source.hostname}
     if response.code == 429:
         for name, gap in getattr(response, "dispatch_gaps", {}).items():
-            if name in ("dispatch_gap_ms", "search_gap_ms") and type(gap) is int and gap >= 0:
+            if name == "connection_reused" and type(gap) is bool:
+                result[name] = gap
+            if (name in ("dispatch_gap_ms", "search_gap_ms", "write_gap_ms", "search_write_gap_ms")
+                    and type(gap) is int and gap >= 0):
                 result[name] = gap
     if provider == "twitter" and re.fullmatch(r"/[A-Za-z0-9_]{1,15}", source.path):
         result["source"] = "@" + source.path[1:]

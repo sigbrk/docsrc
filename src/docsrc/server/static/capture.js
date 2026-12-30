@@ -1944,8 +1944,11 @@ function connectorFailureDialog(error,record){
     ...(record.subscriber_request!==undefined?[["Access",record.subscriber_request?"Subscriber session":"Public"]]:[]),
     ...(record.content_type?[["Response type",record.content_type]]:[]),
     ...(record.content_length!==undefined?[["Response length",formatNumber(record.content_length)+" bytes"]]:[]),
-    ...(record.dispatch_gap_ms!=null?[["Since previous provider request",record.dispatch_gap_ms/1000+" s"]]:[]),
-    ...(record.search_gap_ms!=null?[["Since previous search",record.search_gap_ms/1000+" s"]]:[]),
+    ...(record.dispatch_gap_ms!=null?[["Time between dispatches",record.dispatch_gap_ms/1000+" s"]]:[]),
+    ...(record.search_gap_ms!=null?[["Time between search dispatches",record.search_gap_ms/1000+" s"]]:[]),
+    ...(record.connection_reused!=null?[["HTTPS connection",record.connection_reused?"Reused":"New"]]:[]),
+    ...(record.write_gap_ms!=null?[["Time between HTTP writes",record.write_gap_ms/1000+" s"]]:[]),
+    ...(record.search_write_gap_ms!=null?[["Time between search writes",record.search_write_gap_ms/1000+" s"]]:[]),
     ...(record.retry_after_seconds!==undefined?[["Retry after",formatNumber(record.retry_after_seconds)+" seconds"]]:[]),
     ...(record.retry_after_at?[["Retry after",dateStamp(record.retry_after_at)]]:[]),
     ...(record.cloudflare_ray?[["Cloudflare Ray ID",record.cloudflare_ray]]:[])]);

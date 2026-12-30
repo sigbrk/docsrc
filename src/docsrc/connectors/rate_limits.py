@@ -27,6 +27,7 @@ class Policy:
     max_retry: int = 300
     multiplier: int = 2
     recovery_successes: int = 4
+    recovery_steps: int = 0
     legacy_hourly: int | None = None
     detect: Callable | None = None
     endpoint_group: Callable | None = None
@@ -37,7 +38,8 @@ DEFAULT = Policy()
 POLICIES = {
     "twitter": Policy(7200, 50, interval=.5, concurrency=4, initial_retry=300, max_retry=1800,
                       legacy_hourly=120),
-    "twexapi": Policy(3600 // twex.STARTER_GAP, 10, detect=twex.detected_rates, endpoint_group=twex.endpoint_group),
+    "twexapi": Policy(3600 // twex.STARTER_GAP, 10, recovery_steps=4, detect=twex.detected_rates,
+                      endpoint_group=twex.endpoint_group),
     "substack": Policy(120, 10, initial_retry=300, max_retry=1800),
     "reddit": Policy(reset_hint=retry_reset_seconds),
     "pubmed": Policy(interval=0.35),
@@ -226,11 +228,43 @@ def retry_delay(provider, error, now, level):
     return min(7*86400, max(delay, hint, retry_after_seconds(error, now), getattr(error,"retry_seconds",0)))
 
 
-def _interval(rule, data, level, interval):
-    if not level:
+def _recovery_goal(rule: Policy, state: dict) -> int:
+    if not rule.recovery_steps or state["level"] != 1:
+        return rule.recovery_successes
+    step = state.get("ramp", 0)
+    holds = state.get("holds", {}).get(str(step), 0)
+    return rule.recovery_successes * rule.multiplier ** (step + holds)
+
+
+def _throttled(rule: Policy, state: dict, now: datetime) -> None:
+    # A failed probe is a new throttle. Count consecutive failures during
+    # the slower exponential backoff separately from those probes.
+    if rule.recovery_steps:
+        step = state.pop("ramp", 0)
+        recovered = state.pop("recovered_at", None)
+        if recovered:
+            if now - datetime.fromisoformat(recovered) <= timedelta(seconds=rule.max_retry):
+                step = rule.recovery_steps + 1
+            else:
+                state.pop("holds", None)
+        if step:
+            # Double the required successes at the last stable rate only.
+            holds = state.setdefault("holds", {})
+            last = str(step - 1)
+            holds[last] = min(rule.recovery_steps, holds.get(last, 0) + 1)
+            state["level"] = 0
+    state.update(level=min(6, state["level"] + 1), successes=0)
+
+
+def _interval(rule, data, state, interval):
+    if not state["level"]:
         return interval
     base = max(interval, 3600 / data["requests_per_hour"])
-    return max(interval, min(rule.max_retry, base * rule.multiplier ** level))
+    factor = rule.multiplier ** state["level"]
+    if step := state.get("ramp"):
+        # Reduce the excess gap progressively, relative to the current plan.
+        factor = 1 + 1 / (rule.recovery_successes * rule.multiplier ** (step - 1))
+    return max(interval, min(rule.max_retry, base * factor))
 
 
 def observe(db, provider, now, instance_id, error=None):
@@ -242,17 +276,24 @@ def observe(db, provider, now, instance_id, error=None):
         return
     data = quota(db, provider, now)
     if limited:
-        state.update(level=min(6,state["level"]+1), successes=0)
+        _throttled(rule, state, now)
         delay = retry_delay(provider, error, now, state["level"])
         error.backoff_seconds = delay
         until = stamp(now + timedelta(seconds=delay))
         data["pause_until"] = max(until, data["pause_until"] or until)
     elif error is not None:
         state["successes"] = 0
-    elif state["level"]:
+    elif state["level"] and not (rule.recovery_steps and (data["pause_until"] or "") > stamp(now)):
+        # A sibling can finish during cooldown. It never tested the new pace.
         state["successes"] += 1
-        if state["successes"] >= rule.recovery_successes:
-            state.update(level=state["level"]-1, successes=0)
+        if state["successes"] >= _recovery_goal(rule, state):
+            state["successes"] = 0
+            if state["level"] == 1 and state.get("ramp", 0) < rule.recovery_steps:
+                state["ramp"] = state.get("ramp", 0) + 1
+            else:
+                state["level"] -= 1
+                if state.pop("ramp", None):
+                    state["recovered_at"] = stamp(now)
     state["finished"] = stamp(now)
     with db:
         if limited:
@@ -267,7 +308,7 @@ def limits(db, provider, now):
     state = _state(db,provider)
     rule = policy(provider)
     current = stamp(now)
-    interval = _interval(rule,data,state["level"],config["interval_seconds"])
+    interval = _interval(rule,data,state,config["interval_seconds"])
     pause = data["pause_until"]
     blocked = pause if pause and pause > current else None
     reason = "cooldown" if blocked else None
@@ -299,7 +340,7 @@ def limits(db, provider, now):
                 automatic=config["automatic"], overrides=config["overrides"], endpoints=config["endpoints"],
                 endpoint_next_at=endpoint_next_at, attempts=data["live_attempts"]+data["archive_attempts"],
                 reason=reason or ("adaptive_backoff" if state["level"] else None),
-                level=state["level"], successes=state["successes"], recovery_successes=rule.recovery_successes,
+                level=state["level"], successes=state["successes"], recovery_successes=_recovery_goal(rule, state),
                 next_at=gate, blocked_until=blocked, pause_until=pause if pause and pause>current else None)
 
 
