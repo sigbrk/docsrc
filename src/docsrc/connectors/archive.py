@@ -1236,7 +1236,7 @@ class ArchiveManager:
                 diagnostic["queued_pages"]=len(latest["prefetched"])
         live.finish("complete" if result else "failed",archive_status=status,**diagnostic,
                     pending=len(latest["pending"]),pages=latest["pages"],counts=latest["counts"])
-        return self.scheduler._view(self.scheduler._row(row["instance_id"]))
+        return row["instance_id"]
 
     def _wait_for_staging(self,row,live,usage):
         # Update only the scheduling fields. Preserve paid pages, cursors,
@@ -1252,7 +1252,13 @@ class ArchiveManager:
         if live:
             live.finish("deferred",code="staging_capacity",wait_reason="staging_capacity",due_at=due)
 
-    def run_step(self, actor, *, backend=None, mutate=lambda work:work(), contended=False, listings_only=False):
+    def run_step(self, actor, *, backend=None, mutate=lambda work:work(), contended=False, listings_only=False,
+                 include_view: bool=True):
+        instance_id=yield from self._advance(actor,backend,mutate,contended,listings_only)
+        if instance_id is not None:
+            return self.scheduler.step_result(instance_id,include_view)
+
+    def _advance(self,actor,backend,mutate,contended,listings_only):
         if not actor.can_manage_identity or not actor.can_review:
             return None
         # Round robin by oldest last attempted slice, across all collections.
@@ -1366,7 +1372,7 @@ class ArchiveManager:
                     self.db.execute("""UPDATE connector_archives SET revision=revision+1,status=?,due_at=?,state=?
                         WHERE job_id=? AND revision=? AND status='paused'""",
                         (status,current,encoded(state),row["job_id"],row["revision"]))
-                return self.scheduler._view(connector)
+                return row["instance_id"]
             if (definition.kind=="twitter" and not state.get("account_joined") and
                     (joined:=members[row["source_key"]].get("account_joined")) and joined<state["anchor"]):
                 state["account_joined"]=joined
@@ -1382,7 +1388,7 @@ class ArchiveManager:
                             self._record_history(row,state)
                         self.db.execute("""UPDATE connector_archives SET status='completed',state=?
                             WHERE job_id=? AND revision=?""",(encoded(state),row["job_id"],row["revision"]))
-                    return self.scheduler._view(self.scheduler._row(row["instance_id"]))
+                    return row["instance_id"]
                 continue
             recovery=state.get("recovery")
             previous_search=state.get("searched_to")
@@ -1748,7 +1754,7 @@ class ArchiveManager:
                                 counts=dict(state["counts"]),pending=len(state["pending"]),pages=state["pages"],
                                 due_at=due if status=="running" else None,
                                 **({k:failure.get(k) for k in ("code","phase","detail","response_id")} if failure else {}))
-                    return self.scheduler._view(self.scheduler._row(row["instance_id"]))
+                    return row["instance_id"]
             finally:
                 if slot:
                     self.active_rows.pop((job,slot))

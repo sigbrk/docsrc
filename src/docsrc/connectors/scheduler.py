@@ -740,6 +740,11 @@ class Scheduler:
         return self.db.execute("""SELECT * FROM connector_batches WHERE instance_id=? AND state='ready'
             AND coalesce(json_extract(plan,'$.author'),'')=?""",(lease.instance_id,lease.author_key or "")).fetchone()
 
+    def step_result(self,instance_id: str,include_view: bool) -> dict:
+        # The service only needs to know whether work ran. Keep the collection
+        # and author rollups off the writer unless a caller needs the report.
+        return self._view(self._row(instance_id)) if include_view else {"id":instance_id}
+
     def _view(self,row) -> dict:
         definition=directory.project_definition(self.db,json.loads(row["definition"]))
         accounting=_poll_counts(row["counts"])
@@ -2867,7 +2872,6 @@ class Scheduler:
         live.finish("complete",counts=dict(counts),coverage=plan["coverage"],due_at=next_at)
         recover_batches(self.library)
         self._apply_pending_configuration(lease.instance_id)
-        return self._view(self._row(lease.instance_id))
 
     def _checkpoint_author(self,lease: Lease,*,completed: bool=False,
                            failure: dict | None=None) -> str:
@@ -3146,7 +3150,6 @@ class Scheduler:
                 "Account still protected." if protected else "Privacy unknown. Protection hold retained.")
         lease.live.finish("complete",privacy_check=True,detail=detail)
         self._apply_pending_configuration(lease.instance_id)
-        return self._view(self._row(lease.instance_id))
 
     def _check_protection(self,lease,account,state,get,*,force=False):
         # A post-level denial (including PRIVATE_TWEET) says nothing about
@@ -3178,7 +3181,7 @@ class Scheduler:
                 "Could not verify a public X profile. Polling and archival remain paused.")
         lease.live.finish("failed",code="protected_account",detail=detail,phase="discovery")
         self._apply_pending_configuration(lease.instance_id)
-        return dict(self._view(self._row(lease.instance_id)),protection_detail=detail)
+        return {"protection_detail":detail}
 
     def _pause_backfill(self,lease,replay):
         """Park the last committed historical cursor and release the live lane."""
@@ -3197,7 +3200,6 @@ class Scheduler:
                 (_json(ts.reset_cursor(cursor)) if cursor else None,_json(root),_stamp(self.clock()),lease.instance_id))
             self._checkpoint_author(lease)
         lease.live.finish("failed",code="timeline_replay",detail=str(replay),phase="discovery",replay_pause=replay.signature)
-        return self._view(self._row(lease.instance_id))
 
     def _fail(self,lease: Lease,exc: Exception) -> dict:
         self._fence(lease,deadline=False)
@@ -3362,9 +3364,7 @@ class Scheduler:
             lease.definition.kind,code,failures,retry_at,
         )
         self._apply_pending_configuration(lease.instance_id)
-        result=self._view(self._row(lease.instance_id))
-        result["error_detail"]=detail
-        return result
+        return {"error_detail":detail}
 
     def record_archive_failure(self,instance_id,source_key,job_id,error,response,now):
         accounting=_poll_counts(self._row(instance_id)["counts"])
@@ -3381,26 +3381,40 @@ class Scheduler:
 
     def _deferred_poll(self,row,live,due,provider=None,*,reason="provider_pacing",fallback=None):
         """Keep the actual gate and its counters with this attempt across quota resets."""
-        view=self._view(row)
         details={}
         if reason=="provider_pacing":
-            services=view.get("backend_telemetry",[])
+            kind=json.loads(row["definition"])["kind"]
+            services=backends(self.registry[kind])
             if provider is None and len(services)==1:
-                provider=services[0]["id"]
-            backend=next((b for b in services if b["id"]==provider),None)
-            if backend:
-                rate=backend["rate"]
-                details.update(deferred_backend=provider,wait_reason=rate["reason"] or "provider_pacing")
-                if rate["reason"]=="hourly_cutoff":
+                provider=next(iter(services))
+            if provider in services:
+                now=self.clock()
+                rate=rate_limits.limits(self.db,provider,now)
+                wait=rate["reason"]
+                if not wait and kind=="twitter" and (ts.provider_backoff(self.db,now,provider)
+                                                      or ts.provider_timing(self.db,now,provider)[1]):
+                    wait="provider_backoff"
+                details.update(deferred_backend=provider,wait_reason=wait or "provider_pacing")
+                if wait=="hourly_cutoff":
                     details.update(request_count=rate["attempts"],request_limit=rate["configured_per_hour"])
         if live:
             live.finish("deferred",code=reason,due_at=due,**details,
                         **({"fallback_reason":fallback} if fallback else {}))
-        return {**view,"deferred_until":due,"deferred_reason":reason,**details}
+        return {"deferred_until":due,"deferred_reason":reason,**details}
 
     def poll_steps(self,actor: Actor,instance_id: str,*,expected_revision: int | None=None,
                    expected_generation: str | None=None,manual: bool=True,author_url: str | None=None,
-                   backend=None,mutate: Callable=lambda work:work(),verify=False):
+                   backend=None,mutate: Callable=lambda work:work(),verify=False,include_view: bool=True):
+        details=yield from self._poll_steps(actor,instance_id,expected_revision=expected_revision,
+            expected_generation=expected_generation,manual=manual,author_url=author_url,
+            backend=backend,mutate=mutate,verify=verify)
+        result=self.step_result(instance_id,include_view)
+        if details:
+            result.update(details)
+        return result
+
+    def _poll_steps(self,actor,instance_id,*,expected_revision,expected_generation,manual,author_url,
+                    backend,mutate,verify):
         row=self._row(instance_id)
         self._owner(actor,row["collection"])
         if (expected_revision is not None and expected_revision!=row["config_revision"] or
@@ -3635,14 +3649,15 @@ class Scheduler:
             except CoreError:
                 raise LeaseLost("connector was removed") from exc
             if row["lease_until"] is None and row["lease_epoch"]==lease.epoch and self._lease_revision_matches(row,lease):
-                return self._view(row)
+                return
             failed=self._fail(lease,exc)
             if manual and not lease.spot_check and lease.definition.kind=="twitter" and not accounts[author_key].get("adaptive_paid"):
                 updated=self._watch_state(self._row(instance_id))[2][author_key]
                 if (updated.get("adaptive_paid") and not updated.get("fallback_pending")
                         and updated["due_at"]<=_stamp(self.clock())):
-                    return (yield from self.poll_steps(actor,instance_id,expected_generation=lease.generation,
-                        expected_revision=lease.revision,manual=True,author_url=author_key,mutate=mutate))
+                    return (yield from self._poll_steps(actor,instance_id,expected_generation=lease.generation,
+                        expected_revision=lease.revision,manual=True,author_url=author_key,
+                        backend=None,mutate=mutate,verify=False))
             return failed
         finally:
             # Also retire a lost lease or a generator closed on shutdown.
@@ -3759,7 +3774,8 @@ class Scheduler:
                         ON t.collection=i.collection WHERE i.id=connector_archives.instance_id)""",(_stamp(self.clock()),))
         return twex.usage.summary(state)
 
-    def run_due_steps(self,actor: Actor,*,backend=None,limit: int=1,mutate: Callable=lambda work:work()):
+    def run_due_steps(self,actor: Actor,*,backend=None,limit: int=1,mutate: Callable=lambda work:work(),
+                      include_view: bool=True):
         if (backend in (None,"twexapi") and actor.can_manage_identity and actor.can_review
                 and twex.status(self.library.installation.state).get("exhausted")):
             yield from self.check_balance_steps(actor,automatic=True)
@@ -3771,7 +3787,8 @@ class Scheduler:
         if due and (backend is None or backend in archive.QUOTA_PROVIDERS):
             # Never reserve capacity speculatively. If the archive is blocked
             # by a lease, endpoint gate or cooldown, dispatch live work now.
-            historical=yield from self.archives.run_step(actor,backend=backend,mutate=mutate,contended=True)
+            historical=yield from self.archives.run_step(actor,backend=backend,mutate=mutate,
+                                                         contended=True,include_view=include_view)
             if historical is not None:
                 results.append(historical)
                 if len(results)>=limit:
@@ -3780,7 +3797,8 @@ class Scheduler:
         for instance_id in due:
             row=self._row(instance_id)
             try:
-                result=yield from self.poll_steps(actor,instance_id,manual=False,backend=backend,mutate=mutate)
+                result=yield from self.poll_steps(actor,instance_id,manual=False,backend=backend,mutate=mutate,
+                                                  include_view=include_view)
             except LeaseLost:
                 raise
             except Exception as exc:
@@ -3788,11 +3806,11 @@ class Scheduler:
             else:
                 results.append(result)
         if len(results)<limit and backend in (None,"twexapi") and actor.can_manage_identity and actor.can_review:
-            check=yield from twitter_bulk.step(self,actor,mutate)
+            check=yield from twitter_bulk.step(self,actor,mutate,include_view=include_view)
             if check is not None:
                 results.append(check)
         if len(results)<limit and not self.due(backend=backend,limit=1,collections=actor.collections,on_error=failed):
-            historical=yield from self.archives.run_step(actor,backend=backend,mutate=mutate)
+            historical=yield from self.archives.run_step(actor,backend=backend,mutate=mutate,include_view=include_view)
             if historical is not None:
                 results.append(historical)
         return failures+results

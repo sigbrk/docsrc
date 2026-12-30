@@ -769,6 +769,68 @@ class TwexTest(unittest.TestCase):
         twex._update(self.state,tier="business")
         self.assertTrue(archive.reserve(self.db,"twexapi",self.now,item["id"],"search"))
 
+    def background_step(self,backend,index=0):
+        from docsrc.core.io_steps import run_inline
+        from docsrc.server.runtime import backend_steps
+        with patch.object(self.s,"_view",wraps=self.s._view) as view:
+            result=run_inline(backend_steps(self.s,LOCAL_OWNER,backend,index,lambda work:work()),provider_reads=True)
+        self.assertEqual(view.call_count,0)
+        return result
+
+    def test_background_live_poll_updates_status_without_building_views(self):
+        item=self.s.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="from_now",
+            admission_default="auto_save",settings={"backend":"fxtwitter","accounts":[
+                {"author_url":"https://x.com/Fixture","media":"none","include_thread":False}]}))
+        self.s.control(LOCAL_OWNER,item["id"],item["revision"],enabled=True)
+        reader=Scheduler(self.s.library,live_polls=self.s.live_polls,clock=lambda:self.now)
+        self.now+=timedelta(minutes=10)
+        self.s.get=lambda *_:page(node(81,date=NOW+timedelta(minutes=2)))
+        self.assertTrue(self.background_step("twitter"))
+        view=reader.list(LOCAL_OWNER)[0]
+        author=view["authors"][0]
+        self.assertEqual(author["intake_progress"]["settled"],1)
+        self.assertEqual(view["acceptance"]["accepted"],1)
+        self.assertEqual(author["last_completed_end"],archive.stamp(self.now))
+        self.assertFalse(self.background_step("twitter"))
+        self.now=datetime.fromisoformat(author["due_at"])+timedelta(seconds=1)
+        def fail(*args):
+            raise OSError("offline")
+        self.s.get=fail
+        self.assertTrue(self.background_step("twitter"))
+        failed=reader.list(LOCAL_OWNER)[0]["authors"][0]
+        self.assertEqual(failed["failure_count"],1)
+        self.assertEqual(failed["last_completed_end"],author["last_completed_end"])
+        self.assertEqual(failed["intake_progress"],author["intake_progress"])
+
+    def test_background_archive_resumes_and_updates_status_without_building_views(self):
+        from docsrc.acquisition.backend_rates import MAX_WORKERS
+        self.start_buffered_search(hybrid=False,width=2)
+        archive.set_quota(self.db,"twexapi",self.now,None,50,plan="mini")
+        cursors=[]
+        def read(url,*args,**kw):
+            if url!=twex.SEARCH:
+                return self.read(url,*args,**kw)
+            cursors.append(kw["json_body"].get("next_cursor"))
+            return json.dumps({"data":[tweet(str(43-len(cursors)))],"has_next_page":True,
+                               "next_cursor":"next"+str(len(cursors))}).encode()
+        with patch.object(twex.network,"fetch",read):
+            job=self.archive_slice("twexapi")
+            self.s=Scheduler(self.s.library,get=self.fx,clock=lambda:self.now)
+            reader=Scheduler(self.s.library,live_polls=self.s.live_polls,clock=lambda:self.now)
+            self.now+=timedelta(seconds=6)
+            self.assertTrue(self.background_step("twexapi",MAX_WORKERS))
+            queued=reader.list(LOCAL_OWNER)[0]["authors"][0]["archive"]
+            self.assertEqual((queued["job_id"],queued["queued_pages"]),(job["job_id"],1))
+            for _ in range(3):
+                self.now+=timedelta(seconds=2)
+                self.assertTrue(self.background_step("twexapi"))
+        author=reader.list(LOCAL_OWNER)[0]["authors"][0]
+        self.assertEqual(cursors,[None,"next1"])
+        self.assertEqual(self.calls.count(twex.THREAD),1)
+        self.assertEqual(author["archive"]["counts"]["saved"],1)
+        self.assertEqual(author["archive"]["pending"],0)
+        self.assertEqual(author["intake_progress"]["settled"],1)
+
     def test_mini_transport_spacing_after_delayed_reservations(self):
         archive.set_quota(self.db,"twexapi",self.now,None,50,plan="mini")
         def advance(delay):
@@ -3859,7 +3921,6 @@ class TwexTest(unittest.TestCase):
     def test_freshness_bulk_cursor_after_restart(self):
         from types import SimpleNamespace
         from docsrc.connectors import twitter_bulk
-        from docsrc.core.io_steps import run_inline
         item=self.s.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="from_now",
             settings={"backend":"fxtwitter","verification_hours":0,"catchup_pages":0,
                 "accounts":[{"author_url":"https://x.com/Fixture","media":"none","include_thread":False}]}))
@@ -3886,7 +3947,7 @@ class TwexTest(unittest.TestCase):
                 generation=v["generation"],revision=v["revision"],digest=token))
         def advance():
             self.now+=timedelta(seconds=20)
-            run_inline(self.s.run_due_steps(LOCAL_OWNER,backend="twexapi"),provider_reads=True)
+            self.background_step("twexapi")
             return self.s.list(LOCAL_OWNER)[0]["freshness_runs"][0]
         action("start")
         action("cancel")

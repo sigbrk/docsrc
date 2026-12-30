@@ -68,8 +68,8 @@ def backend_ready(service, index, width, active):
 
 def backend_steps(scheduler, actor, service, index, mutate):
     if index==MAX_WORKERS:
-        return scheduler.archives.run_step(actor,backend=service,mutate=mutate,listings_only=True)
-    return scheduler.run_due_steps(actor,backend=service,limit=1,mutate=mutate)
+        return scheduler.archives.run_step(actor,backend=service,mutate=mutate,listings_only=True,include_view=False)
+    return scheduler.run_due_steps(actor,backend=service,limit=1,mutate=mutate,include_view=False)
 
 
 class WriterDispatch:

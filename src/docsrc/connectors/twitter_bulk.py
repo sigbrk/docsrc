@@ -336,7 +336,7 @@ def control(scheduler,actor,instance_id,command):
     return scheduler._view(scheduler._row(instance_id))
 
 
-def step(scheduler,actor,mutate):
+def step(scheduler,actor,mutate,*,include_view: bool):
     """One verification page per turn. Normal live polls get first use of the lane."""
     instant=scheduler.clock()
     now=ws.stamp(instant)
@@ -404,7 +404,8 @@ def step(scheduler,actor,mutate):
             job.update(updated_at=now,wait=None,next_at=None)
             _save(scheduler,instance,root)
             return (yield from scheduler.poll_steps(actor,instance,expected_generation=row["generation"],
-                expected_revision=row["config_revision"],author_url=entry["url"],verify=True,mutate=mutate))
+                expected_revision=row["config_revision"],author_url=entry["url"],verify=True,
+                mutate=mutate,include_view=include_view))
         if changed or job.get("wait")!="Waiting for open windows or retained batches":
             job.update(wait="Waiting for open windows or retained batches",next_at=None)
             _finish(job,now)
