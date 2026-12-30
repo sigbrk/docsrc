@@ -17,6 +17,7 @@ class Sample:
     """The admitted interval and transport measurements for this request."""
     interval_seconds: float
     gaps: dict
+    throttle_epoch: int | None = None
 
     def near_interval(self) -> bool:
         gap = self.gaps.get("write_gap_ms", self.gaps.get("dispatch_gap_ms"))
@@ -166,12 +167,14 @@ def request(installation, service, interval, concurrency=1, *, endpoint=None, on
         with slots.gate:
             start_spacing = False
             workers = None
+            epoch = None
             endpoint_gap = 0
             while True:
                 rate = interval() if callable(interval) else interval
                 if isinstance(rate, dict):
                     start_spacing = rate.get("start_spacing", False)
                     workers = rate.get("workers")
+                    epoch = rate.get("throttle_epoch")
                     if group and (hourly := rate["endpoints"].get(endpoint)):
                         endpoint_gap = 3600 / hourly
                     concurrency = rate["concurrency"]
@@ -193,7 +196,7 @@ def request(installation, service, interval, concurrency=1, *, endpoint=None, on
             return _space_dispatch(slots, group, rate, endpoint_gap, on_defer)
         measurement = backend_rates.measure(installation, service, workers, dispatch, activity) if workers else nullcontext()
         with measurement as gaps:
-            yield Sample(rate, gaps) if gaps is not None else None
+            yield Sample(rate, gaps, epoch) if gaps is not None else None
     finally:
         send_limits.reset(limits_token)
         _active.reset(token)

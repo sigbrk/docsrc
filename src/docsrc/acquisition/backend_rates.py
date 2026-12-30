@@ -17,6 +17,8 @@ MAX_WORKERS = 64
 DEFAULT_CEILING = 32
 ADAPTIVE = ("twitter", "twexapi")
 MAX_HOURLY = 72_000
+MAX_PROBE_MINUTES = 240
+MAX_FIRST_RETRY_SECONDS = 10
 _FILE = "backend-rates.json"
 _lock = RLock()
 _cache = {}
@@ -63,10 +65,15 @@ class _Load:
                     samples=len(self.latencies), ceiling=ceiling, automatic=width,
                     target=target, reason=reason, qps=qps)
 
-    def finish(self, settings: dict, started: float, error: BaseException | None, duration: float | None):
+    def finish(self, provider: str, settings: dict, started: float, error: BaseException | None,
+               duration: float | None):
         self.last = perf_counter()
         width = self.width or settings["automatic"]
         if error is not None:
+            # TwexAPI accounts for 429s at the shared start gate. Reducing
+            # width as well prevents overlapping slow reads at that pace.
+            if provider == "twexapi" and isinstance(error, HTTPError) and error.code == 429:
+                return
             # Missing/private posts are not evidence of provider overload.
             if isinstance(error, HTTPError) and error.code != 429 and error.code < 500:
                 return
@@ -170,7 +177,7 @@ def measure(state, provider, settings, dispatch=None, activity=None):
         with _lock:
             load.active -= 1
             if attempt.get("generation") == load.generation:
-                load.finish(settings, attempt["started"], attempt.get("error"), attempt.get("duration"))
+                load.finish(provider, settings, attempt["started"], attempt.get("error"), attempt.get("duration"))
 
 
 def overrides(state, provider):

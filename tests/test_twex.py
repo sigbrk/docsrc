@@ -621,8 +621,12 @@ class TwexTest(unittest.TestCase):
             self.assertEqual(archive.quota_view(db,"twexapi",self.now,endpoint="search")["available_at"],
                              archive.stamp(self.now+timedelta(seconds=5)))
 
-        # A rejection at the settled interval invalidates it, too.
+        # First recheck the settled interval. A repeated rejection can move it.
         error=HTTPError(twex.SEARCH,429,"limited",{},None)
+        rate_limits.observe(self.db,"twexapi",self.now,item["id"],error)
+        self.assertEqual(rate()["interval_seconds"],1.04)
+        self.now=datetime.fromisoformat(rate()["next_at"])
+        self.assertTrue(archive.reserve(self.db,"twexapi",self.now,item["id"]))
         rate_limits.observe(self.db,"twexapi",self.now,item["id"],error)
         self.assertEqual(rate()["interval_seconds"],1.045)
         archive.set_quota(self.db,"twexapi",self.now,None,40,plan="mini")
@@ -663,7 +667,7 @@ class TwexTest(unittest.TestCase):
         self.assertEqual(rate()["interval_seconds"],1.25)
         attempt(limited=True)
         self.assertEqual(rate()["interval_seconds"],2)
-        self.assertEqual(rate()["blocked_until"],archive.stamp(self.now+timedelta(seconds=20)))
+        self.assertEqual(rate()["blocked_until"],archive.stamp(self.now+timedelta(seconds=10)))
         for _ in range(4):
             attempt()
         self.assertGreater(rate()["interval_seconds"],1.25)
@@ -697,6 +701,206 @@ class TwexTest(unittest.TestCase):
         rate_limits.observe(self.db,"twexapi",self.now,item["id"],error)
         rate=rate_limits.limits(self.db,"twexapi",self.now)
         self.assertEqual((rate["interval_seconds"],rate["level"]),(4,2))
+
+    def learned_mini(self, *, steps=60):
+        instance=self.configure(enabled=False)["id"]
+        archive.set_quota(self.db,"twexapi",self.now,None,50,plan="mini")
+        # As written by the original learner before an upgrade or restart.
+        with self.db:
+            state=rate_limits._state(self.db,"twexapi")
+            state["spacing"]=dict(hourly=3600,working=[200,88,steps],rejected=steps-1)
+            rate_limits._record(self.db,"twexapi",instance,state)
+        def attempt(limited=False, *, gap=None, hint=None, epoch=None):
+            rate=rate_limits.limits(self.db,"twexapi",self.now)
+            interval=rate["interval_seconds"]
+            self.now=datetime.fromisoformat(rate["next_at"])
+            self.assertTrue(archive.reserve(self.db,"twexapi",self.now,instance))
+            error=HTTPError(twex.THREAD,429,"limited",{},None) if limited else None
+            if hint:
+                error.retry_seconds=hint
+            sample=pacing.Sample(interval,{"write_gap_ms":gap or round(interval*1000)},
+                                 rate["throttle_epoch"] if epoch is None else epoch)
+            rate_limits.observe(self.db,"twexapi",self.now,instance,error,sample=sample)
+            return rate_limits.limits(self.db,"twexapi",self.now)
+        return attempt
+
+    def test_isolated_twex_throttles_revalidate_and_repeats_escalate(self):
+        attempt=self.learned_mini()
+        for gap in (1300,1516,1300):
+            rate=attempt(True,gap=gap)
+            self.assertEqual(rate["blocked_until"],archive.stamp(self.now+timedelta(seconds=1)))
+            self.assertEqual(rate["interval_seconds"],1.3)
+            self.assertEqual(rate["spacing"]["status"],"rechecking")
+            for _ in range(4):
+                rate=attempt()
+            self.assertEqual(rate["spacing"]["status"],"learned")
+            self.assertEqual(rate["spacing"]["rejected_seconds"],1.295)
+        rate=attempt(True,hint=13)
+        self.assertEqual(rate["blocked_until"],archive.stamp(self.now+timedelta(seconds=13)))
+        attempt()
+        rate=attempt(True)
+        self.assertEqual(rate["blocked_until"],archive.stamp(self.now+timedelta(seconds=10)))
+        self.assertEqual(rate["interval_seconds"],1.44)
+        rate=attempt(True)
+        self.assertEqual(rate["blocked_until"],archive.stamp(self.now+timedelta(seconds=20)))
+
+    def test_twex_rechecks_displaced_speed_after_a_burst(self):
+        attempt=self.learned_mini()
+        for _ in range(3):
+            for _ in range(32):
+                attempt()
+            attempt(True)
+            self.assertEqual(attempt(True)["interval_seconds"],1.44)
+            for _ in range(4):
+                rate=attempt()
+            self.assertEqual(rate["interval_seconds"],1.3)
+            for _ in range(4):
+                rate=attempt()
+            self.assertEqual(rate["spacing"]["status"],"learned")
+            self.assertEqual(rate["spacing"]["rejected_seconds"],1.295)
+        for _ in range(32):
+            attempt()
+        attempt(True)
+        attempt(True)
+        for _ in range(4):
+            attempt()
+        # One random failure can also occur during a recheck. A second
+        # rejection confirms that the previous speed is no longer safe.
+        self.assertEqual(attempt(True)["interval_seconds"],1.3)
+        attempt()
+        rate=attempt(True)
+        self.assertEqual(rate["spacing"]["rejected_seconds"],1.3)
+        for _ in range(4):
+            rate=attempt()
+        self.assertGreater(rate["interval_seconds"],1.3)
+
+    def test_twex_recurring_bursts_do_not_revisit_the_same_unsafe_speed(self):
+        attempt=self.learned_mini()
+        for _ in range(2):
+            attempt(True)
+            self.assertEqual(attempt(True)["interval_seconds"],1.44)
+            for _ in range(8):
+                rate=attempt()
+        self.assertEqual(rate["spacing"]["rejected_seconds"],1.3)
+        self.assertGreater(rate["interval_seconds"],1.3)
+
+    def test_twex_late_retries_escalate_cooldown_without_rejecting_untried_spacing(self):
+        attempt=self.learned_mini()
+        attempt(True)
+        attempt(True)
+        rate=attempt(True,gap=11000)
+        self.assertEqual(rate["blocked_until"],archive.stamp(self.now+timedelta(seconds=20)))
+        self.assertEqual(rate["interval_seconds"],1.44)
+        self.assertEqual(rate["spacing"]["rejected_seconds"],1.3)
+        for _ in range(8):
+            rate=attempt()
+        self.assertEqual(rate["spacing"]["working_seconds"],1.3)
+
+    def test_twex_overlapping_responses_do_not_confirm_or_displace_a_recheck(self):
+        attempt=self.learned_mini()
+        archive.set_quota(self.db,"twexapi",self.now,None,50,plan="mini",first_retry_seconds=4)
+        rate=attempt(True)
+        self.assertEqual(rate["blocked_until"],archive.stamp(self.now+timedelta(seconds=4)))
+        self.assertEqual(attempt(epoch=0)["successes"],0)
+        rate=attempt(True,epoch=0,hint=17)
+        self.assertEqual(rate["blocked_until"],archive.stamp(self.now+timedelta(seconds=17)))
+        self.assertEqual(rate["spacing"]["status"],"rechecking")
+        self.assertEqual(rate["interval_seconds"],1.3)
+        for _ in range(4):
+            rate=attempt()
+        self.assertEqual(rate["spacing"]["status"],"learned")
+
+    def test_twex_retest_can_reach_but_never_exceed_the_plan(self):
+        attempt=self.learned_mini(steps=1)
+        archive.set_quota(self.db,"twexapi",self.now,None,50,plan="mini",probe_minutes=1)
+        for _ in range(60):
+            rate=attempt()
+        self.assertEqual(rate["interval_seconds"],1)
+        self.assertEqual(rate["spacing"]["status"],"testing")
+        for _ in range(100):
+            rate=attempt()
+            self.assertEqual(rate["interval_seconds"],1)
+        self.assertEqual(rate["spacing"],dict(status="learned",working_seconds=1,rejected_seconds=None))
+
+    def test_twex_retests_after_sustained_demand_and_backs_off_failed_probes(self):
+        attempt=self.learned_mini()
+        archive.set_quota(self.db,"twexapi",self.now,None,50,plan="mini",probe_minutes=1)
+        self.now+=timedelta(hours=1)
+        for _ in range(50):
+            rate=attempt(gap=5000)
+        self.assertEqual(rate["interval_seconds"],1.3)
+        for _ in range(47):
+            rate=attempt()
+        self.assertEqual(rate["interval_seconds"],1.295)
+        self.assertEqual(rate["spacing"]["status"],"testing")
+        rate=attempt(True)
+        self.assertEqual(rate["interval_seconds"],1.3)
+        for _ in range(92):
+            rate=attempt()
+        self.assertEqual(rate["interval_seconds"],1.3)
+        self.assertEqual(attempt()["interval_seconds"],1.295)
+        for _ in range(32):
+            rate=attempt()
+        self.assertEqual(rate["spacing"]["working_seconds"],1.295)
+        self.assertEqual(rate["interval_seconds"],1.29)
+        self.assertIsNone(rate["spacing"]["rejected_seconds"])
+        # Reopening the search must retain earlier working fallbacks.
+        self.assertEqual(rate_limits._state(self.db,"twexapi")["spacing"]["working"],[200,88,60,59])
+
+    def test_twex_tuning_limits_are_scoped_and_preserve_exact_overrides(self):
+        self.configure(enabled=False)
+        for key,maximum in (("first_retry_seconds",10),("probe_minutes",240)):
+            for provider,value in (("twitter",1),("twexapi",0),("twexapi",maximum+1),("twexapi",True)):
+                with self.assertRaises(ValueError):
+                    archive.set_quota(self.db,provider,self.now,None,50,**{key:value})
+        archive.set_quota(self.db,"twexapi",self.now,None,50,first_retry_seconds=3,probe_minutes=39)
+        twex.backend_rates._cache.pop(self.state,None)
+        config=rate_limits.configuration(self.db,"twexapi")
+        self.assertEqual(config["overrides"]["first_retry_seconds"],3)
+        self.assertEqual(config["overrides"]["probe_minutes"],39)
+        self.assertEqual(config["automatic"]["first_retry_seconds"],1)
+        self.assertEqual(config["automatic"]["probe_minutes"],30)
+
+    def test_twex_one_request_slot_can_overlap_archive_render(self):
+        from docsrc.acquisition.backend_rates import MAX_WORKERS
+        self.start_buffered_search(hybrid=False,width=1)
+        archive.set_quota(self.db,"twexapi",self.now,None,50,plan="mini",concurrency=1)
+        lookups=[]
+        def read(url,*args,**kw):
+            if url==twex.SEARCH:
+                return json.dumps({"data":[tweet("42"),tweet("41")],"has_next_page":False}).encode()
+            self.assertEqual(url,twex.THREAD)
+            sid=kw["json_body"]["tweet_id"]
+            lookups.append(sid)
+            return json.dumps({"data":[tweet(sid)]}).encode()
+        def start(provider):
+            work=self.s.archives.run_step(LOCAL_OWNER,backend="twexapi",include_view=False)
+            self.addCleanup(work.close)
+            request=next(work)
+            self.assertEqual(request.archive_checkpoint,provider)
+            return work,request
+        def finish(pair):
+            with self.assertRaises(StopIteration):
+                pair[0].send(pair[1].work())
+        with patch.object(twex.network,"fetch",read):
+            self.archive_slice("twexapi")
+            self.assertTrue(self.background_step("twexapi"))
+            self.now+=timedelta(seconds=2)
+            first=start(True)
+            # Prepare the next independent lookup during the first read.
+            self.assertTrue(self.background_step("twexapi",MAX_WORKERS))
+            self.now+=timedelta(seconds=2)
+            self.assertFalse(self.background_step("twexapi",MAX_WORKERS))
+            finish(first)
+            rendering=start(False)
+            # While rendering the first post, its sibling may use the free slot.
+            self.assertTrue(self.background_step("twexapi",MAX_WORKERS))
+            self.assertEqual(lookups,["42","41"])
+            finish(rendering)
+            self.s=Scheduler(self.s.library,get=self.fx,clock=lambda:self.now)
+            job=self.archive_slice("twexapi")
+            self.assertEqual((job["counts"]["saved"],job["pending"]),(2,0))
+            self.assertEqual(len(lookups),2)
 
     def test_concurrent_failures_reduce_workers_once(self):
         from contextlib import ExitStack
@@ -794,7 +998,11 @@ class TwexTest(unittest.TestCase):
                     with self.assertRaises(HTTPError),pacing.request(self.state,provider,rate):
                         backend_rates.dispatched()
                         raise HTTPError("https://fixture.invalid",status,"",{},None)
-                    self.assertLess(rate()["concurrency"],before)
+                    if provider=="twexapi" and status==429:
+                        self.assertEqual(rate()["concurrency"],before)
+                        self.assertEqual(rate()["workers"]["recovery_cause"],503)
+                    else:
+                        self.assertLess(rate()["concurrency"],before)
                 for _ in range(24):
                     batch(.1)
                 self.assertLess(rate()["concurrency"],start)

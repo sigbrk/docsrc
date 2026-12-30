@@ -19,7 +19,7 @@ from urllib.parse import parse_qs,urlsplit
 
 from pydantic import BaseModel,ConfigDict,Field,UUID4,ValidationError
 
-from docsrc.acquisition.backend_rates import MAX_HOURLY, MAX_WORKERS
+from docsrc.acquisition.backend_rates import MAX_FIRST_RETRY_SECONDS, MAX_HOURLY, MAX_PROBE_MINUTES, MAX_WORKERS
 from docsrc.acquisition.tweet_fetch import TweetUnavailable
 from docsrc.acquisition.x_article import ArticleBodyUnavailable
 from docsrc.core.catalog import Catalog,Selection
@@ -358,6 +358,8 @@ class ArchiveQuotaInput(Strict):
     requests_per_hour: int | None=Field(ge=1,le=MAX_HOURLY)
     concurrency: int | None=Field(default=None,ge=1,le=MAX_WORKERS)
     worker_ceiling: int | None=Field(default=None,ge=1,le=MAX_WORKERS)
+    first_retry_seconds: int | None=Field(default=None,ge=1,le=MAX_FIRST_RETRY_SECONDS)
+    probe_minutes: int | None=Field(default=None,ge=1,le=MAX_PROBE_MINUTES)
     plan: str | None=Field(default=None,max_length=32)
     endpoints: dict[str,int | None] | None=None
     share_percent: int=Field(ge=0,le=100)
@@ -1397,7 +1399,8 @@ class Handler(BaseHTTPRequestHandler):
             scheduler._owner(actor,collection)
             m=self._model(ArchiveQuotaInput)
             self._json(200,archive.set_quota(lib.db,m.provider,scheduler.clock(),m.requests_per_hour,m.share_percent,
-                                               concurrency=m.concurrency,endpoints=m.endpoints,worker_ceiling=m.worker_ceiling,plan=m.plan))
+                                               concurrency=m.concurrency,endpoints=m.endpoints,worker_ceiling=m.worker_ceiling,plan=m.plan,
+                                               first_retry_seconds=m.first_retry_seconds,probe_minutes=m.probe_minutes))
             return
         if path=="/api/v2/connectors" and not post:
             from docsrc.core.source_directory import source_choices, endpoint_profiles

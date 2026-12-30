@@ -369,7 +369,8 @@ def pacing_changed(db, provider, old_limit, now):
     wake_waiters(db,provider,now)
 
 
-def set_quota(db, provider, now, requests_per_hour, share_percent, *, concurrency=None, endpoints=None, worker_ceiling=None, plan: str | None=None):
+def set_quota(db, provider, now, requests_per_hour, share_percent, *, concurrency=None, endpoints=None, worker_ceiling=None,
+              plan: str | None=None, probe_minutes: int | None=None, first_retry_seconds: int | None=None):
     if plan is not None:
         if provider!="twexapi" or not isinstance(plan,str) or plan not in twex.PLAN_RATES:
             raise ValueError("Choose a valid TwexAPI plan.")
@@ -394,6 +395,12 @@ def set_quota(db, provider, now, requests_per_hour, share_percent, *, concurrenc
     manual = dict(requests_per_hour=requests_per_hour, concurrency=concurrency, endpoints=endpoints or {})
     if plan is not None:
         manual["plan"]=plan
+    for key,value,maximum in (("probe_minutes",probe_minutes,backend_rates.MAX_PROBE_MINUTES),
+                              ("first_retry_seconds",first_retry_seconds,backend_rates.MAX_FIRST_RETRY_SECONDS)):
+        if value is not None:
+            if provider!="twexapi" or not valid(value,maximum):
+                raise ValueError("Invalid TwexAPI retry or probe interval.")
+            manual[key]=value
     if worker_ceiling is not None:
         manual["worker_ceiling"] = worker_ceiling
     config = rate_limits.configuration(db, provider, manual)
@@ -1256,13 +1263,13 @@ class ArchiveManager:
         if live:
             live.finish("deferred",code="staging_capacity",wait_reason="staging_capacity",due_at=due)
 
-    def run_step(self, actor, *, backend=None, mutate=lambda work:work(), contended=False, listings_only=False,
+    def run_step(self, actor, *, backend=None, mutate=lambda work:work(), contended=False, lookahead_only=False,
                  include_view: bool=True):
-        instance_id=yield from self._advance(actor,backend,mutate,contended,listings_only)
+        instance_id=yield from self._advance(actor,backend,mutate,contended,lookahead_only)
         if instance_id is not None:
             return self.scheduler.step_result(instance_id,include_view)
 
-    def _advance(self,actor,backend,mutate,contended,listings_only):
+    def _advance(self,actor,backend,mutate,contended,lookahead_only):
         if not actor.can_manage_identity or not actor.can_review:
             return None
         # Round robin by oldest last attempted slice, across all collections.
@@ -1271,10 +1278,12 @@ class ArchiveManager:
         # A wait belongs to the specific backend that declined the reservation.
         # Recheck routing before trusting a future deadline, including legacy
         # checkpoints that predate separate backend budgets.
-        if listings_only:
-            if backend not in PREFETCH_PROVIDERS or not request_slots.has_capacity(
-                    self.library.installation.state,backend,rate_limits.configuration(self.db,backend)["concurrency"]):
-                return None
+        if lookahead_only and backend not in PREFETCH_PROVIDERS:
+            return None
+        width=rate_limits.configuration(self.db,backend)["concurrency"] if backend else 1
+        capacity=not lookahead_only or request_slots.has_capacity(self.library.installation.state,backend,width)
+        if not capacity and not self.flights:
+            return None
         gates={}
         rows = self.db.execute("""SELECT a.instance_id,a.source_key,a.job_id,a.revision,i.collection,i.generation,i.config_revision,json_extract(i.definition,'$.kind') AS kind,
             a.due_at, a.status, json_extract(a.state,'$.options') AS options, json_extract(a.state,'$.quota_provider') AS quota_provider,
@@ -1322,6 +1331,11 @@ class ArchiveManager:
             # listing can overlap here. Intake still requires exclusive access.
             busy=self.live_busy(candidate["instance_id"],candidate["source_key"],now)
             overlap=busy and not candidate["range_listing"]
+            # The spare lane can prepare a sibling of an active archive
+            # item. It must never take over the head or race live intake.
+            listings_only=lookahead_only and (busy or not active)
+            if listings_only and not capacity:
+                continue
             if overlap and (backend not in PREFETCH_PROVIDERS or (not candidate["search_active"] and
                     candidate["source_key"] not in self.scheduler._pending_sources(candidate["instance_id"]))):
                 continue
@@ -1455,7 +1469,10 @@ class ArchiveManager:
                     adapter = HISTORY_ADAPTERS[definition.kind](self.scheduler, publication, definition, worker)
                     phase="lookahead"
                     ahead=None
-                    if backend and pipeline.PAGE not in active and getattr(adapter,"prefetch_backend",None)==backend:
+                    request_slot=capacity and sum(service==backend for service in active.values())<width
+                    if not request_slot and not lookahead_only:
+                        continue
+                    if request_slot and backend and pipeline.PAGE not in active and getattr(adapter,"prefetch_backend",None)==backend:
                         # Paid lookups share the listing slots. Start the head
                         # first and keep serving lookups when search is paced.
                         shared=definition.kind=="twitter" and not config.hybrid(publication)
@@ -1473,16 +1490,12 @@ class ArchiveManager:
                     if (overlap or listings_only) and state["pending"] and not ahead:
                         # Even preparing the head can settle an existing item.
                         continue
-                    if backend:
-                        width=rate_limits.configuration(self.db,backend)["concurrency"]
-                        if sum(service==backend for service in active.values())>=width:
-                            continue
                     if ahead:
                         key,task=pipeline.PAGE,ahead
                     elif pipeline.HEAD in active or original in active or (
                             free_work and original and candidate["due_at"]>current
                             and state["pending"][0].get("next_request",{}).get("paid_retry")):
-                        choice=pipeline.choose_lookup(adapter,state,active,backend,width)
+                        choice=pipeline.choose_lookup(adapter,state,active,backend)
                         if not choice:
                             continue
                         key,task=choice
@@ -1492,6 +1505,8 @@ class ArchiveManager:
                                 and Staging(self.library).capacity(actor,scope)["backpressure"]):
                             continue
                     else:
+                        if lookahead_only and state["pending"]:
+                            continue
                         phase="preparation"
                         key,task=pipeline.HEAD,adapter.prepare(state)
                     service=(task.quota_provider if task else None) or (backend if key!=pipeline.HEAD else
@@ -1499,7 +1514,9 @@ class ArchiveManager:
                     if backend and backend!=service:
                         continue
                     row["listing"]=bool(task and task.listing) or bool(row["range_listing"])
-                    if (overlap or listings_only) and not row["listing"]:
+                    if (overlap or lookahead_only and key==pipeline.HEAD) and not row["listing"]:
+                        continue
+                    if task and task.provider_request and not request_slot:
                         continue
                     if contended and service not in turns:
                         continue
@@ -1507,7 +1524,9 @@ class ArchiveManager:
                             self.db,service,now,endpoint=task.endpoint,idle_slot=listings_only)["available_at"]>current:
                         continue
                     slot=key
-                    self.flights.setdefault(job,{})[slot]=service
+                    # Claims protect item identity through render/save, but
+                    # only provider I/O consumes a concurrent request slot.
+                    self.flights.setdefault(job,{})[slot]=service if task and task.provider_request else None
                     self.active_rows[job,slot]=row
                     live=start()
                     fallback=current_http_reference(state.get("fallback_error"),self.clock())

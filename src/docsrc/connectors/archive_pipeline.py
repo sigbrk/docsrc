@@ -36,9 +36,9 @@ def entries(state):
             yield page,entry
 
 
-def choose_lookup(adapter, state, active, backend, width):
-    """Bound active workers separately from the durable page buffer."""
-    if width < 2 or not hasattr(adapter,"prepare_lookup"):
+def choose_lookup(adapter, state, active, backend):
+    """The caller checks provider capacity once the next task is known."""
+    if not hasattr(adapter,"prepare_lookup"):
         return None
     seen=set()
     for index,(page,entry) in enumerate(entries(state)):

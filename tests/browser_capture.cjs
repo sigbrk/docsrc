@@ -2490,6 +2490,10 @@ async function assertArchiveHttpInspector(page,publication){
           if(ready!==layout()||fact("Current spacing")!==formatNumber(1040)+" ms"||
              fact("Rejected spacing")!==formatNumber(1035)+" ms"||fact("Spacing status")!=="Learned")
             throw Error("Learned spacing did not refresh");
+          Object.assign(b.rate,{successes:2,recovery_successes:4});
+          b.rate.spacing.status="rechecking";
+          if(ready!==layout()||fact("Spacing status")!=="Rechecking · 2 / 4 successes"||
+             fact("Current spacing")!==formatNumber(1040)+" ms")throw Error("Recheck lost its working interval");
         }finally{panel.remove();}
       });
       await page.goBack();
@@ -2584,6 +2588,13 @@ async function assertArchiveHttpInspector(page,publication){
       await editLimits.click();
       const plan=limits.getByLabel("Plan preset");
       assert.equal(await plan.inputValue(),"auto");
+      const firstRetry=limits.getByRole("slider",{name:"First 429 cooldown"});
+      const probe=limits.getByRole("slider",{name:"Faster spacing test"});
+      assert.equal(await firstRetry.getAttribute("aria-valuetext"),"Default · 1 s");
+      assert.equal(await probe.getAttribute("aria-valuetext"),"Default · 30 min");
+      await firstRetry.press("ArrowRight");
+      await firstRetry.press("ArrowRight");
+      await probe.press("End");
       const ceiling=limits.getByRole("slider",{name:"Automatic worker ceiling"});
       await ceiling.press("End");
       await ceiling.press("ArrowLeft");
@@ -2606,6 +2617,8 @@ async function assertArchiveHttpInspector(page,publication){
       await card.getByText(/^720\/h · 0.2\/s · Manual$/).waitFor();
       await editLimits.click();
       assert.equal(await plan.inputValue(),"mini");
+      assert.equal(await firstRetry.getAttribute("aria-valuetext"),"2 s");
+      assert.equal(await probe.getAttribute("aria-valuetext"),"240 min");
       const parallel=limits.getByRole("slider",{name:"Concurrent requests"});
       assert.match(await parallel.getAttribute("aria-valuetext"),/^Auto/);
       await parallel.press("End");
@@ -2614,6 +2627,8 @@ async function assertArchiveHttpInspector(page,publication){
       assert.equal(await ceiling.getAttribute("aria-valuetext"),"48");
       assert.equal(await allocation.getAttribute("aria-valuetext"),"33%");
       await limits.getByRole("button",{name:"Use automatic limits"}).click();
+      assert.equal(await firstRetry.getAttribute("aria-valuetext"),"Default · 1 s");
+      assert.equal(await probe.getAttribute("aria-valuetext"),"Default · 30 min");
       for(const label of ["Hourly request limit","Concurrent requests","Search request limit"]){
         const slider=limits.getByRole("slider",{name:label});
         assert.match(await slider.getAttribute("aria-valuetext"),/^Auto/);

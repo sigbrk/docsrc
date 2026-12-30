@@ -3694,6 +3694,12 @@ function editArchiveQuota(q,label,pollOnly=false){
   if(ceiling)help(ceiling.input,"Limits automatic concurrency across live and archive requests. A manual Concurrent requests value takes precedence.");
   const endpoints=Object.entries(auto.endpoints||{}).map(([name,value])=>
     [name,rateSlider(humanLabel(name)+" request limit",manual.endpoints?.[name],value)]);
+  const firstRetry=auto.first_retry_seconds&&limitSlider("First 429 cooldown",[1,2,4,8,10],manual.first_retry_seconds,
+    v=>v==null?"Default · "+auto.first_retry_seconds+" s":v+" s");
+  if(firstRetry)help(firstRetry.input,"Wait after one throttle. A longer provider instruction takes priority. Repeated throttles increase the wait to 10 seconds and then double it.");
+  const probe=auto.probe_minutes&&limitSlider("Faster spacing test",[1,2,4,8,15,30,60,120,240],manual.probe_minutes,
+    v=>v==null?"Default · "+auto.probe_minutes+" min":v+" min");
+  if(probe)help(probe.input,"After this much successful traffic at the learned pace, try 5 ms faster using queued requests. A failed test doubles the wait up to eight times the setting.");
   const share=pollOnly?{read:()=>0}:choiceSlider(form,"Archive allocation",[0,1,2,5,10,15,20,25,30,33,40,50,75,100],q.share_percent,v=>v+"%");
   const summary=quietText(form,"");
   const controls=[capacity,...endpoints.map(([,slider])=>slider)];
@@ -3735,7 +3741,7 @@ function editArchiveQuota(q,label,pollOnly=false){
     preset.options[0].disabled=true;
     preset.onchange=()=>applyLimits(preset.value);
   }
-  const reset=button(form,"Use automatic limits",()=>{applyLimits(null);parallel.set(null);},"quiet");
+  const reset=button(form,"Use automatic limits",()=>{applyLimits(null);parallel.set(null);firstRetry?.set(null);probe?.set(null);},"quiet");
   reset.type="button";
   const error=quietText(form,"");error.className="warning-text";
   const footer=panelActions(form);
@@ -3747,7 +3753,8 @@ function editArchiveQuota(q,label,pollOnly=false){
     save.disabled=true;error.textContent="";
     try{
       await call("/api/v2/connectors/archive-quota",{provider:q.provider,requests_per_hour:capacity.read(),share_percent:share.read(),
-        plan:auto.presets?.[preset?.value]?preset.value:null,concurrency:parallel.read(),worker_ceiling:ceiling?.read(),endpoints:Object.fromEntries(endpoints.map(([name,s])=>[name,s.read()]))});
+        plan:auto.presets?.[preset?.value]?preset.value:null,concurrency:parallel.read(),worker_ceiling:ceiling?.read(),
+        first_retry_seconds:firstRetry?.read(),probe_minutes:probe?.read(),endpoints:Object.fromEntries(endpoints.map(([name,s])=>[name,s.read()]))});
       dialog.close();await refreshConnectors();
     }catch(e){error.textContent=actionFailure("Save archive quota",e,{subject:{title:connectorProviderName(q.provider)},area:"Connectors"});save.disabled=false;}
   };

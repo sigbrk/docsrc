@@ -53,9 +53,9 @@ def backend_lane(service, index):
 
 
 def backend_workers(service):
-    # One listing-only worker can use a free provider slot while the live
-    # worker is doing intake on another provider. Network concurrency is
-    # still enforced at the shared request slot, including paid fallbacks.
+    # One lookahead worker can overlap local archive processing with a
+    # read, or fetch a listing during live intake on another provider.
+    # All provider I/O still takes a shared request slot.
     width=worker_limit(service)
     return (*range(width),MAX_WORKERS) if service in archive.PREFETCH_PROVIDERS else range(width)
 
@@ -68,7 +68,7 @@ def backend_ready(service, index, width, active):
 
 def backend_steps(scheduler, actor, service, index, mutate):
     if index==MAX_WORKERS:
-        return scheduler.archives.run_step(actor,backend=service,mutate=mutate,listings_only=True,include_view=False)
+        return scheduler.archives.run_step(actor,backend=service,mutate=mutate,lookahead_only=True,include_view=False)
     return scheduler.run_due_steps(actor,backend=service,limit=1,mutate=mutate,include_view=False)
 
 

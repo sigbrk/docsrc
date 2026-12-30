@@ -3,7 +3,7 @@ Normative adapter contract. See [design](DESIGN.md).
 
 ## 1. Connector scheduling and optional adapters
 
-Each backend gets its own pool of up to four recurring poll workers, or up to 64 for FxTwitter and TwexAPI. The service starts threads on demand. A backend supporting archive lookahead also has one worker restricted to listing evidence while the poll workers are occupied. All workers share the backend’s request slots. A watch-list adapter with several services declares `backends` (stable service IDs and display names), `backend_hosts` (request hosts mapped to service IDs), and `backend_selector(config, installation)` (returns a function of account and schedule state). Use `backend_aliases` for settings whose public values differ from service IDs. Archive steps specify their actual service in `quota_provider`. A dynamic backend registers a `Policy.detect` callback returning hourly capacity, concurrency and optional endpoint ceilings. Map live request URLs with `Policy.endpoint_group` and use the same group in `HistoricalStep.endpoint`. Each backend schedules live and historical work independently. Live polling gets the first turn and history gets regular turns during sustained catch-up. Requests can overlap across backends, including within a single watch list. One SQLite writer serializes reservations, receipts and checkpoints.
+Each backend gets its own pool of up to four recurring poll workers, or up to 64 for FxTwitter and TwexAPI. The service starts threads on demand. A backend supporting archive lookahead also has one worker for listings and independent work on queued archive items. During live intake on that source, it can only fetch listing evidence. All workers share the backend’s request slots. A watch-list adapter with several services declares `backends` (stable service IDs and display names), `backend_hosts` (request hosts mapped to service IDs), and `backend_selector(config, installation)` (returns a function of account and schedule state). Use `backend_aliases` for settings whose public values differ from service IDs. Archive steps specify their actual service in `quota_provider`. A dynamic backend registers a `Policy.detect` callback returning hourly capacity, concurrency and optional endpoint ceilings. Map live request URLs with `Policy.endpoint_group` and use the same group in `HistoricalStep.endpoint`. Each backend schedules live and historical work independently. Live polling gets the first turn and history gets regular turns during sustained catch-up. Requests can overlap across backends, including within a single watch list. One SQLite writer serializes reservations, receipts and checkpoints.
 
 Background workers commit each live poll and archive step and report whether work ran. Dashboard refreshes read the latest committed state and calculate connector and author statistics on demand. Manual polls and CLI commands still return detailed results. The same scheduling path handles resumed archives and new jobs.
 
@@ -15,7 +15,7 @@ All scheduled provider requests use the same backend policy for live discovery a
 
 **Telemetry** shows the configured hourly ceiling and the effective rate after pacing and backoff. The effective rate is a ceiling, with zero indicating a cooldown or exhausted budget. Actual traffic depends on demand and response time. Choose **Edit request limit** on the backend’s Telemetry tab to set the hourly ceiling, concurrent requests and any additional endpoint limits. **Scheduler → Edit archive quota** opens the same controls for historical backends. Each slider starts at Auto. **Use automatic limits** clears rate and concurrency overrides when saved and leaves the archive allocation unchanged. Overrides apply installation-wide and persist in `backend-rates.json` in the state directory. Existing custom hourly caps are retained. Changing a limit preserves charged attempts and outstanding cooldowns. The archive share restricts historical traffic within the combined hourly limit. A zero share leaves polling enabled.
 
-A 429 pauses only the affected backend. The scheduler respects Retry-After, TwexAPI retry hints and Reddit reset headers up to seven days. Consecutive throttles increase the delay exponentially. After the pause, requests resume with a longer minimum gap. Most backends reduce backoff by one level after four consecutive successes. TwexAPI uses queued work to learn a sustainable interval and remembers rejected speeds. Provider errors, cooldowns and rate adjustments survive restarts. Local processing of already acquired data spends no request budget.
+A 429 pauses only the affected backend. The scheduler respects Retry-After, TwexAPI retry hints and Reddit reset headers up to seven days. Consecutive throttles increase the delay exponentially. Most backends resume with a longer minimum gap and reduce backoff by one level after four consecutive successes. TwexAPI uses queued work to learn a sustainable interval and remembers rejected speeds. Provider errors, cooldowns and rate adjustments survive restarts. Local processing of already acquired data spends no request budget.
 
 **Telemetry → Overview** keeps the combined progress ladder, source coverage and intake totals. The comparison shows request outcomes for the current UTC hour and the preceding 23 hourly buckets. Quota counters cover the installation for the current hour. A backend view shows its own chart, preceding seven-day baseline, latency, errors and up to 20 recent requests. The counters start when this instrumentation is installed. A fallback request is charged to its actual service. The first failure remains in the ladder and error history even when the fallback succeeds.
 
@@ -512,7 +512,10 @@ from 1 to 10 pages, including the active page. New configurations default to fiv
 without changing the lookup backend. With threads enabled, both FxTwitter-first
 and TwexAPI-first archives can fetch ahead. TwexAPI-first starts processing
 the current page first and uses spare slots for lookahead. At concurrency one,
-paid lookups and pages run in sequence. In **Archive checkpoints**, **Pages buffered** counts
+paid lookups and pages run in sequence. Local preparation and rendering of one
+post can overlap a request for another. Each item keeps its claim until the
+writer records the result. Only provider requests occupy request slots.
+In **Archive checkpoints**, **Pages buffered** counts
 extra timeline pages. **TwexAPI search** counts the active and buffered pages
 together and reports its own availability separately from thread lookup waits.
 Each dated page retains its exact window and cursor, including empty-page
@@ -671,14 +674,17 @@ The service reserves a finite number of scheduling slots per backend to bound
 thread and provider subprocess use. A manual concurrency value overrides
 the automatic ceiling. Existing manual values stay fixed until changed,
 including worker counts saved by earlier versions of the plan editor. Choosing **Use automatic limits** clears
-manual rates and concurrency while retaining the resource ceiling and archive share.
+manual rates, concurrency and TwexAPI retry and test settings while retaining
+the resource ceiling and archive share.
 
 Automatic mode starts with 1.5 seconds of overlap at the configured start rate,
 subject to provider pacing. After four successful requests, it targets the
 request rate times mean latency plus 20% headroom, rounded up. Every four
 successes it adjusts by one worker, growing only if all slots were used.
-A transport failure, HTTP 429 or server error halves the automatic width.
-Eight successful requests are required before it can grow again.
+A transport failure, a server error or an FxTwitter 429 halves the automatic
+width. Eight successful requests are required before it can grow again.
+A TwexAPI 429 pauses starts across the account and leaves concurrency alone.
+This lets slow requests overlap once the cooldown expires.
 Rate limits, cooldowns, live priority and ordered page checkpoints still apply.
 For example, Basic and Standard initially allow eight simultaneous requests
 with starts at least 200 ms apart. At two seconds average latency, sustained
@@ -704,21 +710,38 @@ work is scarce, workers are busy or an endpoint has its own limit. **Spacing
 status** shows progress toward the next change. **Last working spacing**
 and **Rejected spacing** show the bounds of the search.
 
-After the first 429, Docsrc honors the cooldown and starts conservatively
-(two seconds on Mini). It uses normal requests from live polling and existing
-archives to find a working interval. Four successes allow a large step
-toward the rejected speed. Within 80 ms, it tests 5 ms reductions, requiring
-32 successes near each test interval before trying the next one. A 429
-returns the scheduler to the last working interval after cooldown. If that
-also fails, it falls back again. Consecutive rejections extend the cooldown.
+Under **Edit request limit**, **First 429 cooldown** sets the initial wait
+from 1 to 10 seconds (default 1). Longer provider retry instructions take
+priority, up to seven days. Repeated 429s increase the wait to 10 seconds,
+then double it up to five minutes. Each request must also clear the account
+and search spacing limits.
 
-At **Learned**, Docsrc holds the fastest confirmed spacing one step above
-the rejected interval. For example, if 1,040 ms worked and 1,035 ms failed,
-it stays at 1,040 ms. Another 429 can move it to a slower interval. The
-scheduler keeps this history across restarts, balance checks and archive
-share changes while the configured hourly limit stays the same. Automatic
-worker counts and the separate advanced search limit still apply. Learning
-never sends extra requests or raises the configured rate.
+Without a working interval, Docsrc starts conservatively after a rejection
+(two seconds between starts on Mini). Four successes allow a large step
+toward the rejected speed. Within 80 ms, it tests 5 ms reductions, requiring
+32 successes near each test interval. A rejected test returns to the last
+working spacing. A late response from an earlier test still honors any
+cooldown but cannot change the current test result. A rejection after a long
+wait can extend the cooldown without ruling out a working interval that the
+request never tested.
+
+At **Learned**, one 429 switches to **Rechecking** at the same spacing.
+Four successes confirm that speed. Another rejection near the target before
+confirmation moves traffic to a slower interval. After four successes there, Docsrc
+rechecks the displaced speed. Repeated rejection during that recheck or
+another burst within 32 successful starts near that speed triggers a new
+search for a slower interval.
+
+**Faster spacing test** sets how much successful traffic to accumulate at
+the learned pace before trying 5 ms faster (1 to 240 minutes, default 30).
+Docsrc counts at least 32 successes with measured gaps within 10% of the
+target. Idle time and widely spaced searches do not count. A failed test
+doubles the wait between tests up to eight times the setting. A successful
+test allows further 5 ms reductions down to the configured minimum.
+
+The scheduler keeps this history across restarts, balance checks and archive
+share changes while the configured hourly limit stays the same. Learning
+uses queued requests and never raises the configured rate.
 
 For a 429, open the failed result under **Telemetry → TwexAPI → Recent requests**.
 Dispatch times include the start of connection setup. The HTTP write gap
