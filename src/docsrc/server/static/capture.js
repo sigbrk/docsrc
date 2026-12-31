@@ -13954,13 +13954,20 @@ function articleReferences(panel,refs,path,revision){
   panel.addEventListener("click",event=>{
     if(event.defaultPrevented||event.ctrlKey||event.metaKey||event.shiftKey||event.altKey)return;
     const anchor=event.target.closest("a[href]");
-    if(!anchor||group.contains(anchor))return;
+    if(!anchor||!anchor.closest(".library-source-body,.stage-document,.staged-tweet-text"))return;
     const item=byUrl.get(anchor.href);
     if(!item?.target)return;
     event.preventDefault();
     report(()=>open(item.target),"Open article")(event);
   },{signal:panel.articleNavigation.signal});
-  for(const body of panel.querySelectorAll(".rendered-markdown,.staged-tweet-text")){
+  const bodies=new Set(panel.querySelectorAll(".library-source-body .rendered-markdown,.stage-document .rendered-markdown,.staged-tweet-text"));
+  // The expanded or clipped counterpart is detached until the reader toggles.
+  for(const reader of panel.querySelectorAll(".library-source-body .source-reading,.stage-document .source-reading")){
+    for(const copy of [reader.fullText,reader.clip]){
+      for(const body of copy.querySelectorAll(".rendered-markdown"))bodies.add(body);
+    }
+  }
+  for(const body of bodies){
     const walker=document.createTreeWalker(body,NodeFilter.SHOW_TEXT);
     const texts=[];
     while(walker.nextNode())if(!walker.currentNode.parentElement.closest("a,code,pre"))texts.push(walker.currentNode);

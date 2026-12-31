@@ -37,7 +37,7 @@ with tempfile.TemporaryDirectory() as root:
         for sid,slug,admission in (("41","essay",AdmissionPolicy.AUTO_SAVE),("42","review",AdmissionPolicy.STAGE)):
             url="https://x.com/writer/status/"+sid
             post=SuppliedTweet(status_id=sid,handle="writer",privacy="protected",attachments=[],
-                published_at="2026-01-01T00:00:00Z",text="See https://news.example.org/"+slug)
+                published_at="2026-01-01T00:00:00Z",text="See https://news.example.org/"+slug+(" research"*240 if sid=="41" else ""))
             receipt=acquire(library,LOCAL_OWNER,IntakeRequest("post-"+sid,"reference",admission,
                 tweet(url,supplied=post,include_thread=False)))
             if sid=="41":
@@ -60,6 +60,10 @@ with tempfile.TemporaryDirectory() as root:
             card=page.locator('#library-results .library-card[data-source-id="'+doc+'"]')
             card.get_by_role("button",name="Download article").click()
             expect(card.get_by_role("button",name="Open article")).to_be_visible()
+            expect(card.locator(".library-source-body a[href*=essay]")).to_be_visible()
+            page.locator("#library-page .reader-heading select").select_option("feed")
+            expect(card.locator(".source-reading-clipped a[href*=essay]")).to_be_visible()
+            card.locator(".library-source-body").get_by_role("button",name="Expand",exact=True).click()
             card.locator(".library-source-body a[href*=essay]").click()
             article=page.locator("#library-results .current-item")
             expect(article).to_contain_text("Independent research article")
