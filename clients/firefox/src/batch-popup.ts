@@ -1,7 +1,9 @@
 import { siteAccess, type Work, type Preview } from './batch.js';
 import { $, action, call, checked, hide, notice, text, val } from './ui.js';
 
-type Progress={media:boolean;rows:Array<Pick<Work,'state'|'label'|'message'> & {tabs:[{status:string}]}>};
+type Progress={id:string;media:boolean;rows:Array<Pick<Work,'state'|'label'|'message'> & {tabs:[{status:string}]}>};
+let resultId:string|undefined;
+let progressRevision=0;
 let preview:Preview|undefined;
 let selected=false;
 let included:boolean[]=[];
@@ -107,13 +109,18 @@ async function enable(){
 
 async function progress(){
     window.clearTimeout(timer);
-    const {batch,running,batchError}=await call<{batch?:Progress;running:boolean;batchError?:string}>('batchStatus');
+    const current=++progressRevision;
+    const {batch,running,batchError,canDismiss,canClose}=await call<{
+        batch?:Progress;running:boolean;batchError?:string;canDismiss:boolean;canClose:boolean;
+    }>('batchStatus');
+    if(current!==progressRevision)return;
+    resultId=batch?.id;
     if(batchError)notice(batchError,true);
     hide('batchProgress',!batch);
-    if(!batch)return;
-    const counts=new Map<string,number>();
     const list=$('batchResults');
     list.replaceChildren();
+    if(!batch)return;
+    const counts=new Map<string,number>();
     for(const row of batch.rows){
         counts.set(row.state,(counts.get(row.state)??0)+1);
         const p=document.createElement('p');
@@ -123,7 +130,8 @@ async function progress(){
     const done=batch.rows.filter(r=>!['queued','working','pending'].includes(r.state)).length;
     text('batchCounts',done+'/'+batch.rows.length+' settled · '+Array.from(counts,([k,v])=>v+' '+k).join(' · '));
     hide('batchRetry',running||!batchError&&!counts.has('pending')&&!counts.has('failed')&&!(batch.media&&counts.has('partial')));
-    hide('batchClose',running||!counts.has('saved'));
+    hide('batchDismiss',!canDismiss);
+    hide('batchClose',!canClose);
     if(running)timer=window.setTimeout(()=>void progress().catch(e=>notice(e.message,true)),750);
 }
 
@@ -141,7 +149,15 @@ export async function confirmPosts(handling:'retain'|'stage'){
 
 export async function setupBatch(isPost:boolean,update:()=>void){
     action('batchRetry',async()=>{await call('batchRetry');await progress();});
-    action('batchClose',async()=>notice('Closed '+await call<number>('batchClose')+' matching tabs.'));
+    action('batchDismiss',async()=>{
+        await call('batchDismiss',{id:resultId});
+        await progress();
+    });
+    action('batchClose',async()=>{
+        const closed=await call<number>('batchClose',{id:resultId});
+        await progress();
+        notice(closed?'Closed '+closed+' matching '+(closed===1?'tab.':'tabs.'):'No matching saved tabs could be closed.');
+    });
     void progress().catch(e=>notice(e.message,true));
     if(!isPost)return;
     hide('batchPanel',false);

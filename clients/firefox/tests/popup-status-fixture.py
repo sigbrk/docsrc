@@ -172,9 +172,16 @@ with sync_playwright() as pw:
         browser.permissions={contains:async()=>true};
         browser.tabs={query:async q=>q.active||q.highlighted?[tabs[0]]:tabs};
         browser.runtime.sendMessage=async (m,request)=>{
+            // Deliver the response on a later task, like Firefox messaging.
+            await new Promise(resolve=>setTimeout(resolve,0));
             if(request)return {version:1,tabIds:[2,3]};
-            if(m.type==='batchStatus')return {ok:true,value:{}};
-            if(m.type==='batchStart'){window.submission=m;return {ok:true};}
+            if(m.type==='batchStatus')return {ok:true,value:{batch:window.result,canDismiss:true,canClose:false,running:false}};
+            if(m.type==='batchDismiss'){window.dismissed=m.id;window.result=null;return {ok:true};}
+            if(m.type==='batchStart'){
+                window.submission=m;
+                window.result={id:m.id,media:true,rows:[2,3].map(status=>({tabs:[{status}],state:'saved',label:'Fixture'}))};
+                return {ok:true};
+            }
             const {selected,all}=await scopes(undefined,m.selected!==false);
             if(m.type==='batchCounts')return {ok:true,value:{selected:selected.length,all:all.length}};
             if(m.type==='batchPreview')return {ok:true,value:{id:'preview',activeTab:1,rows:(m.selected?selected:all)
@@ -197,6 +204,11 @@ with sync_playwright() as pw:
     assert page.evaluate('submission.included')==[True,True]
     assert not page.evaluate("'choices' in submission")
     assert page.evaluate('submission.options.handling')=='retain'
+    expect(page.locator('#batchDismiss')).to_be_visible()
+    expect(page.locator('#batchClose')).to_be_hidden()
+    page.locator('#batchDismiss').click()
+    expect(page.locator('#batchProgress')).to_be_hidden()
+    assert page.evaluate('window.dismissed')=='preview'
     page.locator('#batchAll').click()
     expect(page.locator('#submit')).to_have_text('Save 2 posts')
     page.locator('#batchReview summary').click()

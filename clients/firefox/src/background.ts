@@ -1,4 +1,4 @@
-import { siteAccess, scopes, unchanged, inspectPost, type BatchRow, type Work, type Preview } from './batch.js';
+import { siteAccess, scopes, unchanged, matchesOriginal, inspectPost, type BatchRow, type Work, type Preview } from './batch.js';
 import { videoSteps } from './video-results.js';
 import { type Options, type Capabilities, captureMatch, type Receipt, type Target, type Mode, type Observation, type Handling, validateOptions, validateToken, permissionPattern, dashboardUrl, uuid, obj, envelope, safeId, safeCaptureTag, fail, LIMITS, byteLength, locator } from './contracts.js';
 import { discover, send, status, byRequest, captureProgress, CAPTURE_RETRY_ERRORS, CAPTURE_PHASES, MAX_CAPTURE_PHASES, type CapturePhase, ApiError, CompatibilityError, checkPermissions, request, ROUTES } from './api.js';
@@ -908,9 +908,45 @@ async function startBatch(m:Record<string,unknown>){
     void processBatch();
 }
 
-async function closeSaved(){
+function pendingBatch(batch:BatchState){
+    return running||batch.rows.some(row=>['queued','working','pending'].includes(row.state)||row.key&&outbox.has(row.key));
+}
+
+async function batchStatus(route?:PopupRoute){
+    const batch=await readBatch();
+    if(!batch)return {running,batchError};
+    const pending=pendingBatch(batch);
+    const recovery=batchError||batch.rows.some(row=>row.state==='failed'||row.state==='partial');
+    let canClose=false;
+    if(!pending){
+        const sameSession=await get(session,'tweetSession')===batch.id;
+        const [active]=sameSession?await browser.tabs.query({active:true,currentWindow:true}):[];
+        const original=active&&(route?.tabId===undefined||route.tabId===active.id)&&
+            batch.rows.some(row=>row.tabs.some(tab=>matchesOriginal(tab,active)));
+        if(!original&&!recovery)return {running};
+        if(original&&batch.rows.some(row=>row.state==='saved')){
+            const live=new Map((await browser.tabs.query({windowId:active.windowId})).map(tab=>[tab.id,tab]));
+            canClose=batch.rows.some(row=>row.state==='saved'&&row.tabs.some(tab=>tab.store&&matchesOriginal(tab,live.get(tab.id))));
+        }
+    }
+    return {running,batchError,canClose,canDismiss:!pending,batch:{id:batch.id,media:batch.options.media,
+        rows:batch.rows.map(({label,tabs,state,message,key})=>({label,tabs:[{status:tabs[0]!.status}],state,
+            message:key&&sending.get(key)?.message||message}))}};
+}
+
+async function dismissBatch(id:unknown){
+    const batch=await readBatch();
+    if(!batch||batch.id!==id)fail('Batch changed. Reopen the popup.');
+    if(pendingBatch(batch))fail('Wait for pending submissions to settle.');
+    await local.remove(batchKey);
+    await session.remove('tweetSession');
+    batchError=undefined;
+}
+
+async function closeSaved(id:unknown){
     const batch=await readBatch();
     if(!batch||await get(session,'tweetSession')!==batch.id)fail('Browser restarted. Original tab identity cannot be verified.');
+    if(batch.id!==id||pendingBatch(batch))fail('Batch changed. Reopen the popup.');
     let closed=0;
     for(const row of batch.rows)if(row.state==='saved'){
         for(const tab of row.tabs){
@@ -934,16 +970,10 @@ async function dispatch(message:unknown,sender:Sender) {
         }
         case 'batchPreview':return previewBatch(m.selected===true,route);
         case 'batchStart':return startBatch(m);
-        case 'batchStatus':{
-            const batch=await readBatch();
-            for(const row of batch?.rows??[]){
-                if(row.key&&sending.has(row.key))row.message=sending.get(row.key)!.message;
-            }
-            return {batchError,batch:batch&&{id:batch.id,media:batch.options.media,rows:batch.rows.map(({label,tabs,state,message})=>
-                ({label,tabs:[{status:tabs[0]!.status}],state,message}))},running};
-        }
+        case 'batchStatus':return batchStatus(route);
+        case 'batchDismiss':return dismissBatch(m.id);
         case 'batchRetry':void processBatch(true);return;
-        case 'batchClose':return closeSaved();
+        case 'batchClose':return closeSaved(m.id);
         case 'openRoute': {
             if(m.context) {
                 const c=await get<{id:string;store?:string;expires:number}>(session,'context');

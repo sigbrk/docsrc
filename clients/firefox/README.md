@@ -99,4 +99,8 @@ Open **Review posts and options** to remove or restore individual posts. For mul
 
 With media enabled, the server downloads protected photos and available direct MP4 files from X’s CDN. Posters, local blob URLs and streams cannot supply video bytes. Missing attachments leave a partial result. Open the post and choose **Retry failed**. If you originally disabled media, preview again with media and reprocessing enabled.
 
-You can close the popup. Reopen it on any tab to check the last batch. One capture runs at a time. Pending requests retain their exact bytes and original destination. Reconnect the same grant after token expiry, then check or retry. After a browser restart, reselect uncaptured tabs. **Close successfully saved tabs** checks the original browser session, tab, window, URL and container and leaves all other outcomes open.
+Thread coverage depends on what the public provider returns. Firefox extracts only the linked post, even when it is a reply. Other posts loaded in the tab are not automatically included.
+
+You can close the popup. Running batches, pending submissions and recovery details remain available from other tabs. One capture runs at a time. Pending requests retain their exact bytes and original destination. Reconnect the same grant after token expiry, then check or retry. After a browser restart, reselect uncaptured tabs.
+
+Successful results appear only while viewing an unchanged original tab in the same Firefox session. **Dismiss** clears the settled batch record and leaves tabs, receipts and Library items intact. **Close successfully saved tabs** appears only when a saved tab still matches. It rechecks the original session, tab, window, URL and container before closing each saved tab.

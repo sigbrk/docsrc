@@ -690,6 +690,40 @@ test('Arcbery selection is window scoped, optional and independent of native hig
  }
 });
 
+test('Completed results belong to the original live tabs and dismiss without closing or losing receipts',async t=>{
+ const original={...browser.tabs},removed=[];
+ const tab={id:51,windowId:8,store:'work',url:'https://x.com/example/status/51',status:'51'};
+ const live={...tab,cookieStoreId:tab.store};
+ const batch={id:'completed',options:{media:true},rows:[{state:'saved',tabs:[tab]}]};
+ await local.set({tweetBatch:batch});
+ await session.set({tweetSession:batch.id});
+ t.after(async()=>{browser.tabs=original;await local.remove('tweetBatch');await session.remove('tweetSession');});
+ browser.tabs.query=async()=>[live];
+ browser.tabs.get=async()=>live;
+ browser.tabs.remove=async id=>removed.push(id);
+ const status=()=>msg('batchStatus',{route:{tabId:live.id}});
+ assert.equal((await status()).canClose,true);
+ for(const patch of [{id:52},{windowId:9},{cookieStoreId:'other'},{incognito:true},{url:'https://example.org/'}]){
+   const before={...live};
+   Object.assign(live,patch);
+   assert.equal((await status()).batch,undefined);
+   Object.assign(live,before,{incognito:false});
+ }
+ await session.remove('tweetSession');
+ assert.equal((await status()).batch,undefined);
+ await session.set({tweetSession:batch.id});
+ await assert.rejects(msg('batchDismiss',{id:'stale'}));
+ await assert.rejects(msg('batchClose',{id:'stale'}));
+ assert.deepEqual(local.data.tweetBatch,batch);
+ const before={...local.data};
+ delete before.tweetBatch;
+ await msg('batchDismiss',{id:batch.id});
+ assert.deepEqual(local.data,before);
+ assert.equal(session.data.tweetSession,undefined);
+ assert.equal((await status()).batch,undefined);
+ assert.deepEqual(removed,[]);
+});
+
 test('Batch preserves container bindings, deduplicates, reconciles a lost reply and closes only matching saves',async t=>{
  await clean();
  const m=await fixture(t,{trusted:true,collections:['biology','finance']});
@@ -735,6 +769,7 @@ test('Batch preserves container bindings, deduplicates, reconciles a lost reply 
  assert.equal(captures[2].items[0].supplied_tweet,undefined);
  assert.ok(captures.every(c=>!c.items[0].snapshot&&!c.items[0].tweet_snapshot_fallback));
  assert.equal(rows[0].state,'pending');
+ await assert.rejects(msg('batchDismiss',{id:preview.id}),/pending/);
  const key=captures[0].capture_id;
  assert.equal(savedPending(key).body,m.requests[0].body);
  Object.assign(m.records.get(key).receipt.items[0],{processing_state:'registered',reference_state:'saved',coverage:'partial',
@@ -743,10 +778,10 @@ test('Batch preserves container bindings, deduplicates, reconciles a lost reply 
  assert.deepEqual((await settled()).map(r=>r.state),['saved','unverified','unverified']);
  assert.equal(m.requests.length,3);
  tabs[1].cookieStoreId='work';
- await msg('batchClose');
+ await msg('batchClose',{id:preview.id});
  assert.deepEqual(removed,[1]);
  await session.clear();
- await assert.rejects(msg('batchClose'),/restarted/);
+ await assert.rejects(msg('batchClose',{id:preview.id}),/restarted/);
  await clean();
 });
 

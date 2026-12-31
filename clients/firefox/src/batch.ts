@@ -64,9 +64,13 @@ export async function scopes(route?:PopupRoute,includeSelection=true) {
     return {all,selected:native.filter(local).flatMap(tab=>identify(tab)??[])};
 }
 
+export function matchesOriginal(tab:PostTab,live:Tab|undefined) {
+    return !!live&&!live.incognito&&live.id===tab.id&&live.windowId===tab.windowId&&live.url===tab.url&&live.cookieStoreId===tab.store;
+}
+
 export async function unchanged(tab:PostTab) {
     const live=await browser.tabs.get(tab.id);
-    if(live.incognito||live.id!==tab.id||live.windowId!==tab.windowId||live.url!==tab.url||live.cookieStoreId!==tab.store)
+    if(!matchesOriginal(tab,live))
         fail('Tab changed. Select the original post again.');
     return live;
 }
