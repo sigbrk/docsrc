@@ -4893,9 +4893,10 @@ async function assertArchiveHttpInspector(page,publication){
         const input=route.request().postDataJSON();
         assert.equal(input.revision,health.revision);
         assert.equal(input.definition.settings.accounts.at(-1).author_url,"https://x.com/duringpoll");
+        const due=health.status_at||new Date(Date.now()-1000).toISOString();
         health={...health,revision:health.revision+1,definition:input.definition,pending_configuration:null,
           authors:[...health.authors,{author_url:"https://x.com/duringpoll",enabled:true,priority:false,
-            due_at:health.status_at||new Date(Date.now()-1000).toISOString(),last_attempt:null,last_success:null,last_completed_end:null,
+            due_at:due,live_due_at:due,live_status:"awaiting",last_attempt:null,last_success:null,last_completed_end:null,
             interval_seconds:900,initial_mode:"from_now",counts:{},intake_totals:{},failure_count:0,overdue_seconds:0}]};
         return route.fulfill({status:200,contentType:"application/json",body:JSON.stringify(health)});
       });
@@ -4944,7 +4945,7 @@ async function assertArchiveHttpInspector(page,publication){
       await waitUntil(()=>page.evaluate(()=>connectorItems.find(item=>item.id==="reference-twitter")?.authors.length===2),
         "watch-list status after resetting the sweep fixture");
       await providerView(twitterRow,"telemetry");
-      await networkStatus.getByText("Paused",{exact:true}).waitFor();
+      await networkStatus.locator(".state-pill").filter({hasText:/^Paused$/}).waitFor();
       let blockSweep=false;
       await page.route(pollPath,async route=>{
         const input=route.request().postDataJSON();
@@ -5032,19 +5033,20 @@ async function assertArchiveHttpInspector(page,publication){
     await page.locator("#capture-results .capture-receipt").first().waitFor();
     await page.locator("#capture-feedback").getByRole("button",{name:"Open staging",exact:true}).click();
     const staged=page.locator("#results .stage-card").first();
-    await staged.locator(".rendered-markdown").filter({hasText:"A staged browser input"}).waitFor();
+    await staged.locator(".stage-document .rendered-markdown").filter({hasText:"A staged browser input"}).waitFor();
     assert.match(await staged.locator(".stage-card-heading h3").textContent(),/A staged browser input/);
     await assertDocumentCopy(page,staged,/A staged browser input/);
     await page.locator("#staging-nav-count").filter({hasText:/^1$/}).waitFor();
-    assert.equal(await staged.locator(".rendered-markdown").count(),1);
+    assert.equal(await staged.locator(".stage-document .rendered-markdown").count(),1);
     assert.equal(await staged.getByRole("button",{name:/Read acquired content/}).count(),0);
     assert.equal(await staged.locator(".stage-toggle").count(),0);
     assert.equal(await staged.locator("footer a").count(),0);
     assert.equal(await staged.locator("footer").getByRole("button",{name:"Classification overrides",exact:true}).count(),0);
     await staged.locator(".stage-details summary").click();
     await staged.locator(".stage-details").getByRole("link",{name:"Download Acquired Markdown",exact:true}).waitFor();
-    await staged.locator("pre").filter({hasText:"private_marker()"}).waitFor();
-    assert.equal(await staged.locator("pre").last().textContent(),reason);
+    const annotation=staged.locator(".stage-details .rendered-markdown");
+    await annotation.filter({hasText:"private_marker()"}).waitFor();
+    assert.equal(await annotation.innerText(),reason);
     await staged.getByRole("button",{name:"Add user context",exact:true}).click();
     const stageNote=staged.getByRole("textbox",{name:"User context",exact:true});
     assert.equal(await stageNote.inputValue(),"");
@@ -5054,7 +5056,7 @@ async function assertArchiveHttpInspector(page,publication){
     await staged.getByRole("button",{name:"Hide user context",exact:true}).click();
     assert.equal(await staged.locator("script").count(),0);
     assert.equal(await staged.getByRole("button",{name:/^(Close review|Review) [a-f0-9]{32}$/}).count(),0);
-    assert.equal(await staged.locator(".rendered-markdown").isVisible(),true);
+    assert.equal(await staged.locator(".stage-document .rendered-markdown").isVisible(),true);
     const aside=page.waitForResponse(r=>r.url().endsWith("/actions")&&r.status()===200);
     await staged.getByRole("button",{name:"Set aside",exact:true}).click();
     await aside;
@@ -5063,7 +5065,7 @@ async function assertArchiveHttpInspector(page,publication){
     await page.locator("#staging-nav-count").waitFor({state:"hidden"});
     await page.getByRole("group",{name:"Staging views"}).getByRole("button",{name:"Set aside",exact:true}).click();
     await staged.getByRole("button",{name:"Restore to inbox",exact:true}).waitFor();
-    await staged.locator(".rendered-markdown").filter({hasText:"A staged browser input"}).waitFor();
+    await staged.locator(".stage-document .rendered-markdown").filter({hasText:"A staged browser input"}).waitFor();
     assert.equal(await page.locator('[data-stage-view="filtered"]').getAttribute("aria-pressed"),"true");
     const restore=page.waitForResponse(r=>r.url().endsWith("/actions")&&r.status()===200);
     await staged.getByRole("button",{name:"Restore to inbox",exact:true}).click();
@@ -5071,7 +5073,7 @@ async function assertArchiveHttpInspector(page,publication){
     await page.locator("#routine-status").filter({hasText:"Restored to Inbox."}).waitFor();
     await staged.waitFor({state:"detached"});
     await page.getByRole("group",{name:"Staging views"}).getByRole("button",{name:"Inbox",exact:true}).click();
-    await staged.locator(".rendered-markdown").filter({hasText:"A staged browser input"}).waitFor();
+    await staged.locator(".stage-document .rendered-markdown").filter({hasText:"A staged browser input"}).waitFor();
     const action=page.waitForResponse(r=>r.url().endsWith("/actions")&&r.status()===200);
     await staged.getByRole("button",{name:"Save",exact:true}).click();
     await action;
@@ -5081,15 +5083,15 @@ async function assertArchiveHttpInspector(page,publication){
     await page.locator("#staging-nav-count").waitFor({state:"hidden"});
     await page.locator("#library-nav-count").filter({hasText:/^1$/}).waitFor();
     const libraryCard=page.locator("#library-results>section").first();
-    await libraryCard.locator(".rendered-markdown").filter({hasText:"A staged browser input"}).waitFor();
-    assert.ok(!(await libraryCard.locator(".rendered-markdown").textContent()).includes("private_marker"));
+    await libraryCard.locator(".library-source-body .rendered-markdown").filter({hasText:"A staged browser input"}).waitFor();
+    assert.ok(!(await libraryCard.locator(".library-source-body .rendered-markdown").textContent()).includes("private_marker"));
     assert.equal(await libraryCard.getByRole("button",{name:/^(Versions|Manage source|Read saved content|Hide content|Withdraw access|Artifacts)$/}).count(),0);
     const libraryFooter=libraryCard.locator("footer");
     assert.deepEqual(await libraryFooter.locator("button").allTextContents(),["Forward","Delete","Correct metadata","Reindex"]);
     await libraryFooter.getByRole("button",{name:"Correct metadata",exact:true}).click();
     await page.locator("#library-action-dialog").getByRole("button",{name:"Save metadata",exact:true}).waitFor();
     await page.locator("#library-action-dialog").getByRole("button",{name:"Cancel",exact:true}).click();
-    assert.equal(await libraryCard.locator(".rendered-markdown").isVisible(),true);
+    assert.equal(await libraryCard.locator(".library-source-body .rendered-markdown").isVisible(),true);
     await libraryFooter.getByRole("button",{name:"Reindex",exact:true}).click();
     await page.locator("#library-reindex-dialog").waitFor({state:"visible"});
     assert.equal(await page.locator("#reindex-model").inputValue(),"codex");
@@ -5097,7 +5099,7 @@ async function assertArchiveHttpInspector(page,publication){
     assert.equal(await page.locator("#reindex-reasoning").inputValue(),"");
     await page.locator("#library-reindex-cancel").click();
     await page.locator("#library-reindex-dialog").waitFor({state:"hidden"});
-    assert.equal(await libraryCard.locator(".rendered-markdown").isVisible(),true);
+    assert.equal(await libraryCard.locator(".library-source-body .rendered-markdown").isVisible(),true);
     const downloaded=page.waitForEvent("download");
     await libraryFooter.getByRole("link",{name:"Download Markdown",exact:true}).click();
     const download=await downloaded;
@@ -5875,7 +5877,7 @@ async function assertArchiveHttpInspector(page,publication){
     const longRow={...savedRow,kind:"document",source_id:"f".repeat(32),metadata:{...savedRow.metadata,title:"Long fixture document"},
       preview:{nodes:Array.from({length:140},(_,n)=>["p",["Paragraph "+n+" "+("Long evidence. ".repeat(12))]]),truncated:false}};
     const secondRow={...savedRow,source_id:"1".repeat(32),metadata:{...savedRow.metadata,title:"Automatically appended fixture"}};
-    const libraryOffsets=[],libraryKinds=[];
+    const libraryOffsets=[],libraryQueries=[];
     const versionsPattern="**/collections/reference/library/"+savedSource+"/versions";
     const versionPreviewPattern=versionsPattern+"/"+savedVersion+"/preview";
     const earlierPreviewPattern=versionsPattern+"/"+earlierVersion+"/preview";
@@ -5884,7 +5886,7 @@ async function assertArchiveHttpInspector(page,publication){
     const savedPreview={...savedRow.preview,images:savedImages};
     await page.route(librarySearchPattern,route=>{
       const query=route.request().postDataJSON();
-      assert.equal(query.dashboard_previews,true);libraryOffsets.push(query.offset);libraryKinds.push(query.kind);
+      assert.equal(query.dashboard_previews,true);libraryOffsets.push(query.offset);libraryQueries.push(query.query);
       return route.fulfill({status:200,contentType:"application/json",body:JSON.stringify(query.offset?
         {items:[secondRow],next_offset:null,unindexed:0}:
         {items:[{...savedRow,preview:savedPreview},{...savedRow,source_id:"d".repeat(32),version_count:2,metadata:{...savedRow.metadata,title:"Older versions"}},{...savedRow,kind:"book",source_id:"e".repeat(32),metadata:{...savedRow.metadata,title:"Fixture book"}},longRow],next_offset:25,unindexed:0})});
@@ -5998,7 +6000,8 @@ async function assertArchiveHttpInspector(page,publication){
       await tweet.locator(".staged-reply-context .staged-tweet-text").filter({hasText:"Immediate parent only"}).waitFor();
       assert.equal(parentCalls,1);
       assert.equal(await tweet.locator(".source-title .state-pill").textContent(),"Reply");
-      assert.equal(await tweet.locator(".stage-classification").count(),0);
+      assert.equal(await tweet.locator(".stage-classification").innerText(),"Not classified · Admission classifier was disabled for this collection");
+      assert.equal(await tweet.locator(".assessment-dimension").count(),0);
       const missing=page.locator("#results .stage-card").filter({hasText:"Missing Context Writer"});
       await waitUntil(()=>missingCalls===1,"missing-parent lookup");
       assert.equal(await missing.locator(".staged-reply-context").isVisible(),false);
@@ -6171,18 +6174,16 @@ async function assertArchiveHttpInspector(page,publication){
       const aliasRequest=page.waitForRequest(request=>request.url().endsWith("/library/search"));
       await search.press("ArrowDown");
       await search.press("Enter");
-      assert.deepEqual((await aliasRequest).postDataJSON().author,["Fixture Writer"]);
+      assert.equal((await aliasRequest).postDataJSON().query,'from:"Fixture Writer"');
       assert.equal(await page.locator("#library-filter-options").isVisible(),true);
       await search.fill("pdf");
       await options.getByRole("option",{name:"PDF File format",exact:true}).click();
-      await waitUntil(()=>libraryKinds.some(k=>k?.includes("file:.pdf")),"original file type filter");
+      await waitUntil(()=>libraryQueries.some(q=>q?.includes("type:file:.pdf")),"original file type filter");
       await search.fill("credit");
       const tagRequest=page.waitForRequest(request=>request.url().endsWith("/library/search"));
       await options.getByRole("option",{name:"economics/credit Tag",exact:true}).click();
       const combined=(await tagRequest).postDataJSON();
-      assert.deepEqual(combined.tags,["economics/credit"]);
-      assert.deepEqual(combined.author,["Fixture Writer"]);
-      assert.deepEqual(combined.kind,["file:.pdf"]);
+      assert.equal(combined.query,'from:"Fixture Writer" type:file:.pdf tag:economics/credit');
       await page.goBack();
       await page.getByRole("button",{name:"Remove tag filter: economics/credit",exact:true}).waitFor({state:"hidden"});
       await page.getByRole("button",{name:"Remove type filter: PDF",exact:true}).waitFor();
