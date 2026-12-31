@@ -1,8 +1,8 @@
 import { monitorProfile } from './author-profile.js';
-import { captureLocator, recognize, xArticleId, utf8Cut, validateObservation, LIMITS, type Observation, type Target, type Mode, type Snapshot, type Bounds, type FocalPost } from './contracts.js';
+import { captureLocator, recognize, xArticleId, utf8Cut, validateObservation, LIMITS, type Observation, type Target, type Mode, type Snapshot, type Bounds, type FocalPost, type ThreadPost } from './contracts.js';
 /* Self-contained function: Firefox serializes it into an isolated content world.
    No imports, network access, HTML serialization, cloned DOM, or remote libraries. */
-export function readPage(expectedUrl: string, mode: 'batch' | 'metadata' | 'selection' | 'page' | 'auto', profile: string, sourceId: string, limit: number, allowPrivate = true) {
+export function readPage(expectedUrl: string, mode: 'batch' | 'metadata' | 'selection' | 'page' | 'auto', profile: string, sourceId: string, limit: number, allowPrivate = true, restricted = false) {
     if (location.href !== expectedUrl || window.top !== window)
         return { error: 'The selected page navigated or is not a top-level frame.' };
     const title = document.title.slice(0, 512);
@@ -124,43 +124,22 @@ export function readPage(expectedUrl: string, mode: 'batch' | 'metadata' | 'sele
         ...(published && Number.isFinite(Date.parse(published)) ? { published } : {}) };
     if ((mode === 'page' || mode === 'auto') && privateSignals && !allowPrivate)
         return { ...meta, error: 'Potentially private page. Auto extraction is disabled; choose Restricted under Capture options.' };
-    let batchPost:FocalPost|undefined;
-    if (mode==='batch') {
-        if (!focal || !postLink || xArticle || !byline || byline.toLowerCase()==='i' ||
-            !published || !Number.isFinite(Date.parse(published)) || !/(Z|[+-]\d\d:\d\d)$/.test(published))
-            return {error:'Open the individual post with its author and timestamp visible, then retry.'};
-        const handles = new Set(Array.from(focal.querySelectorAll('a[href] > time'))
-            .filter(t=>visible(t)&&t.closest(tweet)===focal&&!t.parentElement?.parentElement?.closest(embedded))
-            .map(t=>t.parentElement as HTMLAnchorElement).filter(a=>statusId(a.href)===sourceId)
-            .map(a=>a.pathname.split('/')[1]?.toLowerCase()));
-        const pathAuthor=location.pathname.split('/')[1]?.toLowerCase();
-        if(handles.size!==1 || pathAuthor!=='i' && pathAuthor!==byline.toLowerCase() ||
-            postLink.protocol!=='https:' || postLink.port || postLink.username || postLink.password)
-            return {error:'Ambiguous post author. Open the original permalink and retry.'};
-        if (Array.from(focal.querySelectorAll('[data-testid="tweet-text-show-more-link"],[data-testid="showMore"]'))
-            .some(node=>node.closest(tweet)===focal&&!node.parentElement?.closest(embedded)))
-            return {error:'Expand the full post and retry.'};
-        const authors=ownVisible(focal,'[data-testid="User-Name"]');
-        const author=authors[0];
-        // X disables reposting for protected posts. Require a positive action on
-        // this status, with the matching author. Never infer public from no lock.
-        const authorMatches=authors.length===1&&Array.from(author!.querySelectorAll<HTMLAnchorElement>('a[href]'))
-            .some(a=>a.origin===location.origin&&a.pathname.toLowerCase()==='/'+byline.toLowerCase()&&visible(a));
-        const reposts=Array.from(focal.querySelectorAll('[data-testid="retweet"],[data-testid="unretweet"]'))
-            .filter(node=>node.closest('article')===focal&&!node.closest(embedded+', [data-testid="card.wrapper"], [data-testid="tweetText"]'));
-        const repost=reposts.length===1?reposts[0]:undefined;
-        const canRepost=authorMatches&&repost?.matches('button,[role="button"]')&&
-            focal.contains(repost.closest('[role="group"]'))&&repost.parentElement&&visible(repost.parentElement)&&
-            !repost.closest('[hidden],[inert],[aria-hidden="true"],[aria-disabled="true"],[disabled],:disabled')&&
-            repost.checkVisibility({opacityProperty:true,visibilityProperty:true})&&getComputedStyle(repost).pointerEvents!=='none';
-        const display=author?.querySelector('a span')?.textContent?.trim();
+    // Keep each text, timestamp and attachment with its nearest post or quote.
+    const boundary='article,[role="link"]:not(a),[data-testid="quoteTweet"],[data-testid="card.wrapper"]';
+    function owned(post:Element,element:Element){
+        return element.closest(boundary)===post;
+    }
+    function own(post:Element,selector:string){
+        return Array.from(post.querySelectorAll(selector)).filter(e=>owned(post,e)&&visible(e));
+    }
+    function attachmentsFor(focal:Element,sourceId:string){
         const attachments:FocalPost['attachments']=[];
         for(const element of focal.querySelectorAll('[data-testid="tweetPhoto"],[data-testid="videoPlayer"],video')) {
-            if(element.closest('article')!==focal || element.closest('[role="link"]:not(a), [data-testid="quoteTweet"], [data-testid="card.wrapper"], [data-testid="UserAvatar-Container"]') ||
+            if(!owned(focal,element) || element.closest('[data-testid="UserAvatar-Container"]') ||
                element.parentElement?.closest('[data-testid="tweetPhoto"],[data-testid="videoPlayer"]') ||
                !element.parentElement || !visible(element.parentElement)) continue;
             const link=element.closest<HTMLAnchorElement>('a[href]');
-            if(link && (statusId(link.href)!==sourceId || link.parentElement?.closest(embedded))) continue;
+            if(link && statusId(link.href)!==sourceId) continue;
             if(!(element instanceof HTMLVideoElement)&&!visible(element)) continue;
             const video=element instanceof HTMLVideoElement?element:element.querySelector('video');
             if(video || element.matches('[data-testid="videoPlayer"]') || element.querySelector('[data-testid="videoPlayer"]')){
@@ -174,9 +153,124 @@ export function readPage(expectedUrl: string, mode: 'batch' | 'metadata' | 'sele
                 attachments.push({status_id:sourceId,kind:'photo',url,alt:image?.alt||undefined});
             }
         }
+        return attachments;
+    }
+    function readQuote(post:Element):ThreadPost['quote'] {
+        const cards=Array.from(post.querySelectorAll('[data-testid="quoteTweet"],[role="link"]:not(a),article[data-testid="tweet"]'))
+            .filter(card=>visible(card)&&!card.closest('[data-testid="card.wrapper"],[data-testid="tweetText"]')&&
+                own(card,'[data-testid="tweetText"],[data-testid="tweetPhoto"],[data-testid="videoPlayer"]').length);
+        if(cards.length!==1)return;
+        const card=cards[0]!;
+        if(own(card,'[data-testid="tweet-text-show-more-link"],[data-testid="showMore"]').length)return;
+        const texts=own(card,'[data-testid="tweetText"]');
+        if(texts.length>1)return;
+        const text=texts[0]?walk(texts[0],true):'';
+        if(truncated)return;
+        const time=own(card,'time')[0] as HTMLTimeElement|undefined;
+        const link=time?.closest('a[href]') as HTMLAnchorElement|null;
+        const path=link&&xHosts.includes(link.hostname)&&link.protocol==='https:'&&!link.username&&!link.password&&!link.port
+            &&link.pathname.match(/^\/([a-z0-9_]{1,15})\/status\/(\d{1,25})\/?$/i);
+        const author=own(card,'[data-testid="User-Name"]')[0];
+        const handles=new Set(own(card,'span').filter(el=>(!author||author.contains(el))&&
+            !el.closest('[data-testid="tweetText"]')).map(el=>el.textContent?.trim().match(/^@([a-zA-Z0-9_]{1,15})$/)?.[1]).filter(Boolean));
+        const handle=path?path[1]:handles.size===1?[...handles][0]:undefined;
+        if(!handle||handle.toLowerCase()==='i')return;
+        if(path&&time?.dateTime&&Number.isFinite(Date.parse(time.dateTime))&&/(Z|[+-]\d\d:\d\d)$/.test(time.dateTime)){
+            const status_id=path[2]!;
+            const attachments=attachmentsFor(card,status_id);
+            if(attachments.length<=4&&(text||attachments.length))
+                return {status_id,handle,text,published_at:time.dateTime,attachments};
+        }
+        // A role=link quote may expose only a byline. Never invent a status ID.
+        if(text)return {handle,text};
+    }
+    function readPost(focal:Element,postLink:HTMLAnchorElement,sourceId:string):ThreadPost|{error:string}{
+        const byline=postLink.pathname.match(/^\/([A-Za-z0-9_]{1,15})\/status\/\d{1,25}\/?$/)?.[1];
+        const published=postLink.querySelector('time')?.dateTime;
+        if(!byline||byline.toLowerCase()==='i'||!published||!Number.isFinite(Date.parse(published))||
+            !/(Z|[+-]\d\d:\d\d)$/.test(published)||postLink.protocol!=='https:'||postLink.port||
+            postLink.username||postLink.password||!xHosts.includes(postLink.hostname)||own(focal,'a[href] > time').length!==1)
+            return {error:'Open the individual post with its author and timestamp visible, then retry.'};
+        if(own(focal,'[data-testid="tweet-text-show-more-link"],[data-testid="showMore"]').length)
+            return {error:'Expand the full post and retry.'};
+        const display_name=own(focal,'[data-testid="User-Name"]')[0]?.querySelector('a span')?.textContent?.trim();
+        const attachments=attachmentsFor(focal,sourceId);
         if(attachments.length>4)return {error:'Ambiguous attachments. Open the individual post and retry.'};
-        batchPost={status_id:sourceId,handle:byline,display_name:display,published_at:published,text:'',
-            privacy:protectedPost?'protected':canRepost?'public':'uncertain',attachments};
+        const texts=own(focal,'[data-testid="tweetText"]');
+        if(texts.length>1)return {error:'Ambiguous text. Open the individual post and retry.'};
+        const text=texts[0]?walk(texts[0],true):'';
+        if(truncated||!text&&!attachments.length)return {error:'Post changed, empty or truncated. Open and expand it, then retry.'};
+        const quote=readQuote(focal);
+        return {status_id:sourceId,handle:byline,display_name,published_at:published,text,attachments,...(quote?{quote}:{})};
+    }
+    function replyTargets(post:Element){
+        // Reply bylines link to profiles outside the author, body and quote.
+        return own(post,'a[href]').filter(a=>!a.closest('[data-testid="User-Name"],[data-testid="UserAvatar-Container"],[data-testid="tweetText"]'))
+            .flatMap(a=>{
+                const link=a as HTMLAnchorElement;
+                const handle=link.pathname.match(/^\/([a-zA-Z0-9_]{1,15})\/?$/)?.[1]?.toLowerCase();
+                return handle&&link.origin===location.origin&&link.textContent?.trim().toLowerCase()==='@'+handle?[handle]:[];
+            });
+    }
+    function thread(post:FocalPost,focal:Element){
+        // In X's conversation region ancestors precede the focal status. Only
+        // contiguous author continuations immediately below a root belong to it.
+        const region=focal.closest('section[role="region"],[aria-label][role="region"],[data-testid="primaryColumn"]');
+        if(!region)return;
+        const entries=Array.from(region.querySelectorAll(tweet+',h2,[role="heading"],[data-testid="placementTracking"],[data-testid="promotedIndicator"]'))
+            .filter(e=>!e.parentElement?.closest(tweet+','+embedded)&&visible(e));
+        const start=entries.indexOf(focal);
+        if(start<0)return;
+        const parents=start>0&&entries[start-1]?.matches(tweet);
+        if(!parents&&replyTargets(focal).length)return;
+        let lastElement=focal;
+        const posts:ThreadPost[]=[];
+        let last:ThreadPost=post;
+        const step=parents?-1:1;
+        for(let i=start+step;posts.length<49;i+=step){
+            const candidate=entries[i];
+            if(!candidate?.matches(tweet)||candidate.closest('[data-testid="placementTracking"]')||
+                candidate.querySelector('[data-testid="promotedIndicator"],'+articleCard))break;
+            const link=own(candidate,'a[href] > time')[0]?.parentElement as HTMLAnchorElement|undefined;
+            const id=link&&statusId(link.href);
+            if(!id||!link||id.length>25|| (parents?BigInt(id)>=BigInt(last.status_id):BigInt(id)<=BigInt(last.status_id)))break;
+            const next=readPost(candidate,link,id);
+            if('error' in next||(!parents&&next.handle.toLowerCase()!==post.handle.toLowerCase())||
+                step*(Date.parse(next.published_at)-Date.parse(last.published_at))<0)break;
+            const targets=replyTargets(parents?lastElement:candidate);
+            if(targets.length&&!targets.includes((parents?next:last).handle.toLowerCase()))break;
+            lastElement=candidate;
+            posts.push(next);
+            last=next;
+        }
+        if(posts.length){
+            if(parents)post.parents=posts.reverse();
+            else post.replies=posts;
+        }
+    }
+    function capturePost(){
+        if(!focal||!postLink||xArticle||!byline)return {error:'Open the individual post with its author and timestamp visible, then retry.'};
+        const pathAuthor=location.pathname.split('/')[1]?.toLowerCase();
+        if(pathAuthor!=='i'&&pathAuthor!==byline.toLowerCase())return {error:'Ambiguous post author. Open the original permalink and retry.'};
+        const observed=readPost(focal,postLink,sourceId);
+        if('error' in observed)return observed;
+        const authors=ownVisible(focal,'[data-testid="User-Name"]');
+        const author=authors[0];
+        // X disables reposting for protected posts. Require a positive action on
+        // this status, with the matching author. Never infer public from no lock.
+        const authorMatches=authors.length===1&&Array.from(author!.querySelectorAll<HTMLAnchorElement>('a[href]'))
+            .some(a=>a.origin===location.origin&&a.pathname.toLowerCase()==='/'+byline.toLowerCase()&&visible(a));
+        const reposts=Array.from(focal.querySelectorAll('[data-testid="retweet"],[data-testid="unretweet"]'))
+            .filter(node=>node.closest('article')===focal&&!node.closest(embedded+', [data-testid="card.wrapper"], [data-testid="tweetText"]'));
+        const repost=reposts.length===1?reposts[0]:undefined;
+        const canRepost=authorMatches&&repost?.matches('button,[role="button"]')&&
+            focal.contains(repost.closest('[role="group"]'))&&repost.parentElement&&visible(repost.parentElement)&&
+            !repost.closest('[hidden],[inert],[aria-hidden="true"],[aria-disabled="true"],[disabled],:disabled')&&
+            repost.checkVisibility({opacityProperty:true,visibilityProperty:true})&&getComputedStyle(repost).pointerEvents!=='none';
+        const batchPost:FocalPost={...observed,privacy:protectedPost?'protected':canRepost&&!restricted?'public':'uncertain'};
+        if(batchPost.privacy!=='public')thread(batchPost,focal);
+        if(location.href!==expectedUrl||!focalLink(focal))return {error:'Post changed. Retry.'};
+        return {...meta,batchPost};
     }
     const enc = new TextEncoder();
     // Recheck the live reader at save time. An X Article can open on the same
@@ -218,6 +312,22 @@ export function readPage(expectedUrl: string, mode: 'batch' | 'metadata' | 'sele
     let root: Element | null = null;
     let scope = 'article_extract';
     const warnings = ['partial_extract', 'images_figures_supplements_not_archived', 'formatting_links_equations_may_be_lost'];
+    let bytes = 0, truncated = false, visited = 0, bodyText = false;
+    const parts: string[] = [];
+    function append(text: string) { if (!text || truncated)
+        return; const len = enc.encode(text).length; if (bytes + len <= limit) {
+        parts.push(text);
+        bytes += len;
+        return;
+    } let end = 0; for (const cp of text) {
+        const b = enc.encode(cp).length;
+        if (bytes + b > limit)
+            break;
+        end += cp.length;
+        bytes += b;
+    } parts.push(text.slice(0, end)); truncated = true; }
+    const blocks = new Set(['P', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'LI', 'BLOCKQUOTE', 'PRE', 'TR', 'TD', 'TH', 'DIV', 'SECTION', 'BR']);
+    if(mode==='batch')return capturePost();
     if (profile === 'tweet' || directArticle) {
         if (xArticle === 'open_required')
             return { ...meta, error: 'The X Article body is unavailable. Open the full article and retry when the text is visible.' };
@@ -228,10 +338,6 @@ export function readPage(expectedUrl: string, mode: 'batch' | 'metadata' | 'sele
             warnings.splice(1, 1, 'replies_not_captured');
         } else {
             const texts = ownVisible(focal!,'[data-testid="tweetText"]').slice(0,40);
-            if(batchPost && !texts.length && batchPost.attachments.length)
-                return {...meta,batchPost};
-            if(batchPost && texts.length!==1)
-                return {error:'Missing or ambiguous text. Open the individual post and retry.'};
             if (texts.length !== 1)
                 return { ...meta, error: 'Focal post text is ambiguous. Select the exact text or use URL-only.' };
             root = texts[0]!;
@@ -258,21 +364,6 @@ export function readPage(expectedUrl: string, mode: 'batch' | 'metadata' | 'sele
         if (!root)
             return { ...meta, error: 'No unique readable article region. Use selection or explicit URL-only.' };
     }
-    let bytes = 0, truncated = false, visited = 0, bodyText = false;
-    const parts: string[] = [];
-    function append(text: string) { if (!text || truncated)
-        return; const len = enc.encode(text).length; if (bytes + len <= limit) {
-        parts.push(text);
-        bytes += len;
-        return;
-    } let end = 0; for (const cp of text) {
-        const b = enc.encode(cp).length;
-        if (bytes + b > limit)
-            break;
-        end += cp.length;
-        bytes += b;
-    } parts.push(text.slice(0, end)); truncated = true; }
-    const blocks = new Set(['P', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'LI', 'BLOCKQUOTE', 'PRE', 'TR', 'TD', 'TH', 'DIV', 'SECTION', 'BR']);
     function articleCdnImage(src: string): string | undefined {
         try {
             const url = new URL(src);
@@ -337,67 +428,66 @@ export function readPage(expectedUrl: string, mode: 'batch' | 'metadata' | 'sele
             if (!xBody.contains(cover) && cover.closest('article') === xBody.closest('article') &&
                 !cover.closest('[data-testid="quoteTweet"]') && visible(cover)) articleImage(cover);
     }
-    // Skip excluded subtrees entirely; don't read values/attributes or hidden node text.
-    const stack: Array<{
-        node: Node;
-        exit: boolean;
-    }> = [{ node: root, exit: false }];
-    while (stack.length && !truncated) {
-        const next = stack.pop()!;
-        if (++visited > 24000) {
-            truncated = true;
-            warnings.push('dom_node_limit');
-            break;
-        }
-        const node = next.node;
-        if (next.exit) {
-            if (blocks.has((node as Element).tagName))
-                append(['TD', 'TH'].includes((node as Element).tagName) ? '\t' : '\n');
-            continue;
-        }
-        if (node.nodeType === Node.TEXT_NODE) {
-            const parent = node.parentElement;
-            if (parent && visible(parent)) {
-                const raw = node.nodeValue || '';
-                const part = raw.slice(0, limit + 1);
-                bodyText ||= !!part.trim();
-                append(xBody ? part.replaceAll('![Article image](', '\\![Article image](') : part);
-                if (raw.length > limit + 1)
-                    truncated = true;
-            }
-            continue;
-        }
-        if (node.nodeType !== Node.ELEMENT_NODE || !visible(node as Element))
-            continue;
-        const e = node as Element;
-        if (batchPost && e.matches('[data-testid="quoteTweet"], [data-testid="card.wrapper"], [role="link"]:not(a), article')) continue;
-        if (batchPost && e instanceof HTMLImageElement && e.alt) append(e.alt);
-        if (xBody && e instanceof HTMLAnchorElement) articleMedia(e);
-        if (e.tagName === 'IMG' || e.tagName === 'PICTURE' && !xBody) {
-            if (e.tagName === 'IMG' && xBody) articleImage(e as HTMLImageElement);
-            continue;
-        }
-        if (xBody && e !== root && e.matches('article, [data-testid="quoteTweet"], [role="link"][data-href*="/status/"]'))
-            continue;
-        if (blocks.has(e.tagName))
-            append('\n');
-        stack.push({ node, exit: true });
-        let count = 0;
-        for (let child = node.lastChild; child; child = child.previousSibling) {
-            if (++count > 12000 || stack.length > 24000) {
+    function walk(root:Element,batchPost:boolean){
+        if(batchPost)parts.length=0;
+        // Skip excluded subtrees entirely; don't read values/attributes or hidden node text.
+        const stack: Array<{
+            node: Node;
+            exit: boolean;
+        }> = [{ node: root, exit: false }];
+        while (stack.length && !truncated) {
+            const next = stack.pop()!;
+            if (++visited > 24000) {
                 truncated = true;
                 warnings.push('dom_node_limit');
                 break;
             }
-            stack.push({ node: child, exit: false });
+            const node = next.node;
+            if (next.exit) {
+                if (blocks.has((node as Element).tagName))
+                    append(['TD', 'TH'].includes((node as Element).tagName) ? '\t' : '\n');
+                continue;
+            }
+            if (node.nodeType === Node.TEXT_NODE) {
+                const parent = node.parentElement;
+                if (parent && visible(parent)) {
+                    const raw = node.nodeValue || '';
+                    const part = raw.slice(0, limit + 1);
+                    bodyText ||= !!part.trim();
+                    append(xBody ? part.replaceAll('![Article image](', '\\![Article image](') : part);
+                    if (raw.length > limit + 1)
+                        truncated = true;
+                }
+                continue;
+            }
+            if (node.nodeType !== Node.ELEMENT_NODE || !visible(node as Element))
+                continue;
+            const e = node as Element;
+            if (batchPost && e.matches('[data-testid="quoteTweet"], [data-testid="card.wrapper"], [role="link"]:not(a), article')) continue;
+            if (batchPost && e instanceof HTMLImageElement && e.alt) append(e.alt);
+            if (xBody && e instanceof HTMLAnchorElement) articleMedia(e);
+            if (e.tagName === 'IMG' || e.tagName === 'PICTURE' && !xBody) {
+                if (e.tagName === 'IMG' && xBody) articleImage(e as HTMLImageElement);
+                continue;
+            }
+            if (xBody && e !== root && e.matches('article, [data-testid="quoteTweet"], [role="link"][data-href*="/status/"]'))
+                continue;
+            if (blocks.has(e.tagName))
+                append('\n');
+            stack.push({ node, exit: true });
+            let count = 0;
+            for (let child = node.lastChild; child; child = child.previousSibling) {
+                if (++count > 12000 || stack.length > 24000) {
+                    truncated = true;
+                    warnings.push('dom_node_limit');
+                    break;
+                }
+                stack.push({ node: child, exit: false });
+            }
         }
+        return parts.join('').replace(/\n{3,}/g, '\n\n').trim();
     }
-    const text = parts.join('').replace(/\n{3,}/g, '\n\n').trim();
-    if(batchPost){
-        if(truncated || !text && !batchPost.attachments.length || location.href!==expectedUrl || !focal || !focalLink(focal))
-            return {error:'Post changed, empty or truncated. Open and expand it, then retry.'};
-        return {...meta,batchPost:{...batchPost,text}};
-    }
+    const text=walk(root,false);
     if (!text || xBody && !bodyText)
         return { ...meta, error: 'No visible text extracted.' };
     if (truncated)

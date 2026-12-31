@@ -99,7 +99,11 @@ Open **Review posts and options** to remove or restore individual posts. For mul
 
 With media enabled, the server downloads protected photos and available direct MP4 files from X’s CDN. Posters, local blob URLs and streams cannot supply video bytes. Missing attachments leave a partial result. Open the post and choose **Retry failed**. If you originally disabled media, preview again with media and reprocessing enabled.
 
-Thread coverage depends on what the public provider returns. Firefox extracts only the linked post, even when it is a reply. Other posts loaded in the tab are not automatically included.
+**Automatic** single Save and Stage use the same native tweet format as batch capture for protected posts. Each selected permalink stays one Library item titled “Tweet by …”, with the selected author and status ID. Explicit **Page text** and **Selected text** still save snapshots. Existing snapshots are unchanged.
+
+For public posts, thread and quote coverage depends on the provider. For restricted saves, Firefox reads the conversation currently rendered by X. At a root it follows consecutive replies by the same author. At a reply it walks back through visible parents, including other authors, and saves them oldest first. It stops at gaps, ambiguous posts, unrelated replies or the 50-post limit. Firefox does not scroll or expand collapsed posts. Expand posts and load the relevant conversation before saving.
+
+A readable quoted post is attributed separately inside its containing post. Firefox can retain quote text with an identifiable handle even without a permalink. Quote media requires a verified post link and timestamp. Thread and quote support requires a server advertising `supplied_tweet_thread` and uses the same media setting as the focal post.
 
 You can close the popup. Running batches, pending submissions and recovery details remain available from other tabs. One capture runs at a time. Pending requests retain their exact bytes and original destination. Reconnect the same grant after token expiry, then check or retry. After a browser restart, reselect uncaptured tabs.
 

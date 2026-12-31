@@ -28,6 +28,13 @@ class TweetAcquisitionTest(unittest.TestCase):
         self.notes = root / "notes"
         initialize(self.state, self.notes)
 
+    def test_thread_entry_without_quote_preserves_focal_quote(self):
+        from docsrc.acquisition.tweet_fetch import LiveTweetFetcher
+        entry = {"id":"42","text":"Focal post"}
+        focal = {**entry,"quote":{"id":"33","text":"Quoted post"}}
+        nodes = LiveTweetFetcher.thread_nodes({"thread":[entry]},focal,"42")
+        self.assertEqual(nodes,[focal])
+
     def test_native_status_and_media_dedup_exact_bytes_and_refresh(self) -> None:
         url = "https://x.com/fixture/status/42"
         photo = "https://pbs.twimg.com/media/photo.jpg"

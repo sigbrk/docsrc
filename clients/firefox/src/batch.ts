@@ -18,7 +18,7 @@ export type Work=BatchRow & {
 export type Batch={id:string; rows:Work[]; options:{handling:'retain'|'stage';tags:string[];note:string;
     media:boolean; captions:string; large:boolean; bookmark:boolean; reprocess:boolean}};
 
-function identify(tab:Tab):PostTab|undefined {
+export function identify(tab:Tab):PostTab|undefined {
     if(tab.id===undefined||tab.windowId===undefined||tab.incognito||!tab.url||tab.url.length>LIMITS.url)return;
     if(!URL.canParse(tab.url))return;
     const url=new URL(tab.url);
@@ -75,7 +75,16 @@ export async function unchanged(tab:PostTab) {
     return live;
 }
 
-export async function inspectPost(tab:PostTab,limit:number) {
+export function observedMedia(post:FocalPost){
+    return [...post.parents??[],post,...post.replies??[]].flatMap(p=>
+        [...p.attachments,...(p.quote&&'attachments' in p.quote?p.quote.attachments:[])]);
+}
+
+export function postIdentity(post:FocalPost){
+    return JSON.stringify(post,(key,value)=>key==='attachments'?value.map((a:{kind:string})=>a.kind):value);
+}
+
+export async function inspectPost(tab:PostTab,limit:number,restricted=false) {
     let issue='Post is still loading. Open the tab and retry.';
     const until=Date.now()+LOOKUP_WAIT_MS;
     do {
@@ -83,12 +92,12 @@ export async function inspectPost(tab:PostTab,limit:number) {
         if(live.discarded)fail('Open this discarded tab and retry.');
         if(live.status!=='loading'){
             const results=await browser.scripting.executeScript({target:{tabId:tab.id,frameIds:[0]},
-                func:readPage,args:[tab.url,'batch','tweet',tab.status,limit,true],world:'ISOLATED'});
+                func:readPage,args:[tab.url,'batch','tweet',tab.status,limit,true,restricted],world:'ISOLATED'});
             await unchanged(tab);
             const r=results[0]?.result;
             if(results.length!==1||!r)fail('Cannot inspect this post. Check site access and retry.');
             if('batchPost' in r && r.batchPost?.status_id===tab.status && r.url===tab.url){
-                for(const attachment of r.batchPost.attachments){
+                for(const attachment of observedMedia(r.batchPost)){
                     if(attachment.url){
                         try { locator(attachment.url); } catch { delete attachment.url; }
                     }

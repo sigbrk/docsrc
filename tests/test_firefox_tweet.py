@@ -70,6 +70,60 @@ class FirefoxTweetTest(unittest.TestCase):
         self.assertEqual(note.read_text().count("![["),2)
         self.assertEqual({p.read_bytes() for p in self.notes.rglob("tweets/assets/*") if p.is_file()},{JPEG,MP4})
 
+    def test_supplied_parent_chain(self):
+        self.post["attachments"]=[]
+        self.post["parents"]=[dict(status_id=str(i),handle=handle,text=text,
+            published_at="2025-01-01T00:00:00Z",attachments=[]) for i,handle,text in
+            [(40,"first","Conversation root"),(41,"second","Intermediate reply")]]
+        with patch("docsrc.acquisition.tweet_fetch.fetch") as fetch:
+            result = self.send()
+            self.assertEqual(result["tweet_status_id"],"42")
+            fetch.assert_not_called()
+        artifact=self.db.execute("select path from artifacts where role='provenance' and name='observation.json'").fetchone()
+        record=json.loads(self.lib._path(artifact["path"]).read_bytes())
+        self.assertEqual(record["thread"]["focal_id"],"42")
+        self.assertEqual([(p["id"],p["reply_to"]) for p in record["thread"]["posts"]],
+                         [("40",None),("41","40"),("42","41")])
+        note=next(self.notes.rglob("tweets/posts/*.md")).read_text()
+        self.assertLess(note.index("Conversation root"),note.index("Intermediate reply"))
+        self.assertLess(note.index("Intermediate reply"),note.index("Unique focal words"))
+        self.assertIn("second",note)
+        self.assertEqual(tuple(self.db.execute("select namespace,external_id from documents").fetchone()),("tweet_status","42"))
+
+    def test_supplied_self_replies(self):
+        self.post["attachments"]=[]
+        reply=dict(status_id="43",handle="fixture",text="Next installment",
+                   published_at="2025-01-01T13:00:00Z",attachments=[dict(status_id="43",kind="photo",url=PHOTO)])
+        self.post["replies"]=[reply]
+        with patch("docsrc.acquisition.tweet_fetch.fetch",return_value=JPEG) as fetch:
+            self.assertEqual(self.send()["missing_attachments"],[])
+            fetch.assert_called_once()
+        note=next(self.notes.rglob("tweets/posts/*.md")).read_text()
+        self.assertLess(note.index("Unique focal words"),note.index("Next installment"))
+        self.assertIn("![[",note)
+
+    def test_supplied_quote_is_attributed_and_media_scoped(self):
+        self.post["attachments"]=[]
+        self.post["quote"]=dict(status_id="31",handle="quoted",text="Quoted text",
+            published_at="2025-01-01T00:00:00Z",attachments=[dict(status_id="31",kind="photo",url=PHOTO)])
+        with patch("docsrc.acquisition.tweet_fetch.fetch",return_value=JPEG) as fetch:
+            self.assertEqual(self.send()["missing_attachments"],[])
+            fetch.assert_called_once()
+        note=next(self.notes.rglob("tweets/posts/*.md")).read_text()
+        self.assertIn("Quoting @quoted",note)
+        self.assertIn("> Quoted text",note)
+        self.assertIn("> ![[",note)
+
+    def test_invalid_thread_evidence(self):
+        reply=dict(status_id="43",handle="fixture",text="Next installment",
+                   published_at="2025-01-01T13:00:00Z",attachments=[])
+        for bad in [[dict(reply,handle="commenter")],[reply,reply],[dict(reply,status_id="41")],
+                    [dict(reply,attachments=self.post["attachments"])],[dict(reply,published_at="2030-01-01T00:00:00Z")]]:
+            self.post["replies"]=bad
+            with self.assertRaises(ValueError):
+                self.send()
+        self.assertEqual(self.db.execute("select count(*) from documents").fetchone()[0],0)
+
     def test_partial_retry(self):
         self.post["attachments"][1].pop("url")
         with patch("docsrc.acquisition.tweet_fetch.fetch",return_value=MP4):

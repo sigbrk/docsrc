@@ -352,6 +352,10 @@ class LiveTweetFetcher:
                 continue
             if tid:
                 seen.add(tid)
+            # The thread may have a condensed copy of the selected status.
+            # Preserve its long text and the quote on the full status together.
+            if tid == sid and not t.get("quote") and isinstance(focal.get("quote"), dict):
+                t = {**t, "quote": focal["quote"]}
             unique.append(t)
         if sid not in seen:
             unique.append(focal)
@@ -462,7 +466,7 @@ class LiveTweetFetcher:
             responses=self.responses, media=self.media, media_inventory="available")
         return result
 
-    def _fx_result(self,url,sid,focal,author,thread):
+    def _fx_result(self,url,sid,focal,author,thread,*,lookup_quotes=True):
         rendered_focal = next((t for t in thread if live_node_id(t) == sid), focal)
         handle = str(author.get('screen_name') or '')
         canonical_url = focal.get('url') or url
@@ -475,7 +479,7 @@ class LiveTweetFetcher:
         # Finish provider lookups before rendering any media. Historical
         # replay pauses here to obtain each missing response under quota.
         from .x_article import focal_article_id, prepare_quoted_articles
-        if not focal_article_id(focal):
+        if lookup_quotes and not focal_article_id(focal):
             self.quoted_articles = prepare_quoted_articles(thread, self.transport, self.raw_responses)
         date, iso = live_date_fields(focal.get('created_at'), self.settings['includeTweetDate'])
         return dict(url=canonical_url, author_name=author.get('name') or handle or 'Unknown',
@@ -525,12 +529,12 @@ class LiveTweetFetcher:
                     author_screen_name=twitter_key_from_url(author_url), tweet_text=text, thread_texts=[text],
                     tweet_date=date, tweet_date_iso=iso)
 
-    def from_timeline(self, url, focal: dict, *, provider="fxtwitter-timeline"):
+    def from_timeline(self, url, focal: dict, *, provider="fxtwitter-timeline", thread=None):
         sid=live_status_id(url)
         if live_node_id(focal)!=sid:
             raise ValueError("timeline record does not match requested status")
         author=focal.get("author") or {}
-        result=self._fx_result(url,sid,focal,author,[focal])
+        result=self._fx_result(url,sid,focal,author,thread or [focal],lookup_quotes=provider!="firefox")
         if not result.get("tweet_text") and not self.media and not any(result.get("thread_texts") or []):
             raise ValueError("timeline record has neither tweet text nor media")
         result["capture"]=dict(schema_version=1,fetched_at=self.clock(),requested_url=url,

@@ -35,18 +35,17 @@ class Attachment(BaseModel):
             raise ValueError("invalid direct X attachment")
 
 
-class SuppliedTweet(BaseModel):
+class VisiblePost(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid")
     status_id: str = Field(pattern=r"^[0-9]{1,25}$")
     handle: str = Field(pattern=r"^[A-Za-z0-9_]{1,15}$")
     display_name: str | None = Field(default=None, max_length=512)
     published_at: str = Field(max_length=80)
     text: str = Field(max_length=1048576)
-    privacy: Literal["protected", "uncertain"]
     # X permits at most four attachments per focal post.
     attachments: list[Attachment] = Field(max_length=4)
 
-    def validate_focal(self, locator: str, observed: datetime) -> None:
+    def validate_post(self, locator: str, observed: datetime) -> None:
         published = datetime.fromisoformat(self.published_at)
         if (not locator.startswith("https://") or live_status_id(locator) != self.status_id
                 or urlsplit(locator).path.rstrip("/").lower() != f"/{self.handle.lower()}/status/{self.status_id}"
@@ -62,17 +61,91 @@ class SuppliedTweet(BaseModel):
                     raise ValueError("duplicate attachment")
                 seen.add(attachment.url)
 
+    def permalink(self):
+        return f"https://x.com/{self.handle}/status/{self.status_id}"
+
     def node(self, locator: str) -> dict:
         return dict(id=self.status_id, url=locator, created_at=self.published_at, text=self.text,
                     author=dict(screen_name=self.handle, name=self.display_name),
                     media={"all": [dict(type=a.kind, url=a.url) for a in self.attachments if a.url]})
 
+
+class QuoteText(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+    handle: str = Field(pattern=r"^[A-Za-z0-9_]{1,15}$")
+    text: str = Field(min_length=1, max_length=1048576)
+
+    def node(self):
+        return dict(text=self.text, author=dict(screen_name=self.handle))
+
+
+class ThreadPost(VisiblePost):
+    quote: VisiblePost | QuoteText | None = None
+
+    def node(self, locator: str) -> dict:
+        node = super().node(locator)
+        if isinstance(self.quote, VisiblePost):
+            node["quote"] = self.quote.node(self.quote.permalink())
+        elif self.quote:
+            node["quote"] = self.quote.node()
+        return node
+
+
+class SuppliedTweet(ThreadPost):
+    privacy: Literal["protected", "uncertain"]
+    parents: list[ThreadPost] = Field(default_factory=list, max_length=49)
+    replies: list[ThreadPost] = Field(default_factory=list, max_length=49)
+
+    def posts(self):
+        return [*self.parents, self, *self.replies]
+
+    def media_posts(self):
+        for post in self.posts():
+            yield post
+            if isinstance(post.quote, VisiblePost):
+                yield post.quote
+
+    def validate_focal(self, locator: str, observed: datetime) -> None:
+        if self.parents and self.replies:
+            raise ValueError("choose one thread direction")
+        previous = None
+        for post in self.posts():
+            post.validate_post(locator if post is self else post.permalink(), observed)
+            quote = post.quote
+            if quote:
+                if isinstance(quote, VisiblePost):
+                    quote.validate_post(quote.permalink(), datetime.fromisoformat(post.published_at))
+                    if int(quote.status_id) >= int(post.status_id) or not quote.text.strip() and not quote.attachments:
+                        raise ValueError("invalid quoted post")
+                elif not quote.text.strip() or "\x00" in quote.text or quote.handle.lower() == "i":
+                    raise ValueError("invalid quote text")
+            if post is not self and not post.text.strip() and not post.attachments:
+                raise ValueError("empty thread post")
+            if self.replies and post.handle.lower() != self.handle.lower():
+                raise ValueError("only author continuations are allowed")
+            if previous and (int(post.status_id) <= int(previous.status_id) or
+                             datetime.fromisoformat(post.published_at) < datetime.fromisoformat(previous.published_at)):
+                raise ValueError("inconsistent thread order")
+            previous = post
+        if sum(len(p.text.encode()) + (len(p.quote.text.encode()) if p.quote else 0) for p in self.posts()) > 1048576:
+            raise ValueError("thread exceeds text budget")
+
+    def nodes(self, locator: str):
+        nodes = []
+        for post in self.posts():
+            node = post.node(locator if post is self else post.permalink())
+            if nodes:
+                node["replying_to_status"] = nodes[-1]["id"]
+            nodes.append(node)
+        return nodes
+
     def attachment_transport(self, url: str, *, media: bool, retries: int, limit: int) -> bytes:
         allowed = set()
-        for item in self.attachments:
-            item.validate_owner(self.status_id)
-            if item.url:
-                allowed.update((item.url, image_request_url(item.url, LIVE_TWEET_SETTINGS["imageSize"])))
+        for post in self.media_posts():
+            for item in post.attachments:
+                item.validate_owner(post.status_id)
+                if item.url:
+                    allowed.update((item.url, image_request_url(item.url, LIVE_TWEET_SETTINGS["imageSize"])))
 
         def scope(current: str):
             # live_http invokes this before every request, including redirects.

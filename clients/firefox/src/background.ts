@@ -1,4 +1,4 @@
-import { siteAccess, scopes, unchanged, matchesOriginal, inspectPost, type BatchRow, type Work, type Preview } from './batch.js';
+import { identify, observedMedia, postIdentity, siteAccess, scopes, unchanged, matchesOriginal, inspectPost, type BatchRow, type Work, type Preview } from './batch.js';
 import { videoSteps } from './video-results.js';
 import { type Options, type Capabilities, captureMatch, type Receipt, type Target, type Mode, type Observation, type Handling, validateOptions, validateToken, permissionPattern, dashboardUrl, uuid, obj, envelope, safeId, safeCaptureTag, fail, LIMITS, byteLength, locator } from './contracts.js';
 import { discover, send, status, byRequest, captureProgress, CAPTURE_RETRY_ERRORS, CAPTURE_PHASES, MAX_CAPTURE_PHASES, type CapturePhase, ApiError, CompatibilityError, checkPermissions, request, ROUTES } from './api.js';
@@ -771,12 +771,13 @@ async function previewBatch(selected:boolean,route?:PopupRoute):Promise<Preview>
             row.label=server.label+' / '+opts.destination;
             row.route={...original,profileId:server.id,destination:opts.destination};
             const {post}=await inspectPost(tab,a.capabilities.limits.snapshot);
-            row.supported=post.privacy==='public'||!!a.capabilities.suppliedTweet;
+            row.supported=post.privacy==='public'||!!a.capabilities.suppliedTweet&&
+                (!(post.parents||post.replies||post.quote)||!!a.capabilities.suppliedTweetThread);
             row.digest=await sha(JSON.stringify(post));
-            row.identity=await sha(JSON.stringify({...post,attachments:post.attachments.map(a=>a.kind)}));
+            row.identity=await sha(postIdentity(post));
             row.excerpt='@'+post.handle+' · '+post.text.slice(0,100);
             row.privacy=post.privacy;
-            row.attachments=post.attachments.map(m=>m.kind+(m.url?'':' unavailable'));
+            row.attachments=observedMedia(post).map(m=>m.kind+(m.url?'':' unavailable'));
             if(a.capabilities.captureLookup){
                 const r=await request(opts,a.token,ROUTES.captureLookup,JSON.stringify({locator:"https://x.com/"+post.handle+"/status/"+post.status_id}));
                 const history=captureMatch(r.data,opts.destination);
@@ -854,7 +855,7 @@ async function processBatch(retry=false){
                     const {post,observed}=await inspectPost(tab,a.capabilities.limits.snapshot);
                     await verifyMembers(row);
                     const digest=await sha(JSON.stringify(post));
-                    const identity=await sha(JSON.stringify({...post,attachments:post.attachments.map(a=>a.kind)}));
+                    const identity=await sha(postIdentity(post));
                     if(row.public!==(post.privacy==='public')||row.identity!==identity||row.digest!==digest&&!partial)
                         fail('Post changed. Preview it again before submitting.');
                     if(!row.public&&!a.capabilities.suppliedTweet)fail('Update Docsrc to save restricted posts.');
@@ -1047,6 +1048,17 @@ async function dispatch(message:unknown,sender:Sender) {
             });
             return targetForPopup(route);
         }
+        case 'restrictedPost': {
+            const {a}=await requireConnection(route);
+            const [live]=await browser.tabs.query({active:true,currentWindow:true});
+            const tab=live&&identify(live);
+            if(!tab||tab.id!==m.tabId||tab.url!==m.url||route&&(route.tabId!==tab.id||route.store!==tab.store))
+                fail('Selected tab changed. Reopen capture.');
+            const {post,observed}=await inspectPost(tab,a.capabilities.limits.snapshot,true);
+            const observation=locatorObservation('https://x.com/'+post.handle+'/status/'+post.status_id);
+            observation.observed_at=observed;
+            return {post,observation};
+        }
         case 'extract': {
             const {a}=await requireConnection(route),target=obj(m.target),mode=m.mode,s=m.sensitivity;
             if(typeof target.tabId!=='number'||!Number.isInteger(target.tabId)||typeof target.url!=='string') fail('Invalid tab target.');
@@ -1141,7 +1153,7 @@ async function dispatch(message:unknown,sender:Sender) {
     }
 }
 const trusted = new Set([browser.runtime.getURL('popup.html'), browser.runtime.getURL('options.html')]);
-const independentMessages=new Set(['batchPreview','batchStatus','batchCounts','openRoute','popupState','refreshConnection','target','extract','captureTags','captureLookup','inspectAuthor','refresh',
+const independentMessages=new Set(['batchPreview','batchStatus','batchCounts','openRoute','popupState','refreshConnection','target','extract','restrictedPost','captureTags','captureLookup','inspectAuthor','refresh',
     'submit','retry','checkPending','pendingCaptures']);
 browser.runtime.onMessage.addListener((m, sender) => {
     if (sender.id !== browser.runtime.id || !sender.url || !trusted.has(sender.url.split('#')[0]!) ||

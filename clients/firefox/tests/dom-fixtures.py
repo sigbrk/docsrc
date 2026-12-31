@@ -199,5 +199,31 @@ with sync_playwright() as pw:
         '<a data-testid="tweet-text-show-more-link">Show more</a>')""")
     assert 'Expand' in run('batch','tweet','42')['error']
     count+=1
+    def status(i,handle="example"):
+        return f'''<article data-testid="tweet"><a href="/{handle}/status/{i}"><time datetime="2025-01-01T00:00:00Z">now</time></a>
+          <div data-testid="tweetText">Post {i}</div></article>'''
+    def conversation(*posts):
+        page.set_content('<main data-testid="primaryColumn"><section role="region">'+''.join(posts)+'</section></main>')
+        return run('batch','tweet','42')['batchPost']
+    top=conversation(status(42),status(43),status(44),status(45,'commenter'),status(46))
+    assert [p['text'] for p in top['replies']]==['Post 43','Post 44']
+    reply=conversation(status(40,'first'),status(41,'second'),status(42),status(43))
+    assert [p['handle'] for p in reply['parents']]==['first','second'] and not reply.get('replies')
+    assert not conversation(status(42),'<h2>More</h2>',status(43)).get('replies')
+    assert not conversation(status(42),status(42-1)).get('replies')
+    count+=4
+    card='''<div role="link"><a href="/writer/status/31"><time datetime="2024-01-01T00:00:00Z">old</time></a>
+      <div data-testid="tweetText">Quoted body</div>
+      <div data-testid="tweetPhoto"><img src="https://pbs.twimg.com/media/quote.jpg"></div></div>'''
+    quoted=conversation(status(42).replace('</article>',card+'</article>'))
+    assert quoted['text']=='Post 42' and not quoted['attachments']
+    assert quoted['quote']['text']=='Quoted body' and quoted['quote']['handle']=='writer'
+    assert quoted['quote']['attachments'][0]['status_id']=='31'
+    assert not conversation(status(42).replace('</article>',card.replace('role="link"','role="link" hidden')+'</article>')).get('quote')
+    count+=2
+    unrelated=status(43).replace('<div data-testid="tweetText">','<a href="/elsewhere">@elsewhere</a><div data-testid="tweetText">')
+    assert not conversation(status(42),unrelated).get('replies')
+    assert not conversation(status(42),'<div data-testid="placementTracking">'+status(43)+'</div>').get('replies')
+    count+=2
     browser.close()
 print(f'{count} offline DOM fixture checks passed in Chromium (not Firefox).')

@@ -131,7 +131,7 @@ def tweet(locator: str, *, supplied: SuppliedTweet | None = None, record: Artifa
     if supplied:
         if (include_thread or record or preview or caption_language or article_observations or reply_observations
                 or media_cache or request_transport or large_media_override or paced_replay):
-            raise ValueError("supplied posts permit only focal attachment acquisition")
+            raise ValueError("supplied posts permit only observed attachment acquisition")
         request_transport = supplied.attachment_transport
     if large_media_override:
         image_max_bytes, packet_cap = manual_media_limits()
@@ -197,7 +197,8 @@ def tweet(locator: str, *, supplied: SuppliedTweet | None = None, record: Artifa
     approved_reply = (include_thread and reply_observations is not None and observed is not None
                       and any(fetcher.parent(observed)))
     if supplied:
-        data = fetcher.from_timeline(locator, supplied.node(locator), provider="firefox")
+        nodes = supplied.nodes(locator)
+        data = fetcher.from_timeline(locator, nodes[len(supplied.parents)], provider="firefox", thread=nodes)
     elif approved_reply:
         data = fetcher.from_approved_reply(locator, observed, reply_observations)
     elif observed is None or include_thread:
@@ -234,15 +235,15 @@ def tweet(locator: str, *, supplied: SuppliedTweet | None = None, record: Artifa
         body = markdown_text(body) + "\n\n> Partial capture: oEmbed may omit media or truncate text."
     if supplied:
         from docsrc.core.commands import IntakeBlocked
-        if not supplied.text.strip() and not media:
-            raise IntakeBlocked("No usable post text or media. Open the post, enable attachments and retry.")
         downloaded = {m["url"]:m["local_path"] for m in capture["media"] if m.get("local_path")}
+        if not supplied.text.strip() and not any(a.url in downloaded for a in supplied.attachments):
+            raise IntakeBlocked("No usable post text or media. Open the post, enable attachments and retry.")
         # Keep locators only in the private capture observation. Never publish
         # a failed attachment as a link or retain a transport diagnostic.
         capture["media"] = [{"kind":a.kind, **({"alt":a.alt} if a.alt else {}),
                              **({"local_path":downloaded[a.url]} if a.url in downloaded else
                                 {"error":"unavailable" if not a.url or kinds else "not requested"})}
-                            for a in supplied.attachments]
+                            for post in supplied.media_posts() for a in post.attachments]
         missing = [m["kind"] for m in capture["media"] if "error" in m]
         body = body.rstrip()
         if missing:

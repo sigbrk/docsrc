@@ -1,7 +1,7 @@
 import {setupBatch,reviewing,confirmPosts,updateBatchActions} from './batch-popup.js';
 import { videoSteps } from './video-results.js';
 import { CAPTURE_PHASES, type CapturePhase } from './api.js';
-import { type CaptureMatch, type Mode, type Observation, type Sensitivity, type Target, type Handling, HANDLINGS, locator, recognize, retrievalAvailable, sharesUserContext } from './contracts.js';
+import { type CaptureMatch, type FocalPost, type Mode, type Observation, type Sensitivity, type Target, type Handling, HANDLINGS, locator, recognize, retrievalAvailable, sharesUserContext } from './contracts.js';
 import { attachArticleImages, captureDraft, hasArticleImages } from './capture-draft.js';
 import { syncTagPicker } from './tag-picker.js';
 import { syncMonitoring } from './monitor-editor.js';
@@ -447,6 +447,11 @@ group('destination').addEventListener('change',async()=>{
         else updateConstraints();
     }
 });
+function restrictedPost(mode:string){
+    return mode==='auto'&&!target.selectionAvailable&&!target.xArticle&&
+        target.observation?.profile_hint==='tweet'&&choice('sensitivity')!=='public';
+}
+
 function updateConstraints() {
     const mode = choice('mode') as Mode;
     const cap = state.capabilities?.destinations.find(d => d.id === choice('destination'));
@@ -478,8 +483,8 @@ function updateConstraints() {
         (mode==='url'||mode==='auto'&&!target.selectionAvailable) && retrievalAvailable(cap,url)
         ? recognize(locator(url)).profile : undefined;
     const canRetrieveTweet=retrievalProfile==='tweet'&&!!cap?.mechanisms?.includes('public_focal_post');
-    hide('tweetMediaOption',!canRetrieveTweet&&!reviewing());
-    field('tweetMedia').disabled=!canRetrieveTweet&&!reviewing();
+    hide('tweetMediaOption',!canRetrieveTweet&&!restrictedPost(mode)&&!reviewing());
+    field('tweetMedia').disabled=!canRetrieveTweet&&!restrictedPost(mode)&&!reviewing();
     const canRetrieveYoutube=retrievalProfile==='youtube'&&!!cap?.mechanisms?.includes('public_caption_track');
     const largeMedia = field('largeMediaOverride');
     const canOverride=!!state.capabilities?.captureLargeMedia &&
@@ -510,7 +515,7 @@ function updateConstraints() {
     text('sourceKind', articlePage?(target.xArticle==='ready'?'X Article':'X Article reader required'):
         profile?.kind==='youtube'?'Channel monitoring':profile?'Author monitoring':(mode==='selection'||mode==='auto'&&target.selectionAvailable)?'Selected text':
         mode==='content'?'Pasted text':mode==='bookmark'?'Bookmark only':mode==='url'?'Retrieve this URL':mode==='paired'?'URL and supplied text':
-        automaticProfile==='tweet'?'X post and available thread':automaticProfile==='youtube'?'YouTube transcript':
+        restrictedPost(mode)?'X post and visible thread':automaticProfile==='tweet'?'X post and available thread':automaticProfile==='youtube'?'YouTube transcript':
         automaticProfile==='pdf'?'Retrieve PDF':'Visible page text');
     syncCaptureLookup(mode);
     updateBatchActions();
@@ -624,7 +629,13 @@ async function submitCapture(handling:Handling) {
         let mode = requestedMode;
         const sensitivity = choice('sensitivity') as Sensitivity;
         let obs: Observation;
-        if (mode === 'content' || mode === 'paired') {
+        let suppliedTweet:FocalPost|undefined;
+        if(restrictedPost(mode)&&!sharesUserContext(handling)){
+            const result=await call<{post:FocalPost;observation:Observation}>('restrictedPost',{tabId:target.tabId,url:target.url});
+            mode='page';
+            obs=result.observation;
+            suppliedTweet=result.post;
+        } else if (mode === 'content' || mode === 'paired') {
             obs = contentObservation(val('content'), mode === 'paired' ? val('url') : undefined);
         } else if (mode === 'bookmark' || mode === 'url') {
             const url = locator(val('url'));
@@ -640,11 +651,12 @@ async function submitCapture(handling:Handling) {
                     xArticle: target.xArticle, privateSignals: target.privateSignals }, mode, sensitivity });
         }
         const draft = captureDraft({
-            destination, mode, sensitivity,
+            destination, mode, sensitivity:suppliedTweet?'restricted':sensitivity,
             note: val('note'), tags: val('tags').split(/[\s,]+/).filter(Boolean),
-            handling, observation: obs, tweetMedia, bookmarkOnSave: bookmarkOnSave || undefined,
+            handling, observation: obs, tweetMedia:restrictedPost(requestedMode)?undefined:tweetMedia, bookmarkOnSave: bookmarkOnSave || undefined,
             tweetCaptionLanguage: captionLanguage || undefined, largeMediaOverride,
         },caps,requestedMode);
+        if(suppliedTweet)Object.assign(draft,{suppliedTweet,downloadAttachments:tweetMedia==='all'});
         if (hasArticleImages(draft,caps)) {
             localCapture.message='Collecting X Article images in Firefox…';
             renderProgress();

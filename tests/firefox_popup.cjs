@@ -775,10 +775,28 @@ serve(state, 0)
   await page.reload();
   await page.locator("#submit:enabled").waitFor();
   assert.equal(await chosen(collection),"biology");
+  const singleUrl="https://x.com/example/status/801";
+  const single=await captureAutomatic(singleUrl,`<main data-testid="primaryColumn"><article data-testid="tweet">
+   <a href="/other/status/800"><time datetime="2025-01-01T00:00:00Z">then</time></a>
+   <div data-testid="tweetText">Earlier parent</div></article><article data-testid="tweet">
+   <div data-testid="User-Name"><span data-testid="icon-lock"></span></div>
+   <a href="/example/status/801"><time datetime="2025-01-02T00:00:00Z">now</time></a>
+   <div data-testid="tweetText">Single specimen</div>
+   <div role="link"><div data-testid="User-Name"><span>@writer</span></div>
+   <div data-testid="tweetText">Quoted specimen</div></div></article></main>`);
+  assert.equal(single.supplied_tweet.parents[0].status_id,"800");
+  assert.equal(single.supplied_tweet.quote.text,"Quoted specimen");
+  assert.equal(single.snapshot,undefined);
+  const singleNative=home.cli("--collection","biology","library","list").find(x=>x.metadata.source_url===singleUrl);
+  assert.match(singleNative.metadata.title,/^Tweet by /);
+  const singleText=fs.readFileSync(path.join(root,"home-library",singleNative.markdown_path),"utf8");
+  assert.match(singleText,/Earlier parent[\s\S]*Single specimen[\s\S]*Quoting @writer[\s\S]*Quoted specimen/);
   tabUrl="https://x.com/example/status/802";
-  fixture='<article data-testid="tweet"><div data-testid="User-Name"><span data-testid="icon-lock"></span></div>'+
+  fixture='<main data-testid="primaryColumn"><article data-testid="tweet"><div data-testid="User-Name"><span data-testid="icon-lock"></span></div>'+
    '<a href="/example/status/802"><time datetime="2025-01-01T00:00:00Z">now</time></a>'+
-   '<div data-testid="tweetText">Batch specimen</div></article>';
+   '<div data-testid="tweetText">Batch specimen</div></article>'+
+   '<article data-testid="tweet"><a href="/example/status/803"><time datetime="2025-01-02T00:00:00Z">later</time></a>'+
+   '<div data-testid="tweetText">Batch continuation</div></article></main>';
   await article.goto(tabUrl);
   const duplicates=[1,2].map(id=>({...activeTab(),id}));
   const closed=[];
@@ -805,7 +823,8 @@ serve(state, 0)
   assert.equal(biologyCaptures.at(-1).items[0].snapshot,undefined);
   const native=home.cli("--collection","biology","library","list").find(x=>x.metadata.source_url===tabUrl);
   assert.ok(native);
-  assert.match(fs.readFileSync(path.join(root,"home-library",native.markdown_path),"utf8"),/Batch specimen/);
+  assert.equal(native.metadata.title,singleNative.metadata.title);
+  assert.match(fs.readFileSync(path.join(root,"home-library",native.markdown_path),"utf8"),/Batch specimen[\s\S]*Batch continuation/);
   const originalUrl=tabUrl;
   tabUrl="https://example.org/article";
   await page.reload();

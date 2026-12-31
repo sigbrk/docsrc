@@ -33,10 +33,15 @@ export type Metadata = {
     source_id?: string;
     canonical_url?: string;
 };
-export type FocalPost = {
+export type VisiblePost = {
     status_id:string; handle:string; display_name?:string; published_at:string;
-    text:string; privacy:'public'|'protected'|'uncertain';
+    text:string;
     attachments:Array<{status_id:string; kind:'photo'|'video'|'gif'; url?:string; alt?:string}>;
+};
+export type ThreadPost = VisiblePost & {quote?:VisiblePost|{handle:string;text:string}};
+export type FocalPost = ThreadPost & {
+    privacy:'public'|'protected'|'uncertain';
+    parents?:ThreadPost[]; replies?:ThreadPost[];
 };
 export type Observation = {
     locator?: string;
@@ -96,6 +101,7 @@ export type Capabilities = {
     captureTags?: boolean;
     captureLookup?: boolean;
     suppliedTweet?: boolean;
+    suppliedTweetThread?: boolean;
     version: 2;
     destinations: Destination[];
     limits: Bounds;
@@ -444,6 +450,7 @@ export function richCapabilities(v: unknown): Capabilities {
     const authentication = enumValue(o.authentication,['trusted','required'] as const);
     return { version: 2, destinations, limits, dashboardPath, installationId, principalId, authentication,
         captureTags: o.capture_tags === true, captureLookup: o.capture_lookup === true, suppliedTweet:o.supplied_tweet===true,
+        suppliedTweetThread:o.supplied_tweet_thread===true,
         youtubeMonitoring: o.youtube_monitoring === true && authentication === 'trusted',
         authorMonitoring: o.author_monitoring === true && authentication === 'trusted', tweetCaptions: o.tweet_captions === true,
         xArticleCapture: o.x_article_capture === true, xArticleImages: o.x_article_images === true,
@@ -516,6 +523,8 @@ export function envelope(input: unknown, caps: Capabilities, captureId: string, 
     if(post && (post.privacy==='public'||!caps.suppliedTweet || mode!=='page'||obs.snapshot||obs.profile_hint!=='tweet'||
         sensitivity==='public'||acquisition!=='none'||post.status_id!==obs.metadata.source_id||
         sharesUserContext(handling))) fail('Restricted posts require an updated server and Save or Stage.');
+    if(post && (post.parents||post.replies||post.quote) && !caps.suppliedTweetThread)
+        fail('Update Docsrc to save visible X threads and quotes.');
     const hasSnapshot = !!obs.snapshot;
     if (!target.sensitivity.includes(sensitivity))
         fail('Sensitivity is not permitted.');
