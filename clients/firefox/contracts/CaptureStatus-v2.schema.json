@@ -23,6 +23,21 @@
     "StatusItem": {
       "additionalProperties": false,
       "properties": {
+        "tweet_status_id": {
+          "type": "string",
+          "pattern": "^[0-9]{1,25}$"
+        },
+        "missing_attachments": {
+          "type": "array",
+          "items": {
+            "enum": [
+              "photo",
+              "video",
+              "gif",
+              "unknown"
+            ]
+          }
+        },
         "item_id": {
           "format": "uuid",
           "title": "Item Id",

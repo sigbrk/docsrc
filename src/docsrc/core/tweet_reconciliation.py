@@ -45,11 +45,11 @@ def candidate(packet: DocumentPacket) -> tuple[dict | None, bool]:
                 or packet.identity.namespace=="tweet_screenshot" and match.get("status_id")):
             raise IntegrityError("legacy tweet identity projection differs from source")
         return match,False
-    if packet.identity.namespace == "tweet_status" and packet.provenance.producer == "native-tweet-fetch":
+    if packet.identity.namespace == "tweet_status" and packet.provenance.producer in {"native-tweet-fetch", "firefox-tweet"}:
         match = _object(packet, "tweet_identity")
         if match.get("status_id") != packet.identity.external_id:
             raise IntegrityError("live tweet evidence has a different status ID")
-        return match, True
+        return match, packet.provenance.producer != "firefox-tweet"
     if packet.identity.namespace == "tweet_screenshot" and packet.provenance.producer == "native-tweet-screenshot":
         post = _object(packet, "screenshot_projection")
         return screenshot_match(post), not post.get("ambiguous_identity", False)
@@ -202,6 +202,16 @@ def combine(library: Library, source, packet: DocumentPacket, incoming: dict) ->
         existing={"status_id":source["external_id"]}
     if incoming.get("status_id") and existing.get("status_id") and incoming["status_id"] != existing["status_id"]:
         raise IntakeBlocked("The captured tweet and the saved item have different verified post IDs. Review the Library record.")
+    if packet.provenance.producer == "firefox-tweet":
+        def owned(value):
+            return {a.digest for a in value.assets if a.role == "media"}
+        if (not any(a.role == "provenance" and a.name == "observation.json"
+                    and json.loads(a.data).get("provider") == "firefox" for a in current.assets)
+                or existing.get("author_key") != incoming.get("author_key")
+                or current.metadata.published_at != packet.metadata.published_at
+                or not owned(current).issubset(owned(packet))
+                or existing.get("text") and existing["text"] != incoming["text"]):
+            raise IntakeBlocked("Saved X evidence conflicts with this observation. Review the Library post before retrying.")
     tags = tuple(dict.fromkeys((*current.metadata.tags, *packet.metadata.tags)))
     automated_tags = (*current.metadata.automated_tags,*packet.metadata.automated_tags)
     # Raw screenshot evidence (including additional supplied attachments) is

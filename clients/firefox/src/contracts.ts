@@ -33,6 +33,11 @@ export type Metadata = {
     source_id?: string;
     canonical_url?: string;
 };
+export type FocalPost = {
+    status_id:string; handle:string; display_name?:string; published_at:string;
+    text:string; privacy:'protected'|'uncertain';
+    attachments:Array<{status_id:string; kind:'photo'|'video'|'gif'; url?:string; alt?:string}>;
+};
 export type Observation = {
     locator?: string;
     observed_at: string;
@@ -90,6 +95,7 @@ export type Capabilities = {
     compatibility?: import('./compatibility.js').CaptureCompatibility;
     captureTags?: boolean;
     captureLookup?: boolean;
+    suppliedTweet?: boolean;
     version: 2;
     destinations: Destination[];
     limits: Bounds;
@@ -111,7 +117,7 @@ export type Capabilities = {
     youtubeAudioFallback?: boolean;
 };
 export type CaptureMatch = {
-    saved: boolean; forwarding: 'none' | 'waiting' | 'queued' | 'forwarded';
+    tweetSaved?:boolean; saved: boolean; forwarding: 'none' | 'waiting' | 'queued' | 'forwarded';
     seen?: boolean; seenAt?: string; status?: 'staged' | 'filtered' | 'set_aside';
     assessment?: { at: string; lines: string[]; rationale?: string };
 };
@@ -128,6 +134,7 @@ export function captureMatch(value: unknown, destination: string): CaptureMatch 
         return v;
     };
     const match:CaptureMatch={saved,forwarding,seen,status};
+    if(r.tweet_saved!==undefined) match.tweetSaved=bool(r.tweet_saved);
     if(r.seen_at!==undefined)match.seenAt=date(r.seen_at);
     if(r.assessment!==undefined){
         const a=obj(r.assessment), proposed=obj(a.proposed), effective=obj(a.effective);
@@ -216,6 +223,8 @@ export type Receipt = {
         retryable?: boolean;
         payload_available?: boolean;
         accepted_scope?: string;
+        tweet_status_id?:string;
+        missing_attachments?:string[];
         updated_at?: string;
         revision?: number | null;
         publication_state?: string;
@@ -337,7 +346,7 @@ export const ACQUISITIONS = ['none', 'server_if_allowed'] as const;
 export const SENSITIVITIES = ['unknown', 'restricted', 'public'] as const;
 export const CONFIDENCES = ['unassessed', 'low', 'medium', 'high'] as const;
 export const HANDLINGS = ['retain', 'stage', 'forward', 'save_and_forward'] as const;
-const X_HOSTS = ['x.com', 'www.x.com', 'twitter.com', 'www.twitter.com', 'mobile.twitter.com'];
+export const X_HOSTS = ['x.com', 'www.x.com', 'twitter.com', 'www.twitter.com', 'mobile.twitter.com'];
 export function xArticleId(raw: string): string | undefined {
     const url = new URL(raw);
     if (url.protocol === 'https:' && !url.port && !url.username && !url.password && X_HOSTS.includes(url.hostname))
@@ -434,7 +443,7 @@ export function richCapabilities(v: unknown): Capabilities {
     const principalId = safeId(o.principal_id);
     const authentication = enumValue(o.authentication,['trusted','required'] as const);
     return { version: 2, destinations, limits, dashboardPath, installationId, principalId, authentication,
-        captureTags: o.capture_tags === true, captureLookup: o.capture_lookup === true,
+        captureTags: o.capture_tags === true, captureLookup: o.capture_lookup === true, suppliedTweet:o.supplied_tweet===true,
         youtubeMonitoring: o.youtube_monitoring === true && authentication === 'trusted',
         authorMonitoring: o.author_monitoring === true && authentication === 'trusted', tweetCaptions: o.tweet_captions === true,
         xArticleCapture: o.x_article_capture === true, xArticleImages: o.x_article_images === true,
@@ -503,6 +512,10 @@ export function envelope(input: unknown, caps: Capabilities, captureId: string, 
         fail('Update the Docsrc server to capture X Articles.');
     if (monitorProfile(obs.locator) && mode !== 'bookmark' && mode !== 'paired')
         fail('Author profiles are monitored through the popup. Open an individual post or video to capture it.');
+    const post=d.suppliedTweet as FocalPost|undefined;
+    if(post && (!caps.suppliedTweet || mode!=='page'||obs.snapshot||obs.profile_hint!=='tweet'||
+        sensitivity==='public'||acquisition!=='none'||post.status_id!==obs.metadata.source_id||
+        sharesUserContext(handling))) fail('Restricted posts require an updated server and Save or Stage.');
     const hasSnapshot = !!obs.snapshot;
     if (!target.sensitivity.includes(sensitivity))
         fail('Sensitivity is not permitted.');
@@ -516,7 +529,7 @@ export function envelope(input: unknown, caps: Capabilities, captureId: string, 
         fail('This mode needs a meaningful locator.');
     if (mode === 'selection' && obs.snapshot?.scope !== 'selection')
         fail('Select nonempty text first.');
-    if ((mode === 'page' || mode === 'paired') && !hasSnapshot)
+    if ((mode === 'page' || mode === 'paired') && !hasSnapshot && !post)
         fail('No snapshot prepared.');
     if (mode === 'page' && obs.snapshot?.scope === 'content_only') fail('Page requires an observed snapshot.');
     if (mode === 'paired' && obs.snapshot?.scope !== 'content_only')
@@ -559,6 +572,11 @@ export function envelope(input: unknown, caps: Capabilities, captureId: string, 
     const content = supplied ? { text: str(obs.snapshot?.content, caps.limits.text) } : obs.snapshot ? { snapshot: { ...obs.snapshot, extractor: safeId(obs.snapshot.extractor), warnings: [...new Set([...obs.snapshot.warnings, ...obs.warnings])].slice(0,20) } } : {};
     if (!supplied && obs.snapshot && new Set([...obs.snapshot.warnings,...obs.warnings]).size > 20) fail('Too many provenance warnings.');
     const item: Record<string, unknown> = { item_id: '1', kind: 'web_capture', capture_intent: intent, acquisition_policy: acquisition, profile_hint: ['community','content'].includes(obs.profile_hint) ? 'generic' : obs.profile_hint, user_assessment: { confidence, ...(rationale ? { rationale } : {}) }, handling_intent: handling, ...(obs.locator ? { locator: obs.locator } : {}), observed_at: obs.observed_at, metadata: wireMetadata, ...content };
+    if (post) {
+        item.supplied_tweet=post;
+        item.download_attachments=bool(d.downloadAttachments);
+    }
+    if (d.reprocess && caps.suppliedTweet && obs.profile_hint==='tweet') item.reprocess=true;
     if (d.bookmarkOnSave !== undefined && bool(d.bookmarkOnSave) && handling !== 'forward') {
         if (!caps.captureBookmarkOnSave) fail('Update the Docsrc server to bookmark on Save.');
         item.bookmark_on_save = true;
@@ -640,6 +658,9 @@ export function receipt(value: unknown, destination: string, expectedId?: string
             handling_intent: enumValue(i.handling_intent, HANDLINGS),
             user_assessment: { confidence: enumValue(obj(i.assessment).confidence, CONFIDENCES) },
             coverage: nullable(i.coverage, v => safeId(v)), accepted_scope: safeId(i.accepted_scope),
+            tweet_status_id:i.tweet_status_id===undefined?undefined:str(i.tweet_status_id,25),
+            missing_attachments:i.missing_attachments===undefined?undefined:Array.isArray(i.missing_attachments)
+                ?i.missing_attachments.map(k=>enumValue(k,['photo','gif','video','unknown'] as const)):fail('Invalid attachment result.'),
             video_results: videoResults(i.video_results),
             retrieval_state: enumValue(i.retrieval_state, ['requested','complete','failed','blocked','not_requested'] as const),
             delivery_state: enumValue(i.delivery_state, ['not_released','not_configured','pending','waiting','quarantined','acknowledged','revoked','unavailable'] as const),

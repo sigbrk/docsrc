@@ -15,6 +15,7 @@ from docsrc.core.manual_media import attachment_budget
 from docsrc.core.filesystem import MAX_ARTIFACT_BYTES, MAX_PACKET_BYTES, manual_media_limits
 from docsrc.core.models import Artifact, DocumentMetadata, DocumentPacket, Provenance, DocumentIdentity, TEMPORARY_VIDEO_ROLE, sha256
 from .network import clean_url
+from .firefox_tweet import SuppliedTweet
 from .progress import report
 from .render import markdown_text
 from .tweet_fetch import (LIVE_TWEET_SETTINGS, LiveTweetFetcher, image_request_url,
@@ -120,13 +121,18 @@ def _archive_media(media: dict[str,Artifact], data: bytes, extension: str) -> st
     return "docsrc-asset:"+digest
 
 
-def tweet(locator: str, *, record: Artifact | None = None, include_thread: bool = True, media_mode: str = "all",
+def tweet(locator: str, *, supplied: SuppliedTweet | None = None, record: Artifact | None = None, include_thread: bool = True, media_mode: str = "all",
           image_max_bytes: int = MAX_ARTIFACT_BYTES, video_max_bytes: int = MAX_ARTIFACT_BYTES,
           preview: bool = False, caption_language: str | None = None,
           request_transport=None, paced_replay: bool = False,
           media_cache: TweetMediaCache | None = None, article_observations: tuple[Artifact, ...] = (),
           reply_observations: dict[str, bytes] | None = None, large_media_override: bool = False) -> DocumentPacket:
     status_id = live_status_id(locator)
+    if supplied:
+        if (include_thread or record or preview or caption_language or article_observations or reply_observations
+                or media_cache or request_transport or large_media_override or paced_replay):
+            raise ValueError("supplied posts permit only focal attachment acquisition")
+        request_transport = supplied.attachment_transport
     if large_media_override:
         image_max_bytes, packet_cap = manual_media_limits()
         video_max_bytes = image_max_bytes
@@ -144,7 +150,7 @@ def tweet(locator: str, *, record: Artifact | None = None, include_thread: bool 
         return f"![[{reference}{suffix}]]"
 
     def remote_embed(url: str, _suffix: str) -> str:
-        return remote_media_link(url,preview=preview)
+        return "" if supplied else remote_media_link(url,preview=preview)
 
     now = datetime.now(timezone.utc)
     kinds={"none":(),"images":("image",),"videos":("video",),"all":("image","video")}[media_mode]
@@ -190,13 +196,15 @@ def tweet(locator: str, *, record: Artifact | None = None, include_thread: bool 
         return acquire_article(observed)
     approved_reply = (include_thread and reply_observations is not None and observed is not None
                       and any(fetcher.parent(observed)))
-    if approved_reply:
+    if supplied:
+        data = fetcher.from_timeline(locator, supplied.node(locator), provider="firefox")
+    elif approved_reply:
         data = fetcher.from_approved_reply(locator, observed, reply_observations)
     elif observed is None or include_thread:
         data = fetcher.fetch(locator, timeline=observed if reply_observations is not None else None)
     else:
         data = fetcher.from_timeline(locator, observed)
-    if fetcher.focal is not None and focal_article_id(fetcher.focal):
+    if not supplied and fetcher.focal is not None and focal_article_id(fetcher.focal):
         return acquire_article(fetcher.focal)
     if fetcher.focal is None and focal_article_id({"text": data["tweet_text"]}):
         raise ArticleBodyUnavailable()
@@ -214,7 +222,7 @@ def tweet(locator: str, *, record: Artifact | None = None, include_thread: bool 
     author_label = author_label.encode()[:512].decode("utf-8", "ignore")
     url = f"https://x.com/{key or 'i'}/status/{status_id}"
     body = "\n\n".join(data["thread_texts"])
-    if not body.strip():
+    if not supplied and not body.strip():
         raise CoreError("tweet has no readable content or archived media")
     # Routine coverage belongs in DocumentPacket metadata, not in the post.
     lookup_failed = (not capture["thread_lookup_ok"] if approved_reply
@@ -224,9 +232,24 @@ def tweet(locator: str, *, record: Artifact | None = None, include_thread: bool 
         body += "\n\n> Partial capture. Thread lookup failed."
     if capture["provider"] == "oembed":
         body = markdown_text(body) + "\n\n> Partial capture: oEmbed may omit media or truncate text."
+    if supplied:
+        from docsrc.core.commands import IntakeBlocked
+        if not supplied.text.strip() and not media:
+            raise IntakeBlocked("No usable post text or media. Open the post, enable attachments and retry.")
+        downloaded = {m["url"]:m["local_path"] for m in capture["media"] if m.get("local_path")}
+        # Keep locators only in the private capture observation. Never publish
+        # a failed attachment as a link or retain a transport diagnostic.
+        capture["media"] = [{"kind":a.kind, **({"alt":a.alt} if a.alt else {}),
+                             **({"local_path":downloaded[a.url]} if a.url in downloaded else
+                                {"error":"unavailable" if not a.url or kinds else "not requested"})}
+                            for a in supplied.attachments]
+        missing = [m["kind"] for m in capture["media"] if "error" in m]
+        body = body.rstrip()
+        if missing:
+            body += f"\n\n> Missing attachments ({len(missing)}): " + ", ".join(missing) + "."
     if any(m.get("skipped") for m in capture["media"]):
         body += "\n\n> Some media retained as links according to download policy."
-    if any(m.get("error") for m in capture["media"]):
+    if not supplied and any(m.get("error") for m in capture["media"]):
         body += "\n\n> Media archive incomplete. Available attachments are retained."
     if not body.strip():
         raise CoreError("tweet has no readable content or archived media")
@@ -308,7 +331,7 @@ def tweet(locator: str, *, record: Artifact | None = None, include_thread: bool 
                           DocumentMetadata("Tweet by " + author_label, source_url=url,
                                            authors=(author_label,), published_at=data.get("tweet_date_iso")),
                           body.encode(), tuple(assets), "partial",
-                          Provenance("native-tweet-fetch", now, capture["provider"]))
+                          Provenance("firefox-tweet" if supplied else "native-tweet-fetch", now, capture["provider"]))
 
 
 def temporary_transcribed_videos(packet: DocumentPacket) -> DocumentPacket:

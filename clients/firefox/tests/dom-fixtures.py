@@ -152,5 +152,31 @@ with sync_playwright() as pw:
     assert result['xArticle']=='open_required' and 'error' in result and 'text' not in result;count+=1
     page.set_content((fixtures/'video.html').read_text());r=run('auto','youtube','abcdefghijk');assert 'text' not in r and r['author']=='Example channel';assert 'error' in run('page','youtube','abcdefghijk');count+=1
     page.set_content('<main><input type="password"></main>');r=run('auto',allow_private=False);assert 'error' in r and r['privateSignals'] and 'text' not in r;count+=1
+    page.goto("https://x.com/example/status/42")
+    page.set_content("""<article data-testid="tweet">
+        <a href="/example/status/42"><time datetime="2025-01-01T00:00:00Z">today</time></a>
+        <div data-testid="User-Name"><a href="/example"><span>Writer</span></a></div>
+        <img src="/avatar">
+        <div data-testid="tweetPhoto"><img alt="one" src="https://pbs.twimg.com/media/first?format=jpg&amp;name=small"></div>
+        <div data-testid="tweetPhoto"><img alt="two" src="https://pbs.twimg.com/media/second.jpg"></div>
+        <div data-testid="quoteTweet"><div data-testid="tweetPhoto"><img src="/not-owned"></div></div>
+        <div data-testid="card.wrapper"><div data-testid="tweetPhoto"><img src="/card"></div></div>
+        <div data-testid="videoPlayer"><video src="blob:https://x.com/local" poster="https://pbs.twimg.com/media/poster.jpg"></video></div>
+        <video preload="none" src="https://video.twimg.com/tweet_video/ok.mp4"></video>
+        </article><article data-testid="tweet"><div data-testid="tweetPhoto"><img src="/other"></div></article>""")
+    post=run('batch','tweet','42')['batchPost']
+    assert post['privacy']=='uncertain' and not post['text'] and post['display_name']=='Writer'
+    photos=post['attachments']
+    assert [a['kind'] for a in photos]==['photo','photo','video','gif']
+    assert photos[0]['url'].endswith('?format=jpg&name=small') and photos[1]['alt']=='two'
+    assert not photos[2].get('url') and photos[3]['url'].endswith('ok.mp4')
+    count+=1
+    page.evaluate("""() => document.querySelector('article').insertAdjacentHTML('beforeend',
+        '<div data-testid="tweetText">Something longer</div>')""")
+    assert 'error' in run('batch','tweet','42',limit=3)
+    page.evaluate("""() => document.querySelector('article').insertAdjacentHTML('beforeend',
+        '<a data-testid="tweet-text-show-more-link">Show more</a>')""")
+    assert 'Expand' in run('batch','tweet','42')['error']
+    count+=1
     browser.close()
 print(f'{count} offline DOM fixture checks passed in Chromium (not Firefox).')

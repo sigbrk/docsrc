@@ -1,3 +1,4 @@
+import {setupBatch,reviewing,confirmPosts} from './batch-popup.js';
 import { videoSteps } from './video-results.js';
 import { CAPTURE_PHASES, type CapturePhase } from './api.js';
 import { type CaptureMatch, type Mode, type Observation, type Sensitivity, type Target, type Handling, HANDLINGS, locator, recognize, retrievalAvailable, sharesUserContext } from './contracts.js';
@@ -477,8 +478,8 @@ function updateConstraints() {
         (mode==='url'||mode==='auto'&&!target.selectionAvailable) && retrievalAvailable(cap,url)
         ? recognize(locator(url)).profile : undefined;
     const canRetrieveTweet=retrievalProfile==='tweet'&&!!cap?.mechanisms?.includes('public_focal_post');
-    hide('tweetMediaOption',!canRetrieveTweet);
-    field('tweetMedia').disabled=!canRetrieveTweet;
+    hide('tweetMediaOption',!canRetrieveTweet&&!reviewing());
+    field('tweetMedia').disabled=!canRetrieveTweet&&!reviewing();
     const canRetrieveYoutube=retrievalProfile==='youtube'&&!!cap?.mechanisms?.includes('public_caption_track');
     const largeMedia = field('largeMediaOverride');
     const canOverride=!!state.capabilities?.captureLargeMedia &&
@@ -498,7 +499,7 @@ function updateConstraints() {
             : ' Tries captions first, then local Whisper if no track matches.'));
     }
     text('tweetCaptionHint',largeMedia.checked?'Leave blank to look for English captions.':'Leave blank to skip captions.');
-    const canRequestCaptions=canRetrieveTweet&&field('tweetMedia').checked&&!!state.capabilities?.tweetCaptions;
+    const canRequestCaptions=(canRetrieveTweet||reviewing())&&field('tweetMedia').checked&&!!state.capabilities?.tweetCaptions;
     hide('tweetCaptions', !canRequestCaptions);
     field('tweetCaptionLanguage').disabled = !canRequestCaptions;
     const pageTitle=target.title || (target.linkTarget ? 'Selected link' : 'Capture input');
@@ -512,6 +513,11 @@ function updateConstraints() {
         automaticProfile==='tweet'?'X post and available thread':automaticProfile==='youtube'?'YouTube transcript':
         automaticProfile==='pdf'?'Retrieve PDF':'Visible page text');
     syncCaptureLookup(mode);
+    if(reviewing()){
+        text('submit','Save posts');
+        text('stageSubmit','Stage posts');
+        $<HTMLButtonElement>('stageSubmit').disabled=checkingConnection||!cap?.handling.includes('stage');
+    }
 }
 field('url').addEventListener('input',()=>{
     const language=field('tweetCaptionLanguage');
@@ -543,7 +549,7 @@ function renderCaptureLookup() {
     text('captureScores',assessment?[new Date(assessment.at).toLocaleString(),...assessment.lines].join('\n'):'');
     text('captureRationale',assessment?.rationale||'');
     hide('captureRationale',!assessment?.rationale);
-    if(!busy){
+    if(!busy&&!reviewing()){
         $<HTMLButtonElement>('stageSubmit').disabled=checkingConnection||restoringDraft||!targetReady||!!match?.saved||!state.viewBinding||
             !state.capabilities?.destinations.find(d=>d.id===choice('destination'))?.handling.includes('stage');
         $('stageSubmit').title=match?.saved?'This item is already in the Library.':'';
@@ -588,6 +594,16 @@ async function submitCapture(handling:Handling) {
     const caps = state.capabilities;
     if (checkingConnection) throw Error('Wait for the server compatibility check.');
     if (!caps || !state.connected || !state.viewBinding) throw Error('Select a server and collection first.');
+    if(reviewing()){
+        if(handling==='retain'||handling==='stage'){
+            await confirmPosts(handling);
+            await forgetDraft();
+            for(const id of ['tags','note'])field(id).value='';
+            field('bookmarkOnSave').checked=false;
+            field('largeMediaOverride').checked=false;
+        }
+        return;
+    }
     stopConnectionCheck();
     busy = true;
     $('captureActions').inert = true;
@@ -753,5 +769,6 @@ async function init() {
         notice(failure('Read capture target',target.error,target.title||'Current tab','Reopen the add-on on the intended page or enter a URL.'),true);
     await connection;
     refreshRecentOnOpen();
+    await setupBatch(!context&&target.observation?.profile_hint==='tweet'&&!target.xArticle,updateConstraints);
 }
 void init().catch(e=>notice(failure('Open capture popup',e,undefined,'Reopen the Docsrc add-on.'),true));

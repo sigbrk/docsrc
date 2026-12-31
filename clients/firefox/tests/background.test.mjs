@@ -648,3 +648,116 @@ test('Slow popup searches leave state and submission available and preserve newe
  assert.equal((await checking).options.destination,'finance');
  await clean();
 });
+
+test('Batch scopes exclude private tabs and profiles, keep duplicate associations',async()=>{
+ const query=browser.tabs.query, calls=[];
+ const tabs=['fixture/status/42','i/web/status/42','home','author','user/status/45','x/status/46'].map((path,id)=>({
+   id,windowId:8,cookieStoreId:'firefox-default',incognito:id===4,url:'https://x.com/'+path}));
+ try {
+  browser.tabs.query=async q=>{calls.push(q);return q.active?[tabs[0]]:q.highlighted?tabs.slice(0,2):tabs;};
+  const counts=await msg('batchCounts');
+  assert.deepEqual(counts,{selected:2,all:3});
+  assert.ok(calls.some(q=>q.windowId===8&&q.highlighted));
+ } finally {browser.tabs.query=query;}
+});
+
+test('Batch preserves container bindings, deduplicates, reconciles a lost reply and closes only matching saves',async t=>{
+ await clean();
+ const m=await fixture(t,{trusted:true,collections:['biology','finance']});
+ m.controls.compatibility.supplied_tweet=true;
+ const original={...browser.tabs};
+ t.after(()=>{browser.tabs=original;});
+ const tabs=[1,2,3,4].map(id=>({id,windowId:1,cookieStoreId:id===3?'work':'personal',
+   url:'https://x.com/example/status/'+(id===4?'44':'42')}));
+ const removed=[];
+ browser.tabs.query=async q=>q.active?[activeTab]:tabs;
+ browser.tabs.get=async id=>tabs.find(t=>t.id===id);
+ browser.tabs.remove=async id=>removed.push(id);
+ activeTab=tabs[2];
+ const finance=await select(await connect(m,'Home'),'finance');
+ await msg('mapContainer',{route:await msg('openRoute'),profileId:finance.activeProfile,viewBinding:finance.viewBinding});
+ await select(finance,'biology');
+ activeTab=tabs[0];
+ browser.scripting={executeScript:async ({args:[url,,,status_id]})=>[{frameId:0,result:{url,observed_at:new Date().toISOString(),
+    batchPost:{status_id,handle:'example',privacy:status_id==='44'?'uncertain':'protected',published_at:'2025-01-01T12:00:00Z',
+      text:'Synthetic',attachments:[]}}}]};
+ const route=await msg('openRoute');
+ const preview=await msg('batchPreview',{route,selected:false});
+ assert.deepEqual(preview.rows.map(r=>[r.tabs.length,r.route.destination]),[[2,'biology'],[1,'finance'],[1,'biology']]);
+ async function settled(){
+  for(let i=0;i<200;i++){
+   const {batch,running}=await msg('batchStatus');
+   if(!running)return batch.rows;
+   await delay(10);
+  }
+  assert.fail('batch timed out');
+ }
+ m.controls.loseNext=true;
+ await msg('batchStart',{route,id:preview.id,choices:['restricted','restricted','public'],
+   options:{handling:'retain',note:'',tags:[],media:true,captions:'',large:false,bookmark:false,reprocess:false}});
+ const rows=await settled();
+ assert.equal(m.requests.length,3,JSON.stringify(rows));
+ const captures=m.requests.map(r=>JSON.parse(r.body));
+ assert.deepEqual(captures.map(c=>c.sensitivity),['restricted','restricted','public']);
+ assert.deepEqual(captures.map(c=>c.requested_destination),['biology','finance','biology']);
+ assert.equal(captures[0].items[0].download_attachments,true);
+ assert.equal(captures[2].items[0].acquisition_policy,'server_if_allowed');
+ assert.ok(captures.every(c=>!c.items[0].snapshot&&!c.items[0].tweet_snapshot_fallback));
+ assert.equal(rows[0].state,'pending');
+ const key=captures[0].capture_id;
+ assert.equal(savedPending(key).body,m.requests[0].body);
+ Object.assign(m.records.get(key).receipt.items[0],{processing_state:'registered',reference_state:'saved',coverage:'partial',
+    source_version_id:crypto.randomUUID(),native_commit_verified:true,accepted_scope:'supplied_tweet',tweet_status_id:'42',missing_attachments:[]});
+ await msg('batchRetry');
+ assert.deepEqual((await settled()).map(r=>r.state),['saved','unverified','unverified']);
+ assert.equal(m.requests.length,3);
+ tabs[1].cookieStoreId='work';
+ await msg('batchClose');
+ assert.deepEqual(removed,[1]);
+ await session.clear();
+ await assert.rejects(msg('batchClose'),/restarted/);
+ await clean();
+});
+
+test('A restarted background reconciles lost receipts without inspecting recycled tabs or resending',async t=>{
+ await clean();
+ const m=await fixture(t,{trusted:true,collections:['biology']});
+ m.controls.compatibility.supplied_tweet=true;
+ const original={...browser.tabs};
+ t.after(()=>{browser.tabs=original;});
+ const tabs=[42,43].map(id=>({id,windowId:1,cookieStoreId:'personal',url:'https://x.com/example/status/'+id}));
+ browser.tabs.query=async q=>q.active?[tabs[0]]:tabs;
+ browser.tabs.get=async id=>tabs.find(tab=>tab.id===id);
+ browser.scripting={executeScript:async ({args:[url,,,status_id]})=>[{frameId:0,result:{url,observed_at:new Date().toISOString(),
+    batchPost:{status_id,handle:'example',privacy:'protected',published_at:'2025-01-01T12:00:00Z',
+      text:'Synthetic',attachments:[]}}}]};
+ await connect(m,'Home');
+ const route=await msg('openRoute');
+ const preview=await msg('batchPreview',{route,selected:true});
+ m.controls.loseNext=true;
+ tabs[1].url='https://example.org/changed';
+ await msg('batchStart',{route,id:preview.id,choices:['restricted','restricted'],
+   options:{handling:'retain',note:'',tags:[],media:true,captions:'',large:false,bookmark:false,reprocess:false}});
+ async function settled(){
+  for(let i=0;i<200;i++){
+   await delay(10);
+   const {batch,running}=await msg('batchStatus');
+   if(!running)return batch.rows;
+  }
+  assert.fail('batch timed out');
+ }
+ assert.deepEqual((await settled()).map(r=>r.state),['pending','failed']);
+ const id=JSON.parse(m.requests[0].body).capture_id;
+ Object.assign(m.records.get(id).receipt.items[0],{processing_state:'registered',reference_state:'partially_saved',coverage:'partial',
+  source_version_id:crypto.randomUUID(),native_commit_verified:true,accepted_scope:'supplied_tweet',tweet_status_id:'42',missing_attachments:['video']});
+ await session.clear();
+ await import('../dist/js/background.js?batch-restart');
+ assert.deepEqual((await settled()).map(r=>r.state),['partial','failed']);
+ assert.equal(savedPending(id),undefined);
+ assert.equal(m.requests.length,1);
+ assert.equal(m.statusRequests.length,1);
+ await msg('batchRetry');
+ assert.ok((await settled()).every(r=>/restarted/.test(r.message)));
+ assert.equal(m.requests.length,1);
+ await clean();
+});

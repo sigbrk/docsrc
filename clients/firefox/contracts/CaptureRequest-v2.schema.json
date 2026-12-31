@@ -1,5 +1,120 @@
 {
   "$defs": {
+    "SuppliedTweet": {
+      "additionalProperties": false,
+      "properties": {
+        "status_id": {
+          "pattern": "^[0-9]{1,25}$",
+          "title": "Status Id",
+          "type": "string"
+        },
+        "handle": {
+          "pattern": "^[A-Za-z0-9_]{1,15}$",
+          "title": "Handle",
+          "type": "string"
+        },
+        "display_name": {
+          "anyOf": [
+            {
+              "maxLength": 512,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Display Name"
+        },
+        "published_at": {
+          "maxLength": 80,
+          "title": "Published At",
+          "type": "string"
+        },
+        "text": {
+          "maxLength": 1048576,
+          "title": "Text",
+          "type": "string"
+        },
+        "privacy": {
+          "enum": [
+            "protected",
+            "uncertain"
+          ],
+          "title": "Privacy",
+          "type": "string"
+        },
+        "attachments": {
+          "items": {
+            "$ref": "#/$defs/Attachment"
+          },
+          "maxItems": 4,
+          "title": "Attachments",
+          "type": "array"
+        }
+      },
+      "required": [
+        "status_id",
+        "handle",
+        "published_at",
+        "text",
+        "privacy",
+        "attachments"
+      ],
+      "title": "SuppliedTweet",
+      "type": "object"
+    },
+    "Attachment": {
+      "additionalProperties": false,
+      "properties": {
+        "status_id": {
+          "pattern": "^[0-9]{1,25}$",
+          "title": "Status Id",
+          "type": "string"
+        },
+        "kind": {
+          "enum": [
+            "photo",
+            "video",
+            "gif"
+          ],
+          "title": "Kind",
+          "type": "string"
+        },
+        "url": {
+          "anyOf": [
+            {
+              "maxLength": 2048,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Url"
+        },
+        "alt": {
+          "anyOf": [
+            {
+              "maxLength": 2048,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Alt"
+        }
+      },
+      "required": [
+        "status_id",
+        "kind"
+      ],
+      "title": "Attachment",
+      "type": "object"
+    },
     "Assessment": {
       "additionalProperties": false,
       "properties": {
@@ -82,6 +197,27 @@
     "Item": {
       "additionalProperties": false,
       "properties": {
+        "supplied_tweet": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SuppliedTweet"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "reprocess": {
+          "default": false,
+          "title": "Reprocess",
+          "type": "boolean"
+        },
+        "download_attachments": {
+          "default": false,
+          "title": "Download Attachments",
+          "type": "boolean"
+        },
         "item_id": {
           "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.:-]{0,127}$",
           "title": "Item Id",
@@ -228,6 +364,10 @@
           ],
           "default": null,
           "title": "Profile Hint"
+        },
+        "large_media_override": {
+          "type": "boolean",
+          "default": false
         },
         "tweet_caption_language": {
           "anyOf": [

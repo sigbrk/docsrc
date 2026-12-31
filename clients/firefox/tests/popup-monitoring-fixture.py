@@ -110,7 +110,7 @@ with sync_playwright() as pw:
     assert page.locator("#sourcePaths,#confidence,#rationale").count()==0
     assert page.locator("#sourcePanel").inner_text().count("@Example")==1
     assert page.locator("#sourcePanel").inner_text().count("https://x.com/Example")==1
-    assert sorted(m["type"] for m in messages)==["inspectAuthor","openRoute","popupState","refreshConnection","target"]
+    assert sorted(m["type"] for m in messages)==["batchStatus","inspectAuthor","openRoute","popupState","refreshConnection","target"]
     if os.environ.get("DOCSRC_POPUP_SCREENSHOT"):
         page.screenshot(path=os.environ["DOCSRC_POPUP_SCREENSHOT"],full_page=True)
     expect(page.locator(".monitor-criteria")).to_be_hidden()

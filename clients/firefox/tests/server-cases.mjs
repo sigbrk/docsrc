@@ -6,7 +6,7 @@ import { contentObservation, locatorObservation } from '../dist/js/extraction.js
 import { outcome } from '../dist/js/receipt-status.js';
 const capabilities=JSON.parse(readFileSync(process.argv[2],'utf8'));
 const partial=JSON.parse(readFileSync(process.argv[3],'utf8'));
-const caps=richCapabilities(capabilities), destination='fixture.reference';
+const caps=richCapabilities({...capabilities,supplied_tweet:true}), destination='fixture.reference';
 const time='2026-12-06T12:00:00Z', key='12345678-1234-4123-8123-123456789abc';
 const obs=(url)=>({...locatorObservation(url,'Fixture'),observed_at:time});
 const snap=(url,scope,content)=>({...obs(url),snapshot:{scope,format:'text',content,extractor:'fixture',extractor_version:'1',truncated:false,warnings:[]}});
@@ -17,6 +17,9 @@ const cases={
  'article-hybrid':draft({mode:'auto',observation:{...snap('https://example.org/article','article_extract','Observed article'),profile_hint:'article',warnings:['media_not_archived']}}),
  'selection':draft({mode:'selection',acquisition:'none',observation:snap('https://example.org/article','selection','  Exact selection 😀\n')}),
  'tweet':draft({mode:'page',acquisition:'none',observation:snap('https://x.com/fixture/status/42','visible_post','Focal post only')}),
+ 'supplied-tweet':draft({mode:'page',acquisition:'none',sensitivity:'restricted',downloadAttachments:true,
+  observation:obs('https://x.com/fixture/status/42'),suppliedTweet:{status_id:'42',handle:'fixture',text:'Evidence',
+  published_at:time,attachments:[],privacy:'protected'}}),
  'tweet-with-captions':draft({mode:'auto',observation:obs('https://x.com/fixture/status/42'),tweetCaptionLanguage:'en'}),
  'youtube':draft({mode:'auto',observation:obs('https://www.youtube.com/watch?v=abcdefghijk')}),
  'pdf':draft({mode:'auto',observation:obs('https://example.org/fixture.pdf')}),

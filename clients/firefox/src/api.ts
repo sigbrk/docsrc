@@ -20,6 +20,7 @@ export const CAPTURE_RETRY_ERRORS=new Map([
     ['staging_capacity_exceeded',422],['waiting_capacity_exceeded',429],['capture_source_unavailable',422],
 ]);
 // Give media acquisition time to settle before offering receipt reconciliation.
+export const LOOKUP_WAIT_MS=4000;
 const MEDIA_CAPTURE_WAIT_MS = 120_000;
 export const CAPTURE_PHASES = {
     preparing: 'Preparing capture on Docsrc…',
@@ -41,7 +42,7 @@ function isCapturePhase(value: unknown): value is CapturePhase {
     return typeof value==='string'&&Object.hasOwn(CAPTURE_PHASES,value);
 }
 export async function request(options: Options, token: string, path: string, body?: string, binding?: string,
-                              timeout = path === ROUTES.captureLookup ? 4000 : path === YOUTUBE_MONITORING ? MEDIA_CAPTURE_WAIT_MS : 20000,
+                              timeout = path === ROUTES.captureLookup ? LOOKUP_WAIT_MS : path === YOUTUBE_MONITORING ? MEDIA_CAPTURE_WAIT_MS : 20000,
                               timing?: { active?: () => boolean; signal?: AbortSignal; captureRevision?: number }): Promise<{
     status: number;
     data: unknown;
@@ -158,7 +159,7 @@ export async function send(options: Options, token: string, body: string, dest: 
     const archivesArticleImages = item?.snapshot?.extractor === 'x_article_dom' && item.acquisition_policy === 'server_if_allowed';
     const retrievesYoutube = item?.profile_hint === 'youtube' && item.acquisition_policy === 'server_if_allowed';
     const r = await request(options, token, ROUTES.captures, body, undefined,
-        archivesArticleImages || retrievesYoutube || item?.tweet_caption_language || item?.large_media_override ? MEDIA_CAPTURE_WAIT_MS : undefined, {active,captureRevision});
+        archivesArticleImages || item?.download_attachments || retrievesYoutube || item?.tweet_caption_language || item?.large_media_override ? MEDIA_CAPTURE_WAIT_MS : undefined, {active,captureRevision});
     if (r.status !== 202) throw new ApiError('No durable HTTP 202 receipt; reconcile before retry.');
     return receipt(r.data,dest,id,id);
 }

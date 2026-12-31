@@ -525,7 +525,7 @@ class LiveTweetFetcher:
                     author_screen_name=twitter_key_from_url(author_url), tweet_text=text, thread_texts=[text],
                     tweet_date=date, tweet_date_iso=iso)
 
-    def from_timeline(self, url, focal: dict):
+    def from_timeline(self, url, focal: dict, *, provider="fxtwitter-timeline"):
         sid=live_status_id(url)
         if live_node_id(focal)!=sid:
             raise ValueError("timeline record does not match requested status")
@@ -534,7 +534,7 @@ class LiveTweetFetcher:
         if not result.get("tweet_text") and not self.media and not any(result.get("thread_texts") or []):
             raise ValueError("timeline record has neither tweet text nor media")
         result["capture"]=dict(schema_version=1,fetched_at=self.clock(),requested_url=url,
-            provider="fxtwitter-timeline",responses=self.responses,media=self.media,media_inventory="available")
+            provider=provider,responses=self.responses,media=self.media,media_inventory="available")
         return result
 
     def fetch(self, url, *, timeline=None):

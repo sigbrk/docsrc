@@ -32,6 +32,8 @@ from docsrc.acquisition.transcripts import TranscriptionFailure
 from docsrc.acquisition.supplied import TWEET_FALLBACK_PRODUCER, TWEET_FALLBACK_ROLE, snapshot_packet
 from docsrc.acquisition.tweet_identity import live_status_id
 from docsrc.acquisition.tweet_fetch import TweetUnavailable
+from docsrc.acquisition.firefox_tweet import SuppliedTweet
+from docsrc.acquisition.tweet import tweet
 from docsrc.acquisition.x_article import (ArticleBodyUnavailable, EXTRACTOR as X_ARTICLE_EXTRACTOR, MAX_BROWSER_IMAGES,
     article_id as x_article_id, render as render_x_article)
 from docsrc.acquisition.media_native import YouTubeAcquisitionError, video_id
@@ -122,6 +124,9 @@ class Item(Strict):
     capture_intent: Literal["auto","link_only","url_only","bookmark","page","selection","content_only"] | None=None
     acquisition_policy: Literal["none","server_if_allowed"] | None=None
     profile_hint: Literal["article","tweet","youtube","pdf","generic"] | None=None
+    supplied_tweet: SuppliedTweet | None=None
+    download_attachments: bool=False
+    reprocess: bool=False
     tweet_snapshot_fallback: bool=False
     tweet_caption_language: str | None=Field(default=None,max_length=32)
     youtube_audio_fallback: bool=False
@@ -222,6 +227,11 @@ def capture_lookup(library: Library, actor: Actor, collection: str, locator: str
     result = {"collection":collection,"saved":bool(row["saved"]),
               "forwarding":("none","waiting","queued","forwarded")[row["delivery"] or 0],
               "seen":bool(row["saved"] or row["delivery"] is not None)}
+    for identity in identities:
+        if row["saved"] and identity.namespace == "tweet_status":
+            result["tweet_saved"] = bool(library.db.execute("""SELECT 1 FROM documents
+                WHERE collection=? AND namespace='tweet_status' AND external_id=?
+                AND visibility='active' AND current_version_id IS NOT NULL""",(collection,identity.external_id)).fetchone())
     if not (actor.can_review or trusted_capture):
         if not result["seen"]:
             result["seen"] = library.db.execute("""SELECT 1 FROM capture_seen
@@ -361,7 +371,7 @@ def capabilities(actor: Actor, *, capture_only: bool, names: dict[str, str] | No
             "capture_bookmark_on_save":True,"capture_progress":True,
             "capture_large_media":actor.can_save,
             **({"manual_media_limits":manual_media().effective()} if actor.can_save else {}),
-            "capture_lookup":True,"tweet_preview":True,"tweet_captions":True,
+            "supplied_tweet":True,"capture_lookup":True,"tweet_preview":True,"tweet_captions":True,
             "x_article_capture":True,"x_article_images":True,
             "youtube_audio_fallback":True,"tweet_snapshot_fallback":True,
             "assessment":"SourceAssessment/v1","dashboard_path":"/",
@@ -387,7 +397,7 @@ def _packet(item: Item, locator: str | None, scope: str, tags: tuple[str,...],
                    Provenance("browser-supplied",observed,"unverified supplied representation")),observation_assets=(provenance,))
 
 
-def _prepare(capture: Capture,actor: Actor, *, received_at: str) -> tuple[IntakeRequest,dict]:
+def _prepare(capture: Capture,actor: Actor, *, received_at: str) -> tuple[IntakeRequest | None,dict]:
     collection=capture.requested_destination
     _validate_destination(actor,collection)
     capture_id=_uuid(capture.capture_id)
@@ -422,6 +432,24 @@ def _prepare(capture: Capture,actor: Actor, *, received_at: str) -> tuple[Intake
             matched=item.profile_hint=="tweet" and status_id is not None and item.metadata.get("status_id")==status_id
         if not matched or item.snapshot.scope!="article_extract" or item.snapshot.format!="markdown":
             raise ValueError("X Article capture requires a matched X locator and article snapshot")
+    post = item.supplied_tweet
+    if post:
+        if (capture.sensitivity == "public" or post.privacy == "protected" and capture.sensitivity != "restricted"
+                or not locator or item.profile_hint != "tweet" or not item.observed_at or not item.observed_at.strip()
+                or item.acquisition_policy != "none" or item.capture_intent != "page"
+                or item.handling_intent not in {"retain","stage"} or item.text is not None or item.snapshot
+                or item.x_article_images or item.large_media_override or item.tweet_snapshot_fallback
+                or item.tweet_caption_language is not None or item.youtube_audio_fallback
+                or item.metadata.keys() - {"status_id"}):
+            raise ValueError("supplied tweet requires restricted focal capture without retrieval")
+        actor.require(collection, save=item.handling_intent=="retain")
+        if item.handling_intent=="stage" and not actor.can_stage:
+            raise AuthorizationError("staging not authorized")
+        # A fast client clock may not authorize a future publication date.
+        post.validate_focal(locator, min(observed, _timestamp(received_at)))
+    elif item.download_attachments or item.reprocess and (item.profile_hint!="tweet" or capture.sensitivity!="public"
+            or item.acquisition_policy!="server_if_allowed" or item.tweet_snapshot_fallback):
+        raise ValueError("invalid tweet authorization")
     if item.text is not None and item.snapshot is not None:
         raise ValueError("select one supplied representation")
     has_content=item.text is not None or item.snapshot is not None
@@ -441,7 +469,7 @@ def _prepare(capture: Capture,actor: Actor, *, received_at: str) -> tuple[Intake
         raise ValueError("URL-only requests retrieval")
     if intent=="content_only" and (locator or retrieval or item.text is None):
         raise ValueError("content-only requires standalone supplied text")
-    if intent in {"page","selection"} and (not locator or item.snapshot is None):
+    if intent in {"page","selection"} and (not locator or item.snapshot is None and not post):
         raise ValueError("page or selection requires a supplied snapshot and locator")
     if not locator and not has_content:
         raise ValueError("capture requires URL or supplied text")
@@ -470,17 +498,33 @@ def _prepare(capture: Capture,actor: Actor, *, received_at: str) -> tuple[Intake
         raise ValueError("unknown or restricted capture requires an explicit intent")
     if intent=="auto" and not has_content and not retrieval:
         raise ValueError("auto capture needs content or authorized retrieval")
-    scope=item.snapshot.scope if item.snapshot else "supplied_text" if has_content else "retrieved" if retrieval else "bookmark"
+    scope="supplied_tweet" if post else item.snapshot.scope if item.snapshot else "supplied_text" if has_content else "retrieved" if retrieval else "bookmark"
     tags=tuple(context.tags)
     evidence={"source_channel":capture.source_channel,"observed_at":observed.isoformat(),
               "scope":scope,"metadata":item.metadata,"sensitivity":capture.sensitivity}
+    if post:
+        evidence.update(supplied_tweet=post.model_dump(), download_attachments=item.download_attachments,
+                        reprocess=item.reprocess)
     if locator:
         evidence["locator"]=locator
     if item.snapshot:
         evidence["snapshot"]={k:v for k,v in item.snapshot.model_dump().items() if k!="content"}
     artifact=Artifact("capture_observation","capture.json","application/json",json.dumps(evidence,ensure_ascii=True,sort_keys=True).encode())
     admission=AdmissionPolicy.STAGE if item.handling_intent=="stage" else AdmissionPolicy.AUTO_SAVE
-    if x_article:
+    if post:
+        # Defer rendering until the exact request has been reserved and any
+        # prior receipt reconciled. Attachment I/O runs off the writer.
+        def render_post() -> IntakeRequest:
+            limits = AcquisitionRequest(locator)
+            packet = tweet(locator, supplied=post, include_thread=False,
+                           media_mode="all" if item.download_attachments else "none",
+                           image_max_bytes=limits.tweet_image_max_bytes, video_max_bytes=limits.tweet_video_max_bytes)
+            packet = replace(packet, metadata=replace(packet.metadata, tags=tags),
+                             observation_assets=(artifact, BOOKMARK_ON_SAVE) if item.bookmark_on_save else (artifact,),
+                             provenance=replace(packet.provenance, observed_at=observed))
+            return IntakeRequest("capture-"+capture_id,collection,admission,packet)
+        value=None
+    elif x_article:
         packet=_packet(item,locator,scope,tags,observed,artifact)
         value=render_x_article(replace(packet,provenance=replace(packet.provenance,producer="browser-x-article")))
     elif retrieval:
@@ -495,7 +539,7 @@ def _prepare(capture: Capture,actor: Actor, *, received_at: str) -> tuple[Intake
         # skipped or unavailable in a previously cached rendition.
         media_save=item.handling_intent in {"retain","save_and_forward"} and item.metadata.get("tweet_media")=="all"
         value=AcquisitionRequest(locator,profile="auto",tags=tags,observation_assets=tuple(extras),
-                                 reprocess=media_save or item.large_media_override,tweet_media=tweet_media,
+                                 reprocess=item.reprocess or media_save or item.large_media_override,tweet_media=tweet_media,
                                  tweet_caption_language=None if tweet_media=="none" else item.tweet_caption_language or (
                                      "en" if item.large_media_override and item.profile_hint=="tweet" else None),
                                  youtube_audio_fallback=item.youtube_audio_fallback or (
@@ -511,10 +555,10 @@ def _prepare(capture: Capture,actor: Actor, *, received_at: str) -> tuple[Intake
     else:
         value=AcquisitionRequest(locator,profile="bookmark",tags=tags,observation_assets=(artifact,))
         validate_request(value)
-    if item.bookmark_on_save and item.handling_intent!="forward":
+    if not post and item.bookmark_on_save and item.handling_intent!="forward":
         value=replace(value, observation_assets=(*value.observation_assets, BOOKMARK_ON_SAVE))
-    request=IntakeRequest("capture-"+capture_id,collection,admission,value)
-    return request,{"capture_id":capture_id,"client_item_id":item.item_id,"handling":item.handling_intent,
+    request=None if post else IntakeRequest("capture-"+capture_id,collection,admission,value)
+    return request,{"render_post":render_post if post else None,"capture_id":capture_id,"client_item_id":item.item_id,"handling":item.handling_intent,
                     "scope":"retrieved" if item.tweet_snapshot_fallback else scope,
                     "retrieval":retrieval and not x_article,"confidence":assessment.confidence,
                     "x_article":x_article,"archive_article_images":x_article and retrieval,
@@ -584,6 +628,15 @@ def _caption_results(result: dict, raw: bytes) -> None:
         videos.append(entry)
     if videos:
         result["video_results"] = videos
+
+
+def _tweet_result(result: dict, raw: bytes) -> None:
+    record = json.loads(raw)
+    result["missing_attachments"] = [
+        m.get("kind") or ("photo" if m.get("url","").startswith("https://pbs.twimg.com/") else "video")
+        for m in record.get("media",[]) if m.get("error") or m.get("skipped")]
+    if record.get("provider") == "oembed" or record.get("media_inventory") == "unknown":
+        result["missing_attachments"].append("unknown")
 
 
 def _version_captions(library: Library, result: dict, version: str) -> None:
@@ -671,7 +724,11 @@ def capture_status(library: Library,actor: Actor,capture_id: str,collection: str
                         if plan["kind"]=="packets":
                             for item in plan["packets"]:
                                 packet=decode_packet(directory,item)
+                                if packet.identity.namespace=="tweet_status":
+                                    result["tweet_status_id"]=packet.identity.external_id
                                 for asset in packet.assets:
+                                    if packet.identity.namespace=="tweet_status" and (asset.role,asset.name)==("provenance","observation.json"):
+                                        _tweet_result(result,asset.data)
                                     if asset.role == "provenance" and asset.name == "x-caption-info.json":
                                         _caption_results(result, asset.data)
                                 if packet.provenance.producer==TWEET_FALLBACK_PRODUCER:
@@ -683,13 +740,13 @@ def capture_status(library: Library,actor: Actor,capture_id: str,collection: str
                                       payload_available=False,retention="unavailable")
                 receipt_args=None
         if receipt_args:
-            records=db.execute("""SELECT r.id,r.status,v.id AS version_id,v.coverage,s.visibility,o.producer
+            records=db.execute("""SELECT r.id,r.status,v.id AS version_id,v.coverage,s.visibility,s.namespace,s.external_id,o.producer
                 FROM requests r JOIN versions v ON v.id=r.version_id JOIN documents s ON s.id=v.document_id
                 LEFT JOIN observations o ON (o.actor,o.collection,o.request_id)=(r.actor,r.collection,r.id)
                 WHERE r.actor=? AND r.collection=? AND r.id=?""",receipt_args).fetchall()
             if not records and db.execute("""SELECT 1 FROM acquisition_groups
                 WHERE actor=? AND collection=? AND id=? AND completed_at IS NOT NULL""",receipt_args).fetchone():
-                records=db.execute("""SELECT r.id,r.status,v.id AS version_id,v.coverage,s.visibility,NULL AS producer
+                records=db.execute("""SELECT r.id,r.status,v.id AS version_id,v.coverage,s.visibility,s.namespace,s.external_id,NULL AS producer
                     FROM acquisition_requests a JOIN requests r ON (a.actor,a.collection,a.id)=(r.actor,r.collection,r.id)
                     JOIN versions v ON v.id=r.version_id JOIN documents s ON s.id=v.document_id
                     WHERE a.actor=? AND a.collection=? AND a.parent_id=? ORDER BY a.ordinal""",receipt_args).fetchall()
@@ -707,6 +764,12 @@ def capture_status(library: Library,actor: Actor,capture_id: str,collection: str
                         library._verify_version(r["version_id"])
                         if len(records) == 1:
                             _version_captions(library, result, r["version_id"])
+                            if r["namespace"]=="tweet_status":
+                                result["tweet_status_id"]=r["external_id"]
+                                asset=db.execute("""SELECT path,sha256,size FROM artifacts WHERE version_id=?
+                                    AND role='provenance' AND name='observation.json'""",(r["version_id"],)).fetchone()
+                                if asset:
+                                    _tweet_result(result,verify(library._path(asset["path"]),asset["sha256"],asset["size"]))
                         for asset in db.execute("""SELECT path,sha256,size FROM observation_artifacts
                             WHERE actor=? AND collection=? AND request_id=?""",(receipt_args[0],row["collection"],r["id"])):
                             verify(library._path(asset["path"]),asset["sha256"],asset["size"])
@@ -724,6 +787,8 @@ def capture_status(library: Library,actor: Actor,capture_id: str,collection: str
                     if row["archive_forward"] and db.execute("SELECT 1 FROM delivery_waiting WHERE collection=? AND event_id=?",
                                                               (collection,row["archive_event_id"])).fetchone():
                         result["delivery_state"]="waiting"
+                    if row["accepted_scope"]=="supplied_tweet" and result.get("missing_attachments"):
+                        result.update(reference_state="partially_saved")
                     if len(records)==1 and records[0]["producer"]==TWEET_FALLBACK_PRODUCER:
                         result.update(reference_state="partially_saved",accepted_scope=TWEET_FALLBACK_ROLE,
                                       retrieval_state="failed")
@@ -860,26 +925,29 @@ def submit_steps(library: Library,actor: Actor,raw: bytes,*,image: bool=False,pr
     submitted=_timestamp(model.submitted_at) if model.submitted_at is not None else first_received
     capture_at=min(first_received,submitted).astimezone(timezone.utc).isoformat()
     command,meta=_prepare_image(model,actor) if image else _prepare(model,actor,received_at=received_at)
+    request_id = "capture-"+meta["capture_id"] if command is None else command.request_id
     forwarding=meta["handling"]=="forward"
     combined=meta["handling"]=="save_and_forward"
     retaining=meta["handling"]=="retain" or combined
     if forwarding or combined:
         actor.require(collection,save=True)
     if row is not None:
-        yield from file_work.prepare_receipt(library, actor.id, collection, command.request_id)
+        yield from file_work.prepare_receipt(library, actor.id, collection, request_id)
         status=capture_status(library,actor,meta["capture_id"],collection)
         if status["items"][0]["processing_state"] in {"registered","needs_review","dismissed"}:
             if status["items"][0]["retention"]=="available":
                 with db:
                     db.execute("UPDATE capture_requests SET note=?,rationale=? WHERE actor=? AND collection=? AND capture_id=?",
-                               (meta["note"],meta["rationale"],actor.id,command.collection,cid))
+                               (meta["note"],meta["rationale"],actor.id,collection,cid))
             return status
-    if isinstance(model,Capture) and meta["handling"]=="stage" and not meta["x_article"]:
+    if isinstance(model,Capture) and meta["handling"]=="stage" and not meta["x_article"] and command is not None:
         item=model.items[0]
-        if item.locator and item.capture_intent not in {"selection","content_only"} and capture_lookup(
-            library,actor,collection,item.locator)["saved"]:
-            raise AlreadySavedForStaging()
-    args=(actor.id,command.collection,command.request_id)
+        if item.locator and item.capture_intent not in {"selection","content_only"}:
+            history=capture_lookup(library,actor,collection,item.locator)
+            native=item.profile_hint=="tweet" and meta["retrieval"]
+            if history.get("tweet_saved" if native else "saved",history["saved"]):
+                raise AlreadySavedForStaging()
+    args=(actor.id,collection,request_id)
     if row is None:
         if any(db.execute(f"SELECT 1 FROM {table} WHERE actor=? AND collection=? AND id=?",args).fetchone()
                for table in ("requests","acquisition_requests","stage_requests","review_requests","revoked_requests")):
@@ -888,7 +956,7 @@ def submit_steps(library: Library,actor: Actor,raw: bytes,*,image: bool=False,pr
             db.execute("""INSERT INTO capture_requests
                 (actor,collection,capture_id,core_id,binding,client_item_id,handling,accepted_scope,retrieval,
                  confidence,note,rationale,received_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                       (actor.id,command.collection,meta["capture_id"],command.request_id,binding,
+                       (actor.id,collection,meta["capture_id"],request_id,binding,
                         meta["client_item_id"],"retain" if combined else meta["handling"],meta["scope"],int(meta["retrieval"]),
                         meta["confidence"],meta["note"],meta["rationale"],received_at))
             if combined:
@@ -902,6 +970,13 @@ def submit_steps(library: Library,actor: Actor,raw: bytes,*,image: bool=False,pr
         with (progress.track(actor,collection,cid,binding) if progress else nullcontext()) as update:
             if update:
                 report.update = update
+            if command is None:
+                item=model.items[0]
+                if not item.reprocess and capture_lookup(library,actor,collection,item.locator).get("tweet_saved"):
+                    raise IntakeBlocked("Already saved. Review the existing post and select Reprocess to retry.")
+                report("media")
+                command=yield IO(lambda: with_progress(meta["render_post"],report))
+                require_collection_writable(db,collection)
             if meta.get("archive_article_images") and isinstance(command.input,DocumentPacket):
                 if report:
                     report("media")
@@ -922,7 +997,7 @@ def submit_steps(library: Library,actor: Actor,raw: bytes,*,image: bool=False,pr
         # can restore annotations from the original submitted bytes.
         with db:
             db.execute("UPDATE capture_requests SET note=NULL,rationale=NULL WHERE actor=? AND collection=? AND capture_id=?",
-                       (actor.id,command.collection,meta["capture_id"]))
+                       (actor.id,collection,meta["capture_id"]))
         if isinstance(exc,(IntakeBlocked,YouTubeAcquisitionError,TweetVideoUnavailable,TranscriptionFailure)):
             current=_capture_row(library,actor,cid,collection)
             has_result=current["delivery_event_id"] or any(db.execute(
@@ -956,8 +1031,8 @@ def submit_steps(library: Library,actor: Actor,raw: bytes,*,image: bool=False,pr
     with db:
         if status["items"][0]["retention"]=="deleted":
             db.execute("UPDATE capture_requests SET note=NULL,rationale=NULL,confidence='unassessed' WHERE actor=? AND collection=? AND capture_id=?",
-                       (actor.id,command.collection,meta["capture_id"]))
+                       (actor.id,collection,meta["capture_id"]))
         else:
             db.execute("UPDATE capture_requests SET note=?,rationale=? WHERE actor=? AND collection=? AND capture_id=?",
-                       (meta["note"],meta["rationale"],actor.id,command.collection,meta["capture_id"]))
+                       (meta["note"],meta["rationale"],actor.id,collection,meta["capture_id"]))
     return status

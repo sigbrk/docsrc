@@ -1,4 +1,7 @@
 interface Tab {
+    windowId?: number;
+    discarded?: boolean;
+    status?: string;
     cookieStoreId?: string;
     id?: number;
     url?: string;
@@ -70,10 +73,13 @@ declare const browser: {
     };
     tabs: {
         query(q: {
-            active: boolean;
-            currentWindow: boolean;
+            active?: boolean;
+            currentWindow?: boolean;
+            highlighted?: boolean;
+            windowId?: number;
         }): Promise<Tab[]>;
         get(id: number): Promise<Tab>;
+        remove(id: number): Promise<void>;
         create(p: {
             url: string;
         }): Promise<Tab>;

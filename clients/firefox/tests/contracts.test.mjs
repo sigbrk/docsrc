@@ -133,3 +133,21 @@ test('History checks bind to the collection and distinguish a threshold from a m
     item.assessment.proposed.relevance.confidence=2;
     assert.throws(()=>captureMatch(item,'finance'));
 });
+
+test('Older servers keep the public route without a batch snapshot downgrade',()=>{
+ const observation=locatorObservation('https://x.com/fixture/status/42');
+ const supplied=draft({mode:'page',sensitivity:'restricted',acquisition:'none',observation,downloadAttachments:true,
+  suppliedTweet:{status_id:'42',handle:'fixture',text:'Focal',published_at:now,attachments:[],privacy:'protected'}});
+ assert.throws(()=>build(supplied),/updated server/);
+ const caps={...rich,suppliedTweet:true};
+ assert.throws(()=>build({...supplied,sensitivity:'public'},caps),/Restricted posts/);
+ assert.throws(()=>build({...supplied,acquisition:'server_if_allowed'},caps),/Restricted posts/);
+ const item=build(supplied,caps).items[0];
+ assert.equal(item.supplied_tweet.text,'Focal');
+ assert.equal(item.download_attachments,true);
+ assert.equal(item.snapshot,undefined);
+ const publicItem=build(draft({observation,sensitivity:'public',tweetMedia:'all'})).items[0];
+ assert.equal(publicItem.acquisition_policy,'server_if_allowed');
+ assert.equal(publicItem.tweet_snapshot_fallback,undefined);
+ assert.equal(publicItem.snapshot,undefined);
+});

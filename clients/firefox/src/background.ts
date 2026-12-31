@@ -1,3 +1,4 @@
+import { siteAccess, scopes, unchanged, inspectPost, type BatchRow, type Work, type Preview } from './batch.js';
 import { videoSteps } from './video-results.js';
 import { type Options, type Capabilities, captureMatch, type Receipt, type Target, type Mode, type Observation, type Handling, validateOptions, validateToken, permissionPattern, dashboardUrl, uuid, obj, envelope, safeId, safeCaptureTag, fail, LIMITS, byteLength, locator } from './contracts.js';
 import { discover, send, status, byRequest, captureProgress, CAPTURE_RETRY_ERRORS, CAPTURE_PHASES, MAX_CAPTURE_PHASES, type CapturePhase, ApiError, CompatibilityError, checkPermissions, request, ROUTES } from './api.js';
@@ -306,7 +307,7 @@ async function saveServer(raw:unknown,rawToken:unknown,rawName:unknown,profileId
     delete opts.installationId;delete opts.principalId;delete opts.authentication;
     opts.destination='';
     const moved=!!existing&&existing.options.base!==opts.base;
-    if(moved&&[...outbox.values()].some(p=>p.profileId===existing?.id))
+    if(moved&&await outstanding(existing.id))
         fail('Resolve this server’s pending submissions before changing its address.');
     if(existing?.access==='trusted'&&token) fail('This profile uses trusted access. Set up a separate profile for token access.');
     if(moved&&existing?.access==='token'&&!token) fail('Enter a capture token to verify this server at its new address.');
@@ -397,6 +398,7 @@ async function acceptReceipt(server:Server,a:Connection,p:Pending,r:Receipt) {
         requestedRetrieval:submitted.acquisition_policy==='server_if_allowed'&&submitted.snapshot?.extractor!=='x_article_dom'};
     const history=await recentFor(server,a);
     await saveRecent(server,a,[last,...history.filter(e=>e.clientKey!==p.id)]);
+    await settleBatch(p.id,r);
     await removePending(p.id,true);
     return outcome(r.items[0]!,last.requestedRetrieval).message;
 }
@@ -490,6 +492,7 @@ async function attempt(id:string,route?:PopupRoute) {
                 const bound=await pendingConnection(p);
                 const history=await recentFor(bound.server,bound.a);
                 await saveRecent(bound.server,bound.a,[failed,...history.filter(entry=>entry.clientKey!==id)]);
+                await settleBatch(id,undefined,e.message);
                 await removePending(id,true);
             }catch{
                 // A lock or storage failure must not erase the only evidence of rejection.
@@ -713,12 +716,234 @@ async function contextAction(info: MenuInfo, tab?: Tab) {
     await browser.tabs.create({ url: browser.runtime.getURL('popup.html') + '#' + id });
 }
 
+type BatchState=import('./batch.js').Batch;
+let running=false;
+let batchError:string|undefined;
+const batchKey='tweetBatch';
+const readBatch=()=>get<BatchState>(local,batchKey);
+async function outstanding(profile:string){
+    return [...outbox.values()].some(p=>p.profileId===profile)||
+        (await readBatch())?.rows.some(r=>r.profile===profile&&['queued','working'].includes(r.state));
+}
+async function writeBatch(batch:BatchState) {
+    if(batch.rows.every(row=>['saved','skipped','staged','unverified'].includes(row.state))){
+        batch.options.note='';
+        batch.options.tags=[];
+    }
+    if(byteLength(JSON.stringify(batch))>LIMITS.request)fail('Batch exceeds the local request budget. Highlight fewer tabs.');
+    await local.set({[batchKey]:batch});
+}
+
+async function checkpoint(id:string,index:number,row:Work){
+    await locked(async()=>{
+        const current=await readBatch();
+        if(current?.id!==id)fail('Batch replaced.');
+        current.rows[index]=row;
+        await writeBatch(current);
+    });
+}
+
+async function verifyMembers(row:BatchRow){
+    const defaults=await mappings();
+    for(const tab of row.tabs){
+        if(defaults.find(m=>m.store===tab.store)?.revision!==tab.mappingRevision)
+            fail('Container mapping changed. Preview the posts again.');
+        await unchanged(tab);
+    }
+}
+
+async function previewBatch(selected:boolean,route?:PopupRoute):Promise<Preview>{
+    const tabs=(await scopes(route))[selected?'selected':'all'];
+    const rows:BatchRow[]=[];
+    for(const tab of tabs){
+        const row:BatchRow={tabs:[tab],route:{},binding:'',profile:'',label:'',excerpt:'',attachments:[],saved:false,supported:false};
+        try{
+            const original=await routeFor({id:tab.id,cookieStoreId:tab.store});
+            tab.mappingRevision=original.mapping?.revision;
+            row.route=original.store!==route?.store?original:{...original,profileId:route?.profileId??route?.mapping?.profileId,
+                destination:route?.destination??route?.mapping?.destination};
+            const server=await active(row.route);
+            if(!server)fail('Connect this container in Settings, then preview again.');
+            if(!(await connections(server)).length&&!server.locked)await refreshServer(server);
+            const {opts,a}=await requireConnection(row.route);
+            row.profile=server.id;
+            row.binding=a.binding;
+            row.label=server.label+' / '+opts.destination;
+            row.supported=!!a.capabilities.suppliedTweet;
+            row.route={...original,profileId:server.id,destination:opts.destination};
+            const {post}=await inspectPost(tab,a.capabilities.limits.snapshot);
+            row.digest=await sha(JSON.stringify(post));
+            row.identity=await sha(JSON.stringify({...post,attachments:post.attachments.map(a=>a.kind)}));
+            row.excerpt='@'+post.handle+' · '+post.text.slice(0,100);
+            row.privacy=post.privacy;
+            row.attachments=post.attachments.map(m=>m.kind+(m.url?'':' unavailable'));
+            if(a.capabilities.captureLookup){
+                const r=await request(opts,a.token,ROUTES.captureLookup,JSON.stringify({locator:"https://x.com/"+post.handle+"/status/"+post.status_id}));
+                const history=captureMatch(r.data,opts.destination);
+                row.saved=history.tweetSaved??history.saved;
+                row.history=row.saved?'Saved':history.status??'Not saved';
+            }else row.history='History unavailable';
+        }catch(e){row.error=(e as Error).message;}
+        const duplicate=row.binding&&rows.find(other=>other.binding===row.binding&&other.tabs[0]!.status===tab.status);
+        if(duplicate){
+            duplicate.tabs.push(tab);
+            if(row.error||row.digest!==duplicate.digest)duplicate.error='Duplicate observations differ. Select one tab and retry.';
+        }else rows.push(row);
+    }
+    const preview={id:crypto.randomUUID(),activeTab:route?.tabId,rows};
+    if(byteLength(JSON.stringify(preview))>LIMITS.request)fail('Highlight fewer tabs to fit the request budget.');
+    await session.set({tweetPreview:preview});
+    return preview;
+}
+
+async function settleBatch(key:string,receipt?:Receipt,message?:string){
+    const batch=await readBatch(), row=batch?.rows.find(r=>r.key===key);
+    if(!batch||!row)return;
+    const item=receipt?.items[0];
+    if(!item){
+        row.state='failed';row.message=message;
+    }else if(item.reference_state==='staged'&&item.state==='needs_review'&&item.handling_intent==='stage'&&
+        (!item.tweet_status_id||item.tweet_status_id===row.tabs[0]!.status)&&item.accepted_scope!=='visible_post_fallback'){
+        row.state='staged';
+        row.message=item.missing_attachments?.length?'Missing '+item.missing_attachments.join(', '):undefined;
+    }else if(item.handling_intent!=='retain'||item.disposition!=='retained'||!item.payload_available||
+        item.state!=='registered'||!item.native_commit_verified||!item.coverage||
+        !(item.reference_state==='saved'||item.reference_state==='partially_saved'&&item.missing_attachments?.length)||
+        item.retrieval_state!==(row.public?'complete':'not_requested')||
+        !item.version_id||item.retention!=='available'||item.tweet_status_id!==row.tabs[0]!.status||
+        !item.missing_attachments||item.accepted_scope!==(row.public?'retrieved':'supplied_tweet')){
+        row.state='unverified';row.message='Check the Library. Native post or media not confirmed by this server.';
+    }else if(item.missing_attachments.length){
+        row.state='partial';row.retryMedia=true;
+        row.message='Missing '+item.missing_attachments.length+' · '+item.missing_attachments.join(', ')+
+            (batch.options.media?'. Open the post and retry.':'. Preview again with media and Reprocess enabled.');
+    }else {
+        row.state=item.already_saved?'skipped':'saved';row.message=undefined;
+    }
+    await writeBatch(batch);
+}
+
+async function processBatch(retry=false){
+    if(running)return;
+    running=true;
+    batchError=undefined;
+    try{
+        const start=await readBatch();
+        if(!start)return;
+        for(const [index,initial] of start.rows.entries()){
+            if(!['queued','working','pending',...(retry?['failed','partial']:[])].includes(initial.state))continue;
+            const batch=await readBatch();
+            if(!batch||batch.id!==start.id)return;
+            const row=batch.rows[index]!, options=batch.options;
+            if(row.state!==initial.state||row.state==='partial'&&!options.media)continue;
+            const partial=row.state==='partial'||!!row.retryMedia;
+            try{
+                const server=await active(row.route);
+                if(!server||server.id!==row.profile)fail('Reconnect the original destination in Settings.');
+                if(!(await connections(server)).length&&!server.locked)await refreshServer(server);
+                const {a,opts}=await requireConnection(row.route);
+                if(a.binding!==row.binding)fail('Destination changed. Reconnect the original collection.');
+                if(row.key&&outbox.has(row.key)){
+                    await checkPending(row.key);
+                    if(!outbox.has(row.key)||!retry&&initial.state==='pending')continue;
+                }else{
+                    if(await get(session,'tweetSession')!==batch.id)fail('Browser restarted. Reselect this tab and preview again.');
+                    if(!await browser.permissions.contains(siteAccess))fail('Enable X access and retry.');
+                    await verifyMembers(row);
+                    const tab=row.tabs[0]!;
+                    const {post,observed}=await inspectPost(tab,a.capabilities.limits.snapshot);
+                    await verifyMembers(row);
+                    const digest=await sha(JSON.stringify(post));
+                    const identity=await sha(JSON.stringify({...post,attachments:post.attachments.map(a=>a.kind)}));
+                    if(row.public&&post.privacy!=='uncertain'||row.identity!==identity||row.digest!==digest&&!partial)
+                        fail('Post changed. Preview it again before submitting.');
+                    if(!row.public&&!a.capabilities.suppliedTweet)fail('Update Docsrc to save restricted posts.');
+                    const observation=locatorObservation('https://x.com/'+post.handle+'/status/'+post.status_id);
+                    observation.observed_at=observed;
+                    const draft=captureDraft({destination:opts.destination,mode:row.public?'url':'page',
+                        sensitivity:row.public?'public':'restricted',observation,handling:options.handling,
+                        tags:options.tags,note:options.note,bookmarkOnSave:options.bookmark||undefined,
+                        tweetMedia:row.public?(options.media?'all':'none'):undefined,
+                        tweetCaptionLanguage:row.public&&options.media&&a.capabilities.tweetCaptions&&options.captions||undefined,
+                        largeMediaOverride:row.public&&options.media&&options.large},a.capabilities,'url');
+                    row.key=crypto.randomUUID();
+                    row.state='working';row.message=undefined;
+                    await checkpoint(batch.id,index,row);
+                    await locked(()=>submit({...draft,clientKey:row.key,reprocess:options.reprocess||partial,
+                        ...(!row.public?{suppliedTweet:post,downloadAttachments:options.media}:{})},row.profile,row.binding,row.route));
+                }
+                await attempt(row.key!);
+                if(!outbox.has(row.key!))continue;
+                row.state='pending';row.message=outbox.get(row.key!)?.message;
+            }catch(e){
+                row.state=row.key&&outbox.has(row.key)?'pending':'failed';
+                row.message=(e as Error).message;
+            }
+            await checkpoint(batch.id,index,row);
+        }
+    }catch{
+        batchError='Firefox could not update batch storage. Check pending receipts, free space and retry.';
+    }finally{running=false;}
+}
+
+async function startBatch(m:Record<string,unknown>){
+    const preview=await get<Preview>(session,'tweetPreview');
+    if(running||!preview||m.id!==preview.id)fail('Preview these tabs again.');
+    const previous=await readBatch();
+    if(previous?.rows.some(r=>r.key&&outbox.has(r.key)))fail('Resolve pending batch submissions first.');
+    const choices=m.choices as Array<'public'|'restricted'|null>;
+    const options=m.options as BatchState['options'];
+    if(!['retain','stage'].includes(options.handling))fail('Choose Save or Stage.');
+    const rows:Work[]=preview.rows.flatMap((row,i)=>{
+        const choice=choices[i];
+        if(!choice)return [];
+        if(row.error||choice==='public'&&row.privacy!=='uncertain'||choice!=='public'&&!row.supported)
+            fail('Review privacy and access for each selected post.');
+        return [{...row,excerpt:'',public:choice==='public',state:row.saved&&!options.reprocess?'skipped':'queued'}];
+    });
+    if(!rows.length)fail('Select at least one post.');
+    await session.set({tweetSession:preview.id});
+    await writeBatch({id:preview.id,rows,options});
+    await session.remove('tweetPreview');
+    void processBatch();
+}
+
+async function closeSaved(){
+    const batch=await readBatch();
+    if(!batch||await get(session,'tweetSession')!==batch.id)fail('Browser restarted. Original tab identity cannot be verified.');
+    let closed=0;
+    for(const row of batch.rows)if(row.state==='saved'){
+        for(const tab of row.tabs){
+            if(!tab.store)continue;
+            try{await unchanged(tab);await browser.tabs.remove(tab.id);closed++;}
+            catch{ /* closed or changed tabs are deliberately left alone */ }
+        }
+    }
+    return closed;
+}
+
 async function dispatch(message:unknown,sender:Sender) {
     await init;
     const m=obj(message);
     const route=m.route as PopupRoute|undefined;
     await verifyRoute(route);
     switch(m.type) {
+        case 'batchCounts': {
+            const tabs=await scopes(route);
+            return {selected:tabs.selected.length,all:tabs.all.length};
+        }
+        case 'batchPreview':return previewBatch(m.selected===true,route);
+        case 'batchStart':return startBatch(m);
+        case 'batchStatus':{
+            const batch=await readBatch();
+            for(const row of batch?.rows??[]){
+                if(row.key&&sending.has(row.key))row.message=sending.get(row.key)!.message;
+            }
+            return {batchError,batch:batch&&{id:batch.id,media:batch.options.media,rows:batch.rows.map(({label,tabs,state,message})=>
+                ({label,tabs:[{status:tabs[0]!.status}],state,message}))},running};
+        }
+        case 'batchRetry':void processBatch(true);return;
+        case 'batchClose':return closeSaved();
         case 'openRoute': {
             if(m.context) {
                 const c=await get<{id:string;store?:string;expires:number}>(session,'context');
@@ -750,7 +975,7 @@ async function dispatch(message:unknown,sender:Sender) {
         case 'removeProfile': {
             const id=String(m.id),all=await servers(),selected=all.find(s=>s.id===id);
             if(!selected) fail('Unknown server.');
-            if([...outbox.values()].some(p=>p.profileId===id))
+            if(await outstanding(id))
                 fail('Resolve this server’s pending submissions before removing it.');
             await clearConnection(id);
             const remaining=all.filter(s=>s.id!==id);
@@ -765,6 +990,7 @@ async function dispatch(message:unknown,sender:Sender) {
         }
         case 'disconnect': {
             const all=await servers();
+            if(running)fail('Wait for the active batch to settle before disconnecting.');
             if(outbox.size&&m.discard!==true) fail('Explicitly discard pending data before disconnecting.');
             if(outbox.size)await local.remove([...outbox.keys()].map(outboxKey));
             outbox.clear();
@@ -841,6 +1067,7 @@ async function dispatch(message:unknown,sender:Sender) {
             if(m.confirmed!==true) fail('Explicit confirmation required.');
             const id=uuid(m.id);
             if(sending.has(id)) fail('Wait for this submission to finish sending.');
+            await settleBatch(id,undefined,'Submission discarded. Select again to retry.');
             await removePending(id);
             return state(undefined,route);
         }
@@ -884,7 +1111,7 @@ async function dispatch(message:unknown,sender:Sender) {
     }
 }
 const trusted = new Set([browser.runtime.getURL('popup.html'), browser.runtime.getURL('options.html')]);
-const independentMessages=new Set(['openRoute','popupState','refreshConnection','target','extract','captureTags','captureLookup','inspectAuthor','refresh',
+const independentMessages=new Set(['batchPreview','batchStatus','batchCounts','openRoute','popupState','refreshConnection','target','extract','captureTags','captureLookup','inspectAuthor','refresh',
     'submit','retry','checkPending','pendingCaptures']);
 browser.runtime.onMessage.addListener((m, sender) => {
     if (sender.id !== browser.runtime.id || !sender.url || !trusted.has(sender.url.split('#')[0]!) ||
@@ -912,3 +1139,5 @@ browser.permissions.onRemoved.addListener(()=>{void locked(async()=>{
         catch {await clearConnection(server.id);}
     }
 });});
+
+void init.then(()=>processBatch());

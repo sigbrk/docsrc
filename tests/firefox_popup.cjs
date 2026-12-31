@@ -185,7 +185,7 @@ serve(state, 0)
   const local=area(),session=area();
   let listener,commandListener,toolbarTitle;
   let tabUrl="https://example.org/article",tabTitle="Synthetic reference";
-  const activeTab=()=>({id:1,url:tabUrl,title:tabTitle,cookieStoreId:"firefox-container-9"});
+  const activeTab=()=>({id:1,windowId:8,url:tabUrl,title:tabTitle,cookieStoreId:"firefox-container-9"});
   const ext="moz-extension://fixture/",noop={addListener(){}};
   global.matchMedia=()=>({matches:false});
   global.browser={storage:{local,session},runtime:{id:"fixture",getManifest:()=>({version:addonVersion}),getURL:p=>ext+p,sendMessage:async()=>{},onMessage:{addListener:f=>listener=f},onInstalled:noop},
@@ -256,7 +256,7 @@ serve(state, 0)
   const settings=await browser.newPage({viewport:{width:800,height:760}});
   await settings.exposeFunction("fixtureMessage",message=>listener(message,{...sender,url:ext+"options.html"}));
   await settings.addInitScript(({version,commands})=>{
-   globalThis.browser={runtime:{getManifest:()=>({version}),sendMessage:message=>globalThis.fixtureMessage(message)},
+   globalThis.browser={permissions:{contains:async()=>false,request:async()=>false},runtime:{getManifest:()=>({version}),sendMessage:message=>globalThis.fixtureMessage(message)},
     commands:{getAll:async()=>commands},permissions:{request:async()=>true,remove:async()=>true}};
   },{version:addonVersion,commands:Object.entries(addonManifest.commands).map(([name,entry])=>({name,shortcut:entry.suggested_key.default}))});
   await settings.route("https://extension.fixture/**",route=>{
@@ -305,7 +305,7 @@ serve(state, 0)
   });
   await page.exposeFunction("draftStorage",(method,value)=>session[method](value));
   await page.addInitScript(version=>{
-   globalThis.browser={runtime:{getManifest:()=>({version}),sendMessage:message=>globalThis.fixtureMessage(message)},
+   globalThis.browser={permissions:{contains:async()=>false,request:async()=>false},runtime:{getManifest:()=>({version}),sendMessage:message=>globalThis.fixtureMessage(message)},
     storage:{session:Object.fromEntries(["get","set","remove"].map(name=>[name,value=>globalThis.draftStorage(name,value)]))}};
   },addonVersion);
   await page.route("https://extension.fixture/**",route=>{
@@ -774,6 +774,43 @@ serve(state, 0)
   await page.reload();
   await page.locator("#submit:enabled").waitFor();
   assert.equal(await chosen(collection),"biology");
+  tabUrl="https://x.com/example/status/802";
+  fixture='<article data-testid="tweet"><div data-testid="User-Name"><span data-testid="icon-lock"></span></div>'+
+   '<a href="/example/status/802"><time datetime="2025-01-01T00:00:00Z">now</time></a>'+
+   '<div data-testid="tweetText">Batch specimen</div></article>';
+  await article.goto(tabUrl);
+  const duplicates=[1,2].map(id=>({...activeTab(),id}));
+  const closed=[];
+  global.browser.tabs.query=async q=>q.active?[activeTab()]:duplicates;
+  global.browser.tabs.get=async id=>duplicates.find(t=>t.id===id);
+  global.browser.tabs.remove=async id=>closed.push(id);
+  await page.reload();
+  await page.locator("#enableBatch").click();
+  await page.locator("#batchHint").filter({hasText:"Access declined"}).waitFor();
+  assert.equal(await page.locator("#batchAll").isVisible(),false);
+  await page.evaluate(()=>{browser.permissions.request=async()=>true;});
+  await page.locator("#enableBatch").click();
+  await page.getByRole("button",{name:"Selected posts (2)"}).waitFor();
+  await page.getByRole("button",{name:"All X posts in this window (2)"}).click();
+  await page.locator("#batchRows").filter({hasText:"Batch specimen"}).waitFor();
+  assert.match(await page.locator("#batchRows").innerText(),/protected.*2 tabs/);
+  await page.locator("#tags").fill("synthetic");
+  await page.getByRole("button",{name:"Save posts",exact:true}).click();
+  await page.locator("#batchCounts").filter({hasText:"1 saved"}).waitFor({timeout:8000})
+    .catch(async e=>{throw Error(await page.locator("#notice").innerText()+" "+await page.locator("#batchResults").innerText(),{cause:e});});
+  assert.equal(biologyCaptures.at(-1).items[0].supplied_tweet.text,"Batch specimen");
+  assert.equal(biologyCaptures.at(-1).items[0].snapshot,undefined);
+  const native=home.cli("--collection","biology","library","list").find(x=>x.metadata.source_url===tabUrl);
+  assert.ok(native);
+  assert.match(fs.readFileSync(path.join(root,"home-library",native.markdown_path),"utf8"),/Batch specimen/);
+  duplicates[1].url="https://example.org/changed";
+  tabUrl="https://example.org/article";
+  await page.reload();
+  await page.getByRole("button",{name:"Close successfully saved tabs"}).click();
+  await page.locator("#notice").filter({hasText:"Closed 1 matching"}).waitFor();
+  assert.deepEqual(closed,[1]);
+  global.browser.tabs.query=async()=>[activeTab()];
+  global.browser.tabs.get=async()=>activeTab();
   await page.close();
   for(const [command,handling,outcome] of [["save-article","retain","Saved"],["forward-article","forward","Forward queued"]]){
    tabUrl=`https://example.org/${command}`;

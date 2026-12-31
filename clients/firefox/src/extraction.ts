@@ -1,8 +1,8 @@
 import { monitorProfile } from './author-profile.js';
-import { captureLocator, recognize, xArticleId, utf8Cut, validateObservation, LIMITS, type Observation, type Target, type Mode, type Snapshot, type Bounds } from './contracts.js';
+import { captureLocator, recognize, xArticleId, utf8Cut, validateObservation, LIMITS, type Observation, type Target, type Mode, type Snapshot, type Bounds, type FocalPost } from './contracts.js';
 /* Self-contained function: Firefox serializes it into an isolated content world.
    No imports, network access, HTML serialization, cloned DOM, or remote libraries. */
-export function readPage(expectedUrl: string, mode: 'metadata' | 'selection' | 'page' | 'auto', profile: string, sourceId: string, limit: number, allowPrivate = true) {
+export function readPage(expectedUrl: string, mode: 'batch' | 'metadata' | 'selection' | 'page' | 'auto', profile: string, sourceId: string, limit: number, allowPrivate = true) {
     if (location.href !== expectedUrl || window.top !== window)
         return { error: 'The selected page navigated or is not a top-level frame.' };
     const title = document.title.slice(0, 512);
@@ -124,6 +124,48 @@ export function readPage(expectedUrl: string, mode: 'metadata' | 'selection' | '
         ...(published && Number.isFinite(Date.parse(published)) ? { published } : {}) };
     if ((mode === 'page' || mode === 'auto') && privateSignals && !allowPrivate)
         return { ...meta, error: 'Potentially private page. Auto extraction is disabled; choose Restricted under Capture options.' };
+    let batchPost:FocalPost|undefined;
+    if (mode==='batch') {
+        if (!focal || !postLink || xArticle || !byline || byline.toLowerCase()==='i' ||
+            !published || !Number.isFinite(Date.parse(published)) || !/(Z|[+-]\d\d:\d\d)$/.test(published))
+            return {error:'Open the individual post with its author and timestamp visible, then retry.'};
+        const handles = new Set(Array.from(focal.querySelectorAll('a[href] > time'))
+            .filter(t=>visible(t)&&t.closest(tweet)===focal&&!t.parentElement?.parentElement?.closest(embedded))
+            .map(t=>t.parentElement as HTMLAnchorElement).filter(a=>statusId(a.href)===sourceId)
+            .map(a=>a.pathname.split('/')[1]?.toLowerCase()));
+        const pathAuthor=location.pathname.split('/')[1]?.toLowerCase();
+        if(handles.size!==1 || pathAuthor!=='i' && pathAuthor!==byline.toLowerCase() ||
+            postLink.protocol!=='https:' || postLink.port || postLink.username || postLink.password)
+            return {error:'Ambiguous post author. Open the original permalink and retry.'};
+        if (Array.from(focal.querySelectorAll('[data-testid="tweet-text-show-more-link"],[data-testid="showMore"]'))
+            .some(node=>node.closest(tweet)===focal&&!node.parentElement?.closest(embedded)))
+            return {error:'Expand the full post and retry.'};
+        const author=ownVisible(focal,'[data-testid="User-Name"]')[0];
+        const display=author?.querySelector('a span')?.textContent?.trim();
+        const attachments:FocalPost['attachments']=[];
+        for(const element of focal.querySelectorAll('[data-testid="tweetPhoto"],[data-testid="videoPlayer"],video')) {
+            if(element.closest('article')!==focal || element.closest('[role="link"]:not(a), [data-testid="quoteTweet"], [data-testid="card.wrapper"], [data-testid="UserAvatar-Container"]') ||
+               element.parentElement?.closest('[data-testid="tweetPhoto"],[data-testid="videoPlayer"]') ||
+               !element.parentElement || !visible(element.parentElement)) continue;
+            const link=element.closest<HTMLAnchorElement>('a[href]');
+            if(link && (statusId(link.href)!==sourceId || link.parentElement?.closest(embedded))) continue;
+            if(!(element instanceof HTMLVideoElement)&&!visible(element)) continue;
+            const video=element instanceof HTMLVideoElement?element:element.querySelector('video');
+            if(video || element.matches('[data-testid="videoPlayer"]') || element.querySelector('[data-testid="videoPlayer"]')){
+                const url=[video?.currentSrc,video?.src,...Array.from(element.querySelectorAll('source'),s=>s.src)]
+                    .find(u=>u&&/^https:\/\/video\.twimg\.com\/(?:tweet_video\/|(?:ext_tw_video|amplify_video)\/\d+\/(?:pu\/)?vid\/(?:[\w-]+\/)*)[\w-]+\.mp4(?:\?[\w.~=&%-]+)?$/.test(u));
+                const gif=url?.includes('/tweet_video/')||element.querySelector('[aria-label="GIF"]');
+                attachments.push({status_id:sourceId,kind:gif?'gif':'video',url});
+            } else {
+                const image=element.querySelector('img');
+                const url=[image?.src,image?.currentSrc].find(u=>u&&/^https:\/\/pbs\.twimg\.com\/media\/[\w-]+(?:\.(?:jpg|jpeg|png|webp|gif|avif))?(?:\?[\w.~=&%-]+)?$/.test(u));
+                attachments.push({status_id:sourceId,kind:'photo',url,alt:image?.alt||undefined});
+            }
+        }
+        if(attachments.length>4)return {error:'Ambiguous attachments. Open the individual post and retry.'};
+        batchPost={status_id:sourceId,handle:byline,display_name:display,published_at:published,text:'',
+            privacy:protectedPost?'protected':'uncertain',attachments};
+    }
     const enc = new TextEncoder();
     // Recheck the live reader at save time. An X Article can open on the same
     // status URL. For an ordinary post, collect only the matched focal text for fallback.
@@ -174,6 +216,10 @@ export function readPage(expectedUrl: string, mode: 'metadata' | 'selection' | '
             warnings.splice(1, 1, 'replies_not_captured');
         } else {
             const texts = ownVisible(focal!,'[data-testid="tweetText"]').slice(0,40);
+            if(batchPost && !texts.length && batchPost.attachments.length)
+                return {...meta,batchPost};
+            if(batchPost && texts.length!==1)
+                return {error:'Missing or ambiguous text. Open the individual post and retry.'};
             if (texts.length !== 1)
                 return { ...meta, error: 'Focal post text is ambiguous. Select the exact text or use URL-only.' };
             root = texts[0]!;
@@ -312,6 +358,8 @@ export function readPage(expectedUrl: string, mode: 'metadata' | 'selection' | '
         if (node.nodeType !== Node.ELEMENT_NODE || !visible(node as Element))
             continue;
         const e = node as Element;
+        if (batchPost && e.matches('[data-testid="quoteTweet"], [data-testid="card.wrapper"], [role="link"]:not(a), article')) continue;
+        if (batchPost && e instanceof HTMLImageElement && e.alt) append(e.alt);
         if (xBody && e instanceof HTMLAnchorElement) articleMedia(e);
         if (e.tagName === 'IMG' || e.tagName === 'PICTURE' && !xBody) {
             if (e.tagName === 'IMG' && xBody) articleImage(e as HTMLImageElement);
@@ -333,6 +381,11 @@ export function readPage(expectedUrl: string, mode: 'metadata' | 'selection' | '
         }
     }
     const text = parts.join('').replace(/\n{3,}/g, '\n\n').trim();
+    if(batchPost){
+        if(truncated || !text && !batchPost.attachments.length || location.href!==expectedUrl || !focal || !focalLink(focal))
+            return {error:'Post changed, empty or truncated. Open and expand it, then retry.'};
+        return {...meta,batchPost:{...batchPost,text}};
+    }
     if (!text || xBody && !bodyText)
         return { ...meta, error: 'No visible text extracted.' };
     if (truncated)

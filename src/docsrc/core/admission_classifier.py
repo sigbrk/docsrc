@@ -1969,7 +1969,7 @@ def inbox_results(library,actor: Actor,collection: str,results: list[InboxResult
     return items
 
 
-def archive_delivery_policy(db,collection: str,actor: str,request_id: str) -> tuple[bool,bool]:
+def archive_delivery_policy(db,collection: str,actor: str,request_id: str, *, require_explicit: bool=False) -> tuple[bool,bool]:
     """Bind v1 archival release to the exact intake/promotion lineage.
 
     Capture Save is archive-only. Its binding is recorded before publication,
@@ -1995,6 +1995,9 @@ def archive_delivery_policy(db,collection: str,actor: str,request_id: str) -> tu
     if manual:
         approved=bool(json.loads(manual["result"] or "{}").get("save_and_forward"))
         return approved,approved
+    if require_explicit:
+        # Promotion alone does not authorize release of supplied private evidence.
+        return False,False
     approved=all(json.loads(row["policy"])["delivery_enabled"] for row in rows)
     return approved,approved and bool(rows)
 

@@ -22,6 +22,28 @@
   </div>
 </section>
 <div id="notice" role="status" aria-live="polite"></div>
+<section id="batchProgress" hidden>
+  <h2>X posts</h2>
+  <p id="batchCounts" role="status"></p>
+  <div id="batchResults" class="hint"></div>
+  <div class="buttons">
+    <button id="batchRetry" hidden>Retry failed</button>
+    <button id="batchClose" hidden>Close successfully saved tabs</button>
+  </div>
+</section>
+<section id="batchPanel" hidden>
+  <p id="batchHint" class="hint">Allow Docsrc to read posts in other X and Twitter tabs in this window. Preview checks post URLs with Docsrc. Only confirmed content is sent.</p>
+  <button id="enableBatch">Enable X tab access</button>
+  <div class="buttons" id="batchScopes" hidden>
+    <button id="batchSelected"></button><button id="batchAll"></button>
+  </div>
+  <div id="batchReview" hidden>
+    <div id="batchRows"></div>
+    <p class="hint">Uncertain posts stay restricted unless confirmed public. With media enabled, Docsrc will download protected attachments from X’s CDN. Only the focal post is captured.</p>
+    <label class="check"><input type="checkbox" id="batchReprocess"> Reprocess saved posts (otherwise skipped)</label>
+    <div class="buttons"><button id="batchRefresh">Retry preview</button><button id="batchSingle">Single post</button></div>
+  </div>
+</section>
 <div id="captureCompatibility" class="capture-compatibility" hidden>
   <p id="compatibilityNotice" class="warning" role="alert" hidden></p>
   <p id="captureVersions" class="hint value"></p>

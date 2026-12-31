@@ -830,7 +830,8 @@ class Library:
                 write_projection(self.db, projection)
                 from .delivery import register_accepted
                 from .admission_classifier import archive_delivery_policy, accepted_assessment
-                allowed,wait=archive_delivery_policy(self.db,plan["collection"],plan["actor"],plan["request_id"])
+                allowed,wait=archive_delivery_policy(self.db,plan["collection"],plan["actor"],plan["request_id"],
+                    require_explicit=plan["provenance"]["producer"]=="firefox-tweet")
                 allowed=allowed and plan.get("delivery_enabled",True)
                 # A metadata-only correction is not new source delivery consent.
                 if previous and plan["provenance"]["producer"]=="metadata-reconcile" and self.db.execute(

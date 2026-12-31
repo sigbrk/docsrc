@@ -82,3 +82,15 @@ To write the XPI to Downloads, run `npm run build -- --out-dir ~/Downloads`. To 
 - Ordinary Firefox release/beta installation requires a Mozilla-signed package (not yet commissioned).
 
 Run `npm run lint` and `npm test` to verify the build. Tests cover current protocol, independent server/collection choices, per-server defaults, credential scopes, simulated restart-safe outbox, exact receipt verification and the XPI's contents. The real Firefox installation and permissions/consent UI remain a separate gate. See [privacy](PRIVACY.md), [design](../../docs/DESIGN.md) and [implementation](../../docs/IMPLEMENTATION.md).
+
+## Save several X posts
+
+Open individual posts in normal Firefox tabs. On a post, open Docsrc and choose **Enable X tab access**. Firefox asks only for the supported HTTPS X and Twitter sites. Declining leaves single-tab capture available. With several highlighted posts the popup opens **Selected posts** automatically. Otherwise it starts on the single capture. **All X posts in this window** excludes profiles, feeds, private windows and other sites.
+
+Review the author, excerpt, attachment list, history and destination for each row. Open discarded tabs, expand shortened text and use **Retry preview**. A missing lock leaves privacy uncertain. Check **I confirm this post is public** only when public retrieval is appropriate. This enables the normal thread, quote, media and caption path. Protected and unconfirmed posts use only the observed focal post. Update the server if it lacks supplied tweet support. Public capture still works on compatible older servers, but an unverified result cannot close a tab.
+
+Choose rows and set the usual tags, note, bookmark and media options. Rows routed to another destination need explicit selection. Repeated status IDs in one destination share a request. **Save posts** or **Stage posts** confirms the selection once. Known saves are skipped unless **Reprocess saved posts** is checked. A conflicting or weaker observation may require Library review.
+
+With media enabled, the server downloads protected photos and available direct MP4 files from X’s CDN. Posters, local blob URLs and streams cannot supply video bytes. Missing attachments leave a partial result. Open the post and choose **Retry failed**. If you originally disabled media, preview again with media and reprocessing enabled.
+
+You can close the popup. Reopen it on any tab to check the last batch. One capture runs at a time. Pending requests retain their exact bytes and original destination. Reconnect the same grant after token expiry, then check or retry. After a browser restart, reselect uncaptured tabs. **Close successfully saved tabs** checks the original browser session, tab, window, URL and container and leaves all other outcomes open.
