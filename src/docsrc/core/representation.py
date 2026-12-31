@@ -117,3 +117,21 @@ def read_packet(library: Library, document_id: str, version_id: str) -> Document
         or len(body)+sum(len(a.data) for a in assets)>MAX_PACKET_BYTES)
     return DocumentPacket(identity,metadata,body,assets,row["coverage"],
                           Provenance("registered-version",datetime.now(timezone.utc)), large_media_override=large_media)
+
+
+def body_preview(data: bytes) -> dict:
+    """Read-only body from the verified accepted note, excluding YAML header.
+
+    Match whole delimiter lines like semantic note publication. Fail closed on
+    an unclosed leading header rather than displaying metadata accidentally.
+    Bound the body, not the metadata-inclusive input.
+    """
+    text=data.decode("utf-8-sig").replace("\r\n","\n")
+    lines=text.splitlines(keepends=True)
+    if lines and lines[0].rstrip("\n")=="---":
+        end=next((i for i in range(1,len(lines)) if lines[i].rstrip("\n") in {"---","..."}),None)
+        if end is None:
+            raise ValueError("unclosed frontmatter")
+        text="".join(lines[end+1:]).lstrip("\n")
+    raw=text.encode("utf-8")
+    return {"text":raw[:65536].decode("utf-8","ignore"),"truncated":len(raw)>65536}

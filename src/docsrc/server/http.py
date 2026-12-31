@@ -83,6 +83,11 @@ class Strict(BaseModel):
     model_config=ConfigDict(extra="forbid",strict=True)
 
 
+class LinkedArticleInput(Strict):
+    url: str=Field(max_length=2048)
+    revision: int | str
+
+
 class TweetPreviewInput(Strict):
     locator: str=Field(max_length=2048)
     media: str=Field(default="all",pattern=r"^(none|images|all)$")
@@ -733,6 +738,8 @@ class Handler(BaseHTTPRequestHandler):
                         return False
             except (ValueError,KeyError,IndexError,TypeError,AttributeError):
                 pass
+            return True
+        if re.fullmatch(r"/api/v2/(library|staging)/"+HEX+r"/article",route):
             return True
         if re.fullmatch(r"/api/v2/staging/"+HEX+r"/image",route):
             return True
@@ -1646,6 +1653,15 @@ class Handler(BaseHTTPRequestHandler):
             self._model(EmptyInput)
             self._json(200,app.credentials.revoke(match[1]))
             return
+        match=re.fullmatch(r"/api/v2/(library|staging)/("+HEX+r")/article",path)
+        if match and post:
+            from docsrc.core.linked_articles import manual_steps
+            m=self._model(LinkedArticleInput)
+            if (match[1]=="staging")!=isinstance(m.revision,int):
+                raise ValueError("Invalid post revision")
+            target=yield from manual_steps(lib,actor,collection,match[2],m.revision,m.url)
+            self._json(200,{"target":target})
+            return
         if path=="/api/v2/library/reconcile" and post:
             self._model(EmptyInput)
             self._json(200,Catalog(lib).rebuild(actor,collection))
@@ -1772,7 +1788,13 @@ class Handler(BaseHTTPRequestHandler):
                 from .markdown_preview import library_preview
                 images=lib.saved_images(actor,collection,(match[2],)).get(match[2],[])
                 value=library_preview(data,"tweet" if tweet else "",images)
-                self._json(200,{"text":data[:65536].decode("utf-8","ignore"),"truncated":len(data)>65536,
+                from docsrc.core.linked_articles import references
+                from docsrc.core.models import DocumentIdentity as ReferenceIdentity
+                from .semantic import body_preview
+                current=lib.db.execute("""SELECT namespace,external_id FROM documents WHERE collection=?
+                    AND id=? AND current_version_id=? AND visibility='active'""",(collection,match[1],match[2])).fetchone()
+                refs=references(lib,collection,ReferenceIdentity(*current),body_preview(data)["text"]) if current else {}
+                self._json(200,{"references":refs,"text":data[:65536].decode("utf-8","ignore"),"truncated":len(data)>65536,
                                 "nodes":value["nodes"],"body_truncated":value["truncated"],"images":value["images"]})
             else:
                 self._send(200,data,"text/plain; charset=utf-8",{"Content-Disposition":'attachment; filename="document.md"'})
@@ -1951,6 +1973,10 @@ class Handler(BaseHTTPRequestHandler):
         if match:
             if not post and match[2] is None:
                 result=staging.show(actor,match[1],collection)
+                from docsrc.core.linked_articles import stage_source, references
+                identity,text=stage_source(result)
+                if identity:
+                    result["references"]=references(lib,collection,identity,text)
                 result["auto_acquire"]=capture_acquisition_requested(lib,collection,match[1])
                 from .markdown_preview import markdown_nodes, note_previews
                 for index,output in enumerate(result.get("outputs",[])):

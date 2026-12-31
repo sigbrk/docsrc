@@ -802,6 +802,12 @@ class Catalog:
             verified=self.library.read_markdown(actor,row["document_id"],collection,version_id=row["version_id"])
             if dashboard_preview is not None:
                 row["preview"]=dashboard_preview(verified,row["kind"],images.get(row["version_id"],[]))
+                if row["namespace"] in ("web","tweet_status"):
+                    from .linked_articles import references
+                    from .models import DocumentIdentity
+                    from .representation import body_preview
+                    row["references"]=references(self.library,collection,DocumentIdentity(row["namespace"],row["external_id"]),
+                                                 body_preview(verified)["text"])
         return {"items":rows[:limit],"next_offset":offset+limit if len(rows)>limit else None,
                 **({"source_endpoint_count":source_filter.endpoint_count,
                     "source_x_handles":list(source_filter.handles)} if source_filter else {}),

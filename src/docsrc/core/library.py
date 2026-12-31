@@ -791,6 +791,8 @@ class Library:
                                      plan["document_id"], "native-tweet-matcher", plan["match_reason"], plan["accepted_at"]))
                 if plan["tweet_match"] is not None:
                     match = plan["tweet_match"]
+                    from .linked_articles import index_post
+                    index_post(self.db,plan["collection"],match.get("status_id"),match.get("text"))
                     self.db.execute(
                         """INSERT INTO tweet_match_index VALUES (?, ?, ?, ?, ?, ?)
                            ON CONFLICT(document_id) DO UPDATE SET status_id=excluded.status_id,

@@ -1,5 +1,5 @@
 """Initial unified registry schema; no legacy database is opened."""
-SCHEMA_VERSION = 43
+SCHEMA_VERSION = 44
 SOURCE_RESEARCH_PRIORITY_COLUMN = "research_priority TEXT NOT NULL DEFAULT 'standard' CHECK (research_priority IN ('high','standard','experimental'))"
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS installation (
@@ -532,6 +532,31 @@ CREATE TABLE IF NOT EXISTS stage_candidates (
     UNIQUE (collection,id)
 );
 CREATE INDEX IF NOT EXISTS stage_inbox ON stage_candidates(collection,state,updated_at);
+CREATE TABLE IF NOT EXISTS document_references (
+    collection TEXT NOT NULL REFERENCES collections(id),
+    source_namespace TEXT NOT NULL,
+    source_key TEXT NOT NULL,
+    source_candidate TEXT,
+    locator TEXT NOT NULL,
+    target_namespace TEXT NOT NULL,
+    target_key TEXT NOT NULL,
+    target_candidate TEXT,
+    PRIMARY KEY(collection,source_namespace,source_key,locator),
+    FOREIGN KEY(collection,source_candidate) REFERENCES stage_candidates(collection,id),
+    FOREIGN KEY(collection,target_candidate) REFERENCES stage_candidates(collection,id)
+);
+CREATE INDEX IF NOT EXISTS document_references_target ON document_references(collection,target_namespace,target_key);
+CREATE INDEX IF NOT EXISTS document_references_locator ON document_references(collection,locator);
+CREATE TRIGGER IF NOT EXISTS document_references_discard AFTER UPDATE OF state ON stage_candidates
+WHEN NEW.state='discarded' BEGIN
+    DELETE FROM document_references WHERE collection=NEW.collection AND
+        (source_candidate=NEW.id OR target_candidate=NEW.id);
+END;
+CREATE TRIGGER IF NOT EXISTS document_references_delete BEFORE DELETE ON documents BEGIN
+    DELETE FROM document_references WHERE collection=OLD.collection AND
+        ((source_namespace,source_key)=(OLD.namespace,OLD.external_id) OR
+         (target_namespace,target_key)=(OLD.namespace,OLD.external_id));
+END;
 CREATE TABLE IF NOT EXISTS stage_requests (
     actor TEXT NOT NULL,
     collection TEXT NOT NULL REFERENCES collections(id),

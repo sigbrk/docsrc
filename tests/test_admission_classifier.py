@@ -172,6 +172,88 @@ class AdmissionIntegrationTest(unittest.TestCase):
     fixture=fixtures.SchedulerTest.fixture
     scheduler=fixtures.SchedulerTest.scheduler
 
+    def test_linked_article_classified_even_when_tweet_filtered(self):
+        from test_twitter_timeline import NOW,node,page
+        self.now=NOW
+        url="https://news.example.org/story"
+        focal=node(42,text="Read this synthetic publication https://t.co/sample")
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            self.configured(lib)
+            scheduler=Scheduler(lib,get=lambda *_:page(focal),clock=self.clock)
+            scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="backfill",backfill_days=1,
+                settings={"accounts":[{"author_url":"https://x.com/fixture","download_articles":True,"media":"none"}]}))
+            article=assessment()
+            article.pop("time_sensitivity")
+            with patch.object(classifier,"infer",side_effect=[result(assessment(relevance="irrelevant",archival="ephemeral")),result(article)]) as infer, \
+                    patch("docsrc.acquisition.web.retrieve",return_value=(url,"text/html",b"<article>Independent synthetic research evidence</article>")) as fetch:
+                poll=scheduler.poll(LOCAL_OWNER,"reference-twitter")
+                self.assertIsNone(poll["error_code"],poll)
+                self.assertEqual(fetch.call_args.args,("https://t.co/sample",))
+                self.assertEqual(infer.call_count,2)
+                self.assertIn("Independent synthetic research",str(infer.call_args))
+            self.assertEqual([r["external_id"] for r in lib.list(LOCAL_OWNER)],[url])
+            staged=Staging(lib).list(LOCAL_OWNER,state="filtered")["items"][0]
+            self.assertEqual(db.execute("select source_candidate from document_references").fetchone()[0],staged["candidate_id"])
+            self.assertEqual({r[0] for r in db.execute("select outcome from admission_decisions")},{"filter","archive"})
+
+
+    def test_linked_article_requires_opt_in(self):
+        from test_twitter_timeline import NOW,node,page
+        self.now=NOW
+        focal=node(42,text="Read https://news.example.org/story")
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            scheduler=Scheduler(lib,get=lambda *_:page(focal),clock=self.clock)
+            account={"author_url":"https://x.com/fixture","media":"none"}
+            definition=ScheduleDefinition(kind="twitter",initial_mode="backfill",backfill_days=1,
+                settings={"accounts":[account]})
+            scheduler.configure(LOCAL_OWNER,definition)
+            with patch("docsrc.acquisition.web.retrieve",side_effect=OSError) as fetch:
+                poll=scheduler.poll(LOCAL_OWNER,"reference-twitter")
+                self.assertIsNone(poll["error_code"])
+                fetch.assert_not_called()
+                self.assertEqual(len(Staging(lib).list(LOCAL_OWNER)["items"]),1)
+
+    def test_linked_article_error_does_not_rollback_tweet_or_other_link(self):
+        from test_twitter_timeline import NOW,node,page
+        self.now=NOW
+        focal=node(42,text="Read https://news.example.org/broken and https://news.example.org/working")
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            scheduler=Scheduler(lib,get=lambda *_:page(focal),clock=self.clock)
+            account={"author_url":"https://x.com/fixture","media":"none","download_articles":True}
+            scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="backfill",backfill_days=1,
+                settings={"accounts":[account]}))
+            with patch("docsrc.acquisition.web.fetch",side_effect=[OSError(),("text/html",b"<article>Readable text</article>")]) as fetch:
+                poll=scheduler.poll(LOCAL_OWNER,"reference-twitter")
+                self.assertIsNone(poll["error_code"])
+                self.assertEqual(fetch.call_count,2)
+                self.assertEqual(len(Staging(lib).list(LOCAL_OWNER)["items"]),2)
+
+    def test_manual_linked_article_can_pass_while_tweet_remains_staged(self):
+        from docsrc.core.io_steps import run_inline
+        from docsrc.core.linked_articles import manual_steps
+        from test_twitter_timeline import NOW,node,page
+        self.now=NOW
+        url="https://news.example.org/research"
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            scheduler=Scheduler(lib,get=lambda *_:page(node(42,text="Read "+url)),clock=self.clock)
+            scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="backfill",backfill_days=1,
+                settings={"accounts":[{"author_url":"https://x.com/fixture","media":"none"}]}))
+            scheduler.poll(LOCAL_OWNER,"reference-twitter")
+            staged=Staging(lib).list(LOCAL_OWNER)["items"][0]
+            self.configured(lib)
+            article=assessment()
+            article.pop("time_sensitivity")
+            with patch.object(classifier,"infer",return_value=result(article)) as infer, patch(
+                    "docsrc.acquisition.web.fetch",return_value=("text/html",b"<article>Independent research evidence</article>")):
+                target=run_inline(manual_steps(lib,LOCAL_OWNER,"reference",staged["candidate_id"],staged["revision"],url))
+                infer.assert_called_once()
+            self.assertIn("source_id",target)
+            self.assertEqual(Staging(lib).show(LOCAL_OWNER,staged["candidate_id"])["state"],"inbox")
+
     def configured(self,lib,*,archive="relevant_and_durable",delivery_enabled=True,**settings):
         config=ClassifierSettings(enabled=True,allow_hosted=True,
             defaults=SourcePolicy(admission="automatic",archive=archive,delivery_enabled=delivery_enabled,

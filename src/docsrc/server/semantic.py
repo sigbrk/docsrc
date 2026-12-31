@@ -10,6 +10,7 @@ from pydantic import BaseModel,ConfigDict,Field
 from typing import Literal
 
 from docsrc.core import author_aliases,author_views,semantic_consolidation,semantic_dossiers,semantic_schedule,semantic_pipeline,semantic_review
+from docsrc.core.representation import body_preview
 from docsrc.core.catalog import Catalog,Selection
 from docsrc.core.commands import CoreError,Conflict
 from docsrc.core.semantic_registry import SemanticRegistry
@@ -139,24 +140,6 @@ class ReviewDocumentInput(Strict):
 class ReviewDocumentsInput(Strict):
     revision: int=Field(ge=0)
     edits: list[ReviewDocumentInput]=Field(min_length=1,max_length=128)
-
-
-def body_preview(data: bytes) -> dict:
-    """Read-only body from the verified accepted note, excluding YAML header.
-
-    Match whole delimiter lines like semantic note publication. Fail closed on
-    an unclosed leading header rather than displaying metadata accidentally.
-    Bound the body, not the metadata-inclusive input.
-    """
-    text=data.decode("utf-8-sig").replace("\r\n","\n")
-    lines=text.splitlines(keepends=True)
-    if lines and lines[0].rstrip("\n")=="---":
-        end=next((i for i in range(1,len(lines)) if lines[i].rstrip("\n") in {"---","..."}),None)
-        if end is None:
-            raise ValueError("unclosed frontmatter")
-        text="".join(lines[end+1:]).lstrip("\n")
-    raw=text.encode("utf-8")
-    return {"text":raw[:65536].decode("utf-8","ignore"),"truncated":len(raw)>65536}
 
 
 def status(library,actor,collection: str,worker=None) -> dict:

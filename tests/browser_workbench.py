@@ -1226,12 +1226,16 @@ def check_twitter_initial_collection(page, origin):
     author.get_by_role("button",name="Edit",exact=True).click()
     expect(mode).to_have_count(0)
     expect(days).to_have_count(0)
+    articles=editor.get_by_label("Automatically download linked articles",exact=True)
+    expect(articles).not_to_be_checked()
+    articles.check()
     editor.get_by_label("Author poll override (minutes)",exact=True).fill("45")
     editor.get_by_role("button",name="Save changes",exact=True).click()
     expect(editor).to_be_hidden()
     stored=page.evaluate("""async () => (await call("/api/v2/connectors/status")).items
         .find(item=>item.definition.kind==="twitter").definition.settings.accounts
         .find(account=>account.author_url.toLowerCase().endsWith("/fixture0"))""")
+    assert stored["download_articles"] is True
     assert (stored["initial_mode"],stored["backfill_days"],stored["poll_interval_seconds"])==("backfill",1,2700)
     group.locator('button[data-author-add="bottom"]').click()
     expect(mode).to_have_count(0)

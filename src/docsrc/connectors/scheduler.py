@@ -2245,6 +2245,8 @@ class Scheduler:
                         hours[str(date.astimezone(timezone.utc).hour)]+=1
                         recent+=int(date>=lease.end-timedelta(hours=1))
             entry,value,policy_snapshot=self._admission_entry(lease,item,key,binding,classification_config,account)
+            if lease.definition.kind=="twitter" and account and account.download_articles:
+                entry["download_articles"]=True
             policy_key=entry["policy_key"]
             if (request_revoked(self.db,"connector-"+lease.generation,collection,entry["request_id"])
                     or self._suppressed(collection,entry,value)):
@@ -2424,6 +2426,7 @@ class Scheduler:
             yield from classifier.assess_steps(self.library,collection,actor.id,plan,eligible,
                 load=classify_load or load,fence=fence,clock=self.clock,progress=live.classification,
                 connector_generation=lease.generation)
+        linked=[]
         for index,entry in enumerate(plan["items"],1):
             fence()
             require_no_deletion(self.db,collection)
@@ -2433,6 +2436,8 @@ class Scheduler:
                 if prior["binding"]!=entry["binding"]:
                     raise Conflict("frozen connector binding changed")
                 counts[prior["disposition"]]+=1
+                if entry.get("download_articles") and prior["disposition"]!="suppressed":
+                    linked.append(entry)
                 live.step("intake",counts=dict(counts))
                 continue
             live.step("intake",index=index,action="processing",counts=dict(counts))
@@ -2598,7 +2603,33 @@ class Scheduler:
                     self.db.execute("UPDATE connector_runtime SET counts=? WHERE instance_id=?",
                                     (_json(root),lease.instance_id))
             counts[disposition]+=1
+            if entry.get("download_articles") and disposition!="suppressed":
+                linked.append(entry)
             live.step("intake",counts=dict(counts))
+        # Settle all tweet receipts first. A failed destination cannot change
+        # the tweet decision or hold up another tweet on this page.
+        for entry in linked:
+            from docsrc.core.linked_articles import monitored_links, download_steps
+            if removed(entry):
+                continue
+            source=DocumentIdentity(**entry["identity"])
+            staged=self.db.execute("""SELECT candidate_id FROM stage_requests
+                WHERE collection=? AND actor=? AND id=?""",(collection,actor.id,entry["request_id"])).fetchone()
+            candidate=staged[0] if staged else None
+            def check_source():
+                fence()
+                require_no_deletion(self.db,collection)
+                if removed(entry):
+                    raise Conflict("Linked article source was removed")
+            for url in monitored_links(load(entry),entry["author_key"]):
+                check_source()
+                try:
+                    yield from download_steps(self.library,actor,collection,source,candidate,url,classify=True,
+                        check=check_source,policy_snapshot=(plan["classifier"],plan["policies"][entry["policy_key"]]),
+                        clock=self.clock,generation=lease.generation)
+                except (CoreError,ValueError,OSError) as exc:
+                    check_source()
+                    logging.getLogger(__name__).warning("Linked article unavailable (%s)",type(exc).__name__)
         return counts,deferred
 
     def backfill_steps(self,actor: Actor,*,mutate: Callable=lambda work:work()):

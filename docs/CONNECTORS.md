@@ -1295,6 +1295,16 @@ The dashboard separates individually paused X authors into a collapsed **Paused 
 
 The admission assessment display uses directional percentages: a positive label shows its confidence, a negative label shows the complement of its confidence, and uncertain labels remain explicitly uncertain. These are display-only, not calibrated probabilities or a change to the stored categorical judgments, thresholds, or automatic admission decisions.
 
+### Linked articles from X posts
+
+The X author setting `download_articles` defaults to false. Enable **Automatically download linked articles** only for authors whose links you trust. It applies to new monitored posts and replies, including initial polling backfill. Enabling it does not scan the existing Library or start historical archival. Automatic discovery uses the monitored author's own post text, excluding embedded quotes and other conversation participants. Each eligible URL is handled independently after the page's tweet decisions. An unavailable article leaves the tweet intact. Retry from its card.
+
+The server contacts external sites directly with the bounded public website fetcher. Sites and shorteners can observe those requests. No browser cookies are used. Docsrc checks each redirect, including short links such as `t.co`, and uses the final website URL as the document identity within the collection. It skips specialized provider URLs, known social and advertising hosts, direct media and unsafe URLs. Detection uses HTTP(S) URLs present in captured text. A shortened display label without a URL cannot establish a destination. A readable website may still be a page other than an article.
+
+Automatic downloads and **Download article** from Staging evaluate the acquired body independently. The monitored source supplies the automatic rubric. Manual staging uses collection defaults. Review rules still apply. Archive-all becomes selective for linked content, so an untrusted destination never inherits unconditional automatic Save. Linked articles do not initiate automatic forwarding. A relevant article can enter the Library even if its tweet is filtered. An uncertain result or unavailable classifier leaves the article in Staging for review. An explicit Library download saves directly.
+
+Each article has its own lifecycle. **Referenced by** opens a saved tweet or its staged or filtered candidate. In the dashboard an ordinary click on a resolved link opens the local article. The external action, exported Markdown and source bytes retain their original URLs. Promotion updates the local destination. Deleting one record removes its relationships without deleting the other record. Existing deletion protections still apply.
+
 ### X Articles
 
 The connector reads the article attached to the focal post. When a timeline

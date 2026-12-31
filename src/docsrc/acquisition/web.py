@@ -25,7 +25,7 @@ def _without_fragment(url: str) -> str:
     return urlunsplit((parsed.scheme, parsed.netloc, parsed.path, parsed.query, ""))
 
 
-def retrieve(locator: str) -> tuple[str, str, bytes]:
+def retrieve(locator: str, *, allow_url=None) -> tuple[str, str, bytes]:
     """Revalidate every redirect; never send credentials or downgrade HTTPS."""
     from .dispatch import url_profile, UnsupportedProfile
     url = _without_fragment(locator)
@@ -34,7 +34,7 @@ def retrieve(locator: str) -> tuple[str, str, bytes]:
         if url in seen:
             raise CoreError("web redirect loop")
         seen.add(url)
-        if url_profile(url) != "website":
+        if url_profile(url) != "website" or (allow_url is not None and not allow_url(url)):
             raise UnsupportedProfile("redirect requires a specialized provider profile")
         try:
             media, data = fetch(url, MAX_WEB_BYTES, urlsplit(url).hostname or "", content_type=MEDIA)
@@ -47,14 +47,14 @@ def retrieve(locator: str) -> tuple[str, str, bytes]:
     raise CoreError("web redirect limit exceeded")
 
 
-def website(request: AcquisitionRequest) -> DocumentPacket:
+def website(request: AcquisitionRequest, *, allow_url=None) -> DocumentPacket:
     if request.locator is None:
         assert request.file is not None
         asset = request.file
         url = None
         media, data = "text/html", asset.data
     else:
-        url, media, data = retrieve(request.locator)
+        url, media, data = retrieve(request.locator, allow_url=allow_url) if allow_url else retrieve(request.locator)
         name = {"text/html": "response.html", "application/xhtml+xml": "response.xhtml",
                 "text/plain": "response.txt", "application/pdf": "response.pdf"}[media]
         asset = Artifact("original", name, media, data)

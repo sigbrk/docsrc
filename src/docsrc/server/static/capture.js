@@ -8798,6 +8798,7 @@ function renderConnectorsContent(items,force=false){
           const policy=effectiveWatchPolicy(author,item);
           const replyMode=author.reply_mode||(source.include_replies===false?"disabled":source.reply_criteria||"selective");
           if(source.include_reposts)context.push("Reposts included");
+          if(source.download_articles)context.push("Linked articles enabled");
           context.push("Replies: "+(policy.archive==="all"?(replyMode==="disabled"?"No":"Yes"):humanLabel(replyMode)),policyLine(policy,{routing:false}));
         }
         quietText(a,context.join(" · ")).classList.add("connector-author-policy");
@@ -9852,6 +9853,8 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
       const tier=control(checks,"Polling tier",xPollTier(value),{choices:xPollTiers});
       help(tier,"High polls more often and goes first when due. Low polls less often. An explicit interval overrides the automatic cadence.");
       const thread=control(checks,"Include author thread",value.include_thread??true,{type:"checkbox"});
+      const articles=control(checks,"Automatically download linked articles",value.download_articles??false,{type:"checkbox"});
+      help(articles,"Fetch external articles linked by this author during polling. Each article gets its own classifier decision, even if the post is filtered.");
       const reposts=control(checks,"Include reposts",value.include_reposts??false,{type:"checkbox"});
       help(reposts,"Collect this author's reposts during polling and historical archival. Previously skipped posts require a new archive scan.");
       const replies=control(checks,"Replies",value.include_replies!==false,{type:"checkbox"});
@@ -9871,7 +9874,7 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
       const archive=existing?null:historyFields(row,{optional:true,route:()=>({
         backend:authorBackend.value||(focused?settingsParent().backend:backend.value)||"fxtwitter",
         hybrid:threadRoute.value?threadRoute.value==="true":focused?settingsParent().hybrid_threads:hybrid.value==="true"})});
-      const entry={row,address:url,authorBackend,threadRoute,verify,verifyMax,extraPages,media,captionLanguage,image,video,thread,reposts,replies,readCriteria,policy,source,readOrigin,archive,interval,tier,updateMedia,existing,value};entries.push(entry);
+      const entry={row,address:url,authorBackend,threadRoute,verify,verifyMax,extraPages,media,captionLanguage,image,video,thread,articles,reposts,replies,readCriteria,policy,source,readOrigin,archive,interval,tier,updateMedia,existing,value};entries.push(entry);
       if(existing){
         // FxTwitter lookup can be case-sensitive. Permit spelling-case
         // corrections inline, without a separate unlock button or identity change.
@@ -9917,7 +9920,7 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
         verification_hours:e.verify.value===""?null:Number(e.verify.value),
         catchup_pages:e.extraPages.read(),
         backend:e.authorBackend.value||null,hybrid_threads:e.threadRoute.value===""?null:e.threadRoute.value==="true",media:e.media.value||null,caption_language:e.captionLanguage.value.trim()||null,image_max_bytes:e.image.read(),video_max_bytes:e.video.read(),
-        include_thread:e.thread.checked,include_reposts:e.reposts.checked,include_replies:e.replies.checked,
+        include_thread:e.thread.checked,download_articles:e.articles.checked,include_reposts:e.reposts.checked,include_replies:e.replies.checked,
         reply_criteria:e.readCriteria(),
         admission:null,policy:e.policy()}));
       if(focused)return {...values,accounts:authorMode===null?[...values.accounts,...accounts]:
@@ -10226,7 +10229,7 @@ async function openCapturedDocument(source,version){
     const epoch=libraryLoadEpoch,collection=selectedCollection;
     const value=chosen.kind==="book"?null:await call("/api/v2/library/"+source+"/versions/"+chosen.version_id+"/preview");
     if(epoch!==libraryLoadEpoch||collection!==selectedCollection||activePage!=="library-page")return;
-    const record={...chosen,source_id:source,notes:data.notes,bookmarked:data.bookmarked,forwarding_state:data.forwarding_state,
+    const record={...chosen,source_id:source,references:value?.references,notes:data.notes,bookmarked:data.bookmarked,forwarding_state:data.forwarding_state,
       research_priority:data.research_priority,
       preview:value?{nodes:value.nodes,truncated:value.body_truncated??value.truncated,images:value.images}:null};
     clearLibrarySelection();results.replaceChildren();
@@ -11742,6 +11745,7 @@ async function loadStageCard(card){
     }
     if(!valid())return;
     preserveViewport(()=>{
+    articleReferences(panel,item.references,base,item.revision);
     const metadata=collapsible(panel,"Source details & evidence");metadata.classList.add("stage-details");
     const markdown=artifacts.filter(a=>a.label==="Acquired Markdown"||/^Document \d+ Markdown$/.test(a.label));
     if(markdown.length){
@@ -13925,6 +13929,83 @@ function libraryBookmarkControl(heading,row){
   }
   showBookmark(row.bookmarked);
 }
+// Local reading is a dashboard projection. Keep the external destination for
+// copying, opening in a new tab and exporting the original document.
+function articleReferences(panel,refs,path,revision){
+  panel.articleNavigation?.abort();
+  if(!refs?.articles?.length&&!refs?.referenced_by?.length)return;
+  const collection=selectedCollection;
+  const group=append(panel,"div","");group.className="article-references";
+  function open(target){
+    if(collection!==selectedCollection)return;
+    return target.source_id?openCapturedDocument(target.source_id):openCapturedCandidate(target.candidate_id,target.state);
+  }
+  if(refs.referenced_by?.length){
+    const actions=append(group,"div","");actions.className="toolbar";
+    append(actions,"strong","Referenced by");
+    for(const ref of refs.referenced_by)button(actions,ref.title,()=>open(ref),"quiet");
+  }
+  const articles=refs.articles||[];
+  if(!articles.length)return;
+  const byUrl=new Map(articles.map(item=>[new URL(item.url).href,item]));
+  // The reader clones clipped excerpts. Delegate navigation so both the
+  // original and clipped text use the same current local target.
+  panel.articleNavigation=new AbortController();
+  panel.addEventListener("click",event=>{
+    if(event.defaultPrevented||event.ctrlKey||event.metaKey||event.shiftKey||event.altKey)return;
+    const anchor=event.target.closest("a[href]");
+    if(!anchor||group.contains(anchor))return;
+    const item=byUrl.get(anchor.href);
+    if(!item?.target)return;
+    event.preventDefault();
+    report(()=>open(item.target),"Open article")(event);
+  },{signal:panel.articleNavigation.signal});
+  for(const body of panel.querySelectorAll(".rendered-markdown,.staged-tweet-text")){
+    const walker=document.createTreeWalker(body,NodeFilter.SHOW_TEXT);
+    const texts=[];
+    while(walker.nextNode())if(!walker.currentNode.parentElement.closest("a,code,pre"))texts.push(walker.currentNode);
+    for(const node of texts){
+      const fragment=document.createDocumentFragment();
+      let offset=0;
+      for(const match of node.data.matchAll(/https?:\/\/[^\s<>"']+/gi)){
+        const item=articles.find(a=>match[0].startsWith(a.url)&&/^[.,;:!?…)}\]]*$/.test(match[0].slice(a.url.length)));
+        if(!item)continue;
+        fragment.append(node.data.slice(offset,match.index));
+        const anchor=append(fragment,"a",item.url);
+        anchor.href=item.url;anchor.target="_blank";anchor.rel="noopener noreferrer";
+        offset=match.index+item.url.length;
+      }
+      if(offset){fragment.append(node.data.slice(offset));node.replaceWith(fragment);}
+    }
+  }
+  for(const item of articles){
+    const actions=append(group,"div","");actions.className="toolbar";
+    function render(){
+      actions.replaceChildren();
+      if(item.target){
+        button(actions,item.target.source_id?"Open article":item.target.state==="filtered"?"Open filtered article":"Open staged article",()=>open(item.target),"quiet");
+      }else{
+        const download=button(actions,"Download article",async()=>{
+          if(collection!==selectedCollection||download.disabled)return;
+          download.disabled=true;download.textContent="Downloading…";
+          try{
+            const result=await call(path+"/article",{url:item.url,revision});
+            item.target=result.target;
+            render();
+          }catch(error){
+            download.disabled=false;download.textContent="Download article";
+            throw error;
+          }
+        },"quiet");
+        download.title=item.url;
+      }
+      const original=link(actions,new URL(item.url).hostname+" ↗",item.url);
+      original.title=item.url;
+    }
+    render();
+  }
+}
+
 function renderLibraryCard(row,origin,historical=false){
   const section=document.createElement("section");section.className="library-card";
   section.documentItem=row;
@@ -13973,6 +14054,7 @@ function renderLibraryCard(row,origin,historical=false){
     });
     renderSourceImages(body,images,"Saved",imagePath);
   }
+  if(!historical)articleReferences(section,row.references,base,row.version_id);
   const footer=append(section,"footer","");footer.className="toolbar source-card-footer shortcut-actions";
   if(!historical){
     showActionShortcut(button(footer,"Forward",()=>forwardLibrary([row]),"library-card-action"),"forward");

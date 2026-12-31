@@ -28,7 +28,14 @@ V23 = (Path(__file__).parent / "fixtures" / "registry_v23.sql").read_text()
 NOW = "2026-01-01T00:00:00+00:00"
 
 
+def schema_v43(db):
+    db.execute("DROP TRIGGER document_references_discard")
+    db.execute("DROP TRIGGER document_references_delete")
+    db.execute("DROP TABLE document_references")
+
+
 def schema_v42(db):
+    schema_v43(db)
     db.execute("DROP TABLE consumer_source_opt_out")
 
 
@@ -711,6 +718,31 @@ class RegistryMigrationTest(unittest.TestCase):
         with open_installation(self.state) as (_, db):
             self.assertEqual([tuple(row) for row in db.execute("SELECT * FROM sources")], before)
             self.assertEqual(db.execute("SELECT count(*) FROM source_library_bylines").fetchone()[0], 0)
+
+    def test_v43_indexes_links_without_fetching_or_editing_notes(self):
+        from docsrc.core.commands import LOCAL_OWNER, IntakeRequest
+        from docsrc.core.library import Library
+        from docsrc.core.models import AdmissionPolicy
+        from docsrc.acquisition.firefox_tweet import SuppliedTweet
+        from docsrc.acquisition.tweet import tweet
+        migration.migrate(self.state,apply=True)
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            url="https://example.org/article"
+            post=SuppliedTweet(status_id="41",handle="writer",privacy="protected",attachments=[],
+                published_at="2026-01-01T00:00:00Z",text="See "+url)
+            packet=tweet("https://x.com/writer/status/41",supplied=post,include_thread=False)
+            saved=lib.save(LOCAL_OWNER,IntakeRequest("tweet","reference",AdmissionPolicy.AUTO_SAVE,packet))
+            before=lib.read_markdown(LOCAL_OWNER,saved.document_id)
+            with db:
+                schema_v43(db)
+                db.execute("PRAGMA user_version=43")
+        with patch("docsrc.acquisition.web.fetch") as fetch:
+            migration.migrate(self.state,apply=True)
+            fetch.assert_not_called()
+        with open_installation(self.state) as (i,db):
+            self.assertEqual(Library(i,db).read_markdown(LOCAL_OWNER,saved.document_id),before)
+            self.assertEqual(tuple(db.execute("SELECT source_key,locator FROM document_references").fetchone()),("41",url))
 
     def test_v42_existing_subscription_shares_metadata_without_rewriting_queue(self):
         from docsrc.core import delivery

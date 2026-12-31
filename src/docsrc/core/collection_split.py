@@ -205,6 +205,11 @@ PROJECTED_ROWS = {
     "versions": KEPT_DOCUMENT,
     "artifacts": KEPT_VERSION,
     "document_aliases": KEPT_DOCUMENT,
+    "document_references": """NOT EXISTS (SELECT 1 FROM excluded_candidates WHERE id IN (source_candidate,target_candidate))
+        AND NOT EXISTS (SELECT 1 FROM documents d JOIN excluded_documents x ON d.id=x.id
+            WHERE d.collection=document_references.collection AND
+            ((d.namespace,d.external_id)=(source_namespace,source_key) OR
+             (d.namespace,d.external_id)=(target_namespace,target_key)))""",
     "tweet_match_index": KEPT_DOCUMENT,
     "lifecycle_events": KEPT_DOCUMENT,
     "semantic_job_items": KEPT_DOCUMENT,

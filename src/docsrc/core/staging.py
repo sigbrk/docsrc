@@ -958,6 +958,8 @@ class Staging:
                  payload_id if retrieval == "ready" else None, _json(baseline) if baseline is not None else None, now, now))
             self.db.execute("INSERT INTO stage_requests VALUES (?,?,?,?,?,?)",
                             (*args, binding, command.admission.value, candidate_id))
+            from .linked_articles import index_staged
+            index_staged(self.db,command.collection,candidate_id,request)
             remember(self.db, command.collection, actor.id, command.request_id, now, plan_keys(plan))
             self._evict(command.collection,victims)
         if victims:

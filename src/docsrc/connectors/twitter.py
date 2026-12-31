@@ -59,6 +59,7 @@ class TwitterAccount(SourceMetadata):
     video_max_bytes: int = Field(default=25*1024**2,ge=1,le=25*1024**2)
     caption_language: str | None = Field(default=None, max_length=32)
     include_thread: bool = True
+    download_articles: bool = Field(default=False, strict=True)
     include_replies: bool = True
     include_reposts: bool = False
     reply_criteria: ReplyCriteria = "selective"
