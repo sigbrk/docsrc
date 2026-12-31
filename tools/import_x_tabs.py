@@ -10,77 +10,105 @@ import json
 from pathlib import Path
 import re
 
-from docsrc.acquisition.render import markdown_text
-from docsrc.acquisition.supplied import snapshot_packet
-from docsrc.core.models import Artifact, DocumentMetadata, DocumentPacket, Provenance, fingerprint
+from docsrc.acquisition.firefox_tweet import QuoteText, SuppliedTweet, ThreadPost, VisiblePost
+from docsrc.acquisition.tweet import tweet
+from docsrc.core.models import Artifact, DocumentPacket, fingerprint
 
 STATUS = re.compile(r"https://(?:www\.)?x\.com/(\w{1,15})/status/([0-9]+)(?:[/?#].*)?", re.ASCII)
 
 
+class TabCapture(SuppliedTweet):
+    def nodes(self, locator: str) -> list[dict]:
+        # DOM order alone doesn't prove a direct reply relationship.
+        return [p.node(locator if p is self else p.permalink()) for p in self.posts()]
+
+
+def fields(raw: dict, *, compact: bool = False) -> dict:
+    if not isinstance(raw, dict):
+        raise ValueError("expected post object")
+    for field in ("url", "author", "text", "timestamp"):
+        if raw.get(field) is not None and not isinstance(raw[field], str):
+            raise ValueError(f"invalid {field}")
+    match = STATUS.fullmatch(raw.get("url") or "")
+    handle = (raw.get("author") or "").removeprefix("@")
+    if match:
+        if handle and handle.lower() != match[1].lower():
+            raise ValueError("author and URL disagree")
+        handle = match[1]
+    if not handle or not (raw.get("text") or "").strip():
+        raise ValueError("missing author or captured text")
+    values = dict(handle=handle, status_id=match[2] if match else None, text=raw["text"])
+    if match and raw.get("timestamp"):
+        values.update(published_at=raw["timestamp"], attachments=[])
+    elif not compact:
+        raise ValueError("missing status permalink or publication timestamp")
+    return values
+
+
+def post(raw: dict, observed: datetime) -> ThreadPost:
+    values = fields(raw)
+    quotes = []
+    q = raw.get("quoted")
+    while q is not None:
+        data = fields(q, compact=True)
+        quotes.append(VisiblePost(**data) if "published_at" in data else QuoteText(**data))
+        q = q.get("quoted")
+    item = ThreadPost(**values, quote=quotes[0] if quotes else None, nested_quotes=quotes[1:])
+    # Validate each independent observation, including nested quote chronology.
+    single = SuppliedTweet(**item.model_dump(), privacy="uncertain")
+    single.validate_focal(single.permalink(), observed)
+    return item
+
+
 def packet(row: dict) -> DocumentPacket:
-    def render(post: dict, label: str) -> str:
-        if not isinstance(post, dict):
-            raise ValueError(f"{label}: expected object")
-        for key in ("author", "url", "timestamp", "text"):
-            if post.get(key) is not None and not isinstance(post[key], str):
-                raise ValueError(f"{label}: invalid {key}")
-        stamp = post.get("timestamp")
-        if stamp and datetime.fromisoformat(stamp).tzinfo is None:
-            raise ValueError(f"{label}: timestamp missing timezone")
-        author = post.get("author") or "Unknown author"
-        url = post.get("url") or ""
-        heading = " · ".join(markdown_text(v) for v in (label, author, stamp) if v)
-        if url:
-            m = STATUS.fullmatch(url)
-            heading += (" · <https://x.com/%s/status/%s>" % m.groups()
-                        if m else " · " + markdown_text(url))
-        body = markdown_text(post.get("text") or "[No text captured]")
-        result = f"**{heading}**\n\n{body}"
-        if post.get("quoted") is not None:
-            quote = render(post["quoted"], "Quote")
-            result += "\n\n" + "\n".join("> " + line for line in quote.splitlines())
+    now = datetime.now(timezone.utc)
+    focal = post(row, now)
+    seen = {focal.status_id}
+
+    def context(key: str) -> list[ThreadPost]:
+        group = row.get(key, [])
+        if not isinstance(group, list):
+            raise ValueError(f"{key}: expected array")
+        result = []
+        for raw in group:
+            item = post(raw, now)
+            if item.handle.lower() != focal.handle.lower() or item.status_id in seen:
+                raise ValueError(f"{key}: duplicate status or mismatched author")
+            seen.add(item.status_id)
+            result.append(item)
         return result
 
-    if not isinstance(row, dict) or not isinstance(row.get("url"), str):
-        raise ValueError("expected a post with a URL")
-    match = STATUS.fullmatch(row["url"])
-    if not match:
-        raise ValueError("invalid focal X status URL")
-    handle, sid = match.groups()
-    author = "@" + handle
-    if row.get("author") and str(row["author"]).lower() != author.lower():
-        raise ValueError("focal author and URL disagree")
-    sections = []
-    for key, label in (("previous", "Earlier"), ("focal", "Post"), ("replies", "Following")):
-        items = [dict(row, author=author)] if key == "focal" else row.get(key, [])
-        if not isinstance(items, list):
-            raise ValueError(f"{key}: expected array")
-        sections.extend(render(p, label) for p in items)
-    url = f"https://x.com/{handle}/status/{sid}"
-    meta = DocumentMetadata(f"{author} — X post {sid}", url, (author,), row.get("timestamp") or None)
+    supplied = TabCapture(**focal.model_dump(), privacy="uncertain",
+                          parents=context("previous"), replies=context("replies"))
+    if sum(len(p.text.encode()) for item in supplied.posts()
+           for p in (item, *item.quotes())) > 1048576:
+        raise ValueError("thread exceeds text budget")
+    result = tweet(supplied.permalink(), supplied=supplied, include_thread=False, media_mode="none")
     data = json.dumps(row, ensure_ascii=False, sort_keys=True).encode()
-    original = Artifact("original", f"{sid}.json", "application/json", data)
-    base = snapshot_packet(meta, "visible_post", original,
-                           Provenance("firefox-x-tabs", datetime.now(timezone.utc)))
-    return replace(base, markdown=("\n\n---\n\n".join(sections) + "\n").encode())
+    original = Artifact("original", f"{focal.status_id}.json", "application/json", data)
+    return replace(result, assets=(*result.assets, original))
 
 
 def self_test() -> None:
-    post = {"url": "https://x.com/example/status/123?s=20", "author": "@example",
-            "timestamp": "2026-01-01T12:00:00Z", "text": "main"}
-    row = dict(post, previous=[{"text": "first"}], replies=[
-        {"text": "last", "quoted": {"author": "@other", "text": "<test>"}}],
-        quoted={"author": None, "text": "embedded", "timestamp": None})
+    def sample(sid: int, text: str) -> dict:
+        return {"url": f"https://x.com/example/status/{sid}?s=20", "author": "@example",
+                "timestamp": "2024-01-01T12:00:00Z", "text": text}
+
+    row = dict(sample(123, "Main post"), previous=[sample(122, "Earlier post")],
+               replies=[dict(sample(124, "Later post"), quoted={"author": "@other", "text": "Embedded"})],
+               quoted=sample(101, "Full quote"))
     item = packet(row)
     body = item.markdown.decode()
-    assert body.index("first") < body.index("main") < body.index("embedded") < body.index("last")
-    assert "> **Quote · @other" in body and r"\<test\>" in body
-    assert json.loads(item.assets[0].data) == row
-    assert item.metadata.published_at == post["timestamp"]
-    assert item.identity.namespace == "browser_snapshot" and item.coverage == "partial"
-    assert item.identity == packet(row).identity
-    assert item.identity != packet(dict(row, text="changed")).identity
-    print("Packet test passed")
+    assert body.index("Earlier post") < body.index("Main post") < body.index("Later post")
+    assert "Full quote" in body and "Embedded" in body and "Following ·" not in body
+    assert item.identity.namespace == "tweet_status" and item.identity.external_id == "123"
+    assert item.metadata.title == packet(sample(123, "Main post")).metadata.title
+    assets = {a.name: json.loads(a.data) for a in item.assets}
+    assert assets["123.json"] == row and "identity.json" in assets
+    posts = assets["observation.json"]["thread"]["posts"]
+    assert [p["id"] for p in posts] == ["122", "123", "124"]
+    assert all(p["reply_to"] is None for p in posts)
+    print("Native tweet packet test passed")
 
 
 def main() -> None:
@@ -104,11 +132,14 @@ def main() -> None:
             item = packet(row)
         except ValueError as exc:
             parser.error(f"post {i}: {exc}")
-        packets[item.identity.external_id] = item
-    print(f"{len(rows)} captures, {len(packets)} distinct snapshots")
+        sid = item.identity.external_id
+        if sid in packets and packets[sid].assets[-1].data != item.assets[-1].data:
+            parser.error(f"post {i}: conflicting captures for status {sid}")
+        packets[sid] = item
+    print(f"{len(rows)} captures, {len(packets)} distinct tweet statuses")
     if not args.apply:
         for item in packets.values():
-            print(item.metadata.source_url, item.markdown.decode(), sep="\n")
+            print(item.identity.namespace, item.metadata.title, item.metadata.source_url, item.markdown.decode(), sep="\n")
         return
 
     from docsrc.core.collections import local_collection_actor
@@ -121,6 +152,9 @@ def main() -> None:
         actor = local_collection_actor(db, args.collection)
         library = Library(installation, db)
         for key, item in packets.items():
+            if library._document(args.collection, item.identity) is not None:
+                print("Skipped existing tweet", key)
+                continue
             rid = "xtabs-" + fingerprint([args.collection, key])
             request = IntakeRequest(rid, args.collection, AdmissionPolicy.AUTO_SAVE, item)
             receipt = library.save(actor, request, delivery_enabled=False)
