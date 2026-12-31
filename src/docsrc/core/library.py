@@ -417,7 +417,7 @@ class Library:
              adoption: AdoptedPaths | None = None, tag_only: bool = False,
              defer_views: bool = False, delivery_enabled: bool = True, capture_at: str | None = None,
              archive_forward: tuple[str,str | None] | None=None,
-             notice_cleanup_from: str | None = None, _suspend=False, _fence=None, _rendered=None):
+             _suspend=False, _fence=None, _rendered=None):
         actor.require(request.collection, save=True)
         if request.resave_of is not None and not actor.can_delete:
             raise CoreError("explicit re-save is not authorized")
@@ -496,14 +496,6 @@ class Library:
         previous = None
         duplicate = False
         markdown_path = None
-        # Only the offline tool opts into this after checking the native
-        # observation, footer boundaries and exact body change. An incoming
-        # packet's producer string alone must never confer this privilege.
-        if notice_cleanup_from is not None and (
-                not actor.can_manage_identity or delivery_enabled or tag_only or source is None
-                or source["current_version_id"]!=notice_cleanup_from
-                or packet.identity.namespace!="tweet_status" or packet.provenance.producer!="x-notice-cleanup"):
-            raise Conflict("X notice cleanup requires the verified current post and delivery disabled")
         if tag_only:
             if source is None or tweet_match is not None:
                 raise Conflict("tag correction requires an existing exact source identity")
@@ -645,7 +637,7 @@ class Library:
                     _fence()
                 return (yield from self._save_steps(actor, request, acquisition_binding=acquisition_binding,
                     adoption=adoption, tag_only=tag_only, defer_views=defer_views, delivery_enabled=delivery_enabled,
-                    capture_at=capture_at, archive_forward=archive_forward, notice_cleanup_from=notice_cleanup_from,
+                    capture_at=capture_at, archive_forward=archive_forward,
                     _rendered=(document_id, version_id, markdown)))
             manifest.append({"role": MARKDOWN_ROLE, "name": "document.md", "media_type": "text/markdown",
                              "path": markdown_path, "sha256": sha256(markdown),
@@ -674,7 +666,6 @@ class Library:
             "manifest": manifest, "observation_manifest": observation_manifest, "duplicate": duplicate,
             "tweet_match": tweet_match, "promote_from": promote_from,
             "alias_to_add": alias_to_add, "match_reason": match_reason, "resave_of": resave_of,
-            "notice_cleanup": notice_cleanup_from is not None,
             "tag_only": tag_only, "defer_views": defer_views, "delivery_enabled": delivery_enabled,
             "archive_forward": archive_forward,
             "bookmark_on_save": BOOKMARK_ON_SAVE in packet.observation_assets,

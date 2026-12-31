@@ -151,3 +151,12 @@ test('Older servers keep the public route without a batch snapshot downgrade',()
  assert.equal(publicItem.tweet_snapshot_fallback,undefined);
  assert.equal(publicItem.snapshot,undefined);
 });
+
+test('Only genuine page titles travel with the capture',()=>{
+    const title=(url,label)=>build(draft({observation:locatorObservation(url,label)})).items[0].metadata?.title;
+    const site='https://example.org/article';
+    assert.equal(title(site,'Article headline'),'Article headline');
+    assert.equal(title(site,'   '),undefined);
+    assert.equal(title(site,site),undefined);
+    assert.equal(title('https://x.com/fixture/status/42','Fixture on X'),undefined);
+});

@@ -390,8 +390,13 @@ def _packet(item: Item, locator: str | None, scope: str, tags: tuple[str,...],
     text=_bounded(text,limit)
     assert text is not None
     name="browser.md" if snapshot and snapshot.format=="markdown" else "browser.txt"
-    title=item.metadata.get("title") or ("Browser capture" if locator else "Supplied text")
     author=item.metadata.get("author")
+    title=(item.metadata.get("title") or "").strip()
+    if item.profile_hint=="tweet" and scope=="visible_post":
+        from docsrc.core.storage_layout import tweet_title
+        title=tweet_title(text,author or "Unknown author")
+    if not title:
+        title="Browser capture" if locator else "Supplied text"
     metadata=DocumentMetadata(title,locator,(author,) if author else (),item.metadata.get("published_at"),tags)
     original=Artifact("original",name,"text/markdown" if name.endswith(".md") else "text/plain",text.encode())
     return replace(snapshot_packet(metadata,scope,original,

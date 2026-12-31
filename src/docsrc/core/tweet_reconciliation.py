@@ -13,6 +13,7 @@ import posixpath
 import re
 from typing import TYPE_CHECKING
 
+from docsrc.core.storage_layout import tweet_title
 from docsrc.acquisition.images import screenshot_match, screenshot_text, with_screenshot_links
 from docsrc.acquisition.screenshot import merge_screenshot_observations
 from docsrc.acquisition.tweet_identity import (MIN_UNDATED_TWEET_TEXT, tweet_match_score,
@@ -252,6 +253,6 @@ def combine(library: Library, source, packet: DocumentPacket, incoming: dict) ->
     author = merged.get("author") or ("@" + merged["author_key"] if merged.get("author_key") else "Unknown author")
     label = author + f" (@{merged['author_key']})" if merged.get("author") and merged.get("author_key") else author
     label = label.encode()[:512].decode("utf-8", "ignore")
-    metadata = DocumentMetadata("Tweet by " + label, authors=(label,), published_at=merged.get("timestamp"), tags=tags)
+    metadata = DocumentMetadata(tweet_title(merged.get("text") or "", label), authors=(label,), published_at=merged.get("timestamp"), tags=tags)
     return replace(packet, metadata=metadata, assets=assets,
                    markdown=with_screenshot_links(screenshot_text(merged), assets).encode()), screenshot_match(merged)

@@ -2365,7 +2365,12 @@ async function settings() {
   if(!data.credentials.length)quietText(panel,"No credentials configured.");syncUndoRows();
   });
 }
-function renderManualMedia({media_mib,audio_minutes,effective}){
+let tweetTitleLimit;
+function renderManualMedia({media_mib,audio_minutes,effective,tweet_title_chars}){
+  const titles=field("tweet-title-limit");
+  titles.replaceChildren();
+  tweetTitleLimit=choiceSlider(titles,"Maximum tweet title length",[...powersOfTwo(1,1024),50,80,100,120,160,200,280,tweet_title_chars],
+    tweet_title_chars,count=>formatNumber(count)+" characters");
   field("manual-media-mib").value=media_mib;
   field("manual-audio-minutes").value=audio_minutes;
   const mib=bytes=>bytes/1048576+" MiB";
@@ -2376,10 +2381,10 @@ function renderManualMedia({media_mib,audio_minutes,effective}){
     (capped?" Server storage caps apply. Check DOCSRC_MAX_PACKET_MIB and DOCSRC_MAX_ARTIFACT_MIB on the server.":"");
 }
 field("manual-media").onsubmit=report(async()=>{
-  const data=await call("/api/v2/settings/manual-media",{media_mib:field("manual-media-mib").valueAsNumber,
+  const data=await call("/api/v2/settings/manual-media",{tweet_title_chars:tweetTitleLimit.read(),media_mib:field("manual-media-mib").valueAsNumber,
     audio_minutes:field("manual-audio-minutes").valueAsNumber});
   renderManualMedia(data);
-  announce("Media limits saved for all collections.");
+  announce("Tweet title and media limits saved for all collections.");
 });
 field("staging-limits").onsubmit=report(async()=>{
   await call("/api/v2/settings/staging-limits",{max_items:Number(field("max-items").value),
@@ -4884,7 +4889,7 @@ function chooseClassificationExample(source,key,choose){
       if(!dialog.open||request!==epoch)return;
       for(const item of data.items){
         const row=append(results,"div","");row.className="rubric-example-choice";
-        if(item.title&&state==="saved"&&!item.title.startsWith("Tweet by "))append(row,"strong",item.title);
+        if(item.title&&state==="saved")append(row,"strong",item.title);
         if(item.published_at)quietText(row,dateStamp(item.published_at));
         else if(item.rejected_at)quietText(row,dateStamp(item.rejected_at,"Rejected "));
         const content=append(row,"div","");content.className="classification-example-content";

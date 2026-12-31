@@ -32,6 +32,7 @@ def attachment_budget(packet: int) -> int:
 
 class ManualMedia(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
+    tweet_title_chars: int = Field(default=100, ge=1, le=1024)
     media_mib: int = Field(ge=1, le=9_999_999_999)
     audio_minutes: int = Field(ge=1, le=999_999)
 

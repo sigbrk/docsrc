@@ -107,6 +107,7 @@ class ScreenshotIntakeTest(unittest.TestCase):
                     "docsrc.acquisition.images.render_screenshot_body",side_effect=render_screenshot_body_legacy):
                 receipt=acquire(lib,LOCAL_OWNER,self.image_request("old-style",png())).items[0]
             accepted=lib.read_markdown(LOCAL_OWNER,receipt.document_id)
+            self.assertEqual(lib.list(LOCAL_OWNER)[0]["metadata"]["title"],"Own final post")
             self.assertIn(b"> Own final post",accepted)
             expected=render_note(lib,receipt.version_id,accepted)
             self.assertIn(b"\nOwn first post\n",expected)
@@ -115,8 +116,9 @@ class ScreenshotIntakeTest(unittest.TestCase):
             self.assertIn(b"> **@other**\n", expected)
             self.assertNotIn(" — selected post**".encode(), expected)
             self.assertNotIn(" — conversation context**".encode(), expected)
-            self.assertLess(expected.index(b"Own first post"),expected.index(b"Other participant"))
-            self.assertLess(expected.index(b"Other participant"),expected.index(b"Own final post"))
+            content=expected.split(b"\n---\n\n",1)[1]
+            self.assertLess(content.index(b"Own first post"),content.index(b"Other participant"))
+            self.assertLess(content.index(b"Other participant"),content.index(b"Own final post"))
             # The explicit repair must work before any semantic indexing.
             with patch("docsrc.acquisition.images._hosted_response",side_effect=AssertionError("no inference")):
                 first=author_views.refresh(lib,"reference",enable=True,refresh_notes=True)

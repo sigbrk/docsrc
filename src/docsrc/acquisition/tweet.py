@@ -10,6 +10,7 @@ from collections.abc import Callable
 from urllib.error import HTTPError
 from urllib.parse import urlsplit
 
+from docsrc.core.storage_layout import tweet_title
 from docsrc.core.commands import CoreError
 from docsrc.core.manual_media import attachment_budget
 from docsrc.core.filesystem import MAX_ARTIFACT_BYTES, MAX_PACKET_BYTES, manual_media_limits
@@ -339,7 +340,7 @@ def tweet(locator: str, *, supplied: SuppliedTweet | None = None, record: Artifa
         raise CoreError("tweet artifact count exceeds budget")
     # Neither provider establishes the completeness of the whole thread.
     return DocumentPacket(DocumentIdentity("tweet_status", status_id),
-                          DocumentMetadata("Tweet by " + author_label, source_url=url,
+                          DocumentMetadata(tweet_title(match["text"], author_label), source_url=url,
                                            authors=(author_label,), published_at=data.get("tweet_date_iso")),
                           body.encode(), tuple(assets), "partial",
                           Provenance("firefox-tweet" if supplied else "native-tweet-fetch", now, capture["provider"]))

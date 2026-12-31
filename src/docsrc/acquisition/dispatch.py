@@ -320,7 +320,9 @@ def produce(request: AcquisitionRequest, *, installation_state: Path | None = No
             fallback=json.loads(evidence.data)
             meta=fallback["metadata"]
             author=meta.get("author")
-            packet=snapshot_packet(DocumentMetadata(meta.get("title") or "Browser capture",request.locator,
+            from docsrc.core.storage_layout import tweet_title
+            title=tweet_title(snapshot.data.decode("utf-8"),author or "Unknown author")
+            packet=snapshot_packet(DocumentMetadata(title,request.locator,
                                       (author,) if author else (),meta.get("published_at")),"visible_post",
                                    replace(snapshot,role="original"),Provenance(TWEET_FALLBACK_PRODUCER,
                                        datetime.fromisoformat(fallback["observed_at"]),"Native X retrieval unavailable"))

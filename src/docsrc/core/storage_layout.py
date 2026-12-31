@@ -68,6 +68,28 @@ def _stem(value: str, fallback: str, limit: int = 200) -> str:
     return value
 
 
+def tweet_title(text: str, author: str, *, limit: int | None = None) -> str:
+    """Name a post from its focal plain text, before thread or media rendering."""
+    if limit is None:
+        from .manual_media import configured
+        limit = configured().tweet_title_chars
+    value = html.unescape(text)
+    value = re.sub(r"</?(?:b|strong|em|i|s|u|code|mark|br)\s*/?>", " ", value, flags=re.I)
+    value = re.sub(r"!?\[([^\]\n]*)\]\([^()\n]*\)", r"\1", value)
+    value = re.sub(r"(?<!\w)_{1,2}([^_\n]+)_{1,2}(?!\w)", r"\1", value)
+    value = value.replace("`", "").replace("~~", "")
+    value = unicodedata.normalize("NFC", " ".join(value.split()))
+    value = " ".join(_BAD_NAME.sub("", value).split()).strip(" .")
+    if not value:
+        value = _stem("Tweet by " + author, "Tweet", 4096)
+    if len(value) > limit:
+        stop = value.rfind(" ", 0, limit + 1)
+        value = value[:stop if stop > 0 else limit].rstrip(" .")
+    if _RESERVED.match(value):
+        value = ("_" + value)[:limit]
+    return value or "X"
+
+
 def note_stem(packet: DocumentPacket, kind: str) -> str:
     if kind != "tweet":
         # Legacy local conversions used <input stem>-<digest[:10]>.md;
@@ -80,8 +102,8 @@ def note_stem(packet: DocumentPacket, kind: str) -> str:
         if kind == "transcript" and packet.identity.namespace == "youtube_video" and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", packet.identity.external_id):
             return _stem(html.unescape(packet.metadata.title)[:72], "untitled", 150) + "-" + packet.identity.external_id
         return _stem(packet.metadata.title, "Untitled document")
-    # Use the original focal post, not the generic metadata title or the
-    # beginning of a preceding thread. Synthetic packets may lack evidence.
+    # Keep the filename independent of the configured display title length.
+    # Use the focal post even when the thread starts with earlier replies.
     text = ""
     for asset in packet.assets:
         if asset.role not in {"tweet_identity", "screenshot_projection", "legacy_tweet_identity"}:
@@ -97,9 +119,9 @@ def note_stem(packet: DocumentPacket, kind: str) -> str:
     if not text.strip():
         text = packet.markdown.decode("utf-8").strip()
     author = packet.metadata.authors[0] if packet.metadata.authors else "Unknown author"
-    # The old ingestor used the display name and the first 50 characters.
+    # Keep the existing author prefix and shorter filename budget.
     author = re.sub(r" \(@[A-Za-z0-9_]+\)$", "", author)
-    return _stem(author + " - " + text[:50], "Tweet")
+    return _stem(author + " - " + tweet_title(text, author, limit=50), "Tweet")
 
 
 def asset_directory(collection: str, kind: str, asset: Artifact) -> str:

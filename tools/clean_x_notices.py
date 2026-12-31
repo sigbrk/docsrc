@@ -1,33 +1,38 @@
-"""Remove routine thread notices from current Library posts, offline.
+"""Offline one-off migration of active tweet titles and generated X footers.
 
-Stop Docsrc and back up the installation and library together first. Run from
-the checkout with uv run --locked python tools/clean_x_notices.py --all-collections
-and add --apply after reviewing the preview. Each change is a recoverable
-Library revision, never an in-place edit or a new consumer offer. Previous
-versions, pending deliveries, staged captures and withdrawn posts stay intact.
-Captured sorting reflects the new revision date. Approved tags and current
-summaries are preserved. No providers are contacted.
+Stop Docsrc and back up both state and Library. Preview with --all-collections,
+then add --apply. No new versions, capture timestamps, model calls or deliveries.
+After an interruption repeat --apply with the same checkout before restarting.
 """
 from __future__ import annotations
 
 import argparse
+from collections import Counter, deque
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from dataclasses import replace
-from datetime import datetime, timezone
 import json
-from pathlib import Path
+import os
+from pathlib import Path, PurePosixPath
+import posixpath
 import sqlite3
+import tempfile
+import unicodedata
 
-from docsrc.core.author_views import check_inventory
+from docsrc.core import author_views, delivery, semantic_sections
 from docsrc.core.collections import collection_names, list_collections, local_collection_actor
-from docsrc.core.commands import CoreError, IntakeRequest
-from docsrc.core.filesystem import verify
-from docsrc.core.installation import default_state, open_installation
-from docsrc.core.library import Library, packet_fingerprint
-from docsrc.core.models import AdmissionPolicy, DocumentPacket, Provenance
-from docsrc.core.representation import read_packet, read_representation
-from docsrc.core.semantic_notes import publish, visible_path
-from docsrc.core.semantic_registry import require_unclaimed_sources
-from docsrc.core.transient import find as find_transient
+from docsrc.core.commands import CoreError
+from docsrc.core.filesystem import verify, fsync_dir, read_regular
+from docsrc.core.installation import default_state, open_installation, X_CLEANUP_JOURNAL
+from docsrc.core.library import Library, revision_fingerprint
+from docsrc.core.links import resolve_asset_links
+from docsrc.core.manual_media import configured
+from docsrc.core.models import sha256
+from docsrc.core.representation import read_representation
+from docsrc.core.retention import identity_digest
+from docsrc.core.semantic_pipeline import indexing_body
+from docsrc.core.split_storage import _refresh_dossiers
+from docsrc.core.storage_layout import tweet_title
 
 
 THREAD = b"\n\n> Thread capture: available author thread context; completeness not verified."
@@ -64,132 +69,344 @@ def clean_body(body: bytes, url: str, evidence: dict) -> bytes | None:
     return prefix + body[len(prefix) + len(match):]
 
 
-def correction(lib: Library, collection: str, doc: str, version: str, status: str) -> DocumentPacket | None:
-    _, artifacts, identity, meta, body = read_representation(lib, doc, version)
-    if not any(marker in body for marker in (THREAD, TIMELINE, REPLY)):
-        return None
-    if identity.namespace != "tweet_status" or identity.external_id != status:
-        raise CoreError("registered X identity differs from the note")
-    record = next((a for a in artifacts if (a["role"], a["name"]) == ("provenance", "observation.json")), None)
-    if not record:
-        print(f"  Skipped {collection}/{doc}: missing native X observation")
-        return None
-    evidence = json.loads(verify(lib._path(record["path"]), record["sha256"], record["size"]))
-    if evidence["status_id"] != status:
-        raise CoreError("observation belongs to a different X status")
-    url = f"https://x.com/{evidence.get('author_key') or 'i'}/status/{status}"
-    cleaned = clean_body(body, url, evidence) if meta.source_url == url else None
-    if cleaned is None:
-        print(f"  Skipped {collection}/{doc}: cannot verify the generated X footer")
-        return None
-    note = next(a for a in artifacts if a["role"] == "markdown")
-    visible_path(lib, collection, doc, version, note["path"])
-    packet = read_packet(lib, doc, version)
-    if packet.markdown != body:
-        raise CoreError("post changed during inspection")
-    updated = replace(packet, markdown=cleaned, provenance=Provenance(
-        "x-notice-cleanup", datetime.now(timezone.utc), f"Removed generated notice from {version}"))
-    if lib.db.execute("SELECT 1 FROM versions WHERE document_id=? AND fingerprint=?",
-                      (doc, packet_fingerprint(updated))).fetchone() or find_transient(lib.db, collection, updated):
-        raise CoreError("cleaned content already has a historical or forwarded revision; review before proceeding")
-    require_unclaimed_sources(lib.db, collection, {doc})
-    if lib.db.execute("""SELECT 1 FROM semantic_reindex_results
-            WHERE collection=? AND document_id=? AND state='pending'""",(collection,doc)).fetchone():
-        raise CoreError("approve or discard the pending reindex proposal before cleanup")
-    if lib.db.execute("""SELECT 1 FROM semantic_sections p JOIN semantic_jobs j
-            ON (j.collection,j.id)=(p.collection,p.job_id)
-            WHERE p.collection=? AND p.document_id=? AND p.version_id=? AND j.state='succeeded'
-            AND NOT EXISTS (SELECT 1 FROM semantic_classifications c
-                WHERE (c.collection,c.document_id,c.version_id)=(p.collection,p.document_id,p.version_id))""",
-            (collection,doc,version)).fetchone():
+def _bytes(lib, entry):
+    return verify(lib._path(entry["path"]), entry["sha256"], entry["size"])
+
+
+def _sections(db, collection, doc, version, old, new):
+    rows = db.execute("""SELECT * FROM semantic_sections WHERE collection=? AND document_id=?
+                         AND version_id=?""", (collection, doc, version)).fetchall()
+    if not rows:
+        return []
+    if not db.execute("""SELECT 1 FROM semantic_classifications
+            WHERE collection=? AND document_id=? AND version_id=?""", (collection,doc,version)).fetchone():
         raise CoreError("finish partial section indexing before cleanup")
-    return updated
+    before, after = indexing_body(old, "tweet"), indexing_body(new, "tweet")
+    if before == after:
+        return []
+    # Only one contiguous deletion is allowed. Shift offsets after that deletion.
+    start = next((i for i,(a,b) in enumerate(zip(before,after)) if a != b), len(after))
+    delta = len(before) - len(after)
+    if delta <= 0 or before[start+delta:] != after[start:]:
+        raise CoreError("cannot verify the section offset change")
+    def shift(pos):
+        return min(pos, max(start, pos-delta))
+    updates = []
+    for row in rows:
+        if (row["body_sha256"],row["total_chars"]) != (semantic_sections.digest(before),len(before)):
+            raise CoreError("existing section digest differs from the indexed body")
+        section = semantic_sections.Section(row["mode"],semantic_sections.digest(after),len(after),
+                                            shift(row["start_char"]),shift(row["end_char"]))
+        updates.append((section.body_sha256,section.total_chars,section.start,section.end,collection,row["job_id"]))
+    return updates
 
 
-def semantic_state(db: sqlite3.Connection, collection: str, doc: str, version: str) -> tuple:
-    """Compare classification provenance, freshness and exact approved memberships."""
-    row = db.execute("""SELECT job_id,summary,version_id FROM semantic_classifications
-        WHERE collection=? AND document_id=?""",(collection,doc)).fetchone()
-    if not row:
-        return ()
-    topics = tuple(r[0] for r in db.execute("""SELECT topic_id FROM semantic_topic_assignments
-        WHERE collection=? AND document_id=? ORDER BY topic_id""",(collection,doc)))
-    return row["job_id"],row["summary"],None if row["version_id"]==version else row["version_id"],topics
+def _stage(journal, collection, version, entry, data, projected=False):
+    digest = sha256(data)
+    if journal is not None and digest != entry["sha256"]:
+        journal.execute("INSERT INTO files VALUES (?,?,?,?,?,?,?)",
+            (collection,version,int(projected),entry["path"],entry["sha256"],digest,data))
+    return digest,len(data)
 
 
-def run(state: Path, apply: bool) -> None:
-    with open_installation(state) as (installation, db):
-        lib = Library(installation, db)
-        if apply:
-            lib.recover()
+def correct(lib, collection, row, limit, journal, counts, changes, notes):
+    db = lib.db
+    doc,version = row["id"],row["current_version_id"]
+    prior, assets, identity, meta, body = read_representation(lib,doc,version)
+    if any(a["role"]=="legacy_representation" for a in assets):
+        counts["legacy representation skipped"] += 1
+        return
+    if (identity.namespace,identity.external_id) != (row["namespace"],row["external_id"]):
+        raise CoreError("registered identity differs from note")
+    note = next(a for a in assets if a["role"]=="markdown")
+    raw = _bytes(lib,note)
+    header, physical = raw.split(b"\n---\n\n",1)
+    fields = dict(line.split(b": ",1) for line in header.splitlines()[1:])
+    if json.loads(fields[b"title"]) != meta.title:
+        raise CoreError("registered title differs from note")
+    by_key = {(a["role"],a["name"]):a for a in assets}
+    status = identity.namespace=="tweet_status"
+    title = meta.title
+    if meta.authors and title == "Tweet by "+meta.authors[0]:
+        primary = by_key.get(("tweet_identity","identity.json") if status else ("screenshot_projection","primary.json"))
+        if primary:
+            focal = json.loads(_bytes(lib,primary))
+            if status and focal.get("status_id") != identity.external_id:
+                raise CoreError("focal text belongs to a different X status")
+            if (focal.get("text") or "").strip():
+                title = tweet_title(focal["text"],meta.authors[0],limit=limit)
+            else:
+                counts["textless"] += 1
         else:
-            db.execute("PRAGMA query_only=ON")
-        print(f"{'APPLY' if apply else 'DRY RUN'}  {installation.state}", flush=True)
-        plan = []
-        collections = list_collections(db)
-        names = collection_names(db, frozenset(collections))
-        for collection in collections:
-            actor = local_collection_actor(db, collection)
-            actor.require(collection, save=True)
-            start = len(plan)
-            rows = db.execute("""SELECT d.id,d.current_version_id,d.external_id FROM documents d
-                JOIN versions v ON v.id=d.current_version_id
-                WHERE d.collection=? AND d.visibility='active' AND d.namespace='tweet_status'
-                  AND v.kind='tweet' ORDER BY v.accepted_at,d.id""", (collection,))
-            for doc, version, status in rows:
-                try:
-                    if correction(lib, collection, doc, version, status) is not None:
-                        plan.append((collection, doc, version, status))
-                        print(f"  {collection}  {doc}  X status {status}")
-                except (CoreError, OSError, ValueError, KeyError, TypeError) as exc:
-                    raise CoreError(f"Checking {collection}/{doc} failed: {exc}. No cleanup revisions started.") from exc
-            if len(plan) > start:
-                lib.require_promotion_fence(collection)
-                check_inventory(lib, collection)
-            print(f"{names.get(collection, collection)}: {len(plan) - start} matching posts", flush=True)
-        print(f"Total: {len(plan)} matching posts", flush=True)
-        if not apply:
-            return
-        for number, (collection, doc, version, status) in enumerate(plan, 1):
+            counts["missing focal evidence"] += 1
+    cleaned = None
+    if status and any(marker in body for marker in (THREAD,TIMELINE,REPLY)):
+        record = by_key.get(("provenance","observation.json"))
+        if record:
+            evidence = json.loads(_bytes(lib,record))
+            if evidence["status_id"] != identity.external_id:
+                raise CoreError("observation belongs to a different X status")
+            url = f"https://x.com/{evidence.get('author_key') or 'i'}/status/{identity.external_id}"
+            if meta.source_url == url:
+                cleaned = clean_body(body,url,evidence)
+        if cleaned is None:
+            counts["unverified footer left intact"] += 1
+    if title == meta.title and cleaned is None:
+        return
+    if row["leased"]:
+        counts["leased, retry after acknowledgement"] += 1
+        print(f"  Skipped {collection}/{doc}: consumer lease outstanding")
+        return
+    if row["pending"]:
+        raise CoreError("approve or discard the pending reindex proposal before cleanup")
+    manifest = [{**{k:a[k] for k in ("role","name","media_type","sha256")},"bytes":a["size"]}
+                for a in assets if a["role"]!="markdown"]
+    def key(metadata,text):
+        return revision_fingerprint(metadata.record(include_origins=False),prior["coverage"],text,manifest)
+    if key(meta,body) != prior["fingerprint"]:
+        raise CoreError("original revision fingerprint mismatch")
+    new_meta = replace(meta,title=title)
+    updated = cleaned if cleaned is not None else body
+    fingerprint = key(new_meta,updated)
+    if db.execute("""SELECT 1 FROM versions WHERE document_id=? AND fingerprint=? AND id<>?
+            UNION ALL SELECT 1 FROM delivery_ext_transients
+            WHERE collection=? AND identity_digest=? AND fingerprint=? AND version_id<>?""",
+            (doc,fingerprint,version,collection,identity_digest(identity),fingerprint,version)).fetchone():
+        counts["existing matching revision skipped"] += 1
+        print(f"  Skipped {collection}/{doc}: corrected fingerprint already exists")
+        return
+    if not db.execute("""SELECT 1 FROM library_catalog c JOIN library_keywords k ON k.rowid=c.rowid
+            WHERE c.document_id=? AND c.version_id=?""",(doc,version)).fetchone():
+        raise CoreError("missing Library search row, reconcile the catalog first")
+    for event in db.execute("SELECT * FROM delivery_events WHERE collection=? AND version_id=?",(collection,version)):
+        delivery._header(event)
+        if event["kind"] == "accepted":
+            promoted = db.execute("SELECT manifest_digest FROM delivery_ext_archived WHERE event_id=?",
+                                  (event["id"],)).fetchone()
+            if delivery.fingerprint(delivery._manifest(db,version)) != (promoted or event)["manifest_digest"]:
+                raise CoreError("original delivery manifest mismatch")
+    if title != meta.title:
+        header = b"\n".join(b"title: "+json.dumps(title).encode() if line.startswith(b"title: ") else line
+                             for line in header.split(b"\n"))
+    if cleaned is not None:
+        parent = str(PurePosixPath(note["path"]).parent)
+        paths = {a["sha256"]:posixpath.relpath(a["path"],parent) for a in assets if a["role"]!="markdown"}
+        if resolve_asset_links(body.decode(),paths).encode() != physical:
+            raise CoreError("ambiguous original attachment links")
+        physical = resolve_asset_links(cleaned.decode(),paths).encode()
+    new = header+b"\n---\n\n"+physical
+    ranges = _sections(db,collection,doc,version,raw,new) if cleaned is not None else []
+    projection = db.execute("SELECT * FROM semantic_note_projections WHERE collection=? AND document_id=?",
+                            (collection,doc)).fetchone()
+    if projection:
+        # Preserve the published taxonomy, summary and thread presentation byte for byte.
+        # Re-rendering here would also apply unrelated changes to historical notes.
+        if projection["version_id"] != version:
+            raise CoreError("published note belongs to a different version")
+        front, visible = _bytes(lib,projection).split(b"\n---\n\n",1)
+        if title != meta.title:
+            original = b"\ntitle: " + fields[b"title"] + b"\n"
+            if (front+b"\n").count(original) != 1:
+                raise CoreError("published title differs from accepted note")
+            front = (front+b"\n").replace(original,b"\ntitle: "+json.dumps(title).encode()+b"\n")[:-1]
+        if cleaned is not None:
+            marker = next(m for m in (THREAD,TIMELINE,REPLY) if body.replace(m,b"",1)==cleaned)
+            if visible.count(marker)>1:
+                raise CoreError("ambiguous footer in published note")
+            visible = visible.replace(marker,b"",1)
+        rendered = front+b"\n---\n\n"+visible
+        projected = _stage(journal,collection,version,projection,rendered,True)
+    digest,size = _stage(journal,collection,version,note,new)
+    counts["matching"] += 1
+    counts["both" if title!=meta.title and cleaned else "title only" if title!=meta.title else "footer only"] += 1
+    if title!=meta.title and counts["both"]+counts["title only"]<=5:
+        print(f"  {doc}  {meta.title!r} -> {title!r}")
+    if journal is None:
+        return
+    db.execute("UPDATE versions SET metadata=json_set(metadata,'$.title',?),fingerprint=? WHERE id=?",
+               (title,fingerprint,version))
+    db.execute("UPDATE artifacts SET sha256=?,size=? WHERE version_id=? AND role='markdown'",(digest,size,version))
+    if projection:
+        db.execute("""UPDATE semantic_note_projections SET sha256=?,size=?
+                   WHERE collection=? AND document_id=?""",(*projected,collection,doc))
+    db.executemany("""UPDATE semantic_sections SET body_sha256=?,total_chars=?,start_char=?,end_char=?
+                      WHERE collection=? AND job_id=?""",ranges)
+    # Only the two changed FTS columns need rewriting. Leave author keys, tags and dates alone.
+    changed = db.execute("""UPDATE library_keywords SET title=?,body=? WHERE rowid=(
+        SELECT rowid FROM library_catalog WHERE document_id=? AND version_id=?)""",
+        (unicodedata.normalize("NFKC",title).casefold(),unicodedata.normalize("NFKC",indexing_body(new,"tweet")).casefold(),
+         doc,version)).rowcount
+    if changed != 1:
+        raise CoreError("missing Library search row, reconcile the catalog first")
+    delivery.refresh_split_manifest(db,collection,version)
+    changes[note["path"]] = (note["sha256"],digest)
+    if projection:
+        changes[projection["path"]] = changes[note["path"]]
+    notes.append(note)
+
+
+def scan(lib, journal):
+    db=lib.db
+    limit=configured().tweet_title_chars
+    collections=list_collections(db)
+    names=collection_names(db,frozenset(collections))
+    total=0
+    notes=[]
+    changes={}
+    for collection in collections:
+        local_collection_actor(db,collection).require(collection,save=True)
+        lib.require_promotion_fence(collection)
+        counts=Counter()
+        rows=db.execute("""SELECT d.id,d.current_version_id,d.namespace,d.external_id,
+            EXISTS (SELECT 1 FROM delivery_events e JOIN consumer_deliveries c
+                ON c.collection=e.collection AND c.event_id=e.id
+                WHERE e.collection=d.collection AND e.version_id=d.current_version_id
+                AND e.kind='accepted' AND c.state='leased') AS leased,
+            EXISTS (SELECT 1 FROM semantic_reindex_results r WHERE r.collection=d.collection
+                AND r.document_id=d.id AND r.state='pending') AS pending
+            FROM documents d JOIN versions v ON v.id=d.current_version_id
+            WHERE d.collection=? AND d.visibility='active' AND d.namespace IN ('tweet_status','tweet_screenshot')
+            AND v.kind='tweet' ORDER BY d.id""",(collection,)).fetchall()
+        if db.execute("SELECT 1 FROM semantic_jobs WHERE collection=? AND state='running'",(collection,)).fetchone():
+            raise CoreError(f"Finish running indexing jobs in {collection} before cleanup")
+        for n,row in enumerate(rows,1):
             try:
-                actor = local_collection_actor(db, collection)
-                current = db.execute("SELECT current_version_id FROM documents WHERE collection=? AND id=? AND visibility='active'",
-                                     (collection, doc)).fetchone()
-                if not current or current[0] != version:
-                    raise CoreError("current revision changed")
-                packet = correction(lib, collection, doc, version, status)
-                if packet is None:
-                    raise CoreError("notice no longer matches")
-                request = IntakeRequest(f"clean-x-{version}", collection, AdmissionPolicy.AUTO_SAVE, packet)
-                before = semantic_state(db, collection, doc, version)
-                projected = db.execute("""SELECT 1 FROM semantic_note_projections
-                    WHERE collection=? AND document_id=? AND version_id=?""",(collection,doc,version)).fetchone()
-                receipt = lib.save(actor, request, delivery_enabled=False, notice_cleanup_from=version)
-                if receipt.status != "saved" or receipt.document_id != doc:
-                    raise CoreError("unexpected revision receipt")
-                if before != semantic_state(db, collection, doc, receipt.version_id):
-                    raise CoreError("saved revision failed semantic tag or summary verification")
-                if projected:
-                    publish(lib, actor, collection, doc, receipt.version_id)
-                expected = packet_fingerprint(packet)
-                del packet, request
-                if packet_fingerprint(read_packet(lib, doc, receipt.version_id)) != expected:
-                    raise CoreError("saved revision failed verification")
-                print(f"[{number}/{len(plan)}] Verified {collection}/{doc}  {version} -> {receipt.version_id}", flush=True)
-            except (CoreError, OSError, ValueError, KeyError, TypeError, sqlite3.Error) as exc:
-                raise CoreError(f"Cleanup stopped at {collection}/{doc}: {exc}. Earlier saves remain committed. "
-                                "Verify the installation and repeat the dry run before resuming.") from exc
+                correct(lib,collection,row,limit,journal,counts,changes,notes)
+            except (CoreError,OSError,ValueError,KeyError,TypeError,sqlite3.Error) as exc:
+                raise CoreError(f"Checking {collection}/{row['id']} failed: {exc}") from exc
+            if n%1000==0:
+                print(f"  Checked {n}/{len(rows)}",flush=True)
+        if counts["matching"]:
+            author_views.check_inventory(lib,collection)
+        total+=counts["matching"]
+        print(f"{names.get(collection,collection)}: {len(rows)} checked, {dict(counts)}",flush=True)
+    if journal is not None and total:
+        _refresh_dossiers(db,notes,changes)
+        for row in db.execute("SELECT actor,collection,name,state FROM export_checkpoints").fetchall():
+            state=json.loads(row["state"])
+            for path,digest in state.items():
+                if path in changes and digest==changes[path][0]:
+                    state[path]=changes[path][1]
+            db.execute("UPDATE export_checkpoints SET state=? WHERE actor=? AND collection=? AND name=?",
+                       (json.dumps(state),row["actor"],row["collection"],row["name"]))
+    print(f"Total: {total} matching posts",flush=True)
+    return total
+
+
+def publish(path, original, digest, data):
+    if sha256(data)!=digest:
+        raise CoreError("damaged cleanup journal")
+    actual=sha256(read_regular(path))
+    if actual==digest:
+        return
+    if actual!=original:
+        raise CoreError(f"External edit detected at {path}. Preserve it and restore the backed-up file before retrying.")
+    fd,name=tempfile.mkstemp(dir=path.parent,prefix=".docsrc-title-")
+    try:
+        with os.fdopen(fd,"wb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(name,path)
+        fsync_dir(path.parent)
+        verify(path,digest,len(data))
+    finally:
+        Path(name).unlink(missing_ok=True)
+
+
+def finish(lib, path, concurrency):
+    """Roll forward only after SQLite committed the new digests as one unit."""
+    with closing(sqlite3.connect(path.as_uri()+"?mode=ro",uri=True)) as journal:
+        if journal.execute("SELECT id FROM owner").fetchone()!=(lib.installation.id,):
+            raise CoreError("Cleanup journal belongs to a different installation")
+        version,old,new=journal.execute("SELECT version,original,digest FROM files WHERE projected=0 LIMIT 1").fetchone()
+        registered=lib.db.execute("SELECT sha256 FROM artifacts WHERE version_id=? AND role='markdown'",(version,)).fetchone()
+        if registered and registered[0]==old:
+            print("Prior transaction rolled back. No notes changed.")
+        else:
+            if not registered or registered[0]!=new:
+                raise CoreError("Registry does not match cleanup journal")
+            collections=set()
+            total=journal.execute("SELECT count(*) FROM files").fetchone()[0]
+            # SQLite and the installation lock stay on the main thread. Overlap
+            # independent fsyncs, bounding the number of Markdown files in flight.
+            with ThreadPoolExecutor(max_workers=concurrency) as workers:
+                pending = deque()
+                for n,(collection,version,projected,relative,original,digest,data) in enumerate(
+                        journal.execute("SELECT * FROM files"),1):
+                    query = ("""SELECT sha256 FROM semantic_note_projections
+                                WHERE collection=? AND version_id=? AND path=?""" if projected else
+                             """SELECT a.sha256 FROM artifacts a JOIN versions v ON v.id=a.version_id
+                                JOIN documents d ON d.id=v.document_id AND d.current_version_id=v.id
+                                WHERE d.collection=? AND v.id=? AND a.path=? AND a.role='markdown'""")
+                    record=lib.db.execute(query,(collection,version,relative)).fetchone()
+                    if not record or record[0]!=digest:
+                        raise CoreError(f"Journal path or digest differs for {collection}/{version}")
+                    pending.append(workers.submit(publish,lib._path(relative),original,digest,data))
+                    collections.add(collection)
+                    if len(pending)>=concurrency:
+                        pending.popleft().result()
+                    if n%1000==0 or n==total:
+                        while pending:
+                            pending.popleft().result()
+                        print(f"[{n}/{total}] Verified note files",flush=True)
+            for collection in collections:
+                author_views.refresh(lib,collection)
+    path.unlink()
+    fsync_dir(path.parent)
+
+
+def run(state: Path, apply: bool, concurrency: int = 4) -> None:
+    with open_installation(state,resume_x_cleanup=apply) as (installation,db):
+        lib=Library(installation,db)
+        path=installation.state/X_CLEANUP_JOURNAL
+        print(f"{'APPLY' if apply else 'DRY RUN'}  {installation.state}",flush=True)
+        if path.exists():
+            finish(lib,path,concurrency)
+        if not apply:
+            db.execute("PRAGMA query_only=ON")
+            scan(lib,None)
+            return
+        lib.recover()
+        # First build a private disk-backed redo journal and validate every collection.
+        # No file is replaced during planning. Publish the journal durably BEFORE
+        # committing the registry, so both sides of the commit are recoverable.
+        fd,name=tempfile.mkstemp(prefix=".x-cleanup-",dir=installation.state)
+        os.close(fd)
+        try:
+            with closing(sqlite3.connect(name)) as journal:
+                journal.execute("CREATE TABLE owner(id TEXT)")
+                journal.execute("CREATE TABLE files(collection TEXT,version TEXT,projected INTEGER,path TEXT UNIQUE,original TEXT,digest TEXT,data BLOB)")
+                journal.execute("INSERT INTO owner VALUES (?)",(installation.id,))
+                db.execute("BEGIN IMMEDIATE")
+                if not scan(lib,journal):
+                    db.rollback()
+                    return
+                journal.commit()
+            os.replace(name,path)
+            fsync_dir(path.parent)
+            db.commit()
+            finish(lib,path,concurrency)
+        except (CoreError,OSError,ValueError,sqlite3.Error) as exc:
+            db.rollback()
+            remedy=("Keep Docsrc stopped. Resolve the error and repeat --apply to resume."
+                    if path.exists() else "Cleanup rolled back before replacing any notes.")
+            raise CoreError(f"{exc}. {remedy}") from exc
+        finally:
+            Path(name).unlink(missing_ok=True)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--installation", type=Path, default=default_state(), help="Same state directory as doc")
     parser.add_argument("--all-collections", action="store_true", required=True, help="Scan every collection")
+    parser.add_argument("--workers", type=int, choices=range(1,17), default=4, metavar="1-16",
+                        help="Concurrent Markdown file writes (default 4)")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--dry-run", action="store_true", help="Preview only (default)")
-    mode.add_argument("--apply", action="store_true", help="Save and verify cleaned revisions")
+    mode.add_argument("--apply", action="store_true", help="Rewrite and verify existing notes")
     args = parser.parse_args()
     try:
-        run(args.installation, args.apply)
+        run(args.installation, args.apply, args.workers)
     except (CoreError, OSError, ValueError, sqlite3.Error) as error:
         parser.exit(1, f"Docsrc: {error}\n")

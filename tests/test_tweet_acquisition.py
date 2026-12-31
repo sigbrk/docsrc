@@ -19,6 +19,16 @@ from docsrc.core.library import Library
 from docsrc.core.models import AcquisitionRequest, AdmissionPolicy, sha256
 
 
+class TitleTest(unittest.TestCase):
+    def test_plain_text_word_boundary_and_safe_names(self):
+        from docsrc.core.storage_layout import tweet_title
+        self.assertEqual(tweet_title("**Hello**\n_world_:\t[More](https://example.org) next","x",limit=17),"Hello world More")
+        self.assertEqual(tweet_title('A / B \\ C * ? < > : " | # D',"x",limit=100),"A B C D")
+        self.assertEqual(tweet_title("CON first","x",limit=3),"_CO")
+        self.assertEqual(tweet_title("日本語テスト","x",limit=3),"日本語")
+        self.assertEqual(tweet_title("", "@writer",limit=100),"Tweet by @writer")
+
+
 class TweetAcquisitionTest(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
@@ -58,6 +68,7 @@ class TweetAcquisitionTest(unittest.TestCase):
                 saved = acquire(lib, LOCAL_OWNER, IntakeRequest("reply", "reference", AdmissionPolicy.AUTO_SAVE,
                     AcquisitionRequest(focal["url"])))
             body = lib.read_markdown(LOCAL_OWNER,saved.document_id).decode()
+            self.assertEqual(lib.list(LOCAL_OWNER)[0]["metadata"]["title"],"Post 42")
             self.assertRegex(body, r"(?s)Post 39.*Post 40.*Post 41.*Post 42")
             self.assertEqual(fetch.call_count, 3)
             assets = {a["name"]:a for a in lib._artifacts(saved.version_id)}
@@ -114,7 +125,7 @@ class TweetAcquisitionTest(unittest.TestCase):
                 name = sha256(image) + ".jpg"
                 self.assertEqual(lib.read_artifact(LOCAL_OWNER, first.document_id, first.version_id, "media", name), image)
                 note = lib.read_markdown(LOCAL_OWNER, first.document_id).decode()
-                self.assertEqual(note.count("Focal text"), 1)
+                self.assertEqual(note.split("\n---\n\n",1)[1].count("Focal text"), 1)
                 self.assertIn("Earlier context", note)
                 self.assertIn("Quoted text", note)
                 self.assertNotIn("docsrc-asset:", note)
@@ -198,8 +209,9 @@ class TweetAcquisitionTest(unittest.TestCase):
             self.assertIn(b"\nOwn first post\n",rendered)
             self.assertIn(b"\n> Other reply\n",rendered)
             self.assertIn(b"\nOwn final post\n",rendered)
-            self.assertLess(rendered.index(b"Own first post"),rendered.index(b"Other reply"))
-            self.assertLess(rendered.index(b"Other reply"),rendered.index(b"Own final post"))
+            content=rendered.split(b"\n---\n\n",1)[1]
+            self.assertLess(content.index(b"Own first post"),content.index(b"Other reply"))
+            self.assertLess(content.index(b"Other reply"),content.index(b"Own final post"))
             from docsrc.core.author_views import refresh
             from docsrc.core.semantic_registry import SemanticRegistry
             with patch("docsrc.acquisition.tweet.live_http",side_effect=AssertionError("no refetch")):

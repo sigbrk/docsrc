@@ -994,6 +994,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path=="/api/v2/settings/manual-media" and post and not scoped and not parsed.query:
             limits=self._model(manual_media.ManualMedia)
+            if "tweet_title_chars" not in limits.model_fields_set:
+                limits=limits.model_copy(update={"tweet_title_chars":manual_media.configured().tweet_title_chars})
             limits.save()
             self._json(200,limits.settings())
             return

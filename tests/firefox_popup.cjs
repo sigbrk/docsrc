@@ -807,7 +807,8 @@ serve(state, 0)
   assert.equal(single.supplied_tweet.nested_quotes[0].status_id,"785");
   assert.equal(single.snapshot,undefined);
   const singleNative=home.cli("--collection","biology","library","list").find(x=>x.metadata.source_url===singleUrl);
-  assert.match(singleNative.metadata.title,/^Tweet by /);
+  assert.equal(single.metadata.title,undefined);
+  assert.equal(singleNative.metadata.title,"Single specimen");
   const singleText=fs.readFileSync(path.join(root,"home-library",singleNative.markdown_path),"utf8");
   assert.ok(singleText.includes("/status/786)")&&singleText.includes("/status/785)"));
   assert.doesNotMatch(singleText,/Show more/);
@@ -847,7 +848,7 @@ serve(state, 0)
   assert.equal(biologyCaptures.at(-1).items[0].snapshot,undefined);
   const native=home.cli("--collection","biology","library","list").find(x=>x.metadata.source_url===tabUrl);
   assert.ok(native);
-  assert.equal(native.metadata.title,singleNative.metadata.title);
+  assert.equal(native.metadata.title,"Batch specimen");
   assert.match(fs.readFileSync(path.join(root,"home-library",native.markdown_path),"utf8"),/Batch specimen[\s\S]*Quoting @writer[\s\S]*Batch quote[\s\S]*Batch continuation/);
   // Saving the same two tabs again without changes rechecks the post
   // without creating another document or version.
@@ -891,7 +892,7 @@ serve(state, 0)
       ["Single specimen",["Conversation origin","Visible middle…","Earlier parent","Quoted specimen","@inner","Nested specimen…"]],["Batch specimen",["Batch quote","@inner","Nested batch…","Batch continuation","New continuation"]]]){
     const card=savedPostsView.locator("#library-results .library-card").filter({hasText:focal});
     await card.waitFor({timeout:8000});
-    assert.equal(await card.locator("h3").first().innerText(),singleNative.metadata.title);
+    assert.equal(await card.locator("h3").first().innerText(),focal);
     const body=await card.locator(".library-source-body").innerText();
     for(const part of context)assert.ok(body.includes(part),body);
   }

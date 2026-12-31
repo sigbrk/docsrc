@@ -2280,11 +2280,13 @@ serve(Path(sys.argv[1]),0,authentication="required")
             initial=self.owner_call("GET","/api/v2/settings")["manual_media"]
             self.assertEqual(initial["effective"]["download_bytes"],292*mib)
             self.assertEqual(initial["audio_minutes"],121)
-            update={"media_mib":500,"audio_minutes":180}
+            self.assertEqual(initial["tweet_title_chars"],100)
+            update={"media_mib":500,"audio_minutes":180,"tweet_title_chars":80}
             self.assertEqual(self.http("POST",path,update,self.bearer())[0],403)
-            for invalid in ({"media_mib":0},{"audio_minutes":1.5},{"audio_minutes":False}):
+            for invalid in ({"tweet_title_chars":0},{"media_mib":0},{"audio_minutes":1.5},{"audio_minutes":False}):
                 self.assertEqual(self.http("POST",path,update|invalid,headers)[0],422)
             saved=self.owner_call("POST",path,update)
+            self.assertEqual(self.owner_call("POST",path,{"media_mib":500,"audio_minutes":180})["tweet_title_chars"],80)
             self.assertEqual(saved["effective"],{"artifact_bytes":320*mib,"packet_bytes":350*mib,
                                                  "download_bytes":320*mib,"audio_minutes":180})
             code,_,raw=self.http("GET","/api/v2/capabilities",headers=self.bearer())
@@ -2294,6 +2296,8 @@ serve(Path(sys.argv[1]),0,authentication="required")
             with open_installation(self.state):
                 self.assertEqual(manual_media_limits(),(320*mib,350*mib))
                 self.assertEqual(manual_audio_seconds(),180*60)
+                from docsrc.core.storage_layout import tweet_title
+                self.assertEqual(tweet_title("word "*30,"@test"),("word "*16).strip())
             self.start()
             self.login()
             self.assertEqual(self.owner_call("GET","/api/v2/settings")["manual_media"],saved)

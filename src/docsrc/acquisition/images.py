@@ -14,6 +14,7 @@ from .api_keys import api_key
 from .tls import tls_context
 from typing import Any
 
+from docsrc.core.storage_layout import tweet_title
 from docsrc.core.commands import CoreError
 from docsrc.core.models import AcquisitionRequest, Artifact, DocumentMetadata, DocumentPacket, Provenance, DocumentIdentity, fingerprint, sha256, vision_models
 from .image_io import image_for_api, ocr_text
@@ -262,7 +263,7 @@ def _tweet_packets(original: Artifact, parsed: dict, raw: Artifact, model: str) 
         projection = _json_asset("screenshot_projection", "primary.json", t)
         assets = (original, raw, evidence, projection)
         packets.append(DocumentPacket(
-            identity, DocumentMetadata("Tweet by " + label, authors=(label,), published_at=t.get("timestamp")),
+            identity, DocumentMetadata(tweet_title(t.get("text") or "", label), authors=(label,), published_at=t.get("timestamp")),
             with_screenshot_links(screenshot_text(t), assets).encode(),
             assets, "partial", Provenance("native-tweet-screenshot", datetime.now(timezone.utc), model),
         ))

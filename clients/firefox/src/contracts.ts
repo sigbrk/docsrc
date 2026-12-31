@@ -577,6 +577,9 @@ export function envelope(input: unknown, caps: Capabilities, captureId: string, 
     if (hasSnapshot && obs.snapshot?.scope !== 'content_only' && !target.mechanisms?.includes('browser_snapshot')) fail('Browser snapshot unavailable.');
     const { source_id, ...metadata } = obs.metadata;
     const wireMetadata: Record<string,string> = { ...metadata };
+    // A status tab caption is browser chrome. Only an actual article has a title.
+    if ((obs.profile_hint === 'tweet' && obs.snapshot?.extractor !== 'x_article_dom') ||
+        !metadata.title?.trim() || metadata.title === obs.locator) delete wireMetadata.title;
     if (source_id && obs.profile_hint === 'tweet') wireMetadata.status_id = source_id;
     if (source_id && obs.profile_hint === 'youtube') wireMetadata.video_id = source_id;
     if (source_id && obs.locator && xArticleId(obs.locator)) wireMetadata.article_id = source_id;

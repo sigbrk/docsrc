@@ -5,7 +5,7 @@ import { captureLocator, recognize, xArticleId, utf8Cut, validateObservation, LI
 export function readPage(expectedUrl: string, mode: 'batch' | 'metadata' | 'selection' | 'page' | 'auto', profile: string, sourceId: string, limit: number, allowPrivate = true, restricted = false) {
     if (location.href !== expectedUrl || window.top !== window)
         return { error: 'The selected page navigated or is not a top-level frame.' };
-    const title = document.title.slice(0, 512);
+    const title = document.title.trim().slice(0, 512);
     const language = document.documentElement.lang.slice(0, 32);
     const skip = 'script,style,noscript,template,iframe,frame,object,embed,canvas,svg,video,audio,source,track,form,input,textarea,select,button,[contenteditable]:not([contenteditable="false"]),[hidden],[inert],[aria-hidden="true"],nav,aside,footer,header,[role="navigation"],[role="banner"],[role="dialog"],[role="complementary"],[role="menu"],[role="toolbar"],dialog';
     function visible(el: Element): boolean { for (let node: Element | null = el; node; node = node.parentElement) {
@@ -561,7 +561,7 @@ export function readPage(expectedUrl: string, mode: 'batch' | 'metadata' | 'sele
         return { ...meta, error: 'Page changed during extraction.' };
     return { ...meta, text, scope, warnings, truncated, format: xBody ? 'markdown' as const : 'text' as const };
 }
-export function locatorObservation(raw: string, title = '', privateSignals = false): Observation { const url = captureLocator(raw), r = recognize(url); return { locator: url, observed_at: new Date().toISOString(), profile_hint: r.profile, metadata: { ...(title ? { title: utf8Cut(title, LIMITS.title) } : {}), ...(r.id ? { source_id: r.id } : {}) }, warnings: [], privateSignals }; }
+export function locatorObservation(raw: string, title = '', privateSignals = false): Observation { const url = captureLocator(raw), r = recognize(url); return { locator: url, observed_at: new Date().toISOString(), profile_hint: r.profile, metadata: { ...(title.trim() && title.trim() !== raw ? { title: utf8Cut(title.trim(), LIMITS.title) } : {}), ...(r.id ? { source_id: r.id } : {}) }, warnings: [], privateSignals }; }
 export function contentObservation(content: string, raw?: string, title = ''): Observation { const o = raw ? locatorObservation(raw, title) : { observed_at: new Date().toISOString(), profile_hint: 'content' as const, metadata: {}, warnings: [], privateSignals: false }; return validateObservation({ ...o, snapshot: { scope: 'content_only', format: 'text', content, extractor: 'user_supplied', extractor_version: '1', truncated: false, warnings: [] } }, LIMITS); }
 async function tabLocator(tab: Tab): Promise<string> {
     try { return captureLocator(tab.url); }
@@ -600,7 +600,8 @@ export async function inspectTab(tab: Tab, mode: Mode, frame = 0): Promise<Targe
             if ('selectionAvailable' in r)
                 t.selectionAvailable = r.selectionAvailable;
             t.xArticle = r.xArticle || t.xArticle;
-            if (r.xArticle === 'ready' && r.title) t.title = o.metadata.title = utf8Cut(r.title,LIMITS.title);
+            if (r.title?.trim()) t.title = o.metadata.title = utf8Cut(r.title.trim(),LIMITS.title);
+            else delete o.metadata.title;
         }
     }
     catch { /* Firefox viewers/restricted tabs can still expose a safe locator. */ }
@@ -647,7 +648,8 @@ export async function extract(target: Target, mode: Mode, sensitivity: string, l
         throw Error(r.error);
     if (!selected && (directArticle || target.xArticle) && r.xArticle !== 'ready')
         throw Error('The X Article body is unavailable. Open the full article before capturing it.');
-    const meta = { ...base.metadata, ...(r.title ? { title: utf8Cut(r.title, limits.title) } : {}), ...(r.language ? { language: r.language } : {}), ...('author' in r && r.author ? { author: utf8Cut(r.author, 128) } : {}), ...(r.published ? {published_at: r.published} : {}) };
+    const {title: tabTitle, ...identifiers} = base.metadata;
+    const meta = { ...identifiers, ...(r.title?.trim() ? { title: utf8Cut(r.title, limits.title) } : {}), ...(r.language ? { language: r.language } : {}), ...('author' in r && r.author ? { author: utf8Cut(r.author, 128) } : {}), ...(r.published ? {published_at: r.published} : {}) };
     const obs: Observation = { ...base, metadata: meta, observed_at: r.observed_at, privateSignals: base.privateSignals || r.privateSignals, warnings: [] };
     if ('text' in r && typeof r.text === 'string') {
         const article = !selected && r.xArticle === 'ready';

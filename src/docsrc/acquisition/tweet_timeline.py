@@ -15,6 +15,7 @@ from typing import Callable
 from urllib.error import HTTPError
 from urllib.parse import urlencode
 
+from docsrc.core.storage_layout import tweet_title
 from docsrc.core.models import AcquisitionRequest, Artifact, DocumentMetadata, DocumentIdentity, fingerprint, sha256
 from .tweet_fetch import live_http,LiveTweetFetcher,TweetResponse,MAX_QUOTE_DEPTH
 from .author_urls import TWITTER_HOSTS, TWITTER_TABS, profile_route
@@ -695,7 +696,7 @@ def _decode_page(raw: bytes, response: dict, metrics: dict, *, handle: str, begi
         # Stable semantic revision ignores engagement counters, policy choices
         # and page digest. Full parsed provider object remains private evidence.
         request=AcquisitionRequest(url,"tweet",evidence=(record,),observation_assets=observations,**tweet_options)
-        metadata=DocumentMetadata("Tweet by @"+handle,source_url=url,authors=("@"+handle,),
+        metadata=DocumentMetadata(tweet_title(node["text"], "@"+handle),source_url=url,authors=("@"+handle,),
                                   published_at=published.isoformat())
         entries.append(TimelineItem(DocumentIdentity("tweet_status",sid),metadata,request,record.digest,published,any(LiveTweetFetcher.parent(node)),repost))
         entry_nodes.append(node)

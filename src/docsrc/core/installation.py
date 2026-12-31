@@ -221,12 +221,22 @@ def initialize(state: Path, library: Path | None = None, *, collection: str | No
             db.close()
 
 
+X_CLEANUP_JOURNAL = "x-cleanup.pending"
+
+
+def _check_cleanup(state: Path) -> None:
+    if os.path.lexists(state / X_CLEANUP_JOURNAL):
+        raise Conflict("Interrupted X maintenance. Resume tools/clean_x_notices.py --all-collections --apply before starting Docsrc.")
+
+
 @contextmanager
-def open_installation(state: Path) -> Iterator[tuple[Installation, sqlite3.Connection]]:
+def open_installation(state: Path, *, resume_x_cleanup: bool = False) -> Iterator[tuple[Installation, sqlite3.Connection]]:
     state = normalized_root(state)
     if not state.is_dir():
         raise CoreError("installation is not initialized; run doc init")
     with writer_lock(state):
+        if not resume_x_cleanup:
+            _check_cleanup(state)
         db = connect(state)
         try:
             row = db.execute("SELECT id, library, bound FROM installation WHERE singleton=1").fetchone()
@@ -251,6 +261,7 @@ def open_read_snapshot(state: Path) -> Iterator[tuple[Installation, sqlite3.Conn
     """
     state=normalized_root(state)
     checked_dir(state)
+    _check_cleanup(state)
     path=state/"registry.sqlite3"
     if state.stat().st_uid!=os.getuid() or state.stat().st_mode&0o077:
         raise CoreError("state directory must be private and owned by the current user")

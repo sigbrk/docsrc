@@ -45,6 +45,7 @@ class FirefoxTweetTest(unittest.TestCase):
         del self.item["supplied_tweet"], self.item["download_attachments"]
         self.item["snapshot"]=dict(scope="visible_post",format="text",content="Post",extractor="dom",extractor_version="1")
         self.send()
+        self.assertEqual(self.lib.list(LOCAL_OWNER)[0]["metadata"]["title"],"Post")
         self.assertEqual(self.db.execute("select namespace from documents").fetchone()[0],"browser_snapshot")
         self.assertFalse(capture_lookup(self.lib, LOCAL_OWNER,"reference",self.item["locator"])["tweet_saved"])
 
@@ -85,6 +86,8 @@ class FirefoxTweetTest(unittest.TestCase):
         self.assertEqual([(p["id"],p["reply_to"]) for p in record["thread"]["posts"]],
                          [("40",None),("41","40"),("42","41")])
         note=next(self.notes.rglob("tweets/posts/*.md")).read_text()
+        self.assertEqual(self.lib.list(LOCAL_OWNER)[0]["metadata"]["title"],"Unique focal words")
+        note=note.split("\n---\n\n",1)[1]
         self.assertLess(note.index("Conversation root"),note.index("Intermediate reply"))
         self.assertLess(note.index("Intermediate reply"),note.index("Unique focal words"))
         self.assertIn("second",note)
@@ -99,6 +102,7 @@ class FirefoxTweetTest(unittest.TestCase):
             self.assertEqual(self.send()["missing_attachments"],[])
             fetch.assert_called_once()
         note=next(self.notes.rglob("tweets/posts/*.md")).read_text()
+        note=note.split("\n---\n\n",1)[1]
         self.assertLess(note.index("Unique focal words"),note.index("Next installment"))
         self.assertIn("![[",note)
 

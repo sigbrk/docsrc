@@ -42,7 +42,8 @@ class CleanupTest(unittest.TestCase):
         with patch("docsrc.acquisition.tweet.live_http", side_effect=transport):
             packet = tweet(URL)
         self.assertTrue(packet.markdown.endswith(LINK))
-        self.original = replace(packet, markdown=packet.markdown.replace(LINK, NOTICE + WARNING + LINK))
+        self.assertEqual(packet.metadata.title,"Keep this paragraph")
+        self.original = replace(packet, metadata=replace(packet.metadata,title="Tweet by "+packet.metadata.authors[0]), markdown=packet.markdown.replace(LINK, NOTICE + WARNING + LINK))
         self.saved = {}
         with open_installation(self.state) as (i, db):
             lib = Library(i, db)
@@ -51,13 +52,70 @@ class CleanupTest(unittest.TestCase):
                 actor = local_collection_actor(db, collection)
                 sub = delivery.create_subscription(lib, actor, collection, "test", "from_now")["id"]
                 receipt = lib.save(actor, IntakeRequest("original", collection, AdmissionPolicy.AUTO_SAVE, self.original))
-                self.saved[collection] = (receipt, sub, delivery.pull(lib, sub))
+                self.saved[collection] = (receipt, sub, db.execute("SELECT accepted_at FROM versions WHERE id=?",(receipt.version_id,)).fetchone()[0])
 
     def command(self, *args, success=True):
         result = subprocess.run([sys.executable, str(SCRIPT), "--installation", str(self.state),
                                  "--all-collections", *args], capture_output=True, text=True)
         self.assertEqual(result.returncode, 0 if success else 1, result.stderr)
         return result.stdout if success else result.stderr
+
+    def test_resume_interrupted_publication(self):
+        from importlib.util import module_from_spec, spec_from_file_location
+        from docsrc.core.commands import CoreError
+        spec = spec_from_file_location("cleanup", SCRIPT)
+        cleanup = module_from_spec(spec)
+        spec.loader.exec_module(cleanup)
+        publish = cleanup.publish
+        def interrupt(*args):
+            publish(*args)
+            raise OSError("interrupted")
+        with patch.object(cleanup,"publish",interrupt), self.assertRaisesRegex(CoreError,"repeat --apply"):
+            cleanup.run(self.state,True,1)
+        with self.assertRaisesRegex(CoreError,"Interrupted X"):
+            with open_installation(self.state):
+                self.fail("opened an incomplete installation")
+        self.assertIn("Verified note files",self.command("--apply"))
+        self.assertIn("Total: 0 matching",self.command("--dry-run"))
+
+    def test_title_only_and_custom_title(self):
+        with open_installation(self.state) as (i,db):
+            lib = Library(i,db)
+            for collection,packet in [
+                    ("biology",replace(self.original,markdown=self.original.markdown.replace(NOTICE,b""))),
+                    ("reference",replace(self.original,metadata=replace(self.original.metadata,title="Custom headline")))]:
+                lib.save(local_collection_actor(db,collection),IntakeRequest("edit",collection,AdmissionPolicy.AUTO_SAVE,packet))
+        result = self.command("--apply")
+        self.assertIn("'title only': 1",result)
+        self.assertIn("'footer only': 1",result)
+        with open_installation(self.state) as (i,db):
+            self.assertEqual({r[0] for r in db.execute("SELECT json_extract(metadata,'$.title') FROM versions v JOIN documents d ON d.current_version_id=v.id")},
+                             {"Custom headline","Keep this paragraph"})
+
+    def test_settings_and_damaged_delivery_preflight(self):
+        from docsrc.core.manual_media import ManualMedia
+        with open_installation(self.state) as (i,db):
+            ManualMedia(media_mib=256,audio_minutes=120,tweet_title_chars=10).save()
+        self.assertIn("-> 'Keep this'",self.command("--dry-run"))
+        with open_installation(self.state) as (i,db):
+            with db:
+                db.execute("UPDATE delivery_events SET event_digest=? WHERE collection='reference'",("0"*64,))
+        for mode in ("--dry-run","--apply"):
+            self.assertIn("delivery event header digest mismatch", self.command(mode,success=False))
+        with open_installation(self.state) as (i,db):
+            for receipt,_,_ in self.saved.values():
+                self.assertIn(NOTICE,(i.library/receipt.markdown_path).read_bytes())
+            self.assertEqual(db.execute("SELECT count(*) FROM versions WHERE json_extract(metadata,'$.title') LIKE 'Tweet by %'").fetchone()[0],2)
+
+    def test_leased_delivery_is_unchanged(self):
+        with open_installation(self.state) as (i,db):
+            _,sub,_=self.saved["biology"]
+            lease=delivery.pull(Library(i,db),sub)
+        self.assertIn("consumer lease outstanding",self.command("--apply"))
+        with open_installation(self.state) as (i,db):
+            self.assertEqual(delivery.pull(Library(i,db),sub),lease)
+            index=next(n for n,a in enumerate(lease["artifacts"]) if a["role"]=="markdown")
+            self.assertIn(NOTICE,delivery.read_artifact(Library(i,db),sub,lease["event"]["id"],lease["lease_id"],index))
 
     def test_multi_collection_preview_apply_replay_and_delivery(self):
         self.assertIn("Total: 2 matching", self.command("--dry-run"))
@@ -70,18 +128,23 @@ class CleanupTest(unittest.TestCase):
         self.assertIn("Total: 0 matching", self.command("--apply"))
         with open_installation(self.state) as (i, db):
             lib = Library(i, db)
-            self.assertEqual(db.execute("SELECT count(*) FROM versions").fetchone()[0], 4)
+            self.assertEqual(db.execute("SELECT count(*) FROM versions").fetchone()[0], 2)
             self.assertEqual(db.execute("SELECT count(*) FROM consumer_deliveries").fetchone()[0], 2)
-            for collection, (old, sub, lease) in self.saved.items():
+            for collection, (old, sub, accepted) in self.saved.items():
                 actor = local_collection_actor(db, collection)
-                self.assertEqual(delivery.pull(lib, sub), lease)
+                lease=delivery.pull(lib, sub)
                 idx = next(n for n,a in enumerate(lease["artifacts"]) if a["role"] == "markdown")
-                self.assertIn(NOTICE, delivery.read_artifact(lib, sub, lease["event"]["id"], lease["lease_id"], idx))
+                self.assertNotIn(NOTICE, delivery.read_artifact(lib, sub, lease["event"]["id"], lease["lease_id"], idx))
                 self.assertFalse(Catalog(lib).search(actor, collection=collection, query="completeness")["items"])
                 version = db.execute("SELECT current_version_id FROM documents WHERE id=?", (old.document_id,)).fetchone()[0]
                 current = read_packet(lib, old.document_id, version)
                 self.assertEqual(current.markdown, self.original.markdown.replace(NOTICE, b""))
-                self.assertEqual(current.metadata, self.original.metadata)
+                self.assertEqual(current.metadata, replace(self.original.metadata,title="Keep this paragraph"))
+                self.assertEqual(version,old.version_id)
+                self.assertEqual(db.execute("SELECT accepted_at FROM versions WHERE id=?",(version,)).fetchone()[0],accepted)
+                self.assertEqual(Catalog(lib).search(actor,collection=collection)["items"][0]["metadata"]["title"],"Keep this paragraph")
+                duplicate=lib.save(actor,IntakeRequest("check",collection,AdmissionPolicy.AUTO_SAVE,current))
+                self.assertEqual((duplicate.status,duplicate.version_id),("duplicate",version))
                 self.assertCountEqual(current.assets, self.original.assets)
                 self.assertEqual(current.coverage, self.original.coverage)
                 health = doctor(lib, actor, collection, deep=True)
@@ -104,18 +167,21 @@ class CleanupTest(unittest.TestCase):
                     "topic_ids":[topic.id],"summary":"Kept summary."}]})
                 publish(lib,actor,collection,receipt.document_id,receipt.version_id)
         self.assertIn("Total: 2 matching",self.command("--dry-run"))
-        self.assertIn("[2/2] Verified",self.command("--apply"))
+        self.assertIn("[4/4] Verified",self.command("--apply"))
         self.assertIn("Total: 0 matching",self.command("--apply"))
         with open_installation(self.state) as (i,db):
             lib=Library(i,db)
             for collection,(receipt,sub,lease) in self.saved.items():
                 actor=local_collection_actor(db,collection)
                 row,=Catalog(lib).search(actor,collection=collection,query="tag:markets")["items"]
-                self.assertNotEqual(row["version_id"],receipt.version_id)
+                self.assertEqual(row["version_id"],receipt.version_id)
                 self.assertEqual(row["semantic_summary"],"Kept summary.")
                 self.assertFalse(row["reindex_recommended"])
-                self.assertIn(b"Kept summary.",(i.library/receipt.markdown_path).read_bytes())
-                self.assertEqual(delivery.pull(lib,sub),lease)
+                visible = (i.library/receipt.markdown_path).read_bytes()
+                self.assertIn(b"Kept summary.",visible)
+                self.assertIn(b'title: "Keep this paragraph"',visible)
+                self.assertNotIn(NOTICE,visible)
+                self.assertEqual(delivery.pull(lib,sub)["event"]["version_id"],receipt.version_id)
                 self.assertEqual(db.execute("SELECT version_id FROM semantic_job_items WHERE collection=?",
                                             (collection,)).fetchone()[0],receipt.version_id)
                 self.assertTrue(doctor(lib,actor,collection,deep=True)["ok"])
@@ -135,7 +201,7 @@ class CleanupTest(unittest.TestCase):
                 "topic_ids":[topic.id],"summary":"Outdated summary."}]})
             edited=replace(self.original,markdown=self.original.markdown.replace(b"Keep this",b"Updated"))
             Library(i,db).save(actor,IntakeRequest("edit",collection,AdmissionPolicy.AUTO_SAVE,edited))
-        self.assertIn("[2/2] Verified",self.command("--apply"))
+        self.assertIn("Total: 2 matching",self.command("--apply"))
         with open_installation(self.state) as (i,db):
             actor=local_collection_actor(db,collection)
             row,=Catalog(Library(i,db)).search(actor,collection=collection,query="tag:markets")["items"]
@@ -163,7 +229,7 @@ class CleanupTest(unittest.TestCase):
     def test_preflight_blocks_all_changes_on_modified_note(self):
         with open_installation(self.state) as (i, db):
             (i.library / self.saved["reference"][0].markdown_path).write_text("edited externally")
-        self.assertIn("No cleanup revisions started", self.command("--apply", success=False))
+        self.assertIn("Cleanup rolled back before replacing any notes", self.command("--apply", success=False))
         with open_installation(self.state) as (i, db):
             self.assertEqual(db.execute("SELECT count(*) FROM versions").fetchone()[0], 2)
 
@@ -202,7 +268,7 @@ class CleanupTest(unittest.TestCase):
             lib = Library(i, db)
             old = self.saved["biology"][0]
             withdraw(lib, local_collection_actor(db, "biology"), old.document_id, old.version_id, "biology")
-            packet = replace(self.original, markdown=b"Quote:" + NOTICE + b"\n\nMore text." + LINK)
+            packet = replace(self.original, metadata=replace(self.original.metadata,title="Custom title"), markdown=b"Quote:" + NOTICE + b"\n\nMore text." + LINK)
             lib.save(local_collection_actor(db, "reference"),
                      IntakeRequest("quote", "reference", AdmissionPolicy.AUTO_SAVE, packet))
         self.assertIn("Total: 0 matching", self.command("--apply"))

@@ -16,7 +16,13 @@ Approved semantic tags stay attached to the active document across edits. Librar
 
 A failed or cancelled reindex leaves the approved tags in place. Replacements requiring review take effect on approval. Withdrawal, deletion and explicit index reset clear the assignments. Retention applies from upgrade onward and cannot reconstruct assignments already removed.
 
-Tag-only corrections and verified removal of generated X notices retain current summaries. They never make an older classification current. To clean up X notices, stop Docsrc and back up the installation state and Library together. From the updated checkout run `uv run --locked python tools/clean_x_notices.py --all-collections --dry-run`. Review the preview, then replace `--dry-run` with `--apply`. Both modes preflight all collections. Resolve pending reindex proposals and finish incomplete indexing on affected posts first. Each save commits independently and verifies its tags and summary. If interrupted, run the preview again before resuming.
+Tag-only corrections and verified removal of generated X notices retain current summaries. They never make an older classification current.
+
+### One-time tweet cleanup
+
+Settings → Acquisition controls the maximum title length (default 100 characters). New tweets use the focal post text. To replace generated “Tweet by …” titles and remove verified thread notices on existing active posts, stop Docsrc and back up installation state and Library together. Allow space for a temporary copy of affected Markdown and SQLite changes. From the updated checkout run `uv run --locked python tools/clean_x_notices.py --all-collections --dry-run`. Review the samples and skipped counts, then replace `--dry-run` with `--apply`. Use the same installation as the server in both commands. File writes default to four at a time. Adjust with `--workers` (1–16) if needed.
+
+The tool corrects current versions in place. It keeps IDs, filenames, capture dates, semantic tags and summaries, and refreshes search and pending delivery manifests without issuing new deliveries. Finish running indexing jobs and resolve affected pending proposals first. Posts with outstanding consumer leases are skipped until acknowledged. After interruption keep Docsrc stopped and repeat `--apply` with the same checkout to resume. Run the dry run again to verify. For rollback restore both backups together.
 
 ## Implementation slices
 
