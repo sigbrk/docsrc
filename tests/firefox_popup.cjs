@@ -305,7 +305,7 @@ serve(state, 0)
   });
   await page.exposeFunction("draftStorage",(method,value)=>session[method](value));
   await page.addInitScript(version=>{
-   globalThis.browser={permissions:{contains:async()=>false,request:async()=>false},runtime:{getManifest:()=>({version}),sendMessage:message=>globalThis.fixtureMessage(message)},
+   globalThis.browser={permissions:{contains:async()=>!!sessionStorage.getItem("tabAccess"),request:async()=>false},runtime:{getManifest:()=>({version}),sendMessage:message=>globalThis.fixtureMessage(message)},
     storage:{session:Object.fromEntries(["get","set","remove"].map(name=>[name,value=>globalThis.draftStorage(name,value)]))}};
   },addonVersion);
   await page.route("https://extension.fixture/**",route=>{
@@ -775,15 +775,26 @@ serve(state, 0)
   await page.reload();
   await page.locator("#submit:enabled").waitFor();
   assert.equal(await chosen(collection),"biology");
+  await page.evaluate(()=>sessionStorage.setItem("tabAccess","yes"));
+  const rootPost=await captureAutomatic("https://x.com/example/status/790",`<main data-testid="primaryColumn">
+   <article data-testid="tweet"><a href="/example/status/790"><time datetime="2025-01-01T00:00:00Z">then</time></a>
+   <div data-testid="tweetText">Single root</div></article>
+   <article data-testid="tweet"><a href="/example/status/791"><time datetime="2025-01-02T00:00:00Z">later</time></a>
+   <div data-testid="tweetText">Only continuation</div></article></main>`);
+  assert.equal(rootPost.supplied_tweet.replies[0].status_id,"791");
+  assert.equal(await page.locator("#batchPanel").isVisible(),false);
   const singleUrl="https://x.com/example/status/801";
   const single=await captureAutomatic(singleUrl,`<main data-testid="primaryColumn"><article data-testid="tweet">
    <a href="/other/status/800"><time datetime="2025-01-01T00:00:00Z">then</time></a>
    <div data-testid="tweetText">Earlier parent</div></article><article data-testid="tweet">
-   <div data-testid="User-Name"><span data-testid="icon-lock"></span></div>
+   <div data-testid="User-Name"><a href="/example">Example</a></div>
+   <div role="group"><button data-testid="retweet" disabled>Repost</button></div>
    <a href="/example/status/801"><time datetime="2025-01-02T00:00:00Z">now</time></a>
    <div data-testid="tweetText">Single specimen</div>
-   <div role="link"><div data-testid="User-Name"><span>@writer</span></div>
-   <div data-testid="tweetText">Quoted specimen</div></div></article></main>`);
+   <div role="link"><div data-testid="User-Name"><div dir="ltr">@writer</div></div>
+   <div dir="auto" lang="en">Quoted specimen</div></div></article></main>`);
+  assert.equal(await page.locator("#batchPanel").isVisible(),false);
+  await page.evaluate(()=>sessionStorage.removeItem("tabAccess"));
   assert.equal(single.supplied_tweet.parents[0].status_id,"800");
   assert.equal(single.supplied_tweet.quote.text,"Quoted specimen");
   assert.equal(single.snapshot,undefined);
@@ -794,7 +805,9 @@ serve(state, 0)
   tabUrl="https://x.com/example/status/802";
   fixture='<main data-testid="primaryColumn"><article data-testid="tweet"><div data-testid="User-Name"><span data-testid="icon-lock"></span></div>'+
    '<a href="/example/status/802"><time datetime="2025-01-01T00:00:00Z">now</time></a>'+
-   '<div data-testid="tweetText">Batch specimen</div></article>'+
+   '<div data-testid="tweetText">Batch specimen</div>'+
+   '<div role="link"><div data-testid="User-Name"><a href="/writer">Writer</a></div>'+
+   '<div dir="auto" lang="en">Batch quote</div></div></article>'+
    '<article data-testid="tweet"><a href="/example/status/803"><time datetime="2025-01-02T00:00:00Z">later</time></a>'+
    '<div data-testid="tweetText">Batch continuation</div></article></main>';
   await article.goto(tabUrl);
@@ -809,8 +822,8 @@ serve(state, 0)
   assert.equal(await page.locator("#batchAll").isVisible(),false);
   await page.evaluate(()=>{browser.permissions.request=async()=>true;});
   await page.locator("#enableBatch").click();
-  await page.getByRole("button",{name:"Selected posts (2)"}).waitFor();
-  await page.getByRole("button",{name:"All X posts in this window (2)"}).waitFor();
+  await page.locator("#batchReview").waitFor();
+  assert.equal(await page.locator("#batchScopes,#batchSelected,#batchAll").count(),0);
   await page.locator("#batchRows").filter({hasText:"Batch specimen"}).waitFor({state:"attached"});
   assert.match(await page.locator("#batchRows").textContent(),/protected.*2 tabs/);
   assert.equal(await page.locator("#batchOptions").evaluate(el=>el.open),false);
@@ -824,7 +837,19 @@ serve(state, 0)
   const native=home.cli("--collection","biology","library","list").find(x=>x.metadata.source_url===tabUrl);
   assert.ok(native);
   assert.equal(native.metadata.title,singleNative.metadata.title);
-  assert.match(fs.readFileSync(path.join(root,"home-library",native.markdown_path),"utf8"),/Batch specimen[\s\S]*Batch continuation/);
+  assert.match(fs.readFileSync(path.join(root,"home-library",native.markdown_path),"utf8"),/Batch specimen[\s\S]*Quoting @writer[\s\S]*Batch quote[\s\S]*Batch continuation/);
+  const savedPostsView=await browser.newPage({viewport:{width:1280,height:900}});
+  await savedPostsView.goto(home.origin+"/#collection=biology&page=library-page");
+  await savedPostsView.locator("#library-page .reader-heading select").selectOption("feed");
+  for(const [focal,context] of [["Single root",["Only continuation"]],
+      ["Single specimen",["Earlier parent","Quoted specimen"]],["Batch specimen",["Batch quote","Batch continuation"]]]){
+    const card=savedPostsView.locator("#library-results .library-card").filter({hasText:focal});
+    await card.waitFor({timeout:8000});
+    assert.equal(await card.locator("h3").first().innerText(),singleNative.metadata.title);
+    const body=await card.locator(".library-source-body").innerText();
+    for(const part of context)assert.ok(body.includes(part),body);
+  }
+  await savedPostsView.close();
   const originalUrl=tabUrl;
   tabUrl="https://example.org/article";
   await page.reload();

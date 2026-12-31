@@ -5,7 +5,6 @@ type Progress={id:string;media:boolean;rows:Array<Pick<Work,'state'|'label'|'mes
 let resultId:string|undefined;
 let progressRevision=0;
 let preview:Preview|undefined;
-let selected=false;
 let included:boolean[]=[];
 let reprocess=false;
 let timer:number|undefined;
@@ -30,18 +29,19 @@ function dismiss(){
     revision++;
     $('captureActions').inert=false;
     preview=undefined;
+    hide('batchPanel',true);
     hide('batchReview',true);
     document.body.classList.remove('reviewing');
 }
 
-async function review(selection:boolean){
+async function review(){
     dismiss();
     const current=revision;
-    selected=selection;
+    hide('batchPanel',false);
     text('batchHint','Reading visible posts and checking history…');
     $('captureActions').inert=true;
     let data:Preview;
-    try { data=await call<Preview>('batchPreview',{selected}); }
+    try { data=await call<Preview>('batchPreview',{selected:true}); }
     finally { if(current===revision)$('captureActions').inert=false; }
     if(current!==revision)return;
     preview=data;
@@ -100,11 +100,8 @@ async function review(selection:boolean){
 async function enable(){
     const counts=await call<{all:number;selected:number}>('batchCounts');
     hide('enableBatch',true);
-    hide('batchScopes',false);
-    text('batchSelected','Selected posts ('+counts.selected+')');
-    text('batchAll','All X posts in this window ('+counts.all+')');
-    text('batchHint','Review posts before saving.');
-    if(counts.selected>1)await review(true);
+    if(counts.selected>1)await review();
+    else dismiss();
 }
 
 async function progress(){
@@ -143,7 +140,6 @@ export async function confirmPosts(handling:'retain'|'stage'){
         large:checked('largeMediaOverride'),bookmark:checked('bookmarkOnSave'),reprocess
     }});
     dismiss();
-    text('batchHint','Review posts before saving.');
     await progress();
 }
 
@@ -160,7 +156,6 @@ export async function setupBatch(isPost:boolean,update:()=>void){
     });
     void progress().catch(e=>notice(e.message,true));
     if(!isPost)return;
-    hide('batchPanel',false);
     $('batchReprocess').onclick=()=>{
         reprocess=!reprocess;
         $('batchReprocess').setAttribute('aria-pressed',String(reprocess));
@@ -173,11 +168,10 @@ export async function setupBatch(isPost:boolean,update:()=>void){
         if(await browser.permissions.request(siteAccess))await enable();
         else text('batchHint','Access declined. Single-tab capture remains available. Enable access to read other X tabs.');
     },update);
-    action('batchSelected',()=>review(true),update);
-    action('batchAll',()=>review(false),update);
-    action('batchRefresh',()=>review(selected),update);
-    action('batchSingle',()=>{dismiss();text('batchHint','Review posts before saving.');},update);
-    for(const id of ['destination','profileSelect'])$(id).addEventListener('change',dismiss);
+    action('batchRefresh',review,update);
+    action('batchSingle',dismiss,update);
+    for(const id of ['destination','profileSelect'])$(id).addEventListener('change',()=>{if(preview) dismiss();});
     if(await browser.permissions.contains(siteAccess))await enable();
+    else hide('batchPanel',false);
     update();
 }

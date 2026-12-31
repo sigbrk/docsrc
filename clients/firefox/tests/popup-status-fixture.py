@@ -174,7 +174,7 @@ with sync_playwright() as pw:
         browser.runtime.sendMessage=async (m,request)=>{
             // Deliver the response on a later task, like Firefox messaging.
             await new Promise(resolve=>setTimeout(resolve,0));
-            if(request)return {version:1,tabIds:[2,3]};
+            if(request)return {version:1,tabIds:window.selection||[2,3]};
             if(m.type==='batchStatus')return {ok:true,value:{batch:window.result,canDismiss:true,canClose:false,running:false}};
             if(m.type==='batchDismiss'){window.dismissed=m.id;window.result=null;return {ok:true};}
             if(m.type==='batchStart'){
@@ -191,14 +191,38 @@ with sync_playwright() as pw:
         };
         await setupBatch(true,()=>document.querySelector('#tweetMedia').dispatchEvent(new Event('input')));
     }""", [module_url('batch.js'),module_url('batch-popup.js')])
-    expect(page.locator('#batchSelected')).to_have_text('Selected posts (2)')
-    expect(page.locator('#batchAll')).to_have_text('All X posts in this window (3)')
+    expect(page.locator('#batchScopes,#batchSelected,#batchAll')).to_have_count(0)
     expect(page.locator('#include0')).to_have_text('Remove')
     expect(page.locator('#include1')).to_have_text('Remove')
     expect(page.locator('#submit')).to_have_text('Save 2 posts')
     expect(page.locator('#batchReview input[type=checkbox]')).to_have_count(0)
     expect(page.locator('#batchRows')).not_to_contain_text('I confirm')
     expect(page.locator('#batchReview')).to_be_visible()
+    page.evaluate('window.selection=[1,2,3]')
+    page.locator('#batchRefresh').click()
+    expect(page.locator('#include2')).to_be_attached()
+    expect(page.locator('#submit')).to_have_text('Save 2 posts')
+    page.locator('#batchReview summary').click()
+    page.locator('#batchReprocess').click()
+    expect(page.locator('#submit')).to_have_text('Save 3 posts')
+    page.locator('#include1').click()
+    page.locator('#include2').click()
+    expect(page.locator('#stageSubmit')).to_have_text('Stage 1 post')
+    page.locator('#include0').click()
+    expect(page.locator('#submit')).to_be_disabled()
+    page.evaluate('window.mixed=true;window.selection=[2,3]')
+    page.locator('#batchRefresh').click()
+    expect(page.locator('#batchRows h3')).to_have_text(['Fixture','Other'])
+    expect(page.locator('#include0')).to_be_visible()
+    expect(page.locator('#include0')).to_have_text('Include')
+    expect(page.locator('#include1')).to_have_text('Include')
+    expect(page.locator('#submit')).to_be_disabled()
+    page.locator('#include1').click()
+    expect(page.locator('#submit')).to_have_text('Save 1 post')
+    expect(page.locator('#submit')).to_be_enabled()
+    page.evaluate('window.mixed=false')
+    page.locator('#batchRefresh').click()
+    expect(page.locator('#submit')).to_have_text('Save 2 posts')
     page.locator('#submit').click()
     page.wait_for_function('!!window.submission')
     assert page.evaluate('submission.included')==[True,True]
@@ -209,25 +233,6 @@ with sync_playwright() as pw:
     page.locator('#batchDismiss').click()
     expect(page.locator('#batchProgress')).to_be_hidden()
     assert page.evaluate('window.dismissed')=='preview'
-    page.locator('#batchAll').click()
-    expect(page.locator('#submit')).to_have_text('Save 2 posts')
-    page.locator('#batchReview summary').click()
-    page.locator('#batchReprocess').click()
-    expect(page.locator('#submit')).to_have_text('Save 3 posts')
-    page.locator('#include1').click()
-    page.locator('#include2').click()
-    expect(page.locator('#stageSubmit')).to_have_text('Stage 1 post')
-    page.locator('#include0').click()
-    expect(page.locator('#submit')).to_be_disabled()
-    page.evaluate('window.mixed=true')
-    page.locator('#batchSelected').click()
-    expect(page.locator('#batchRows h3')).to_have_text(['Fixture','Other'])
-    expect(page.locator('#include0')).to_be_visible()
-    expect(page.locator('#include0')).to_have_text('Include')
-    expect(page.locator('#include1')).to_have_text('Include')
-    expect(page.locator('#submit')).to_be_disabled()
-    page.locator('#include1').click()
-    expect(page.locator('#submit')).to_have_text('Save 1 post')
-    expect(page.locator('#submit')).to_be_enabled()
+    expect(page.locator('#batchPanel')).to_be_hidden()
     browser.close()
 print('Offline popup fixture passed: bookmark placement, progress ladder, preserved draft and receipt refresh (Chromium).')

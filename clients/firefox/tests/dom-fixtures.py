@@ -180,6 +180,7 @@ with sync_playwright() as pw:
         (repost+repost,'uncertain')]:
         page.set_content(original.replace('</article>',control+'</article>',1))
         assert run('batch','tweet','42')['batchPost']['privacy']==expected,control
+        assert run('metadata','tweet','42')['privateSignals']==(expected!='public'),control
         count+=1
     page.set_content(original.replace('</article>',repost+'</article>',1).replace('href="/example"','href="/someone"'))
     assert run('batch','tweet','42')['batchPost']['privacy']=='uncertain'
@@ -225,5 +226,16 @@ with sync_playwright() as pw:
     assert not conversation(status(42),unrelated).get('replies')
     assert not conversation(status(42),'<div data-testid="placementTracking">'+status(43)+'</div>').get('replies')
     count+=2
+    # A clickable quote can lack the top-level tweetText and timestamp anchor.
+    compact='''<div role="link"><div data-testid="User-Name"><div dir="ltr">@writer</div>
+      <time datetime="2024-01-01T00:00:00Z">yesterday</time></div>
+      <div dir="auto" lang="en">Compact quote <span>@mentioned</span></div></div>'''
+    def with_quote(markup):
+        return conversation(status(42).replace('</article>',markup+'</article>'))
+    assert with_quote(compact)['quote']==dict(handle='writer',text='Compact quote @mentioned')
+    assert with_quote(compact.replace('<div dir="ltr">@writer</div>', '<a href="/writer">Writer</a>'))['quote']['handle']=='writer'
+    assert not with_quote(compact.replace('role="link"','data-testid="card.wrapper"')).get('quote')
+    assert not with_quote(compact.replace('@writer','Writer')).get('quote')
+    count+=4
     browser.close()
 print(f'{count} offline DOM fixture checks passed in Chromium (not Firefox).')

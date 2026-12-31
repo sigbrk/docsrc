@@ -116,7 +116,25 @@ export function readPage(expectedUrl: string, mode: 'batch' | 'metadata' | 'sele
     const published = postLink?.querySelector('time')?.dateTime;
     const protectedPost = !!focal && Array.from(focal.querySelectorAll('[data-testid="User-Name"] [data-testid="icon-lock"]'))
         .some(lock => lock.closest(tweet) === focal && !lock.closest(embedded) && !!lock.parentElement && visible(lock.parentElement));
-    const privateSignals = protectedPost || (!!document.querySelector('input[type="password"]') &&
+    function publicAction(focal:Element,byline:string){
+        const authors=ownVisible(focal,'[data-testid="User-Name"]');
+        const author=authors[0];
+        // X disables reposting for protected posts. Require a positive action on
+        // this status, with the matching author. Never infer public from no lock.
+        const authorMatches=authors.length===1&&Array.from(author!.querySelectorAll<HTMLAnchorElement>('a[href]'))
+            .some(a=>a.origin===location.origin&&a.pathname.toLowerCase()==='/'+byline.toLowerCase()&&visible(a));
+        const reposts=Array.from(focal.querySelectorAll('[data-testid="retweet"],[data-testid="unretweet"]'))
+            .filter(node=>node.closest('article')===focal&&!node.closest(embedded+', [data-testid="card.wrapper"], [data-testid="tweetText"]'));
+        const repost=reposts.length===1?reposts[0]:undefined;
+        return !!(authorMatches&&repost?.matches('button,[role="button"]')&&
+            focal.contains(repost.closest('[role="group"]'))&&repost.parentElement&&visible(repost.parentElement)&&
+            !repost.closest('[hidden],[inert],[aria-hidden="true"],[aria-disabled="true"],[disabled],:disabled')&&
+            repost.checkVisibility({opacityProperty:true,visibilityProperty:true})&&getComputedStyle(repost).pointerEvents!=='none');
+    }
+    // Apply the same evidence to the popup default and batch acquisition.
+    const canRepost=!!(focal&&byline&&!xArticle&&!protectedPost&&publicAction(focal,byline));
+    const uncertainPost=!!(postLink&&published&&!xArticle&&!canRepost);
+    const privateSignals = protectedPost || uncertainPost || (!!document.querySelector('input[type="password"]') &&
         !articleBodies.length && !Array.from(document.querySelectorAll('article')).some(visible));
     const meta = { url: location.href, title: articleTitle?.slice(0,512) || title, language, privateSignals,
         xArticle, observed_at: new Date().toISOString(),
@@ -155,25 +173,39 @@ export function readPage(expectedUrl: string, mode: 'batch' | 'metadata' | 'sele
         }
         return attachments;
     }
+    function quoteBodies(card:Element){
+        const marked=own(card,'[data-testid="tweetText"]');
+        if(marked.length)return marked;
+        // Compact quote cards also use a language-tagged text block.
+        const candidates=own(card,'[lang][dir]').filter(el=>!el.closest('[data-testid="User-Name"],time')&&
+            !el.querySelector('[data-testid="User-Name"],time'));
+        return candidates.filter(el=>!candidates.some(other=>other!==el&&other.contains(el)));
+    }
     function readQuote(post:Element):ThreadPost['quote'] {
         const cards=Array.from(post.querySelectorAll('[data-testid="quoteTweet"],[role="link"]:not(a),article[data-testid="tweet"]'))
             .filter(card=>visible(card)&&!card.closest('[data-testid="card.wrapper"],[data-testid="tweetText"]')&&
-                own(card,'[data-testid="tweetText"],[data-testid="tweetPhoto"],[data-testid="videoPlayer"]').length);
+                (quoteBodies(card).length||own(card,'[data-testid="tweetPhoto"],[data-testid="videoPlayer"]').length));
         if(cards.length!==1)return;
         const card=cards[0]!;
-        if(own(card,'[data-testid="tweet-text-show-more-link"],[data-testid="showMore"]').length)return;
-        const texts=own(card,'[data-testid="tweetText"]');
+        const texts=quoteBodies(card);
         if(texts.length>1)return;
         const text=texts[0]?walk(texts[0],true):'';
         if(truncated)return;
         const time=own(card,'time')[0] as HTMLTimeElement|undefined;
-        const link=time?.closest('a[href]') as HTMLAnchorElement|null;
+        const link=time?.closest<HTMLAnchorElement>('a[href]');
         const path=link&&xHosts.includes(link.hostname)&&link.protocol==='https:'&&!link.username&&!link.password&&!link.port
             &&link.pathname.match(/^\/([a-z0-9_]{1,15})\/status\/(\d{1,25})\/?$/i);
         const author=own(card,'[data-testid="User-Name"]')[0];
-        const handles=new Set(own(card,'span').filter(el=>(!author||author.contains(el))&&
-            !el.closest('[data-testid="tweetText"]')).map(el=>el.textContent?.trim().match(/^@([a-zA-Z0-9_]{1,15})$/)?.[1]).filter(Boolean));
-        const handle=path?path[1]:handles.size===1?[...handles][0]:undefined;
+        const handles=new Map<string,string>();
+        for(const el of own(card,'span,div[dir],a[href],[data-testid="User-Name"]')){
+            if(author&&!author.contains(el)||texts.some(body=>body.contains(el)||el.contains(body)))continue;
+            const label=el.textContent?.replace(/[\u200e\u200f\u2066-\u2069]/g,'').trim();
+            const name=label?.match(/^@([a-zA-Z0-9_]{1,15})$/)?.[1]||
+                (author&&el instanceof HTMLAnchorElement&&el.origin===location.origin
+                    ?el.pathname.match(/^\/([a-zA-Z0-9_]{1,15})\/?$/)?.[1]:undefined);
+            if(name)handles.set(name.toLowerCase(),name);
+        }
+        const handle=path?path[1]:handles.size===1?[...handles.values()][0]:undefined;
         if(!handle||handle.toLowerCase()==='i')return;
         if(path&&time?.dateTime&&Number.isFinite(Date.parse(time.dateTime))&&/(Z|[+-]\d\d:\d\d)$/.test(time.dateTime)){
             const status_id=path[2]!;
@@ -254,19 +286,6 @@ export function readPage(expectedUrl: string, mode: 'batch' | 'metadata' | 'sele
         if(pathAuthor!=='i'&&pathAuthor!==byline.toLowerCase())return {error:'Ambiguous post author. Open the original permalink and retry.'};
         const observed=readPost(focal,postLink,sourceId);
         if('error' in observed)return observed;
-        const authors=ownVisible(focal,'[data-testid="User-Name"]');
-        const author=authors[0];
-        // X disables reposting for protected posts. Require a positive action on
-        // this status, with the matching author. Never infer public from no lock.
-        const authorMatches=authors.length===1&&Array.from(author!.querySelectorAll<HTMLAnchorElement>('a[href]'))
-            .some(a=>a.origin===location.origin&&a.pathname.toLowerCase()==='/'+byline.toLowerCase()&&visible(a));
-        const reposts=Array.from(focal.querySelectorAll('[data-testid="retweet"],[data-testid="unretweet"]'))
-            .filter(node=>node.closest('article')===focal&&!node.closest(embedded+', [data-testid="card.wrapper"], [data-testid="tweetText"]'));
-        const repost=reposts.length===1?reposts[0]:undefined;
-        const canRepost=authorMatches&&repost?.matches('button,[role="button"]')&&
-            focal.contains(repost.closest('[role="group"]'))&&repost.parentElement&&visible(repost.parentElement)&&
-            !repost.closest('[hidden],[inert],[aria-hidden="true"],[aria-disabled="true"],[disabled],:disabled')&&
-            repost.checkVisibility({opacityProperty:true,visibilityProperty:true})&&getComputedStyle(repost).pointerEvents!=='none';
         const batchPost:FocalPost={...observed,privacy:protectedPost?'protected':canRepost&&!restricted?'public':'uncertain'};
         if(batchPost.privacy!=='public')thread(batchPost,focal);
         if(location.href!==expectedUrl||!focalLink(focal))return {error:'Post changed. Retry.'};
