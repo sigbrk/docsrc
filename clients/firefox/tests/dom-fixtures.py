@@ -212,7 +212,16 @@ with sync_playwright() as pw:
     assert [p['handle'] for p in reply['parents']]==['first','second'] and not reply.get('replies')
     assert not conversation(status(42),'<h2>More</h2>',status(43)).get('replies')
     assert not conversation(status(42),status(42-1)).get('replies')
-    count+=4
+    shortened=status(40,'second').replace('Post 40','Visible excerpt…<a data-testid="tweet-text-show-more-link">Show more</a>')
+    reply=conversation(status(39,'first'),shortened,status(41,'third'),status(42))
+    assert [p['text'] for p in reply['parents']]==['Post 39','Visible excerpt…','Post 41'],reply
+    # Virtualized rows may be mounted out of order.
+    def row(i):
+        return f'<div data-testid="cellInnerDiv" style="position:absolute;transform:translateY({i*150}px)">'+status(i)+'</div>'
+    reply=conversation(row(40),row(39),row(41),row(42),row(43))
+    assert [p['status_id'] for p in reply['parents']]==['39','40','41'],reply
+    assert [p['status_id'] for p in conversation(status(39),'<h2>Gap</h2>',status(41),status(42))['parents']]==['41']
+    count+=7
     card='''<div role="link"><a href="/writer/status/31"><time datetime="2024-01-01T00:00:00Z">old</time></a>
       <div data-testid="tweetText">Quoted body</div>
       <div data-testid="tweetPhoto"><img src="https://pbs.twimg.com/media/quote.jpg"></div></div>'''

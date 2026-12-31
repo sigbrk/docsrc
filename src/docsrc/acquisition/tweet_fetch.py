@@ -379,6 +379,9 @@ class LiveTweetFetcher:
         if isinstance(focal, dict) and live_node_id(focal) == sid:
             author = focal.get('author') or thread_response.get('author') or {}
             thread = self.thread_nodes(thread_response, focal, sid)
+            # A successful thread response can stop at the immediate parent.
+            entry = next(t for t in thread if live_node_id(t) == sid)
+            self.fill_parents(thread, focal if self.parent(focal)[0] else entry, sid)
         else:
             response = self.fx_json('/i/status/' + sid)
             focal = (response or {}).get('tweet')
@@ -414,6 +417,21 @@ class LiveTweetFetcher:
             if known is None and not self.paced_replay:
                 time.sleep(.5)
 
+    def fill_parents(self, thread, current, sid, *, retained=None, validate=None):
+        known = {live_node_id(node): node for node in thread}
+        present = set(known)
+        if retained is not None:
+            known.setdefault(live_node_id(retained), retained)
+        child_id = sid
+        for node in self.parent_chain(current, {sid}, 49, known=known):
+            parent = validate(node) if validate else node
+            parent_id = live_node_id(parent)
+            if parent_id not in present:
+                position = next(i for i, item in enumerate(thread) if live_node_id(item) == child_id)
+                thread.insert(position, parent)
+                present.add(parent_id)
+            child_id = parent_id
+
     def from_approved_reply(self, url, focal, observations):
         """Retrieve available context while keeping the approved focal revision."""
         from .tweet_timeline import retained_reply_context, validate_status, status_time, _resolved_reference
@@ -447,21 +465,9 @@ class LiveTweetFetcher:
         if reference:
             # Fill gaps in the focal ancestry, reusing both the thread
             # response and the verified parent retained at discovery.
-            known = {live_node_id(node):node for node in thread}
-            if retained_parent is not None:
-                known.setdefault(reference["id"], retained_parent)
             current = {**focal, "replying_to":{"post":reference["id"],"screen_name":reference["handle"]}}
-            child_id = sid
             try:
-                present = {live_node_id(node) for node in thread}
-                for node in self.parent_chain(current, {sid}, 49, known=known):
-                    parent = validate_status(node)
-                    parent_id = live_node_id(parent)
-                    if parent_id not in present:
-                        position = next(i for i,item in enumerate(thread) if live_node_id(item)==child_id)
-                        thread.insert(position, parent)
-                        present.add(parent_id)
-                    child_id = parent_id
+                self.fill_parents(thread, current, sid, retained=retained_parent, validate=validate_status)
             except (OSError, ValueError, TypeError, AttributeError, OverflowError):
                 pass
         result = self._fx_result(url, sid, focal, author, thread)

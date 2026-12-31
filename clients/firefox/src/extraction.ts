@@ -256,14 +256,15 @@ export function readPage(expectedUrl: string, mode: 'batch' | 'metadata' | 'sele
         }
         return result;
     }
-    function readPost(focal:Element,postLink:HTMLAnchorElement,sourceId:string):ThreadPost|{error:string}{
+    const expandControl='[data-testid="tweet-text-show-more-link"],[data-testid="showMore"]';
+    function readPost(focal:Element,postLink:HTMLAnchorElement,sourceId:string,allowExcerpt=false):ThreadPost|{error:string}{
         const byline=postLink.pathname.match(/^\/([A-Za-z0-9_]{1,15})\/status\/\d{1,25}\/?$/)?.[1];
         const published=postLink.querySelector('time')?.dateTime;
         if(!byline||byline.toLowerCase()==='i'||!published||!Number.isFinite(Date.parse(published))||
             !/(Z|[+-]\d\d:\d\d)$/.test(published)||postLink.protocol!=='https:'||postLink.port||
             postLink.username||postLink.password||!xHosts.includes(postLink.hostname)||own(focal,'a[href] > time').length!==1)
             return {error:'Open the individual post with its author and timestamp visible, then retry.'};
-        if(own(focal,'[data-testid="tweet-text-show-more-link"],[data-testid="showMore"]').length)
+        if(!allowExcerpt&&own(focal,expandControl).length)
             return {error:'Expand the full post and retry.'};
         const display_name=own(focal,'[data-testid="User-Name"]')[0]?.querySelector('a span')?.textContent?.trim();
         const attachments=attachmentsFor(focal,sourceId);
@@ -290,7 +291,12 @@ export function readPage(expectedUrl: string, mode: 'batch' | 'metadata' | 'sele
         const region=focal.closest('section[role="region"],[aria-label][role="region"],[data-testid="primaryColumn"]');
         if(!region)return;
         const entries=Array.from(region.querySelectorAll(tweet+',h2,[role="heading"],[data-testid="placementTracking"],[data-testid="promotedIndicator"]'))
-            .filter(e=>!e.parentElement?.closest(tweet+','+embedded)&&visible(e));
+            .filter(e=>!e.parentElement?.closest(tweet+','+embedded)&&visible(e))
+            // X can remount earlier rows after later ones in a virtualized list.
+            // Keep section boundaries in the same visual order as the posts.
+            .map(element=>({element,top:element.getBoundingClientRect().top}))
+            .sort((a,b)=>a.top-b.top)
+            .map(row=>row.element);
         const start=entries.indexOf(focal);
         if(start<0)return;
         const parents=start>0&&entries[start-1]?.matches(tweet);
@@ -306,7 +312,7 @@ export function readPage(expectedUrl: string, mode: 'batch' | 'metadata' | 'sele
             const link=own(candidate,'a[href] > time')[0]?.parentElement as HTMLAnchorElement|undefined;
             const id=link&&statusId(link.href);
             if(!id||!link||id.length>25|| (parents?BigInt(id)>=BigInt(last.status_id):BigInt(id)<=BigInt(last.status_id)))break;
-            const next=readPost(candidate,link,id);
+            const next=readPost(candidate,link,id,parents);
             if('error' in next||(!parents&&next.handle.toLowerCase()!==post.handle.toLowerCase())||
                 step*(Date.parse(next.published_at)-Date.parse(last.published_at))<0)break;
             const targets=replyTargets(parents?lastElement:candidate);
@@ -522,7 +528,7 @@ export function readPage(expectedUrl: string, mode: 'batch' | 'metadata' | 'sele
             if (node.nodeType !== Node.ELEMENT_NODE || !visible(node as Element))
                 continue;
             const e = node as Element;
-            if (batchPost && e.matches('[data-testid="quoteTweet"], [data-testid="card.wrapper"], [role="link"]:not(a), article')) continue;
+            if (batchPost && e.matches(expandControl+',[data-testid="quoteTweet"], [data-testid="card.wrapper"], [role="link"]:not(a), article')) continue;
             if (batchPost && e instanceof HTMLImageElement && e.alt) append(e.alt);
             if (xBody && e instanceof HTMLAnchorElement) articleMedia(e);
             if (e.tagName === 'IMG' || e.tagName === 'PICTURE' && !xBody) {

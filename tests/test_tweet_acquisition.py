@@ -35,6 +35,36 @@ class TweetAcquisitionTest(unittest.TestCase):
         nodes = LiveTweetFetcher.thread_nodes({"thread":[entry]},focal,"42")
         self.assertEqual(nodes,[focal])
 
+    def test_partial_provider_thread_follows_missing_ancestors(self):
+        def post(i, author, parent=None):
+            node = dict(id=str(i), url=f"https://x.com/{author}/status/{i}", text=f"Post {i}",
+                        lang="en", author=dict(screen_name=author))
+            if parent:
+                node["replying_to_status"] = str(parent)
+            return node
+
+        focal = post(42, "fixture", 41)
+        responses = {
+            "/2/thread/42": dict(status=focal, thread=[post(41,"third",40), focal]),
+            "/i/status/40/en": dict(tweet=post(40,"second",39)),
+            "/i/status/39/en": dict(tweet=post(39,"first")),
+        }
+        def transport(endpoint, **kwargs):
+            return json.dumps(dict(code=200, **responses[endpoint.removeprefix("https://api.fxtwitter.com")])).encode()
+
+        with open_installation(self.state) as (installation, db):
+            lib = Library(installation, db)
+            with patch("docsrc.acquisition.tweet.live_http", side_effect=transport) as fetch:
+                saved = acquire(lib, LOCAL_OWNER, IntakeRequest("reply", "reference", AdmissionPolicy.AUTO_SAVE,
+                    AcquisitionRequest(focal["url"])))
+            body = lib.read_markdown(LOCAL_OWNER,saved.document_id).decode()
+            self.assertRegex(body, r"(?s)Post 39.*Post 40.*Post 41.*Post 42")
+            self.assertEqual(fetch.call_count, 3)
+            assets = {a["name"]:a for a in lib._artifacts(saved.version_id)}
+            record = json.loads(lib._path(assets["observation.json"]["path"]).read_bytes())
+            self.assertEqual([(p["id"],p["reply_to"]) for p in record["thread"]["posts"]],
+                             [("39",None),("40","39"),("41","40"),("42","41")])
+
     def test_native_status_and_media_dedup_exact_bytes_and_refresh(self) -> None:
         url = "https://x.com/fixture/status/42"
         photo = "https://pbs.twimg.com/media/photo.jpg"

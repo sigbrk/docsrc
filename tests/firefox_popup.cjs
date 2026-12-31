@@ -785,6 +785,10 @@ serve(state, 0)
   assert.equal(await page.locator("#batchPanel").isVisible(),false);
   const singleUrl="https://x.com/example/status/801";
   const single=await captureAutomatic(singleUrl,`<main data-testid="primaryColumn"><article data-testid="tweet">
+   <a href="/first/status/798"><time datetime="2024-12-30T00:00:00Z">then</time></a>
+   <div data-testid="tweetText">Conversation origin</div></article><article data-testid="tweet">
+   <a href="/middle/status/799"><time datetime="2024-12-31T00:00:00Z">then</time></a>
+   <div data-testid="tweetText">Visible middle…<a data-testid="tweet-text-show-more-link">Show more</a></div></article><article data-testid="tweet">
    <a href="/other/status/800"><time datetime="2025-01-01T00:00:00Z">then</time></a>
    <div data-testid="tweetText">Earlier parent</div></article><article data-testid="tweet">
    <div data-testid="User-Name"><a href="/example">Example</a></div>
@@ -796,7 +800,7 @@ serve(state, 0)
    <div role="link" data-href="/i/web/status/785"><span>@inner</span><div lang="en">Nested specimen…</div></div></div></article></main>`);
   assert.equal(await page.locator("#batchPanel").isVisible(),false);
   await page.evaluate(()=>sessionStorage.removeItem("tabAccess"));
-  assert.equal(single.supplied_tweet.parents[0].status_id,"800");
+  assert.deepEqual(single.supplied_tweet.parents.map(p=>p.status_id),["798","799","800"]);
   assert.equal(single.supplied_tweet.quote.text,"Quoted specimen");
   assert.equal(single.reprocess,true);
   assert.equal(single.supplied_tweet.quote.status_id,"786");
@@ -806,7 +810,8 @@ serve(state, 0)
   assert.match(singleNative.metadata.title,/^Tweet by /);
   const singleText=fs.readFileSync(path.join(root,"home-library",singleNative.markdown_path),"utf8");
   assert.ok(singleText.includes("/status/786)")&&singleText.includes("/status/785)"));
-  assert.match(singleText,/Earlier parent[\s\S]*Single specimen[\s\S]*Quoting @writer[\s\S]*Quoted specimen/);
+  assert.doesNotMatch(singleText,/Show more/);
+  assert.match(singleText,/Conversation origin[\s\S]*Visible middle…[\s\S]*Earlier parent[\s\S]*Single specimen[\s\S]*Quoting @writer[\s\S]*Quoted specimen/);
   tabUrl="https://x.com/example/status/802";
   fixture='<main data-testid="primaryColumn"><article data-testid="tweet"><div data-testid="User-Name"><span data-testid="icon-lock"></span></div>'+
    '<a href="/example/status/802"><time datetime="2025-01-01T00:00:00Z">now</time></a>'+
@@ -883,7 +888,7 @@ serve(state, 0)
   await savedPostsView.goto(home.origin+"/#collection=biology&page=library-page");
   await savedPostsView.locator("#library-page .reader-heading select").selectOption("feed");
   for(const [focal,context] of [["Single root",["Only continuation"]],
-      ["Single specimen",["Earlier parent","Quoted specimen","@inner","Nested specimen…"]],["Batch specimen",["Batch quote","@inner","Nested batch…","Batch continuation","New continuation"]]]){
+      ["Single specimen",["Conversation origin","Visible middle…","Earlier parent","Quoted specimen","@inner","Nested specimen…"]],["Batch specimen",["Batch quote","@inner","Nested batch…","Batch continuation","New continuation"]]]){
     const card=savedPostsView.locator("#library-results .library-card").filter({hasText:focal});
     await card.waitFor({timeout:8000});
     assert.equal(await card.locator("h3").first().innerText(),singleNative.metadata.title);
