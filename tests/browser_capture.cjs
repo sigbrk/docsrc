@@ -595,7 +595,7 @@ async function assertForwardReader(page){
     assert.equal(await active(),second,"the reader advances before forwarding responds");
     await strip.waitFor();
     assert.equal(await strip.getAttribute("value"),null);
-    assert.equal(await stage.locator(".desk-bar #undo-controls").isVisible(),true);
+    assert.equal(await page.locator("#undo-home #undo-controls").count(),1);
     await row(second).getByRole("button",{name:"Forward",exact:true}).waitFor();
     await page.keyboard.press("Shift+f");
     await waitUntil(()=>requests.length===2,"second forward starts independently");

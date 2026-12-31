@@ -497,18 +497,14 @@ const desk=(()=>{
   }
   function placeUndo(q){
     const controls=field("undo-controls");
-    if(q?.loaded&&["focus","split"].includes(q.page.dataset.reading)){
+    // Keep one home across queues and reading modes. Only phone focus
+    // mode hides the entire navigation, including its fixed shortcuts.
+    if(mobile.matches&&q?.page.dataset.reading==="focus"){
       if(controls.parentElement!==q.bar)q.space.before(controls);
-    }else if(q?.prefix==="library"&&q.page.dataset.reading!=="feed"&&!mobileReader()){
-      if(controls.parentElement!==q.tools.parentElement)q.tools.before(controls);
-    }else if(q?.prefix==="library"&&mobile.matches){
-      // Feed headings scroll away. Keep the existing Undo group in the fixed navigation.
-      const shortcuts=field("dashboard-shortcuts");
-      if(controls.parentElement!==shortcuts)shortcuts.append(controls);
-    }else if(mobile.matches){
-      const menu=field("section-picker");
-      if(controls.parentElement!==menu.parentElement)menu.before(controls);
-    }else if(controls.parentElement!==field("undo-home"))field("undo-home").append(controls);
+      return;
+    }
+    const home=field(mobile.matches?"dashboard-shortcuts":"undo-home");
+    if(controls.parentElement!==home)home.append(controls);
   }
   function stageSubject(card){
     if(!card)return;
