@@ -769,9 +769,9 @@ async function previewBatch(selected:boolean,route?:PopupRoute):Promise<Preview>
             row.profile=server.id;
             row.binding=a.binding;
             row.label=server.label+' / '+opts.destination;
-            row.supported=!!a.capabilities.suppliedTweet;
             row.route={...original,profileId:server.id,destination:opts.destination};
             const {post}=await inspectPost(tab,a.capabilities.limits.snapshot);
+            row.supported=post.privacy==='public'||!!a.capabilities.suppliedTweet;
             row.digest=await sha(JSON.stringify(post));
             row.identity=await sha(JSON.stringify({...post,attachments:post.attachments.map(a=>a.kind)}));
             row.excerpt='@'+post.handle+' · '+post.text.slice(0,100);
@@ -855,7 +855,7 @@ async function processBatch(retry=false){
                     await verifyMembers(row);
                     const digest=await sha(JSON.stringify(post));
                     const identity=await sha(JSON.stringify({...post,attachments:post.attachments.map(a=>a.kind)}));
-                    if(row.public&&post.privacy!=='uncertain'||row.identity!==identity||row.digest!==digest&&!partial)
+                    if(row.public!==(post.privacy==='public')||row.identity!==identity||row.digest!==digest&&!partial)
                         fail('Post changed. Preview it again before submitting.');
                     if(!row.public&&!a.capabilities.suppliedTweet)fail('Update Docsrc to save restricted posts.');
                     const observation=locatorObservation('https://x.com/'+post.handle+'/status/'+post.status_id);
@@ -891,15 +891,15 @@ async function startBatch(m:Record<string,unknown>){
     if(running||!preview||m.id!==preview.id)fail('Preview these tabs again.');
     const previous=await readBatch();
     if(previous?.rows.some(r=>r.key&&outbox.has(r.key)))fail('Resolve pending batch submissions first.');
-    const choices=m.choices as Array<'public'|'restricted'|null>;
+    const included=m.included;
+    if(!Array.isArray(included)||included.length!==preview.rows.length||included.some(value=>typeof value!=='boolean'))
+        fail('Preview these tabs again.');
     const options=m.options as BatchState['options'];
     if(!['retain','stage'].includes(options.handling))fail('Choose Save or Stage.');
     const rows:Work[]=preview.rows.flatMap((row,i)=>{
-        const choice=choices[i];
-        if(!choice)return [];
-        if(row.error||choice==='public'&&row.privacy!=='uncertain'||choice!=='public'&&!row.supported)
-            fail('Review privacy and access for each selected post.');
-        return [{...row,excerpt:'',public:choice==='public',state:row.saved&&!options.reprocess?'skipped':'queued'}];
+        if(!included[i])return [];
+        if(row.error||!row.supported||!row.privacy)fail('Post unavailable. Retry the preview.');
+        return [{...row,excerpt:'',public:row.privacy==='public',state:row.saved&&!options.reprocess?'skipped':'queued'}];
     });
     if(!rows.length)fail('Select at least one post.');
     await session.set({tweetSession:preview.id});

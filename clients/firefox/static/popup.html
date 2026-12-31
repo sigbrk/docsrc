@@ -32,7 +32,7 @@
   </div>
 </section>
 <section id="batchPanel" hidden>
-  <p id="batchHint" class="hint">Allow Docsrc to read posts in other X and Twitter tabs in this window. Preview checks post URLs with Docsrc. Only confirmed content is sent.</p>
+  <p id="batchHint" class="hint">Allow Docsrc to read posts in other X and Twitter tabs in this window. Preview checks post URLs with Docsrc.</p>
   <button id="enableBatch">Enable X tab access</button>
   <div class="buttons" id="batchScopes" hidden>
     <button id="batchSelected"></button><button id="batchAll"></button>
@@ -40,11 +40,10 @@
   <div id="batchReview" hidden>
     <details id="batchOptions">
       <summary>Review posts and options</summary>
-      <p class="hint">Public retrieval can include threads and captions. Enable it only for posts you know are public.</p>
       <div id="batchRows"></div>
-      <label class="check"><input type="checkbox" id="batchReprocess"> Reprocess saved posts (otherwise skipped)</label>
+      <button type="button" id="batchReprocess" aria-pressed="false">Reprocess saved posts</button>
     </details>
-    <p class="hint">By default, Docsrc saves the visible post only. With media enabled, it downloads protected attachments from X’s CDN.</p>
+    <p class="hint">Public posts include available threads. Protected or uncertain posts use the visible post only. With media enabled, Docsrc downloads protected attachments from X’s CDN.</p>
     <div class="buttons"><button id="batchRefresh">Retry preview</button><button id="batchSingle">Single post</button></div>
   </div>
 </section>

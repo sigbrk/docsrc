@@ -4,14 +4,15 @@ import { $, action, call, checked, hide, notice, text, val } from './ui.js';
 type Progress={media:boolean;rows:Array<Pick<Work,'state'|'label'|'message'> & {tabs:[{status:string}]}>};
 let preview:Preview|undefined;
 let selected=false;
+let included:boolean[]=[];
+let reprocess=false;
 let timer:number|undefined;
 let revision=0;
 export const reviewing=()=>!!preview;
 
 export function updateBatchActions(){
     if(!preview)return;
-    const reprocess=checked('batchReprocess');
-    const count=preview.rows.filter((row,i)=>checked('include'+i)&&(!row.saved||reprocess)).length;
+    const count=preview.rows.filter((row,i)=>included[i]&&(!row.saved||reprocess)).length;
     const posts=count+(count===1?' post':' posts');
     text('submit','Save '+posts);
     text('stageSubmit','Stage '+posts);
@@ -42,7 +43,9 @@ async function review(selection:boolean){
     finally { if(current===revision)$('captureActions').inert=false; }
     if(current!==revision)return;
     preview=data;
-    $<HTMLInputElement>('batchReprocess').checked=false;
+    included=[];
+    reprocess=false;
+    $('batchReprocess').setAttribute('aria-pressed','false');
     const list=$('batchRows');
     list.replaceChildren();
     document.body.classList.add('reviewing');
@@ -52,6 +55,7 @@ async function review(selection:boolean){
         data.rows.find(row=>row.tabs.some(tab=>tab.id===data.activeTab))?.binding;
     const unavailable=data.rows.filter(row=>row.error||!row.supported).length;
     const saved=data.rows.filter(row=>row.saved).length;
+    hide('batchReprocess',!saved);
     const destination=bindings.size>1?'Multiple destinations. Review which posts to include.':
         data.rows.find(row=>row.binding===primary)?.label;
     text('batchHint',[destination,saved&&saved+' already saved',unavailable&&unavailable+' unavailable'].filter(Boolean).join(' · '));
@@ -64,30 +68,28 @@ async function review(selection:boolean){
             group.append(title);list.append(group);groups.set(label,group);
         }
         const group=groups.get(label)!;
-        const check=document.createElement('input'),line=document.createElement('label');
-        check.type='checkbox';check.id='include'+i;
-        check.disabled=!!row.error||!row.supported;
-        check.checked=!check.disabled&&!!primary&&row.binding===primary;
-        line.className='check';
-        line.append(check,[row.excerpt||'Post '+row.tabs[0]!.status,row.privacy,
+        const line=document.createElement('div'),toggle=document.createElement('button');
+        toggle.type='button';toggle.id='include'+i;
+        toggle.disabled=!!row.error||!row.supported;
+        included[i]=!toggle.disabled&&!!primary&&row.binding===primary;
+        function renderToggle(){
+            toggle.textContent=included[i]?'Remove':'Include';
+            toggle.setAttribute('aria-label',toggle.textContent+' post '+row.tabs[0]!.status);
+        }
+        renderToggle();
+        toggle.onclick=()=>{
+            included[i]=!included[i];
+            renderToggle();
+        };
+        line.append([row.excerpt||'Post '+row.tabs[0]!.status,row.privacy,
             row.attachments.join(', '),row.history,row.tabs.length>1?row.tabs.length+' tabs':''].filter(Boolean).join(' · '));
+        if(!toggle.disabled)line.append(' ',toggle);
         group.append(line);
         if(row.error||!row.supported){
             const warning=document.createElement('p');
             warning.className='warning';
             warning.textContent=row.error||'Update Docsrc for restricted posts.';
             group.append(warning);
-        }
-        if(row.privacy==='uncertain'&&!row.error){
-            const consent=document.createElement('input'),publicLabel=document.createElement('label');
-            consent.type='checkbox';consent.id='public'+i;
-            publicLabel.className='check hint';
-            publicLabel.append(consent,'I confirm this post is public. Retrieve it through public providers.');
-            consent.onchange=()=>{
-                if(!row.supported)check.disabled=!consent.checked;
-                if(consent.checked||!row.supported)check.checked=consent.checked;
-            };
-            group.append(publicLabel);
         }
     }
     hide('batchReview',false);
@@ -127,12 +129,10 @@ async function progress(){
 
 export async function confirmPosts(handling:'retain'|'stage'){
     if(!preview)return;
-    const choices=preview.rows.map((row,i)=>!checked('include'+i)?null:
-        row.privacy==='uncertain'&&checked('public'+i)?'public':'restricted');
-    await call('batchStart',{id:preview.id,choices,options:{
+    await call('batchStart',{id:preview.id,included,options:{
         handling,tags:val('tags').split(/[\s,]+/).filter(Boolean),note:val('note'),
         media:checked('tweetMedia'),captions:val('tweetCaptionLanguage').trim(),
-        large:checked('largeMediaOverride'),bookmark:checked('bookmarkOnSave'),reprocess:checked('batchReprocess')
+        large:checked('largeMediaOverride'),bookmark:checked('bookmarkOnSave'),reprocess
     }});
     dismiss();
     text('batchHint','Review posts before saving.');
@@ -145,7 +145,14 @@ export async function setupBatch(isPost:boolean,update:()=>void){
     void progress().catch(e=>notice(e.message,true));
     if(!isPost)return;
     hide('batchPanel',false);
-    $('batchOptions').addEventListener('change',update);
+    $('batchReprocess').onclick=()=>{
+        reprocess=!reprocess;
+        $('batchReprocess').setAttribute('aria-pressed',String(reprocess));
+        update();
+    };
+    $('batchRows').addEventListener('click',event=>{
+        if(event.target instanceof HTMLButtonElement)update();
+    });
     action('enableBatch',async()=>{
         if(await browser.permissions.request(siteAccess))await enable();
         else text('batchHint','Access declined. Single-tab capture remains available. Enable access to read other X tabs.');

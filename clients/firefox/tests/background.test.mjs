@@ -708,7 +708,7 @@ test('Batch preserves container bindings, deduplicates, reconciles a lost reply 
  await select(finance,'biology');
  activeTab=tabs[0];
  browser.scripting={executeScript:async ({args:[url,,,status_id]})=>[{frameId:0,result:{url,observed_at:new Date().toISOString(),
-    batchPost:{status_id,handle:'example',privacy:status_id==='44'?'uncertain':'protected',published_at:'2025-01-01T12:00:00Z',
+    batchPost:{status_id,handle:'example',privacy:status_id==='44'?'public':'protected',published_at:'2025-01-01T12:00:00Z',
       text:'Synthetic',attachments:[]}}}]};
  const route=await msg('openRoute');
  const preview=await msg('batchPreview',{route,selected:false});
@@ -722,7 +722,7 @@ test('Batch preserves container bindings, deduplicates, reconciles a lost reply 
   assert.fail('batch timed out');
  }
  m.controls.loseNext=true;
- await msg('batchStart',{route,id:preview.id,choices:['restricted','restricted','public'],
+ await msg('batchStart',{route,id:preview.id,included:[true,true,true],
    options:{handling:'retain',note:'',tags:[],media:true,captions:'',large:false,bookmark:false,reprocess:false}});
  const rows=await settled();
  assert.equal(m.requests.length,3,JSON.stringify(rows));
@@ -731,6 +731,8 @@ test('Batch preserves container bindings, deduplicates, reconciles a lost reply 
  assert.deepEqual(captures.map(c=>c.requested_destination),['biology','finance','biology']);
  assert.equal(captures[0].items[0].download_attachments,true);
  assert.equal(captures[2].items[0].acquisition_policy,'server_if_allowed');
+ assert.equal(captures[2].items[0].metadata.tweet_media,'all');
+ assert.equal(captures[2].items[0].supplied_tweet,undefined);
  assert.ok(captures.every(c=>!c.items[0].snapshot&&!c.items[0].tweet_snapshot_fallback));
  assert.equal(rows[0].state,'pending');
  const key=captures[0].capture_id;
@@ -745,6 +747,40 @@ test('Batch preserves container bindings, deduplicates, reconciles a lost reply 
  assert.deepEqual(removed,[1]);
  await session.clear();
  await assert.rejects(msg('batchClose'),/restarted/);
+ await clean();
+});
+
+test('Batch keeps uncertain posts restricted and refuses changed privacy before dispatch',async t=>{
+ await clean();
+ const m=await fixture(t,{trusted:true,collections:['biology']});
+ m.controls.compatibility.supplied_tweet=true;
+ const original={...browser.tabs},scripting=browser.scripting;
+ t.after(()=>{browser.tabs=original;browser.scripting=scripting;});
+ const tabs=[51,52].map(id=>({id,windowId:1,cookieStoreId:'personal',url:'https://x.com/example/status/'+id}));
+ browser.tabs.query=async q=>q.active?[tabs[0]]:tabs;
+ browser.tabs.get=async id=>tabs.find(tab=>tab.id===id);
+ let privacy='public';
+ browser.scripting={executeScript:async ({args:[url,,,status_id]})=>[{frameId:0,result:{url,observed_at:new Date().toISOString(),
+    batchPost:{status_id,handle:'example',privacy:status_id==='51'?privacy:'uncertain',published_at:'2025-01-01T12:00:00Z',
+      text:'Synthetic',attachments:[]}}}]};
+ await connect(m,'Home');
+ const route=await msg('openRoute');
+ const preview=await msg('batchPreview',{route,selected:true});
+ assert.deepEqual(preview.rows.map(r=>r.privacy),['public','uncertain']);
+ privacy='protected';
+ await msg('batchStart',{route,id:preview.id,included:[true,true],
+   options:{handling:'retain',note:'',tags:[],media:true,captions:'',large:false,bookmark:false,reprocess:false}});
+ for(let i=0;i<200&&(await msg('batchStatus')).running;i++)await delay(10);
+ const {batch,running}=await msg('batchStatus');
+ assert.equal(running,false);
+ assert.equal(batch.rows[0].state,'failed');
+ assert.match(batch.rows[0].message,/Post changed/);
+ assert.equal(m.requests.length,1);
+ const capture=JSON.parse(m.requests[0].body);
+ assert.equal(capture.sensitivity,'restricted');
+ assert.equal(capture.items[0].acquisition_policy,'none');
+ assert.equal(capture.items[0].supplied_tweet.status_id,'52');
+ assert.equal(capture.items[0].supplied_tweet.privacy,'uncertain');
  await clean();
 });
 
@@ -765,7 +801,7 @@ test('A restarted background reconciles lost receipts without inspecting recycle
  const preview=await msg('batchPreview',{route,selected:true});
  m.controls.loseNext=true;
  tabs[1].url='https://example.org/changed';
- await msg('batchStart',{route,id:preview.id,choices:['restricted','restricted'],
+ await msg('batchStart',{route,id:preview.id,included:[true,true],
    options:{handling:'retain',note:'',tags:[],media:true,captions:'',large:false,bookmark:false,reprocess:false}});
  async function settled(){
   for(let i=0;i<200;i++){

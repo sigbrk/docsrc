@@ -35,7 +35,7 @@ export type Metadata = {
 };
 export type FocalPost = {
     status_id:string; handle:string; display_name?:string; published_at:string;
-    text:string; privacy:'protected'|'uncertain';
+    text:string; privacy:'public'|'protected'|'uncertain';
     attachments:Array<{status_id:string; kind:'photo'|'video'|'gif'; url?:string; alt?:string}>;
 };
 export type Observation = {
@@ -513,7 +513,7 @@ export function envelope(input: unknown, caps: Capabilities, captureId: string, 
     if (monitorProfile(obs.locator) && mode !== 'bookmark' && mode !== 'paired')
         fail('Author profiles are monitored through the popup. Open an individual post or video to capture it.');
     const post=d.suppliedTweet as FocalPost|undefined;
-    if(post && (!caps.suppliedTweet || mode!=='page'||obs.snapshot||obs.profile_hint!=='tweet'||
+    if(post && (post.privacy==='public'||!caps.suppliedTweet || mode!=='page'||obs.snapshot||obs.profile_hint!=='tweet'||
         sensitivity==='public'||acquisition!=='none'||post.status_id!==obs.metadata.source_id||
         sharesUserContext(handling))) fail('Restricted posts require an updated server and Save or Stage.');
     const hasSnapshot = !!obs.snapshot;

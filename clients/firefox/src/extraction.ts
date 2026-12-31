@@ -140,7 +140,19 @@ export function readPage(expectedUrl: string, mode: 'batch' | 'metadata' | 'sele
         if (Array.from(focal.querySelectorAll('[data-testid="tweet-text-show-more-link"],[data-testid="showMore"]'))
             .some(node=>node.closest(tweet)===focal&&!node.parentElement?.closest(embedded)))
             return {error:'Expand the full post and retry.'};
-        const author=ownVisible(focal,'[data-testid="User-Name"]')[0];
+        const authors=ownVisible(focal,'[data-testid="User-Name"]');
+        const author=authors[0];
+        // X disables reposting for protected posts. Require a positive action on
+        // this status, with the matching author. Never infer public from no lock.
+        const authorMatches=authors.length===1&&Array.from(author!.querySelectorAll<HTMLAnchorElement>('a[href]'))
+            .some(a=>a.origin===location.origin&&a.pathname.toLowerCase()==='/'+byline.toLowerCase()&&visible(a));
+        const reposts=Array.from(focal.querySelectorAll('[data-testid="retweet"],[data-testid="unretweet"]'))
+            .filter(node=>node.closest('article')===focal&&!node.closest(embedded+', [data-testid="card.wrapper"], [data-testid="tweetText"]'));
+        const repost=reposts.length===1?reposts[0]:undefined;
+        const canRepost=authorMatches&&repost?.matches('button,[role="button"]')&&
+            focal.contains(repost.closest('[role="group"]'))&&repost.parentElement&&visible(repost.parentElement)&&
+            !repost.closest('[hidden],[inert],[aria-hidden="true"],[aria-disabled="true"],[disabled],:disabled')&&
+            repost.checkVisibility({opacityProperty:true,visibilityProperty:true})&&getComputedStyle(repost).pointerEvents!=='none';
         const display=author?.querySelector('a span')?.textContent?.trim();
         const attachments:FocalPost['attachments']=[];
         for(const element of focal.querySelectorAll('[data-testid="tweetPhoto"],[data-testid="videoPlayer"],video')) {
@@ -164,7 +176,7 @@ export function readPage(expectedUrl: string, mode: 'batch' | 'metadata' | 'sele
         }
         if(attachments.length>4)return {error:'Ambiguous attachments. Open the individual post and retry.'};
         batchPost={status_id:sourceId,handle:byline,display_name:display,published_at:published,text:'',
-            privacy:protectedPost?'protected':'uncertain',attachments};
+            privacy:protectedPost?'protected':canRepost?'public':'uncertain',attachments};
     }
     const enc = new TextEncoder();
     // Recheck the live reader at save time. An X Article can open on the same

@@ -180,39 +180,41 @@ with sync_playwright() as pw:
             if(m.type==='batchPreview')return {ok:true,value:{id:'preview',activeTab:1,rows:(m.selected?selected:all)
                 .map(tab=>({tabs:[tab],binding:window.mixed&&tab.id===3?'other':'fixture',
                     label:window.mixed&&tab.id===3?'Other':'Fixture',attachments:[],supported:true,
-                    saved:tab.id===1,privacy:tab.id===3?'protected':'uncertain'}))}};
+                    saved:tab.id===1,privacy:tab.id===3?'protected':tab.id===2?'public':'uncertain'}))}};
         };
         await setupBatch(true,()=>document.querySelector('#tweetMedia').dispatchEvent(new Event('input')));
     }""", [module_url('batch.js'),module_url('batch-popup.js')])
     expect(page.locator('#batchSelected')).to_have_text('Selected posts (2)')
     expect(page.locator('#batchAll')).to_have_text('All X posts in this window (3)')
-    expect(page.locator('#include0')).to_be_checked()
-    expect(page.locator('#include1')).to_be_checked()
+    expect(page.locator('#include0')).to_have_text('Remove')
+    expect(page.locator('#include1')).to_have_text('Remove')
     expect(page.locator('#submit')).to_have_text('Save 2 posts')
-    expect(page.locator('#public0')).to_be_hidden()
+    expect(page.locator('#batchReview input[type=checkbox]')).to_have_count(0)
+    expect(page.locator('#batchRows')).not_to_contain_text('I confirm')
     expect(page.locator('#batchReview')).to_be_visible()
     page.locator('#submit').click()
     page.wait_for_function('!!window.submission')
-    assert page.evaluate('submission.choices')==['restricted','restricted']
+    assert page.evaluate('submission.included')==[True,True]
+    assert not page.evaluate("'choices' in submission")
     assert page.evaluate('submission.options.handling')=='retain'
     page.locator('#batchAll').click()
     expect(page.locator('#submit')).to_have_text('Save 2 posts')
     page.locator('#batchReview summary').click()
-    page.locator('#batchReprocess').check()
+    page.locator('#batchReprocess').click()
     expect(page.locator('#submit')).to_have_text('Save 3 posts')
-    page.locator('#include1').uncheck()
-    page.locator('#include2').uncheck()
+    page.locator('#include1').click()
+    page.locator('#include2').click()
     expect(page.locator('#stageSubmit')).to_have_text('Stage 1 post')
-    page.locator('#include0').uncheck()
+    page.locator('#include0').click()
     expect(page.locator('#submit')).to_be_disabled()
     page.evaluate('window.mixed=true')
     page.locator('#batchSelected').click()
     expect(page.locator('#batchRows h3')).to_have_text(['Fixture','Other'])
     expect(page.locator('#include0')).to_be_visible()
-    expect(page.locator('#include0')).not_to_be_checked()
-    expect(page.locator('#include1')).not_to_be_checked()
+    expect(page.locator('#include0')).to_have_text('Include')
+    expect(page.locator('#include1')).to_have_text('Include')
     expect(page.locator('#submit')).to_be_disabled()
-    page.locator('#include1').check()
+    page.locator('#include1').click()
     expect(page.locator('#submit')).to_have_text('Save 1 post')
     expect(page.locator('#submit')).to_be_enabled()
     browser.close()

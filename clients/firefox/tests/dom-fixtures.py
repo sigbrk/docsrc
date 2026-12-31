@@ -166,6 +166,27 @@ with sync_playwright() as pw:
         </article><article data-testid="tweet"><div data-testid="tweetPhoto"><img src="/other"></div></article>""")
     post=run('batch','tweet','42')['batchPost']
     assert post['privacy']=='uncertain' and not post['text'] and post['display_name']=='Writer'
+    # Public evidence belongs to the visible, matched post and its own author.
+    original=page.locator("body").inner_html()
+    repost='<div role="group"><button data-testid="retweet">Repost</button></div>'
+    for control,expected in [
+        (repost,'public'),(repost.replace('retweet','unretweet'),'public'),
+        (repost.replace('<button','<button disabled'),'uncertain'),
+        (repost.replace('<button','<button aria-disabled="true"'),'uncertain'),
+        (repost.replace('<button','<button hidden'),'uncertain'),
+        ('<div data-testid="quoteTweet">'+repost+'</div>','uncertain'),
+        ('<div role="link">'+repost+'</div>','uncertain'),
+        ('<article data-testid="tweet">'+repost+'</article>','uncertain'),
+        (repost+repost,'uncertain')]:
+        page.set_content(original.replace('</article>',control+'</article>',1))
+        assert run('batch','tweet','42')['batchPost']['privacy']==expected,control
+        count+=1
+    page.set_content(original.replace('</article>',repost+'</article>',1).replace('href="/example"','href="/someone"'))
+    assert run('batch','tweet','42')['batchPost']['privacy']=='uncertain'
+    page.set_content(original.replace('</article>',repost+'</article>',1).replace('Writer','Writer<svg data-testid="icon-lock"></svg>'))
+    assert run('batch','tweet','42')['batchPost']['privacy']=='protected'
+    count+=2
+    page.set_content(original)
     photos=post['attachments']
     assert [a['kind'] for a in photos]==['photo','photo','video','gif']
     assert photos[0]['url'].endswith('?format=jpg&name=small') and photos[1]['alt']=='two'

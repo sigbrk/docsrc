@@ -326,7 +326,8 @@ serve(state, 0)
    .map(id=>document.getElementById(id).getBoundingClientRect().top));
   assert.equal(positions[0]<60,true);
   assert.deepEqual(positions,[...positions].sort((a,b)=>a-b));
-  assert.equal(await page.locator("select, details:not(#captureAssessment), #captureActions input").count(),0);
+  assert.equal(await page.locator("select, details:not(#captureAssessment, #batchOptions), #captureActions input").count(),0);
+  assert.equal(await page.locator("#batchOptions").isVisible(),false);
   const bookmarkOnSave=page.getByRole("checkbox",{name:"Bookmark when saved",exact:true});
   assert.equal(await page.locator("#annotations").getByRole("checkbox",{name:"Bookmark when saved",exact:true}).count(),1);
   assert.ok(await bookmarkOnSave.evaluate(input=>!!(input.compareDocumentPosition(document.getElementById("tags"))&Node.DOCUMENT_POSITION_FOLLOWING)));
@@ -791,11 +792,13 @@ serve(state, 0)
   await page.evaluate(()=>{browser.permissions.request=async()=>true;});
   await page.locator("#enableBatch").click();
   await page.getByRole("button",{name:"Selected posts (2)"}).waitFor();
-  await page.getByRole("button",{name:"All X posts in this window (2)"}).click();
-  await page.locator("#batchRows").filter({hasText:"Batch specimen"}).waitFor();
-  assert.match(await page.locator("#batchRows").innerText(),/protected.*2 tabs/);
+  await page.getByRole("button",{name:"All X posts in this window (2)"}).waitFor();
+  await page.locator("#batchRows").filter({hasText:"Batch specimen"}).waitFor({state:"attached"});
+  assert.match(await page.locator("#batchRows").textContent(),/protected.*2 tabs/);
+  assert.equal(await page.locator("#batchOptions").evaluate(el=>el.open),false);
+  assert.equal(await page.locator("#batchReview input[type=checkbox]").count(),0);
   await page.locator("#tags").fill("synthetic");
-  await page.getByRole("button",{name:"Save posts",exact:true}).click();
+  await page.getByRole("button",{name:"Save 1 post",exact:true}).click();
   await page.locator("#batchCounts").filter({hasText:"1 saved"}).waitFor({timeout:8000})
     .catch(async e=>{throw Error(await page.locator("#notice").innerText()+" "+await page.locator("#batchResults").innerText(),{cause:e});});
   assert.equal(biologyCaptures.at(-1).items[0].supplied_tweet.text,"Batch specimen");
