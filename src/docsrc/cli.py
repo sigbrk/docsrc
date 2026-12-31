@@ -25,7 +25,7 @@ from .core.collections import (
 from .core.commands import Actor, CoreError, IntegrityError, IntakeRequest, ReviewCommand, WriterActive, wire_document_fields
 from .core.staging import Staging
 from .core.deletion import plan_delete, delete_steps, prepare_delete, withdraw, withdrawn
-from .core.installation import RegistryVersionMismatch, default_state, initialize, open_installation, open_read_snapshot
+from .core.installation import RegistryVersionMismatch, local_defaults, platform_state, initialize, open_installation, open_read_snapshot
 from .core.library import Library
 from .core.models import AcquisitionRequest, AdmissionPolicy, Artifact, DocumentIdentity, fingerprint
 from .core.filesystem import read_regular
@@ -55,9 +55,9 @@ def parser(parser_type=argparse.ArgumentParser) -> argparse.ArgumentParser:
     from .version import PrintVersion
     p.add_argument("-V", "--version", action=PrintVersion, default=argparse.SUPPRESS,
                    help="show installed package version and exact Git revision when available")
-    p.add_argument("--installation", type=Path, default=default_state(), help="private state directory").completer = completion.directories
+    p.add_argument("--installation", type=Path, help="private state directory, overriding environment and saved defaults").completer = completion.directories
     p.add_argument("--destination", help="named remote capture or research destination; never falls back to the local registry").completer = completion.destinations
-    p.add_argument("--collection", help="domain collection; otherwise infer from the library working directory or sole collection").completer = completion.collections
+    p.add_argument("--collection", help="domain collection; otherwise use the Library working directory, saved default or sole collection").completer = completion.collections
     commands = p.add_subparsers(dest="command", required=True)
     sources = commands.add_parser("sources", help="organize monitored source identities")
     source_actions = sources.add_subparsers(dest="source_action", required=True)
@@ -150,8 +150,11 @@ def parser(parser_type=argparse.ArgumentParser) -> argparse.ArgumentParser:
     embed.add_argument("--media",choices=("none","images","all"),default="all")
     embed.add_argument("--vault",type=Path)
     embed.add_argument("--note")
-    config = commands.add_parser("config", help="manage private collection-local source preferences")
+    config = commands.add_parser("config", help="manage local defaults and collection source preferences")
     config_actions = config.add_subparsers(dest="config_action", required=True)
+    config_actions.add_parser("use", help="remember this existing installation and optional --collection ID or name")
+    config_actions.add_parser("defaults", help="show saved local defaults and configuration path")
+    config_actions.add_parser("clear-defaults", help="forget saved defaults without changing any installation")
     config_actions.add_parser("show")
     setting = config_actions.add_parser("set")
     setting.add_argument("key", choices=("vision-model","author-model","youtube-audio-fallback","keep-failed"))
@@ -829,7 +832,8 @@ def execute_metadata_read(library: Library, args: argparse.Namespace) -> int:
     from .core.installation import require_migration_ready
     require_migration_ready(library.installation)
     args.collection=select_collection(local_installation_actor(library.db).collections,args.collection,
-                                      library=library.installation.library,cwd=Path.cwd(),db=library.db)
+                                      library=library.installation.library,cwd=Path.cwd(),db=library.db,
+                                      fallback=getattr(args,"default_collection",None))
     actor=local_collection_actor(library.db,args.collection)
     if args.command=="sources":
         from .core.source_directory import list_sources
@@ -873,6 +877,7 @@ def execute_steps(library: Library, args: argparse.Namespace, *, cwd: Path, stdo
     from functools import partial
     emit=partial(write_result,stream=stdout)
     installation, db = library.installation,library.db
+    fallback = getattr(args,"default_collection",None)
     if args.command not in {"migrate-legacy", "status", "doctor"}:
         from .core.installation import require_migration_ready
         require_migration_ready(installation)
@@ -986,7 +991,7 @@ def execute_steps(library: Library, args: argparse.Namespace, *, cwd: Path, stdo
         elif action in {"classifier","configure-classifier","classifier-audit","correct-classifier"}:
             from .core import admission_classifier
             from .core.admission_policy import ClassifierSettings
-            destination=select_collection(owner.collections,args.collection,library=installation.library,cwd=cwd,db=db)
+            destination=select_collection(owner.collections,args.collection,library=installation.library,cwd=cwd,db=db,fallback=fallback)
             scoped=local_collection_actor(db,destination)
             if action=="classifier":
                 emit(admission_classifier.status(library,scoped,destination))
@@ -1011,7 +1016,7 @@ def execute_steps(library: Library, args: argparse.Namespace, *, cwd: Path, stdo
             else:
                 definition=ScheduleDefinition.model_validate_json(raw)
             destination = (definition.collection if "collection" in definition.model_fields_set else
-                           select_collection(owner.collections,args.collection,library=installation.library,cwd=cwd,db=db))
+                           select_collection(owner.collections,args.collection,library=installation.library,cwd=cwd,db=db,fallback=fallback))
             if args.collection is not None and args.collection != destination:
                 raise CoreError("connector definition conflicts with --collection")
             definition=definition.model_copy(update={"collection":destination})
@@ -1037,7 +1042,7 @@ def execute_steps(library: Library, args: argparse.Namespace, *, cwd: Path, stdo
         elif args.auth_action=="revoke":
             emit(credentials.revoke(args.credential_id))
         return 0
-    args.collection = select_collection(owner.collections,args.collection,library=installation.library,cwd=cwd,db=db)
+    args.collection = select_collection(owner.collections,args.collection,library=installation.library,cwd=cwd,db=db,fallback=fallback)
     actor = local_collection_actor(db,args.collection)
     if args.command=="sources":
         from .core import source_directory as directory
@@ -1102,8 +1107,10 @@ def execute_steps(library: Library, args: argparse.Namespace, *, cwd: Path, stdo
             result=prefs.set_value(library,args.collection,args.key,args.value)
         elif args.config_action=="root":
             result=prefs.set_root(library,args.collection,args.name,args.path)
-        else:
+        elif args.config_action=="remove-root":
             result=prefs.set_root(library,args.collection,args.name,None)
+        else:
+            raise CoreError("Manage local defaults from the invoking CLI.")
         emit(result)
         return 0
     if args.command=="consumers":
@@ -1325,6 +1332,25 @@ def main(argv: list[str] | None = None) -> int:
         completion.autocomplete(command_parser)
     args = command_parser.parse_args(argv)
     try:
+        from .core import defaults
+        preferences = args.command == "config" and args.config_action in {"use","defaults","clear-defaults"}
+        if preferences:
+            if args.destination or (args.config_action != "use" and (args.collection or args.installation)):
+                raise CoreError("Only config use takes a local installation or collection.")
+            if args.config_action != "use":
+                if args.config_action == "clear-defaults":
+                    defaults.path().unlink(missing_ok=True)
+                emit({"config":str(defaults.path()),"defaults":defaults.read()})
+                return 0
+        args.default_collection = None
+        if args.installation is None and args.command not in {"completion","corpus-audit","model","inspect"}:
+            args.installation, args.default_collection = local_defaults()
+            # A routed command must use the caller's state even when the
+            # service was started with a different environment.
+            argv = ["--installation",str(args.installation),*argv]
+        if preferences:
+            emit({"config":str(defaults.path()),"defaults":defaults.use(args.installation,args.collection)})
+            return 0
         if args.command == "migrate":
             if args.collection is not None or args.destination is not None:
                 raise CoreError("registry migration is installation-wide and local only")
@@ -1434,6 +1460,10 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.command=="index" and args.index_action in {"run","consolidate","dossier","check"}:
             from .semantic_cli import run,run_consolidation,run_dossier,run_check
+            if args.default_collection and args.collection is None and args.index_action!="check" and not args.destination:
+                with open_read_snapshot(args.installation) as (source, db):
+                    args.collection=select_collection(local_installation_actor(db).collections,
+                        library=source.library,cwd=Path.cwd(),db=db,fallback=args.default_collection)
             result={"run":run,"consolidate":run_consolidation,"dossier":run_dossier,"check":run_check}[args.index_action](args)
             emit(result)
             return int("error_code" in result)
@@ -1507,6 +1537,13 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.command == "init":
             installation = initialize(args.installation, args.library, collection=args.collection)
+            if not os.environ.get("DOCSRC_INSTALLATION") and not defaults.path().exists() and (
+                    installation.state == platform_state().resolve() or not (platform_state()/"registry.sqlite3").exists()):
+                try:
+                    defaults.use(installation.state, args.collection, first=True)
+                except (CoreError, OSError, sqlite3.Error) as exc:
+                    print(f"doc: Installation initialized, but user defaults were not saved ({exc}). "
+                          "Retry with doc --installation PATH config use.", file=sys.stderr)
             emit({"installation_id": installation.id, "state": str(installation.state),
                   "library": str(installation.library)})
             return 0
@@ -1531,9 +1568,8 @@ def main(argv: list[str] | None = None) -> int:
             from .server.local import DESCRIPTOR, route_cli
             if not os.path.lexists(args.installation.expanduser()/DESCRIPTOR):
                 raise CoreError("another local command owns the writer; retry after it finishes (metadata reads remain available); no local fallback")
-            if listed_urls is not None:
-                return route_cli(args.installation, argv, listed_urls=listed_urls)
-            return route_cli(args.installation,argv)
+            return route_cli(args.installation, argv, listed_urls=listed_urls,
+                             default_collection=args.default_collection if args.collection is None else None)
     except (CoreError, ValueError, OSError, sqlite3.Error) as exc:
         print(f"doc: {exc}", file=sys.stderr)
         return 1

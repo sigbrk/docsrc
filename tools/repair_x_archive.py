@@ -160,12 +160,14 @@ def repair(lib: Library, collection: str, author: str, apply: str | None = None)
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument("--installation", type=Path, default=default_state())
+    parser.add_argument("--installation", type=Path)
     parser.add_argument("--collection", required=True)
     parser.add_argument("--author", required=True)
     parser.add_argument("--apply", metavar="PLAN_DIGEST")
     args = parser.parse_args()
     try:
+        if args.installation is None:
+            args.installation = default_state()
         with open_installation(args.installation) as (installation, db):
             print(json.dumps(repair(Library(installation, db), args.collection, args.author, args.apply), indent=2))
     except (CoreError, ValueError, OSError, sqlite3.Error) as error:

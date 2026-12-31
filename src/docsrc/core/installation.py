@@ -40,8 +40,21 @@ class RegistryVersionMismatch(CoreError):
 
 
 def default_state() -> Path:
-    if override:=os.environ.get("DOCSRC_INSTALLATION"):
-        return Path(override).expanduser()
+    return local_defaults()[0]
+
+
+def local_defaults(*, timeout: float = 2) -> tuple[Path, str | None]:
+    from . import defaults
+    if override := os.environ.get("DOCSRC_INSTALLATION"):
+        return Path(override).expanduser(), None
+    saved = defaults.read()
+    if saved:
+        defaults.verify(saved, timeout=timeout)
+        return Path(saved["state"]), saved.get("collection")
+    return platform_state(), None
+
+
+def platform_state() -> Path:
     if sys.platform == "darwin":
         return Path.home() / "Library/Application Support/Docsrc"
     return Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "docsrc"

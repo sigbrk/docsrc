@@ -107,7 +107,7 @@ def storage_keys(db: sqlite3.Connection) -> dict[str, str]:
 
 def select_collection(allowed: frozenset[str], explicit: str | None = None, *,
                       library: Path | None = None, cwd: Path | None = None,
-                      db: sqlite3.Connection | None = None) -> str:
+                      db: sqlite3.Connection | None = None, fallback: str | None = None) -> str:
     """Resolve a destination without guessing between authorized collections."""
     if explicit is not None:
         if explicit not in allowed:
@@ -125,6 +125,10 @@ def select_collection(allowed: frozenset[str], explicit: str | None = None, *,
             for collection in allowed:
                 if keys.get(collection) == parts[0]:
                     return collection
+    if fallback is not None:
+        if fallback not in allowed:
+            raise CoreError("Saved collection is unavailable. Choose another with doc --collection ID config use.")
+        return fallback
     if len(allowed) == 1:
         return next(iter(allowed))
     raise CoreError("select a collection explicitly; available: " + ", ".join(sorted(allowed)))

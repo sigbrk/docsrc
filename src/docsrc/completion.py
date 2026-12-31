@@ -23,7 +23,7 @@ from argcomplete.completers import SuppressCompleter
 from .core.commands import CoreError
 from .core.collections import select_collection
 from .core.filesystem import read_regular
-from .core.installation import default_state
+from .core.installation import default_state, local_defaults
 from .core.schema import SCHEMA_VERSION
 
 MAX_RESULTS = 100
@@ -92,7 +92,8 @@ def _query(args: argparse.Namespace, prefix: str, field: str) -> list[str]:
         except (CoreError, OSError, ValueError, TypeError):
             return []
     try:
-        root = _state(args)
+        root, fallback = ((_state(args),None) if getattr(args,"installation",None) else local_defaults(timeout=0.05))
+        root = root.absolute()
         path = root / "registry.sqlite3"
         if not _private_path(root, directory=True) or not _private_path(path):
             return []
@@ -115,7 +116,7 @@ def _query(args: argparse.Namespace, prefix: str, field: str) -> list[str]:
                 return []
             allowed = frozenset(r[0] for r in db.execute("SELECT id FROM collections"))
             selected = select_collection(allowed, getattr(args, "collection", None),
-                                         library=Path(bound[0]), cwd=Path.cwd(), db=db)
+                                         library=Path(bound[0]), cwd=Path.cwd(), db=db, fallback=fallback)
             if field == "author":
                 sql = """SELECT DISTINCT a.author_key FROM library_authors a JOIN documents s ON s.id=a.document_id
                          WHERE s.collection=? AND s.visibility='active'

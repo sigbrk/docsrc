@@ -60,7 +60,7 @@ def private_file(path: Path, *, socket_file: bool=False) -> None:
         raise CoreError("unsafe local service endpoint")
 
 
-def route_cli(state: Path, argv: list[str], *, listed_urls: list[str] | None = None) -> int:
+def route_cli(state: Path, argv: list[str], *, listed_urls: list[str] | None = None, default_collection: str | None = None) -> int:
     """Called only after an actual writer-lock conflict. Never fall back."""
     state=normalized_root(state)
     try:
@@ -78,6 +78,8 @@ def route_cli(state: Path, argv: list[str], *, listed_urls: list[str] | None = N
             sock.connect(str(state/SOCKET))
             payload = {"service_id":info["service_id"],"nonce":info["nonce"],
                        "argv":argv,"cwd":str(Path.cwd())}
+            if default_collection is not None:
+                payload["default_collection"]=default_collection
             if listed_urls is not None:
                 payload["listed_urls"] = listed_urls
             send_frame(sock,payload,MAX_COMMAND)
@@ -108,6 +110,10 @@ class LocalParser(argparse.ArgumentParser):
 def local_arguments(argv, cwd: Path):
     from docsrc.cli import parser
     args=parser(LocalParser).parse_args(argv)
+    if args.installation is None:
+        # Older local clients may omit their implicit installation.
+        from docsrc.core.installation import default_state
+        args.installation=default_state()
     # Resolve paths against the caller without changing any worker's cwd.
     for key,value in vars(args).items():
         if isinstance(value,Path):
@@ -127,7 +133,7 @@ class LocalHandler(socketserver.BaseRequestHandler):
             request=recv_frame(self.request,MAX_COMMAND)
             required = {"service_id","nonce","argv","cwd"}
             if (not isinstance(request,dict) or not required <= set(request)
-                    or set(request) - required - {"listed_urls"}
+                    or set(request) - required - {"listed_urls","default_collection"}
                     or request["service_id"]!=app.service_id or not isinstance(request["nonce"],str)
                     or not secrets.compare_digest(request["nonce"],app.nonce)):
                 return
@@ -142,6 +148,9 @@ class LocalHandler(socketserver.BaseRequestHandler):
         stderr=io.TextIOWrapper(err,encoding="utf-8",write_through=True)
         try:
             args=local_arguments(argv,cwd)
+            args.default_collection=request.get("default_collection")
+            if args.default_collection is not None and not isinstance(args.default_collection,str):
+                raise CoreError("invalid default collection")
             git_settings = args.command=="backup" and args.backup_action=="git"
             if (args.command not in LOCAL_COMMANDS and not git_settings) or normalized_root(args.installation)!=app.library.installation.state:
                 raise CoreError("command not available through this installation service")

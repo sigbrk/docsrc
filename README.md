@@ -85,6 +85,22 @@ Put the installed executables on the `PATH` of the account or service unit runni
 
 Overview starts background checks on demand and shares the results across collections. To tune checks, set `DOCSRC_TOOL_CHECK_INTERVAL` (default 300 seconds, range 30–86400) or `DOCSRC_TOOL_CHECK_TIMEOUT` (per command, default 10 seconds, range 1–60) in the service environment and restart Docsrc. Diagnostic output is limited to 128 KiB per command to bound memory use.
 
+### Remember a local installation
+
+The first `doc init` remembers the installation and its initial collection for the current OS user. Initializing another installation leaves the original selection alone. To select an existing server, copy **State directory** from **Settings → Credentials → Installation → Paths and installation ID**. Run these commands as the service user. The server can stay running for setup.
+
+```sh
+doc --installation "/path/to/private-state" --collection finance config use
+doc config defaults
+doc library list
+```
+
+For `config use`, specify a collection ID or a unique display name. Docsrc stores the ID, so a rename preserves the selection. Omitting `--collection` selects the sole collection or leaves a multi-collection installation without a preferred collection. Use `doc --collection biology config use` to change the preference or `doc config clear-defaults` to remove the file. Clearing defaults leaves the installation intact.
+
+The private file `~/.config/docsrc/config.json` (or `$XDG_CONFIG_HOME/docsrc/config.json`) stores the absolute state path, installation ID and collection ID. A missing or replaced registry stops automatic selection. Explicit `--installation` and then `DOCSRC_INSTALLATION` take precedence and bypass saved defaults. With no selection Docsrc uses the platform state directory. The offline X cleanup also uses this installation lookup and still requires the service to be stopped.
+
+For ordinary local document commands, `--collection` takes precedence, followed by the collection containing the working directory, the saved collection and finally a sole collection. Installation-wide commands, credential grants and transfers retain their own selection rules. Remote destinations have their own collection settings.
+
 The unified CLI now supports a private installation, saving UTF-8 Markdown/text, PDF text layers, WebVTT, supplied HTML, public websites and explicit bookmarks, deterministic local batches, verified Markdown reads, and registry status:
 
 ```sh

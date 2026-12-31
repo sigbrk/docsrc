@@ -403,7 +403,7 @@ def run(state: Path, apply: bool, concurrency: int = 4) -> None:
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument("--installation", type=Path, default=default_state(), help="Server state directory containing registry.sqlite3 (default %(default)s)")
+    parser.add_argument("--installation", type=Path, help="Server state directory containing registry.sqlite3 (uses doc defaults)")
     parser.add_argument("--all-collections", action="store_true", required=True, help="Scan every collection")
     parser.add_argument("--workers", type=int, choices=range(1,17), default=4, metavar="1-16",
                         help="Concurrent Markdown file writes (default 4)")
@@ -412,6 +412,8 @@ if __name__ == "__main__":
     mode.add_argument("--apply", action="store_true", help="Rewrite and verify existing notes")
     args = parser.parse_args()
     try:
+        if args.installation is None:
+            args.installation = default_state()
         run(args.installation, args.apply, args.workers)
     except InstallationNotInitialized:
         parser.exit(1, f"Docsrc: No initialized installation at {args.installation.expanduser().absolute()}. "

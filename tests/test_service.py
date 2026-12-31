@@ -1469,6 +1469,23 @@ serve(state,0,authentication="required")
             finally:
                 pending.close()
 
+    def test_saved_client_defaults_route_to_explicit_service(self):
+        self.assertEqual(self.cli("collections","create","finance").returncode,0)
+        self.start()
+        env=dict(os.environ,XDG_CONFIG_HOME=str(self.root/"client-config"))
+        env.pop("DOCSRC_INSTALLATION",None)
+        def run(*args):
+            result=subprocess.run([sys.executable,"-m","docsrc",*args],env=env,
+                                  capture_output=True,text=True,timeout=20)
+            self.assertEqual(result.returncode,0,result.stderr)
+            return json.loads(result.stdout)
+        run("--installation",str(self.state),"--collection","finance","config","use")
+        paper=self.root/"paper.md"
+        paper.write_text("A routed paper")
+        run("add",str(paper))
+        self.assertEqual(len(run("library","list")),1)
+        self.assertEqual(run("--collection","reference","library","list"),[])
+
     def test_real_service_cli_parity_and_writer_fence(self):
         before=self.root/"before.txt"
         before.write_bytes(b"Offline fixture")

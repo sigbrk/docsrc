@@ -75,6 +75,16 @@ class CompletionTest(unittest.TestCase):
             with db:
                 db.execute("INSERT INTO path_tag_vocabulary VALUES (?, ?)", ("biology", "neuroscience"))
 
+    def test_saved_collection_completion(self):
+        from unittest.mock import patch
+        from docsrc.core import defaults
+        self.seed()
+        with patch.dict(os.environ,XDG_CONFIG_HOME=str(self.root/"config")):
+            os.environ.pop("DOCSRC_INSTALLATION",None)
+            defaults.use(self.state,"biology")
+            self.assertIn("alice",self.complete("get --author a",state=False))
+            self.assertEqual(self.complete("get --author b",state=False),set())
+
     def test_local_scope_and_metadata_completion(self):
         self.seed()
         self.assertEqual(self.complete("--collection "), {"biology", "finance"})
