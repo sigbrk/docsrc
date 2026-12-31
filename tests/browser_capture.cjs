@@ -249,7 +249,10 @@ async function assertDashboardCardGrids(page){
   await settingsTab(page,"Staging");
   await assertCardGrid(settings,[1]);
   await settingsTab(page,"Storage");
-  await assertCardGrid(settings,[2,1]);
+  const storageHeadings=settings.locator(":scope > .card:visible > h4");
+  const storageOrder=["Share Library with Git","Server transfers","Open notes in Obsidian","Installation"];
+  assert.deepEqual(await storageHeadings.allTextContents(),storageOrder);
+  await assertCardGrid(settings,[2,2]);
   await page.getByRole("button",{name:"Overview",exact:true}).click();
   const desktop=page.viewportSize();
   await page.setViewportSize({width:390,height:844});
@@ -258,6 +261,9 @@ async function assertDashboardCardGrids(page){
     await assertCardGrid(overview.last(),[1,1]);
     await page.evaluate(()=>showPage("settings-page",{tab:"General"}));
     await assertCardGrid(settings,[1,1,1,1,1]);
+    await settingsTab(page,"Storage");
+    assert.deepEqual(await storageHeadings.allTextContents(),storageOrder);
+    await assertCardGrid(settings,[1,1,1,1]);
   }finally{await page.setViewportSize(desktop);}
   await page.getByRole("button",{name:"Overview",exact:true}).click();
 }
