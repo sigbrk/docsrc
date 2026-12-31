@@ -3568,6 +3568,45 @@ serve(Path(sys.argv[1]),0,authentication="required")
         substack=self.owner_call("POST",endpoint,{"website":"substack.com"})
         self.assertEqual({r["metadata"]["title"] for r in substack["items"]},{"feed-entry","custom-article","archived-entry"})
 
+    def test_library_search_rejection_has_private_diagnostic(self):
+        self.start()
+        self.login()
+        headers={"Cookie":self.cookie,"Origin":self.origin,"X-CSRF-Token":self.csrf}
+        query=" ".join(f"tag:private{i}" for i in range(33))
+        code,_,raw=self.http("POST","/api/v2/library/search",{"query":query},headers)
+        self.assertEqual(code,422)
+        detail=json.loads(raw)["detail"]
+        self.assertRegex(detail,r"Library search rejected \(error [a-f0-9]{12}\)")
+        self.assertNotIn("private0",detail)
+
+    def test_library_search_pasted_tweet_and_status_identity(self):
+        from docsrc.acquisition.tweet import tweet
+        from docsrc.core.models import Artifact
+        from test_twitter_timeline import node
+
+        body = " ".join(f"word{i}" for i in range(40))
+        post = node(1234567890123456789, text=body+" 🔥")
+        with open_installation(self.state) as (installation, db):
+            lib = Library(installation, db)
+            for entry in (post, node(1234567890123456790, text=body.replace("word39","other"))):
+                record = Artifact("tweet_record","timeline-content.json","application/json",json.dumps(entry).encode())
+                packet = tweet(entry["url"],record=record,include_thread=False,media_mode="none")
+                lib.save(LOCAL_OWNER,IntakeRequest(entry["id"],"reference",AdmissionPolicy.AUTO_SAVE,packet))
+        self.start()
+        self.login()
+
+        def search(query):
+            result = self.owner_call("POST","/api/v2/library/search",{"query":query,"dashboard_previews":True})
+            return [item["external_id"] for item in result["items"]]
+
+        for query in (body, '"'+body+'"', post["text"], "🔥", post["id"],
+                      post["url"]+"?s=20", "type:tweet https://twitter.com/i/web/status/"+post["id"]):
+            with self.subTest(query=query):
+                self.assertEqual(search(query),[post["id"]])
+        self.assertEqual(search("from:other "+post["url"]),[])
+        self.assertEqual(search(body+" missing"),[])
+        self.assertEqual(search("word39 💧"),[])
+
     def test_library_inline_preview_retains_deep_reply_chain(self):
         from datetime import timedelta
         from docsrc.acquisition.tweet_timeline import fetch_page

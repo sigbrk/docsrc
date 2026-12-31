@@ -2089,6 +2089,8 @@ class Handler(BaseHTTPRequestHandler):
         except (ValueError,CoreError) as exc:
             if self._staging_action:
                 self._service_failure(422,exc,"Staging action rejected")
+            elif unscoped_route(self.path)=="/api/v2/library/search":
+                self._service_failure(422,exc,"Library search rejected")
             else:
                 self._json(422,{"detail":"request rejected; check input, scope and current state"})
         except Exception as exc:

@@ -557,6 +557,22 @@ class Catalog:
         if version_ids is not None:
             conditions.append("v.id IN (SELECT value FROM json_each(?))")
             args.append(json.dumps(version_ids))
+        # unicode61 drops standalone symbols. Preserve those clauses as
+        # literal constraints on the same current, scoped search projection.
+        phrases = []
+        if fields and query is not None:
+            literals = []
+            for value in fields["text"]:
+                normalized = unicodedata.normalize("NFKC",value).casefold()
+                (phrases if sx_terms(normalized) else literals).append(normalized)
+            if literals:
+                conditions.append("""EXISTS (SELECT 1 FROM library_keywords k WHERE k.rowid=c.rowid
+                    AND NOT EXISTS (SELECT 1 FROM json_each(?) term WHERE
+                        instr(k.title,term.value)=0 AND instr(k.authors,term.value)=0
+                        AND instr(k.tags,term.value)=0 AND instr(k.body,term.value)=0
+                        AND instr(coalesce(sc.summary,''),term.value)=0))""")
+                args.append(json.dumps(literals))
+                query = " ".join(phrases) or None
         from .semantic_registry import SemanticRegistry
         taxonomy=None
         if selection.topics or query is not None:
@@ -578,11 +594,12 @@ class Catalog:
             if not isinstance(query,str) or len(query.encode())>4096:
                 raise ValueError("invalid search query")
             terms=tuple(sx_terms(query))
-            if not 1<=len(terms)<=32:
-                raise ValueError("query needs 1–32 searchable terms")
-            match=" OR ".join('"'+t+'"' for t in terms)
-            if fields:
-                match=" AND ".join('"'+v.replace('"','""')+'"' for v in fields["text"])
+            if phrases:
+                match=" AND ".join('"'+v.replace('"','""')+'"' for v in phrases)
+            else:
+                if not 1<=len(terms)<=32:
+                    raise ValueError("query needs 1–32 searchable terms")
+                match=" OR ".join('"'+t+'"' for t in terms)
             # A partial topic match must not bypass a multi-term conjunction.
             if fields and len(terms)>1:
                 topics = taxonomy.exact(query) if len(query.encode())<=512 else ()
@@ -619,7 +636,20 @@ class Catalog:
             signals="""coalesce(l.rank,0)+coalesce(m.rank,0) AS score,
                 (t.document_id IS NOT NULL) AS topic_match,(m.document_id IS NOT NULL) AS summary_match,
                 (l.document_id IS NOT NULL) AS lexical_match"""
-            conditions.append("(l.document_id IS NOT NULL OR m.document_id IS NOT NULL OR t.document_id IS NOT NULL)")
+            hits = ["l.document_id IS NOT NULL","m.document_id IS NOT NULL","t.document_id IS NOT NULL"]
+            # Tweet rendering strips the generated source link from the text
+            # index. A single status locator can also match its native identity.
+            if len(phrases)==1 and (phrases[0].isdecimal() or "://" in phrases[0]):
+                from docsrc.acquisition.tweet_identity import live_node_id
+                from .models import DocumentIdentity
+                locator=phrases[0]
+                status_id=live_node_id({"id":locator,"url":locator})
+                if status_id:
+                    document=self.library._document(collection,DocumentIdentity("tweet_status",status_id))
+                    if document:
+                        hits.append("s.id=?")
+                        args.append(document["id"])
+            conditions.append("("+" OR ".join(hits)+")")
             # Multiple independent signals outrank isolated hits. Preserve
             # ordinary FTS BM25 ordering when no semantic metadata matches.
             order="(2*topic_match+summary_match+lexical_match) DESC,score,s.id"

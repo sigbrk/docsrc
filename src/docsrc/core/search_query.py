@@ -77,7 +77,9 @@ def parse(query: str, *, stage: bool = False) -> dict[str, list[str]]:
         key = sign + (name or "text")
         if value not in fields[key]:
             fields[key].append(value)
-        if sum(map(len, fields.values())) > 32:
+        # Positive Library text compiles to one bound FTS query. Limit the
+        # clauses that expand into separate predicates, including exclusions.
+        if sum(len(items) for key,items in fields.items() if stage or key!="text") > 32:
             raise ValueError("Use up to 32 search clauses")
     return fields
 
