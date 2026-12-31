@@ -184,6 +184,7 @@ class LiveTweetFetcher:
         self.raw_responses: list[tuple[str, bytes]] = []
         self.media: list[dict] = []
         self.focal: dict | None = None
+        self.thread_nodes_rendered: list[dict] = []
         self.provider_failures: list[str] = []
         self.quoted_articles: dict[int, tuple[str, dict | None]] = {}
 
@@ -329,7 +330,10 @@ class LiveTweetFetcher:
         if isinstance(quote, dict) and depth < MAX_QUOTE_DEPTH:
             author = quote.get('author') or {}
             who = self.escape_text(str(author.get('screen_name') or author.get('name') or 'Unknown'))
-            result += f'\n\n> [!quote] Quoting @{who}\n> ' + self.render(quote, depth+1).replace('\n', '\n> ')
+            link = ""
+            if self.settings.get("includeQuoteLinks") and (sid := live_node_id(quote)):
+                link = f" [source](https://x.com/i/web/status/{sid})"
+            result += f'\n\n> [!quote] Quoting @{who}{link}\n> ' + self.render(quote, depth+1).replace('\n', '\n> ')
         if self.settings['includeCommunityNote'] and isinstance(node.get('community_note'), str) and node['community_note']:
             result += '\n\n> [!warning] Community Note:\n> ' + self.escape_text(node['community_note']).replace('\n', '\n> ')
         return result

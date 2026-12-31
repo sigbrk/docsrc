@@ -10,7 +10,7 @@ from urllib.parse import urlsplit
 from pydantic import BaseModel, ConfigDict, Field
 
 from .network import clean_url
-from .tweet_fetch import live_http, image_request_url, live_media_extension, LIVE_TWEET_SETTINGS
+from .tweet_fetch import MAX_QUOTE_DEPTH, live_http, image_request_url, live_media_extension, LIVE_TWEET_SETTINGS
 from .tweet_identity import live_status_id
 
 
@@ -71,23 +71,33 @@ class VisiblePost(BaseModel):
 
 
 class QuoteText(BaseModel):
+    status_id: str | None = Field(default=None, pattern=r"^[0-9]{1,25}$")
     model_config = ConfigDict(strict=True, extra="forbid")
     handle: str = Field(pattern=r"^[A-Za-z0-9_]{1,15}$")
     text: str = Field(min_length=1, max_length=1048576)
 
     def node(self):
-        return dict(text=self.text, author=dict(screen_name=self.handle))
+        node = dict(text=self.text, author=dict(screen_name=self.handle))
+        if self.status_id:
+            node.update(id=self.status_id, url=f"https://x.com/{self.handle}/status/{self.status_id}")
+        return node
 
 
 class ThreadPost(VisiblePost):
     quote: VisiblePost | QuoteText | None = None
 
+    nested_quotes: list[VisiblePost | QuoteText] = Field(default_factory=list, max_length=MAX_QUOTE_DEPTH - 1)
+
+    def quotes(self):
+        if self.quote:
+            yield self.quote
+        yield from self.nested_quotes
+
     def node(self, locator: str) -> dict:
-        node = super().node(locator)
-        if isinstance(self.quote, VisiblePost):
-            node["quote"] = self.quote.node(self.quote.permalink())
-        elif self.quote:
-            node["quote"] = self.quote.node()
+        node = current = super().node(locator)
+        for quote in self.quotes():
+            current["quote"] = quote.node(quote.permalink()) if isinstance(quote, VisiblePost) else quote.node()
+            current = current["quote"]
         return node
 
 
@@ -102,8 +112,7 @@ class SuppliedTweet(ThreadPost):
     def media_posts(self):
         for post in self.posts():
             yield post
-            if isinstance(post.quote, VisiblePost):
-                yield post.quote
+            yield from (q for q in post.quotes() if isinstance(q, VisiblePost))
 
     def validate_focal(self, locator: str, observed: datetime) -> None:
         if self.parents and self.replies:
@@ -111,11 +120,19 @@ class SuppliedTweet(ThreadPost):
         previous = None
         for post in self.posts():
             post.validate_post(locator if post is self else post.permalink(), observed)
-            quote = post.quote
-            if quote:
+            if post.nested_quotes and not post.quote:
+                raise ValueError("missing enclosing quote")
+            enclosing_id = int(post.status_id)
+            latest = datetime.fromisoformat(post.published_at)
+            for quote in post.quotes():
+                if quote.status_id:
+                    if int(quote.status_id) >= enclosing_id:
+                        raise ValueError("invalid quote order")
+                    enclosing_id = int(quote.status_id)
                 if isinstance(quote, VisiblePost):
-                    quote.validate_post(quote.permalink(), datetime.fromisoformat(post.published_at))
-                    if int(quote.status_id) >= int(post.status_id) or not quote.text.strip() and not quote.attachments:
+                    quote.validate_post(quote.permalink(), latest)
+                    latest = datetime.fromisoformat(quote.published_at)
+                    if not quote.text.strip() and not quote.attachments:
                         raise ValueError("invalid quoted post")
                 elif not quote.text.strip() or "\x00" in quote.text or quote.handle.lower() == "i":
                     raise ValueError("invalid quote text")
@@ -127,7 +144,7 @@ class SuppliedTweet(ThreadPost):
                              datetime.fromisoformat(post.published_at) < datetime.fromisoformat(previous.published_at)):
                 raise ValueError("inconsistent thread order")
             previous = post
-        if sum(len(p.text.encode()) + (len(p.quote.text.encode()) if p.quote else 0) for p in self.posts()) > 1048576:
+        if sum(len(item.text.encode()) for p in self.posts() for item in (p, *p.quotes())) > 1048576:
             raise ValueError("thread exceeds text budget")
 
     def nodes(self, locator: str):

@@ -18,7 +18,7 @@ from .network import clean_url
 from .firefox_tweet import SuppliedTweet
 from .progress import report
 from .render import markdown_text
-from .tweet_fetch import (LIVE_TWEET_SETTINGS, LiveTweetFetcher, image_request_url,
+from .tweet_fetch import (MAX_QUOTE_DEPTH, LIVE_TWEET_SETTINGS, LiveTweetFetcher, image_request_url,
                           live_check_http_url, live_http, live_media_extension)
 from .tweet_identity import live_status_id, live_node_id, live_date_fields, normalize_twitter_author_key, canonical_tweet_identity, live_match_evidence
 
@@ -154,7 +154,7 @@ def tweet(locator: str, *, supplied: SuppliedTweet | None = None, record: Artifa
 
     now = datetime.now(timezone.utc)
     kinds={"none":(),"images":("image",),"videos":("video",),"all":("image","video")}[media_mode]
-    settings = dict(LIVE_TWEET_SETTINGS, downloadMediaKinds=() if preview else kinds,
+    settings = dict(LIVE_TWEET_SETTINGS, includeQuoteLinks=supplied is not None, downloadMediaKinds=() if preview else kinds,
                     imageMaxBytes=image_max_bytes,videoMaxBytes=video_max_bytes)
     if preview:
         settings["mediaMode"] = media_mode
@@ -299,6 +299,16 @@ def tweet(locator: str, *, supplied: SuppliedTweet | None = None, record: Artifa
               "media_inventory": capture["media_inventory"]}
     if approved_reply:
         record["reply_thread_attempted"] = True
+    # Preserve depth even if an intermediate compact card has no permalink.
+    for node in fetcher.thread_nodes_rendered:
+        enclosing = live_node_id(node)
+        quote = node.get("quote")
+        chain = []
+        while isinstance(quote, dict) and len(chain) < MAX_QUOTE_DEPTH:
+            chain.append(live_node_id(quote) or None)
+            quote = quote.get("quote")
+        if enclosing and chain:
+            record.setdefault("quote_chains", {})[enclosing] = chain
     if len(data["thread_texts"]) > 1:
         record["thread_rendering"] = "author-aware-v1"
         # Keep post boundaries stable when logical media links become file paths.

@@ -114,6 +114,49 @@ class FirefoxTweetTest(unittest.TestCase):
         self.assertIn("> Quoted text",note)
         self.assertIn("> ![[",note)
 
+    def quote_chains(self):
+        records=self.db.execute("select path from artifacts where role='provenance' and name='observation.json'")
+        return [json.loads(self.lib._path(row["path"]).read_bytes()).get("quote_chains") for row in records]
+
+    def test_nested_quote_provenance_without_thread(self):
+        self.post["attachments"]=[]
+        self.post["quote"]=dict(status_id="31",handle="outer",text="Outer…")
+        self.post["nested_quotes"]=[dict(status_id="21",handle="inner",text="Inner…",
+            published_at="2025-01-01T00:00:00Z",attachments=[dict(status_id="21",kind="photo",url=PHOTO)])]
+        with patch("docsrc.acquisition.tweet_fetch.fetch",return_value=JPEG) as fetch:
+            self.assertEqual(self.send()["tweet_status_id"],"42")
+            fetch.assert_called_once()
+        self.assertEqual(self.quote_chains(),[{"42":["31","21"]}])
+        note=next(self.notes.rglob("tweets/posts/*.md")).read_text()
+        self.assertIn("Quoting @outer [source](https://x.com/i/web/status/31)",note)
+        self.assertIn("Quoting @inner [source](https://x.com/i/web/status/21)",note)
+        self.assertIn("> > [!quote] Quoting @inner",note)
+        self.assertIn("> > Inner…",note)
+        self.assertIn("> > ![[",note)
+
+    def test_resave_adds_quote_chain_to_existing_item(self):
+        self.post["attachments"]=[]
+        self.send()
+        original=self.db.execute("select id from documents").fetchone()[0]
+        self.item["reprocess"]=True
+        self.post["quote"]=dict(handle="outer",text="Excerpt")
+        self.post["nested_quotes"]=[dict(handle="inner",text="Older",status_id="19")]
+        self.send()
+        self.assertEqual(self.db.execute("select id from documents").fetchone()[0],original)
+        self.assertEqual(self.db.execute("select count(*) from documents").fetchone()[0],1)
+        self.assertEqual(self.db.execute("select count(*) from versions").fetchone()[0],2)
+        self.assertIn(b"Quoting @inner [source](https://x.com/i/web/status/19)",self.lib.read_markdown(LOCAL_OWNER,original))
+        self.assertIn({"42":[None,"19"]},self.quote_chains())
+
+    def test_invalid_quote_chains(self):
+        quote=dict(handle="writer",text="excerpt",status_id="31")
+        for first,rest in [(None,[quote]),(quote,[quote]),(quote,[dict(quote,status_id="32")]),
+                           (quote,[dict(handle="other",text="text")]*12)]:
+            self.post.update(quote=first,nested_quotes=rest)
+            with self.assertRaises(ValueError):
+                self.send()
+        self.assertEqual(self.db.execute("select count(*) from documents").fetchone()[0],0)
+
     def test_invalid_thread_evidence(self):
         reply=dict(status_id="43",handle="fixture",text="Next installment",
                    published_at="2025-01-01T13:00:00Z",attachments=[])
@@ -177,12 +220,13 @@ class FirefoxTweetTest(unittest.TestCase):
         self.assertTrue(self.send()["already_saved"])
         url=self.item["locator"]
         node=dict(id="42",url=url,text=self.post["text"],created_at=self.post["published_at"],
-                  author=dict(screen_name="fixture",name="Test Writer"),quote=dict(text="Verified quote"))
+                  author=dict(screen_name="fixture",name="Test Writer"),quote=dict(id="28",text="Verified quote",quote=dict(id="17",text="Public nested quote")))
         record=Artifact("tweet_record","timeline-content.json","application/json",json.dumps(node).encode())
         saved=acquire(self.lib,LOCAL_OWNER,IntakeRequest("timeline","reference",AdmissionPolicy.AUTO_SAVE,
             AcquisitionRequest(url,profile="tweet",tweet_thread=False,evidence=(record,))))
         self.assertEqual(saved.document_id,result["items"][0]["document_id"])
         with self.assertRaises(CaptureConflict): self.send()
+        self.assertIn({"42":["28","17"]},self.quote_chains())
         self.assertIn(b"Verified quote",self.lib.read_markdown(LOCAL_OWNER,saved.document_id))
 
     def test_authorization_and_empty_media(self):

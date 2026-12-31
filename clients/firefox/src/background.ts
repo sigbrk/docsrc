@@ -1,6 +1,6 @@
 import { identify, observedMedia, postIdentity, siteAccess, scopes, unchanged, matchesOriginal, inspectPost, type BatchRow, type Work, type Preview } from './batch.js';
 import { videoSteps } from './video-results.js';
-import { type Options, type Capabilities, captureMatch, type Receipt, type Target, type Mode, type Observation, type Handling, validateOptions, validateToken, permissionPattern, dashboardUrl, uuid, obj, envelope, safeId, safeCaptureTag, fail, LIMITS, byteLength, locator } from './contracts.js';
+import { needsQuoteChains, type Options, type Capabilities, captureMatch, type Receipt, type Target, type Mode, type Observation, type Handling, validateOptions, validateToken, permissionPattern, dashboardUrl, uuid, obj, envelope, safeId, safeCaptureTag, fail, LIMITS, byteLength, locator } from './contracts.js';
 import { discover, send, status, byRequest, captureProgress, CAPTURE_RETRY_ERRORS, CAPTURE_PHASES, MAX_CAPTURE_PHASES, type CapturePhase, ApiError, CompatibilityError, checkPermissions, request, ROUTES } from './api.js';
 import { CAPTURE_CONTRACT_REVISION, compatibilityNotice, compatibilityVersions, type CaptureCompatibility } from './compatibility.js';
 import { inspectTab, extract, locatorObservation } from './extraction.js';
@@ -772,7 +772,8 @@ async function previewBatch(selected:boolean,route?:PopupRoute):Promise<Preview>
             row.route={...original,profileId:server.id,destination:opts.destination};
             const {post}=await inspectPost(tab,a.capabilities.limits.snapshot);
             row.supported=post.privacy==='public'||!!a.capabilities.suppliedTweet&&
-                (!(post.parents||post.replies||post.quote)||!!a.capabilities.suppliedTweetThread);
+                (!(post.parents||post.replies||post.quote)||!!a.capabilities.suppliedTweetThread)&&
+                (!needsQuoteChains(post)||!!a.capabilities.suppliedTweetNestedQuotes);
             row.digest=await sha(JSON.stringify(post));
             row.identity=await sha(postIdentity(post));
             row.excerpt='@'+post.handle+' · '+post.text.slice(0,100);

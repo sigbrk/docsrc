@@ -551,7 +551,7 @@ serve(state, 0)
   const article=await browser.newPage();
   tabUrl="https://x.com/alex/status/42";
   let fixture=fs.readFileSync(path.resolve(__dirname,"../clients/firefox/tests/fixtures/x-article.html"),"utf8");
-  await article.route("**/*",route=>route.request().url()===tabUrl?route.fulfill({contentType:"text/html",body:fixture}):route.abort());
+  await article.route("**/*",route=>route.request().url()===tabUrl?route.fulfill({contentType:"text/html; charset=utf-8",body:fixture}):route.abort());
   await article.goto(tabUrl);
   await article.locator('article[data-testid="tweet"] time').first().evaluate(node=>node.remove());
   const chartUrl="https://pbs.twimg.com/media/FIXTUREbody.png";
@@ -791,23 +791,28 @@ serve(state, 0)
    <div role="group"><button data-testid="retweet" disabled>Repost</button></div>
    <a href="/example/status/801"><time datetime="2025-01-02T00:00:00Z">now</time></a>
    <div data-testid="tweetText">Single specimen</div>
-   <div role="link"><div data-testid="User-Name"><div dir="ltr">@writer</div></div>
-   <div dir="auto" lang="en">Quoted specimen</div></div></article></main>`);
+   <div role="link" data-href="/writer/status/786"><div data-testid="User-Name"><div dir="ltr">@writer</div></div>
+   <div dir="auto" lang="en">Quoted specimen</div>
+   <div role="link" data-href="/i/web/status/785"><span>@inner</span><div lang="en">Nested specimen…</div></div></div></article></main>`);
   assert.equal(await page.locator("#batchPanel").isVisible(),false);
   await page.evaluate(()=>sessionStorage.removeItem("tabAccess"));
   assert.equal(single.supplied_tweet.parents[0].status_id,"800");
   assert.equal(single.supplied_tweet.quote.text,"Quoted specimen");
+  assert.equal(single.reprocess,true);
+  assert.equal(single.supplied_tweet.quote.status_id,"786");
+  assert.equal(single.supplied_tweet.nested_quotes[0].status_id,"785");
   assert.equal(single.snapshot,undefined);
   const singleNative=home.cli("--collection","biology","library","list").find(x=>x.metadata.source_url===singleUrl);
   assert.match(singleNative.metadata.title,/^Tweet by /);
   const singleText=fs.readFileSync(path.join(root,"home-library",singleNative.markdown_path),"utf8");
+  assert.ok(singleText.includes("/status/786)")&&singleText.includes("/status/785)"));
   assert.match(singleText,/Earlier parent[\s\S]*Single specimen[\s\S]*Quoting @writer[\s\S]*Quoted specimen/);
   tabUrl="https://x.com/example/status/802";
   fixture='<main data-testid="primaryColumn"><article data-testid="tweet"><div data-testid="User-Name"><span data-testid="icon-lock"></span></div>'+
    '<a href="/example/status/802"><time datetime="2025-01-01T00:00:00Z">now</time></a>'+
    '<div data-testid="tweetText">Batch specimen</div>'+
-   '<div role="link"><div data-testid="User-Name"><a href="/writer">Writer</a></div>'+
-   '<div dir="auto" lang="en">Batch quote</div></div></article>'+
+   '<div role="link" href="/writer/status/784"><div data-testid="User-Name"><a href="/writer">Writer</a></div>'+
+   '<div dir="auto" lang="en">Batch quote</div><span>@inner</span><a href="/inner/status/783">then</a><div lang="en">Nested batch…</div></div></article>'+
    '<article data-testid="tweet"><a href="/example/status/803"><time datetime="2025-01-02T00:00:00Z">later</time></a>'+
    '<div data-testid="tweetText">Batch continuation</div></article></main>';
   await article.goto(tabUrl);
@@ -832,6 +837,8 @@ serve(state, 0)
   await page.locator("#batchCounts").filter({hasText:"1 saved"}).waitFor({timeout:8000})
     .catch(async e=>{throw Error(await page.locator("#notice").innerText()+" "+await page.locator("#batchResults").innerText(),{cause:e});});
   assert.equal(biologyCaptures.at(-1).items[0].supplied_tweet.text,"Batch specimen");
+  assert.equal(biologyCaptures.at(-1).items[0].supplied_tweet.quote.status_id,"784");
+  assert.equal(biologyCaptures.at(-1).items[0].supplied_tweet.nested_quotes[0].status_id,"783");
   assert.equal(biologyCaptures.at(-1).items[0].snapshot,undefined);
   const native=home.cli("--collection","biology","library","list").find(x=>x.metadata.source_url===tabUrl);
   assert.ok(native);
@@ -876,7 +883,7 @@ serve(state, 0)
   await savedPostsView.goto(home.origin+"/#collection=biology&page=library-page");
   await savedPostsView.locator("#library-page .reader-heading select").selectOption("feed");
   for(const [focal,context] of [["Single root",["Only continuation"]],
-      ["Single specimen",["Earlier parent","Quoted specimen"]],["Batch specimen",["Batch quote","Batch continuation","New continuation"]]]){
+      ["Single specimen",["Earlier parent","Quoted specimen","@inner","Nested specimen…"]],["Batch specimen",["Batch quote","@inner","Nested batch…","Batch continuation","New continuation"]]]){
     const card=savedPostsView.locator("#library-results .library-card").filter({hasText:focal});
     await card.waitFor({timeout:8000});
     assert.equal(await card.locator("h3").first().innerText(),singleNative.metadata.title);

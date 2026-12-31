@@ -38,7 +38,12 @@ export type VisiblePost = {
     text:string;
     attachments:Array<{status_id:string; kind:'photo'|'video'|'gif'; url?:string; alt?:string}>;
 };
-export type ThreadPost = VisiblePost & {quote?:VisiblePost|{handle:string;text:string}};
+export type QuotePost = VisiblePost|{handle:string;text:string;status_id?:string};
+export type ThreadPost = VisiblePost & {quote?:QuotePost;nested_quotes?:QuotePost[]};
+export function needsQuoteChains(post:FocalPost){
+    return [...post.parents??[],post,...post.replies??[]].some(p=>
+        p.nested_quotes?.length || p.quote?.status_id && !('published_at' in p.quote));
+}
 export type FocalPost = ThreadPost & {
     privacy:'public'|'protected'|'uncertain';
     parents?:ThreadPost[]; replies?:ThreadPost[];
@@ -102,6 +107,7 @@ export type Capabilities = {
     captureLookup?: boolean;
     suppliedTweet?: boolean;
     suppliedTweetThread?: boolean;
+    suppliedTweetNestedQuotes?: boolean;
     version: 2;
     destinations: Destination[];
     limits: Bounds;
@@ -450,6 +456,7 @@ export function richCapabilities(v: unknown): Capabilities {
     const authentication = enumValue(o.authentication,['trusted','required'] as const);
     return { version: 2, destinations, limits, dashboardPath, installationId, principalId, authentication,
         captureTags: o.capture_tags === true, captureLookup: o.capture_lookup === true, suppliedTweet:o.supplied_tweet===true,
+        suppliedTweetNestedQuotes:o.supplied_tweet_nested_quotes===true,
         suppliedTweetThread:o.supplied_tweet_thread===true,
         youtubeMonitoring: o.youtube_monitoring === true && authentication === 'trusted',
         authorMonitoring: o.author_monitoring === true && authentication === 'trusted', tweetCaptions: o.tweet_captions === true,
@@ -525,6 +532,8 @@ export function envelope(input: unknown, caps: Capabilities, captureId: string, 
         sharesUserContext(handling))) fail('Restricted posts require an updated server and Save or Stage.');
     if(post && (post.parents||post.replies||post.quote) && !caps.suppliedTweetThread)
         fail('Update Docsrc to save visible X threads and quotes.');
+    if(post && needsQuoteChains(post) && !caps.suppliedTweetNestedQuotes)
+        fail('Update Docsrc to save X quote chains and their status IDs.');
     const hasSnapshot = !!obs.snapshot;
     if (!target.sensitivity.includes(sensitivity))
         fail('Sensitivity is not permitted.');

@@ -1,5 +1,5 @@
 import { monitorProfile } from './author-profile.js';
-import { captureLocator, recognize, xArticleId, utf8Cut, validateObservation, LIMITS, type Observation, type Target, type Mode, type Snapshot, type Bounds, type FocalPost, type ThreadPost } from './contracts.js';
+import { captureLocator, recognize, xArticleId, utf8Cut, validateObservation, LIMITS, type Observation, type Target, type Mode, type Snapshot, type Bounds, type FocalPost, type ThreadPost, type QuotePost } from './contracts.js';
 /* Self-contained function: Firefox serializes it into an isolated content world.
    No imports, network access, HTML serialization, cloned DOM, or remote libraries. */
 export function readPage(expectedUrl: string, mode: 'batch' | 'metadata' | 'selection' | 'page' | 'auto', profile: string, sourceId: string, limit: number, allowPrivate = true, restricted = false) {
@@ -150,14 +150,14 @@ export function readPage(expectedUrl: string, mode: 'batch' | 'metadata' | 'sele
     function own(post:Element,selector:string){
         return Array.from(post.querySelectorAll(selector)).filter(e=>owned(post,e)&&visible(e));
     }
-    function attachmentsFor(focal:Element,sourceId:string){
+    function attachmentsFor(focal:Element,sourceId:string,requireLink=false){
         const attachments:FocalPost['attachments']=[];
         for(const element of focal.querySelectorAll('[data-testid="tweetPhoto"],[data-testid="videoPlayer"],video')) {
             if(!owned(focal,element) || element.closest('[data-testid="UserAvatar-Container"]') ||
                element.parentElement?.closest('[data-testid="tweetPhoto"],[data-testid="videoPlayer"]') ||
                !element.parentElement || !visible(element.parentElement)) continue;
             const link=element.closest<HTMLAnchorElement>('a[href]');
-            if(link && statusId(link.href)!==sourceId) continue;
+            if(requireLink&&!link || link&&statusId(link.href)!==sourceId) continue;
             if(!(element instanceof HTMLVideoElement)&&!visible(element)) continue;
             const video=element instanceof HTMLVideoElement?element:element.querySelector('video');
             if(video || element.matches('[data-testid="videoPlayer"]') || element.querySelector('[data-testid="videoPlayer"]')){
@@ -173,48 +173,88 @@ export function readPage(expectedUrl: string, mode: 'batch' | 'metadata' | 'sele
         }
         return attachments;
     }
+    function before(a:Element,b:Element){
+        return !!(a.compareDocumentPosition(b)&Node.DOCUMENT_POSITION_FOLLOWING);
+    }
     function quoteBodies(card:Element){
-        const marked=own(card,'[data-testid="tweetText"]');
-        if(marked.length)return marked;
-        // Compact quote cards also use a language-tagged text block.
-        const candidates=own(card,'[lang][dir]').filter(el=>!el.closest('[data-testid="User-Name"],time')&&
-            !el.querySelector('[data-testid="User-Name"],time'));
+        const bylines=own(card,'[data-testid="User-Name"],time');
+        const candidates=own(card,'[data-testid="tweetText"],[lang],div[dir="auto"]').filter(el=>
+            !el.closest('[data-testid="User-Name"],time')&&!el.querySelector('[data-testid="User-Name"],time')&&
+            (el.matches('[data-testid="tweetText"],[lang]')||
+                !el.querySelector('[data-testid="tweetText"],[lang]')&&
+                bylines.some(header=>before(header,el))));
         return candidates.filter(el=>!candidates.some(other=>other!==el&&other.contains(el)));
     }
-    function readQuote(post:Element):ThreadPost['quote'] {
+    function quoteLink(value:string){
+        try{
+            const url=new URL(value,location.href);
+            if(url.protocol!=='https:'||!xHosts.includes(url.hostname)||url.username||url.password||url.port)return;
+            const match=url.pathname.match(/^\/(?:i\/web|([a-z0-9_]{1,15}))\/status\/(\d{1,25})(?:\/(?:photo|video)\/\d+)?\/?$/i);
+            if(match)return {handle:match[1]?.toLowerCase()==='i'?undefined:match[1],id:match[2]!};
+        }catch{ /* Non-URL card attribute. */ }
+    }
+    function readQuotes(post:Element,enclosingId:string){
+        const result:QuotePost[]=[];
         const cards=Array.from(post.querySelectorAll('[data-testid="quoteTweet"],[role="link"]:not(a),article[data-testid="tweet"]'))
             .filter(card=>visible(card)&&!card.closest('[data-testid="card.wrapper"],[data-testid="tweetText"]')&&
                 (quoteBodies(card).length||own(card,'[data-testid="tweetPhoto"],[data-testid="videoPlayer"]').length));
-        if(cards.length!==1)return;
-        const card=cards[0]!;
-        const texts=quoteBodies(card);
-        if(texts.length>1)return;
-        const text=texts[0]?walk(texts[0],true):'';
-        if(truncated)return;
-        const time=own(card,'time')[0] as HTMLTimeElement|undefined;
-        const link=time?.closest<HTMLAnchorElement>('a[href]');
-        const path=link&&xHosts.includes(link.hostname)&&link.protocol==='https:'&&!link.username&&!link.password&&!link.port
-            &&link.pathname.match(/^\/([a-z0-9_]{1,15})\/status\/(\d{1,25})\/?$/i);
-        const author=own(card,'[data-testid="User-Name"]')[0];
-        const handles=new Map<string,string>();
-        for(const el of own(card,'span,div[dir],a[href],[data-testid="User-Name"]')){
-            if(author&&!author.contains(el)||texts.some(body=>body.contains(el)||el.contains(body)))continue;
-            const label=el.textContent?.replace(/[\u200e\u200f\u2066-\u2069]/g,'').trim();
-            const name=label?.match(/^@([a-zA-Z0-9_]{1,15})$/)?.[1]||
-                (author&&el instanceof HTMLAnchorElement&&el.origin===location.origin
-                    ?el.pathname.match(/^\/([a-zA-Z0-9_]{1,15})\/?$/)?.[1]:undefined);
-            if(name)handles.set(name.toLowerCase(),name);
+        let parent=post;
+        let latest=BigInt(enclosingId);
+        // Only descend an unambiguous branch. Sibling cards need not quote one another.
+        while(result.length<12){
+            const children=cards.filter(c=>c!==parent&&parent.contains(c));
+            const card=children[0];
+            if(!card||!children.every(c=>card.contains(c)))break;
+            const bodies=quoteBodies(card);
+            const metadata=own(card,'span,div[dir],time,[href],[data-href],[data-url],[data-testid="User-Name"]')
+                .filter(el=>!bodies.some(body=>body.contains(el)));
+            // Compact nested posts can share a single clickable wrapper.
+            for(let i=0;i<Math.max(1,bodies.length)&&result.length<12;i++){
+                const body=bodies[i],previous=bodies[i-1];
+                const segment=metadata.filter(el=>(!previous||before(previous,el))&&(!body||before(el,body)));
+                const handles=new Map<string,string>();
+                for(const el of segment){
+                    if(body&&el.contains(body))continue;
+                    const label=el.textContent?.replace(/[\u200e\u200f\u2066-\u2069]/g,'').trim();
+                    const name=label?.match(/^@([a-zA-Z0-9_]{1,15})$/)?.[1]||
+                        (el instanceof HTMLAnchorElement&&el.closest('[data-testid="User-Name"]')&&el.origin===location.origin
+                            ?el.pathname.match(/^\/([a-zA-Z0-9_]{1,15})\/?$/)?.[1]:undefined);
+                    if(name)handles.set(name.toLowerCase(),name);
+                }
+                const links=i===0?[card,...segment]:segment;
+                const wrapper=card.parentElement?.closest('a[href]');
+                if(!i&&wrapper&&parent.contains(wrapper))links.push(wrapper);
+                if(body&&bodies.length===1)links.push(...metadata.filter(el=>before(body,el)));
+                const ids=new Set<string>();
+                const authors=new Map<string,string>();
+                for(const el of links)for(const key of ['href','data-href','data-url']){
+                    const value=el.getAttribute(key);
+                    const link=value&&quoteLink(value);
+                    if(!link)continue;
+                    ids.add(link.id);
+                    if(link.handle)authors.set(link.handle.toLowerCase(),link.handle);
+                }
+                const handle=handles.size===1?[...handles.values()][0]:!handles.size&&authors.size===1?[...authors.values()][0]:undefined;
+                if(!handle||handle.toLowerCase()==='i')return result;
+                const id=ids.size===1&&(!authors.size||authors.size===1&&authors.has(handle.toLowerCase()))?[...ids][0]:undefined;
+                const status_id=id&&BigInt(id)<latest?id:undefined;
+                if(status_id)latest=BigInt(status_id);
+                const text=body?walk(body,true):'';
+                if(truncated)return result;
+                const time=segment.find(el=>el instanceof HTMLTimeElement) as HTMLTimeElement|undefined;
+                if(status_id&&time?.dateTime&&Number.isFinite(Date.parse(time.dateTime))&&/(Z|[+-]\d\d:\d\d)$/.test(time.dateTime)){
+                    const attachments=attachmentsFor(card,status_id,bodies.length>1);
+                    if(attachments.length<=4&&(text||attachments.length)){
+                        result.push({status_id,handle,text,published_at:time.dateTime,attachments});
+                        continue;
+                    }
+                }
+                if(!text)return result;
+                result.push({handle,text,...(status_id?{status_id}:{})});
+            }
+            parent=card;
         }
-        const handle=path?path[1]:handles.size===1?[...handles.values()][0]:undefined;
-        if(!handle||handle.toLowerCase()==='i')return;
-        if(path&&time?.dateTime&&Number.isFinite(Date.parse(time.dateTime))&&/(Z|[+-]\d\d:\d\d)$/.test(time.dateTime)){
-            const status_id=path[2]!;
-            const attachments=attachmentsFor(card,status_id);
-            if(attachments.length<=4&&(text||attachments.length))
-                return {status_id,handle,text,published_at:time.dateTime,attachments};
-        }
-        // A role=link quote may expose only a byline. Never invent a status ID.
-        if(text)return {handle,text};
+        return result;
     }
     function readPost(focal:Element,postLink:HTMLAnchorElement,sourceId:string):ThreadPost|{error:string}{
         const byline=postLink.pathname.match(/^\/([A-Za-z0-9_]{1,15})\/status\/\d{1,25}\/?$/)?.[1];
@@ -232,8 +272,8 @@ export function readPage(expectedUrl: string, mode: 'batch' | 'metadata' | 'sele
         if(texts.length>1)return {error:'Ambiguous text. Open the individual post and retry.'};
         const text=texts[0]?walk(texts[0],true):'';
         if(truncated||!text&&!attachments.length)return {error:'Post changed, empty or truncated. Open and expand it, then retry.'};
-        const quote=readQuote(focal);
-        return {status_id:sourceId,handle:byline,display_name,published_at:published,text,attachments,...(quote?{quote}:{})};
+        const [quote,...nested_quotes]=readQuotes(focal,sourceId);
+        return {status_id:sourceId,handle:byline,display_name,published_at:published,text,attachments,...(quote?{quote}:{}),...(nested_quotes.length?{nested_quotes}:{})};
     }
     function replyTargets(post:Element){
         // Reply bylines link to profiles outside the author, body and quote.

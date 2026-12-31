@@ -237,5 +237,21 @@ with sync_playwright() as pw:
     assert not with_quote(compact.replace('role="link"','data-testid="card.wrapper"')).get('quote')
     assert not with_quote(compact.replace('@writer','Writer')).get('quote')
     count+=4
+    inner=compact.replace('role="link"', 'role="link" data-href="/i/web/status/21"')
+    outer='<div role="link" href="/outer/status/32?s=20"><span>@outer</span><div data-testid="tweetText">Outer…</div>'
+    for child in (inner,compact.replace('role="link"','').replace('yesterday</time>', 'yesterday</time><a href="/writer/status/21">source</a>')):
+        chain=with_quote(outer+child+'</div>')
+        assert chain['quote']==dict(handle='outer',status_id='32',text='Outer…'),chain
+        assert chain['nested_quotes'][0]['status_id']=='21' and chain['nested_quotes'][0]['text']=='Compact quote @mentioned'
+    assert not with_quote(compact+compact).get('quote')
+    for href in ('https://other.invalid/writer/status/21','/wrong/status/21','/writer/status/99'):
+        assert 'status_id' not in with_quote(compact.replace('role="link"',f'role="link" href="{href}"'))['quote']
+    assert 'status_id' not in with_quote(compact.replace('Compact quote','<a href="/writer/status/21">Mention</a>'))['quote']
+    wrapped='<a href="/writer/status/21/photo/1">'+compact.replace(' lang="en"','')+'</a>'
+    assert with_quote(wrapped)['quote']['status_id']=='21'
+    assert 'status_id' not in with_quote(compact.replace('role="link"','role="link" data-href="/writer/status/21" data-url="/writer/status/22"'))['quote']
+    chain=with_quote(outer+compact+'</div>')
+    assert 'status_id' not in chain['nested_quotes'][0]
+    count+=10
     browser.close()
 print(f'{count} offline DOM fixture checks passed in Chromium (not Firefox).')

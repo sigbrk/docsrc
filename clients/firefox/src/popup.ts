@@ -656,7 +656,7 @@ async function submitCapture(handling:Handling) {
             handling, observation: obs, tweetMedia:restrictedPost(requestedMode)?undefined:tweetMedia, bookmarkOnSave: bookmarkOnSave || undefined,
             tweetCaptionLanguage: captionLanguage || undefined, largeMediaOverride,
         },caps,requestedMode);
-        if(suppliedTweet)Object.assign(draft,{suppliedTweet,downloadAttachments:tweetMedia==='all'});
+        if(suppliedTweet)Object.assign(draft,{suppliedTweet,reprocess:handling==='retain',downloadAttachments:tweetMedia==='all'});
         if (hasArticleImages(draft,caps)) {
             localCapture.message='Collecting X Article images in Firefox…';
             renderProgress();

@@ -1,5 +1,5 @@
 import { LOOKUP_WAIT_MS } from './api.js';
-import { fail, LIMITS, locator, recognize, X_HOSTS, type FocalPost } from './contracts.js';
+import { fail, LIMITS, locator, recognize, X_HOSTS, type FocalPost, type QuotePost } from './contracts.js';
 import { readPage } from './extraction.js';
 import type { PopupRoute } from './ui.js';
 
@@ -77,7 +77,7 @@ export async function unchanged(tab:PostTab) {
 
 export function observedMedia(post:FocalPost){
     return [...post.parents??[],post,...post.replies??[]].flatMap(p=>
-        [...p.attachments,...(p.quote&&'attachments' in p.quote?p.quote.attachments:[])]);
+        [p,p.quote,...p.nested_quotes??[]].flatMap((q:QuotePost|undefined)=>q&&'attachments' in q?q.attachments:[]));
 }
 
 export function postIdentity(post:FocalPost){
