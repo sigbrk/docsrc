@@ -1,6 +1,7 @@
 """Offline maintenance against isolated, native X captures."""
 from dataclasses import replace
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -59,6 +60,22 @@ class CleanupTest(unittest.TestCase):
                                  "--all-collections", *args], capture_output=True, text=True)
         self.assertEqual(result.returncode, 0 if success else 1, result.stderr)
         return result.stdout if success else result.stderr
+
+    def test_missing_default_points_to_server_state_and_explicit_path_wins(self):
+        wrong=self.state.parent/"empty directory"
+        with patch.dict(os.environ,{"DOCSRC_INSTALLATION":str(wrong)}):
+            for mode in ("--dry-run","--apply"):
+                result=subprocess.run([sys.executable,str(SCRIPT),"--all-collections",mode],
+                                      capture_output=True,text=True)
+                self.assertEqual(result.returncode,1)
+                for clue in (str(wrong),"State directory","--installation","registry.sqlite3"):
+                    self.assertIn(clue,result.stderr)
+                self.assertNotIn("doc init",result.stderr)
+                if mode=="--dry-run":
+                    self.assertFalse(wrong.exists())
+                    wrong.mkdir(mode=0o700)
+            self.assertFalse(list(wrong.iterdir()))
+            self.assertIn("Total: 2 matching",self.command("--dry-run"))
 
     def test_resume_interrupted_publication(self):
         from importlib.util import module_from_spec, spec_from_file_location

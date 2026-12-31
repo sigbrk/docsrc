@@ -20,6 +20,11 @@ from .schema import SCHEMA, SCHEMA_VERSION
 from .manual_media import installation_media
 
 
+class InstallationNotInitialized(CoreError):
+    def __init__(self):
+        super().__init__("installation is not initialized; run doc init")
+
+
 class RegistryVersionMismatch(CoreError):
     """Safe for service logs. Only include schema numbers and fixed guidance."""
 
@@ -90,7 +95,7 @@ def connect(state: Path, *, create: bool = False) -> sqlite3.Connection:
         if not stat.S_ISREG(path.lstat().st_mode):
             raise IntegrityError("registry is not a regular file")
     except FileNotFoundError as exc:
-        raise CoreError("installation is not initialized; run doc init") from exc
+        raise InstallationNotInitialized() from exc
     db = sqlite3.connect(path, timeout=5)
     db.row_factory = sqlite3.Row
     try:
@@ -233,7 +238,7 @@ def _check_cleanup(state: Path) -> None:
 def open_installation(state: Path, *, resume_x_cleanup: bool = False) -> Iterator[tuple[Installation, sqlite3.Connection]]:
     state = normalized_root(state)
     if not state.is_dir():
-        raise CoreError("installation is not initialized; run doc init")
+        raise InstallationNotInitialized()
     with writer_lock(state):
         if not resume_x_cleanup:
             _check_cleanup(state)
@@ -241,7 +246,7 @@ def open_installation(state: Path, *, resume_x_cleanup: bool = False) -> Iterato
         try:
             row = db.execute("SELECT id, library, bound FROM installation WHERE singleton=1").fetchone()
             if row is None or not row["bound"]:
-                raise CoreError("installation is not initialized; run doc init")
+                raise InstallationNotInitialized()
             installation = Installation(row["id"], state, Path(row["library"]))
             installation.verify_binding()
             with installation_media(state):
@@ -280,7 +285,7 @@ def open_read_snapshot(state: Path) -> Iterator[tuple[Installation, sqlite3.Conn
             raise RegistryVersionMismatch(version)
         row=db.execute("SELECT id,library,bound FROM installation WHERE singleton=1").fetchone()
         if row is None or not row["bound"]:
-            raise CoreError("installation is not initialized; run doc init")
+            raise InstallationNotInitialized()
         installation=Installation(row["id"],state,Path(row["library"]))
         installation.verify_binding()
         with installation_media(state):

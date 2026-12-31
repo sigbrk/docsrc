@@ -23,7 +23,8 @@ from docsrc.core import author_views, delivery, semantic_sections
 from docsrc.core.collections import collection_names, list_collections, local_collection_actor
 from docsrc.core.commands import CoreError
 from docsrc.core.filesystem import verify, fsync_dir, read_regular
-from docsrc.core.installation import default_state, open_installation, X_CLEANUP_JOURNAL
+from docsrc.core.installation import (InstallationNotInitialized, X_CLEANUP_JOURNAL,
+                                      default_state, normalized_root, open_installation)
 from docsrc.core.library import Library, revision_fingerprint
 from docsrc.core.links import resolve_asset_links
 from docsrc.core.manual_media import configured
@@ -357,6 +358,10 @@ def finish(lib, path, concurrency):
 
 
 def run(state: Path, apply: bool, concurrency: int = 4) -> None:
+    state = normalized_root(state)
+    # Avoid creating instance.lock in an unrelated directory during discovery.
+    if not (state / "registry.sqlite3").exists():
+        raise InstallationNotInitialized()
     with open_installation(state,resume_x_cleanup=apply) as (installation,db):
         lib=Library(installation,db)
         path=installation.state/X_CLEANUP_JOURNAL
@@ -398,7 +403,7 @@ def run(state: Path, apply: bool, concurrency: int = 4) -> None:
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument("--installation", type=Path, default=default_state(), help="Same state directory as doc")
+    parser.add_argument("--installation", type=Path, default=default_state(), help="Server state directory containing registry.sqlite3 (default %(default)s)")
     parser.add_argument("--all-collections", action="store_true", required=True, help="Scan every collection")
     parser.add_argument("--workers", type=int, choices=range(1,17), default=4, metavar="1-16",
                         help="Concurrent Markdown file writes (default 4)")
@@ -408,5 +413,10 @@ if __name__ == "__main__":
     args = parser.parse_args()
     try:
         run(args.installation, args.apply, args.workers)
+    except InstallationNotInitialized:
+        parser.exit(1, f"Docsrc: No initialized installation at {args.installation.expanduser().absolute()}. "
+                    "In Settings → Credentials → Installation → Paths and installation ID, copy State directory. "
+                    "Stop the server and rerun as the service user with --installation pointing to that directory "
+                    "(contains registry.sqlite3). The Library path is separate.\n")
     except (CoreError, OSError, ValueError, sqlite3.Error) as error:
         parser.exit(1, f"Docsrc: {error}\n")
