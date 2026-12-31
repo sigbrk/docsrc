@@ -163,5 +163,29 @@ with sync_playwright() as pw:
     expect(page.locator('#notice')).to_have_text('Capture submitted.')
     expect(page.locator('#note')).to_have_value('')
     assert messages[-1]=='submit',messages
+    # Exercise the compiled scope resolver and popup with a sidebar selection
+    # that excludes the active (and only natively highlighted) post.
+    page.evaluate("""async ([batchUrl,popupUrl])=>{
+        const {scopes}=await import(batchUrl);
+        const {setupBatch}=await import(popupUrl);
+        const tabs=[1,2,3].map(id=>({id,windowId:8,url:'https://x.com/test/status/'+id}));
+        browser.permissions={contains:async()=>true};
+        browser.tabs={query:async q=>q.active||q.highlighted?[tabs[0]]:tabs};
+        browser.runtime.sendMessage=async (m,request)=>{
+            if(request)return {version:1,tabIds:[2,3]};
+            if(m.type==='batchStatus')return {ok:true,value:{}};
+            const {selected,all}=await scopes(undefined,m.selected!==false);
+            if(m.type==='batchCounts')return {ok:true,value:{selected:selected.length,all:all.length}};
+            if(m.type==='batchPreview')return {ok:true,value:{activeTab:1,rows:(m.selected?selected:all)
+                .map(tab=>({tabs:[tab],binding:'fixture',label:'Fixture',attachments:[],supported:true}))}};
+        };
+        await setupBatch(true,()=>{});
+    }""", [module_url('batch.js'),module_url('batch-popup.js')])
+    expect(page.locator('#batchSelected')).to_have_text('Selected posts (2)')
+    expect(page.locator('#batchAll')).to_have_text('All X posts in this window (3)')
+    expect(page.locator('#batchRows label')).to_have_text(['Post 2','Post 3'])
+    expect(page.locator('#batchReview')).to_be_visible()
+    page.locator('#batchAll').click()
+    expect(page.locator('#batchRows label')).to_have_text(['Post 1','Post 2','Post 3'])
     browser.close()
 print('Offline popup fixture passed: bookmark placement, progress ladder, preserved draft and receipt refresh (Chromium).')

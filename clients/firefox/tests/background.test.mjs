@@ -661,6 +661,35 @@ test('Batch scopes exclude private tabs and profiles, keep duplicate association
  } finally {browser.tabs.query=query;}
 });
 
+test('Arcbery selection is window scoped, optional and independent of native highlights',async t=>{
+ const {scopes}=await import('../dist/js/batch.js');
+ const {query}=browser.tabs,{sendMessage}=browser.runtime;
+ t.after(()=>{browser.tabs.query=query;browser.runtime.sendMessage=sendMessage;});
+ const tabs=[1,2,3,4,5,6].map(id=>({id,windowId:id===5?9:8,incognito:id===6,
+   url:'https://x.com/author'+(id===4?'':'/status/'+id),cookieStoreId:'store-'+id}));
+ browser.tabs.query=async q=>q.active?[tabs[0]]:q.highlighted?tabs.slice(0,2):tabs;
+ let request;
+ browser.runtime.sendMessage=async (...args)=>{request=args;return {version:1,tabIds:[3,2,4]};};
+ const result=await scopes();
+ assert.deepEqual(request,['workspace-preview-dev@local.invalid',{action:'getTabSelection',version:1,windowId:8}]);
+ assert.deepEqual(result.selected.map(t=>t.store),['store-2','store-3']);
+ assert.deepEqual(result.all.map(t=>t.id),[1,2,3]);
+ request=undefined;
+ assert.deepEqual((await scopes(undefined,false)).all,result.all);
+ assert.equal(request,undefined);
+ browser.runtime.sendMessage=async()=>({version:1,tabIds:[3,4]});
+ assert.deepEqual(await msg('batchCounts'),{selected:1,all:3});
+ const invalid=[[],[3],[3,3],[3,'2'],[3,5],[3,6],[3,99]].map(tabIds=>({version:1,tabIds}));
+ for(const reply of [undefined,{version:2,tabIds:[2,3]},...invalid]){
+   browser.runtime.sendMessage=async()=>reply;
+   assert.deepEqual((await scopes()).selected.map(t=>t.id),[1,2]);
+ }
+ for(const unavailable of [async()=>{throw Error('missing');},()=>new Promise(()=>{})]){
+   browser.runtime.sendMessage=unavailable;
+   assert.deepEqual((await scopes()).selected.map(t=>t.id),[1,2]);
+ }
+});
+
 test('Batch preserves container bindings, deduplicates, reconciles a lost reply and closes only matching saves',async t=>{
  await clean();
  const m=await fixture(t,{trusted:true,collections:['biology','finance']});

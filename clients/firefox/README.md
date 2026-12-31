@@ -85,6 +85,10 @@ Run `npm run lint` and `npm test` to verify the build. Tests cover current proto
 
 ## Save several X posts
 
+With Arcbery 0.59 or later, select multiple open tabs in its sidebar and open Docsrc on an individual X post in the same window. After X tab access is enabled, **Selected posts** automatically uses the Arcbery selection, even when the active tab is outside it. Only eligible posts count. Two or more eligible posts open the review automatically. Check the preview before confirming.
+
+If Arcbery is absent, closed, slow to respond or has fewer than two selected live tabs, Docsrc uses native Firefox highlights. There is no setup step or additional permission. **All X posts in this window** always uses the whole window. Changing the sidebar selection after preview does not change that preview. Refresh it to read the new selection.
+
 Open individual posts in normal Firefox tabs. On a post, open Docsrc and choose **Enable X tab access**. Firefox asks only for the supported HTTPS X and Twitter sites. Declining leaves single-tab capture available. With several highlighted posts the popup opens **Selected posts** automatically. Otherwise it starts on the single capture. **All X posts in this window** excludes profiles, feeds, private windows and other sites.
 
 Review the author, excerpt, attachment list, history and destination for each row. Open discarded tabs, expand shortened text and use **Retry preview**. A missing lock leaves privacy uncertain. Check **I confirm this post is public** only when public retrieval is appropriate. This enables the normal thread, quote, media and caption path. Protected and unconfirmed posts use only the observed focal post. Update the server if it lacks supplied tweet support. Public capture still works on compatible older servers, but an unverified result cannot close a tab.

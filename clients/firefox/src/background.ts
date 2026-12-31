@@ -753,7 +753,7 @@ async function verifyMembers(row:BatchRow){
 }
 
 async function previewBatch(selected:boolean,route?:PopupRoute):Promise<Preview>{
-    const tabs=(await scopes(route))[selected?'selected':'all'];
+    const tabs=(await scopes(route,selected))[selected?'selected':'all'];
     const rows:BatchRow[]=[];
     for(const tab of tabs){
         const row:BatchRow={tabs:[tab],route:{},binding:'',profile:'',label:'',excerpt:'',attachments:[],saved:false,supported:false};

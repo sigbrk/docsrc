@@ -46,6 +46,7 @@ declare const browser: {
         getManifest(): {version: string};
         getURL(path: string): string;
         sendMessage(message: unknown): Promise<unknown>;
+        sendMessage(extensionId: string, message: unknown): Promise<unknown>;
         openOptionsPage(): Promise<void>;
         onMessage: {
             addListener(fn: (message: unknown, sender: Sender) => Promise<unknown> | undefined): void;

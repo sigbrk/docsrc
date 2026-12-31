@@ -30,6 +30,8 @@ Tag autocomplete reads only tag names from the pinned collection, on demand when
 
 ## Optional X tab access
 
+When checking batch counts or previewing selected posts with X tab access, Docsrc sends a local selection request to Arcbery with the protocol version and originating window ID. The reply contains tab IDs. Docsrc checks them against Firefox's current tabs and applies its existing post filters. No URLs, credentials or capture data are sent to Arcbery. Docsrc does not subscribe to selection changes.
+
 The toolbar requests HTTPS access to x.com, www.x.com, twitter.com, www.twitter.com and mobile.twitter.com on a click. A batch preview reads matching tabs in the originating window and checks canonical post URLs against their configured Docsrc destinations. The preview is held in session storage. Confirmation sends one request per status and destination. Public retrieval requires an explicit public choice for each uncertain post. Restricted observations contain the matched permalink, author, time, visible text, privacy evidence and ordered attachment descriptions. They contain no browser credentials, page HTML, timeline or uploaded media. Enabling media authorizes the server to contact pbs.twimg.com and video.twimg.com for these attachments. X can observe those requests.
 
 The latest batch persists locally, independently of recent receipts. It includes tab IDs, URLs, container and destination bindings, observation digests, choices, progress and diagnostics. Notes and tags are retained while retries may need them. Starting the next batch replaces this record. Pending bodies remain in the ordinary outbox. Browser restart invalidates the tab session used for new extraction and tab closing.
