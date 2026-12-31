@@ -326,7 +326,7 @@ serve(state, 0)
    .map(id=>document.getElementById(id).getBoundingClientRect().top));
   assert.equal(positions[0]<60,true);
   assert.deepEqual(positions,[...positions].sort((a,b)=>a-b));
-  assert.equal(await page.locator("select, details:not(#captureAssessment, #batchOptions), #captureActions input").count(),0);
+  assert.equal(await page.locator("select, details:not(#captureAssessment), #captureActions input").count(),0);
   assert.equal(await page.locator("#batchOptions").isVisible(),false);
   const bookmarkOnSave=page.getByRole("checkbox",{name:"Bookmark when saved",exact:true});
   assert.equal(await page.locator("#annotations").getByRole("checkbox",{name:"Bookmark when saved",exact:true}).count(),1);
@@ -822,12 +822,11 @@ serve(state, 0)
   assert.equal(await page.locator("#batchAll").isVisible(),false);
   await page.evaluate(()=>{browser.permissions.request=async()=>true;});
   await page.locator("#enableBatch").click();
-  await page.locator("#batchReview").waitFor();
-  assert.equal(await page.locator("#batchScopes,#batchSelected,#batchAll").count(),0);
-  await page.locator("#batchRows").filter({hasText:"Batch specimen"}).waitFor({state:"attached"});
-  assert.match(await page.locator("#batchRows").textContent(),/protected.*2 tabs/);
-  assert.equal(await page.locator("#batchOptions").evaluate(el=>el.open),false);
-  assert.equal(await page.locator("#batchReview input[type=checkbox]").count(),0);
+  const saveBatch=page.getByRole("button",{name:"Save 1 post",exact:true});
+  await saveBatch.waitFor();
+  assert.equal(await page.locator("#batchScopes,#batchSelected,#batchAll,#batchReview,#batchOptions,#batchReprocess,#batchSingle,#batchRefresh").count(),0);
+  assert.equal(await page.locator("#batchPanel,#batchRows").filter({visible:true}).count(),0);
+  assert.equal(session.data.tweetPreview.rows[0].tabs.length,2);
   await page.locator("#tags").fill("synthetic");
   await page.getByRole("button",{name:"Save 1 post",exact:true}).click();
   await page.locator("#batchCounts").filter({hasText:"1 saved"}).waitFor({timeout:8000})
@@ -838,11 +837,46 @@ serve(state, 0)
   assert.ok(native);
   assert.equal(native.metadata.title,singleNative.metadata.title);
   assert.match(fs.readFileSync(path.join(root,"home-library",native.markdown_path),"utf8"),/Batch specimen[\s\S]*Quoting @writer[\s\S]*Batch quote[\s\S]*Batch continuation/);
+  // Saving the same two tabs again without changes rechecks the post
+  // without creating another document or version.
+  const priorCapture=biologyCaptures.at(-1).capture_id;
+  await page.locator("#batchDismiss").click();
+  await page.evaluate(()=>sessionStorage.setItem("tabAccess","yes"));
+  await page.reload();
+  await saveBatch.click({timeout:8000});
+  await page.locator("#batchCounts").filter({hasText:"1 unchanged"}).waitFor({timeout:8000})
+    .catch(async e=>{throw Error(await page.locator("#notice").innerText()+" "+await page.locator("#batchResults").innerText(),{cause:e});});
+  assert.notEqual(biologyCaptures.at(-1).capture_id,priorCapture);
+  assert.equal(biologyCaptures.at(-1).items[0].reprocess,true);
+  assert.equal(home.cli("--collection","biology","library","versions",native.source_id).length,1);
+  await page.locator("#batchDismiss").click();
+  // A subsequent save with more context creates a revision on that document.
+  fixture=fixture.replace("</main>",'<article data-testid="tweet"><a href="/example/status/804">'+
+    '<time datetime="2025-01-03T00:00:00Z">later</time></a><div data-testid="tweetText">New continuation</div></article></main>');
+  await article.reload();
+  await page.reload();
+  await saveBatch.waitFor({timeout:8000});
+  assert.equal(await saveBatch.isEnabled(),true);
+  assert.equal(session.data.tweetPreview.rows[0].saved,true);
+  assert.equal(await page.locator("#batchPanel").isVisible(),false);
+  assert.equal(await page.locator("#batchRows").isVisible(),false);
+  await saveBatch.click();
+  await page.locator("#batchCounts").filter({hasText:"1 saved"}).waitFor({timeout:8000})
+    .catch(async e=>{throw Error(await page.locator("#notice").innerText()+" "+await page.locator("#batchResults").innerText(),{cause:e});});
+  await page.evaluate(()=>sessionStorage.removeItem("tabAccess"));
+  assert.notEqual(biologyCaptures.at(-1).capture_id,priorCapture);
+  assert.equal(biologyCaptures.at(-1).items[0].reprocess,true);
+  const matching=home.cli("--collection","biology","library","list").filter(x=>x.metadata.source_url===tabUrl);
+  assert.deepEqual(matching.map(x=>x.source_id),[native.source_id]);
+  const versions=home.cli("--collection","biology","library","versions",native.source_id);
+  assert.equal(versions.length,2);
+  assert.ok(versions.some(v=>!v.is_current&&v.version_id===native.version_id));
+  assert.ok(versions.some(v=>v.is_current&&v.version_id===matching[0].version_id));
   const savedPostsView=await browser.newPage({viewport:{width:1280,height:900}});
   await savedPostsView.goto(home.origin+"/#collection=biology&page=library-page");
   await savedPostsView.locator("#library-page .reader-heading select").selectOption("feed");
   for(const [focal,context] of [["Single root",["Only continuation"]],
-      ["Single specimen",["Earlier parent","Quoted specimen"]],["Batch specimen",["Batch quote","Batch continuation"]]]){
+      ["Single specimen",["Earlier parent","Quoted specimen"]],["Batch specimen",["Batch quote","Batch continuation","New continuation"]]]){
     const card=savedPostsView.locator("#library-results .library-card").filter({hasText:focal});
     await card.waitFor({timeout:8000});
     assert.equal(await card.locator("h3").first().innerText(),singleNative.metadata.title);

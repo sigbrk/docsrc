@@ -187,42 +187,17 @@ with sync_playwright() as pw:
             if(m.type==='batchPreview')return {ok:true,value:{id:'preview',activeTab:1,rows:(m.selected?selected:all)
                 .map(tab=>({tabs:[tab],binding:window.mixed&&tab.id===3?'other':'fixture',
                     label:window.mixed&&tab.id===3?'Other':'Fixture',attachments:[],supported:true,
-                    saved:tab.id===1,privacy:tab.id===3?'protected':tab.id===2?'public':'uncertain'}))}};
+                    saved:true,privacy:tab.id===3?'protected':tab.id===2?'public':'uncertain'}))}};
         };
         await setupBatch(true,()=>document.querySelector('#tweetMedia').dispatchEvent(new Event('input')));
     }""", [module_url('batch.js'),module_url('batch-popup.js')])
     expect(page.locator('#batchScopes,#batchSelected,#batchAll')).to_have_count(0)
-    expect(page.locator('#include0')).to_have_text('Remove')
-    expect(page.locator('#include1')).to_have_text('Remove')
     expect(page.locator('#submit')).to_have_text('Save 2 posts')
-    expect(page.locator('#batchReview input[type=checkbox]')).to_have_count(0)
-    expect(page.locator('#batchRows')).not_to_contain_text('I confirm')
-    expect(page.locator('#batchReview')).to_be_visible()
-    page.evaluate('window.selection=[1,2,3]')
-    page.locator('#batchRefresh').click()
-    expect(page.locator('#include2')).to_be_attached()
-    expect(page.locator('#submit')).to_have_text('Save 2 posts')
-    page.locator('#batchReview summary').click()
-    page.locator('#batchReprocess').click()
-    expect(page.locator('#submit')).to_have_text('Save 3 posts')
-    page.locator('#include1').click()
-    page.locator('#include2').click()
-    expect(page.locator('#stageSubmit')).to_have_text('Stage 1 post')
-    page.locator('#include0').click()
-    expect(page.locator('#submit')).to_be_disabled()
-    page.evaluate('window.mixed=true;window.selection=[2,3]')
-    page.locator('#batchRefresh').click()
-    expect(page.locator('#batchRows h3')).to_have_text(['Fixture','Other'])
-    expect(page.locator('#include0')).to_be_visible()
-    expect(page.locator('#include0')).to_have_text('Include')
-    expect(page.locator('#include1')).to_have_text('Include')
-    expect(page.locator('#submit')).to_be_disabled()
-    page.locator('#include1').click()
-    expect(page.locator('#submit')).to_have_text('Save 1 post')
     expect(page.locator('#submit')).to_be_enabled()
-    page.evaluate('window.mixed=false')
-    page.locator('#batchRefresh').click()
-    expect(page.locator('#submit')).to_have_text('Save 2 posts')
+    expect(page.locator('#stageSubmit')).to_be_disabled()
+    expect(page.locator('#batchPanel')).to_be_hidden()
+    expect(page.locator('#batchReview,#batchReprocess,#batchRefresh,#batchSingle')).to_have_count(0)
+    expect(page.locator('#batchRows')).to_be_hidden()
     page.locator('#submit').click()
     page.wait_for_function('!!window.submission')
     assert page.evaluate('submission.included')==[True,True]
@@ -234,5 +209,17 @@ with sync_playwright() as pw:
     expect(page.locator('#batchProgress')).to_be_hidden()
     assert page.evaluate('window.dismissed')=='preview'
     expect(page.locator('#batchPanel')).to_be_hidden()
+    # A selection spanning different configured destinations still needs
+    # an explicit choice if the active tab is outside the selection.
+    page.evaluate("""async url=>{
+        window.mixed=true;
+        const {setupBatch}=await import(url);
+        await setupBatch(true,()=>document.querySelector('#tweetMedia').dispatchEvent(new Event('input')));
+    }""",module_url('batch-popup.js'))
+    expect(page.locator('#batchRows h3')).to_have_text(['Fixture','Other'])
+    expect(page.locator('#submit')).to_be_disabled()
+    page.locator('#include1').click()
+    expect(page.locator('#submit')).to_have_text('Save 1 post')
+    expect(page.locator('#submit')).to_be_enabled()
     browser.close()
 print('Offline popup fixture passed: bookmark placement, progress ladder, preserved draft and receipt refresh (Chromium).')

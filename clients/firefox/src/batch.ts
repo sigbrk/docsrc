@@ -13,7 +13,7 @@ export type BatchRow={
 export type Preview={id:string; activeTab?:number; rows:BatchRow[]};
 export type Work=BatchRow & {
     public:boolean; retryMedia?:boolean; key?:string; message?:string;
-    state:'queued'|'working'|'pending'|'failed'|'partial'|'saved'|'staged'|'skipped'|'unverified';
+    state:'queued'|'working'|'pending'|'failed'|'partial'|'saved'|'staged'|'unchanged'|'skipped'|'unverified';
 };
 export type Batch={id:string; rows:Work[]; options:{handling:'retain'|'stage';tags:string[];note:string;
     media:boolean; captions:string; large:boolean; bookmark:boolean; reprocess:boolean}};

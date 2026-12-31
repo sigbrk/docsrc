@@ -6,23 +6,25 @@ let resultId:string|undefined;
 let progressRevision=0;
 let preview:Preview|undefined;
 let included:boolean[]=[];
-let reprocess=false;
 let timer:number|undefined;
 let revision=0;
 export const reviewing=()=>!!preview;
 
+function selection(handling:'retain'|'stage'){
+    return preview!.rows.map((row,i)=>!!included[i]&&(handling==='retain'||!row.saved));
+}
+
 export function updateBatchActions(){
     if(!preview)return;
-    const count=preview.rows.filter((row,i)=>included[i]&&(!row.saved||reprocess)).length;
-    const posts=count+(count===1?' post':' posts');
-    text('submit','Save '+posts);
-    text('stageSubmit','Stage '+posts);
-    $('submit').classList.add('primary');
-    $('stageSubmit').title='';
-    if(!count){
-        $<HTMLButtonElement>('submit').disabled=true;
-        $<HTMLButtonElement>('stageSubmit').disabled=true;
+    for(const handling of ['retain','stage'] as const){
+        const save=handling==='retain';
+        const button=$<HTMLButtonElement>(save?'submit':'stageSubmit');
+        const count=selection(handling).filter(Boolean).length;
+        button.textContent=(save?'Save ':'Stage ')+count+(count===1?' post':' posts');
+        if(!count)button.disabled=true;
+        if(!save)button.title=!count&&included.some(Boolean)?'Already saved posts cannot be staged.':'';
     }
+    $('submit').classList.add('primary');
 }
 
 function dismiss(){
@@ -30,15 +32,15 @@ function dismiss(){
     $('captureActions').inert=false;
     preview=undefined;
     hide('batchPanel',true);
-    hide('batchReview',true);
+    hide('batchRows',true);
+    $('batchRows').replaceChildren();
     document.body.classList.remove('reviewing');
 }
 
 async function review(){
     dismiss();
     const current=revision;
-    hide('batchPanel',false);
-    text('batchHint','Reading visible posts and checking history…');
+    text('submit','Checking posts…');
     $('captureActions').inert=true;
     let data:Preview;
     try { data=await call<Preview>('batchPreview',{selected:true}); }
@@ -46,8 +48,6 @@ async function review(){
     if(current!==revision)return;
     preview=data;
     included=[];
-    reprocess=false;
-    $('batchReprocess').setAttribute('aria-pressed','false');
     const list=$('batchRows');
     list.replaceChildren();
     document.body.classList.add('reviewing');
@@ -55,14 +55,12 @@ async function review(){
     const bindings=new Set(data.rows.map(row=>row.binding).filter(Boolean));
     const primary=bindings.size===1?[...bindings][0]:
         data.rows.find(row=>row.tabs.some(tab=>tab.id===data.activeTab))?.binding;
-    const unavailable=data.rows.filter(row=>row.error||!row.supported).length;
-    const saved=data.rows.filter(row=>row.saved).length;
-    hide('batchReprocess',!saved);
-    const destination=bindings.size>1?'Multiple destinations. Review which posts to include.':
-        data.rows.find(row=>row.binding===primary)?.label;
-    text('batchHint',[destination,saved&&saved+' already saved',unavailable&&unavailable+' unavailable'].filter(Boolean).join(' · '));
-    $<HTMLDetailsElement>('batchOptions').open=bindings.size>1||!!unavailable||saved===data.rows.length;
+    // Normal selection needs only the Save and Stage buttons. Keep destination
+    // choices explicit when a selection crosses server or collection boundaries.
     for(const [i,row] of data.rows.entries()){
+        const unavailable=!!row.error||!row.supported;
+        included[i]=!unavailable&&!!primary&&row.binding===primary;
+        if(bindings.size<=1&&!unavailable)continue;
         const label=row.label||'Destination unavailable';
         if(!groups.has(label)){
             const group=document.createElement('div'),title=document.createElement('h3');
@@ -72,8 +70,7 @@ async function review(){
         const group=groups.get(label)!;
         const line=document.createElement('div'),toggle=document.createElement('button');
         toggle.type='button';toggle.id='include'+i;
-        toggle.disabled=!!row.error||!row.supported;
-        included[i]=!toggle.disabled&&!!primary&&row.binding===primary;
+        toggle.disabled=unavailable;
         function renderToggle(){
             toggle.textContent=included[i]?'Remove':'Include';
             toggle.setAttribute('aria-label',toggle.textContent+' post '+row.tabs[0]!.status);
@@ -94,7 +91,7 @@ async function review(){
             group.append(warning);
         }
     }
-    hide('batchReview',false);
+    hide('batchRows',!list.childElementCount);
 }
 
 async function enable(){
@@ -134,10 +131,10 @@ async function progress(){
 
 export async function confirmPosts(handling:'retain'|'stage'){
     if(!preview)return;
-    await call('batchStart',{id:preview.id,included,options:{
+    await call('batchStart',{id:preview.id,included:selection(handling),options:{
         handling,tags:val('tags').split(/[\s,]+/).filter(Boolean),note:val('note'),
         media:checked('tweetMedia'),captions:val('tweetCaptionLanguage').trim(),
-        large:checked('largeMediaOverride'),bookmark:checked('bookmarkOnSave'),reprocess
+        large:checked('largeMediaOverride'),bookmark:checked('bookmarkOnSave')
     }});
     dismiss();
     await progress();
@@ -156,11 +153,6 @@ export async function setupBatch(isPost:boolean,update:()=>void){
     });
     void progress().catch(e=>notice(e.message,true));
     if(!isPost)return;
-    $('batchReprocess').onclick=()=>{
-        reprocess=!reprocess;
-        $('batchReprocess').setAttribute('aria-pressed',String(reprocess));
-        update();
-    };
     $('batchRows').addEventListener('click',event=>{
         if(event.target instanceof HTMLButtonElement)update();
     });
@@ -168,9 +160,7 @@ export async function setupBatch(isPost:boolean,update:()=>void){
         if(await browser.permissions.request(siteAccess))await enable();
         else text('batchHint','Access declined. Single-tab capture remains available. Enable access to read other X tabs.');
     },update);
-    action('batchRefresh',review,update);
-    action('batchSingle',dismiss,update);
-    for(const id of ['destination','profileSelect'])$(id).addEventListener('change',()=>{if(preview) dismiss();});
+    for(const id of ['destination','profileSelect'])$(id).addEventListener('change',()=>{if($('enableBatch').hidden)dismiss();});
     if(await browser.permissions.contains(siteAccess))await enable();
     else hide('batchPanel',false);
     update();

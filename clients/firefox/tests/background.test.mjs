@@ -763,6 +763,7 @@ test('Batch preserves container bindings, deduplicates, reconciles a lost reply 
  const captures=m.requests.map(r=>JSON.parse(r.body));
  assert.deepEqual(captures.map(c=>c.sensitivity),['restricted','restricted','public']);
  assert.deepEqual(captures.map(c=>c.requested_destination),['biology','finance','biology']);
+ assert.ok(captures.every(c=>c.items[0].reprocess===true));
  assert.equal(captures[0].items[0].download_attachments,true);
  assert.equal(captures[2].items[0].acquisition_policy,'server_if_allowed');
  assert.equal(captures[2].items[0].metadata.tweet_media,'all');

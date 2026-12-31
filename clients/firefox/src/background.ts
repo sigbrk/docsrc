@@ -726,7 +726,7 @@ async function outstanding(profile:string){
         (await readBatch())?.rows.some(r=>r.profile===profile&&['queued','working'].includes(r.state));
 }
 async function writeBatch(batch:BatchState) {
-    if(batch.rows.every(row=>['saved','skipped','staged','unverified'].includes(row.state))){
+    if(batch.rows.every(row=>['saved','unchanged','skipped','staged','unverified'].includes(row.state))){
         batch.options.note='';
         batch.options.tags=[];
     }
@@ -817,9 +817,9 @@ async function settleBatch(key:string,receipt?:Receipt,message?:string){
     }else if(item.missing_attachments.length){
         row.state='partial';row.retryMedia=true;
         row.message='Missing '+item.missing_attachments.length+' · '+item.missing_attachments.join(', ')+
-            (batch.options.media?'. Open the post and retry.':'. Preview again with media and Reprocess enabled.');
+            (batch.options.media?'. Open the post and retry.':'. Save again with media enabled.');
     }else {
-        row.state=item.already_saved?'skipped':'saved';row.message=undefined;
+        row.state=item.already_saved?'unchanged':'saved';row.message=undefined;
     }
     await writeBatch(batch);
 }
@@ -895,12 +895,15 @@ async function startBatch(m:Record<string,unknown>){
     const included=m.included;
     if(!Array.isArray(included)||included.length!==preview.rows.length||included.some(value=>typeof value!=='boolean'))
         fail('Preview these tabs again.');
-    const options=m.options as BatchState['options'];
+    const options={...obj(m.options)} as BatchState['options'];
     if(!['retain','stage'].includes(options.handling))fail('Choose Save or Stage.');
+    // A fresh Save authorizes a new observation even if the existing Library
+    // version appeared after preview. Pending retries still replay exact bytes.
+    options.reprocess=options.handling==='retain';
     const rows:Work[]=preview.rows.flatMap((row,i)=>{
-        if(!included[i])return [];
+        if(!included[i]||row.saved&&options.handling==='stage')return [];
         if(row.error||!row.supported||!row.privacy)fail('Post unavailable. Retry the preview.');
-        return [{...row,excerpt:'',public:row.privacy==='public',state:row.saved&&!options.reprocess?'skipped':'queued'}];
+        return [{...row,excerpt:'',public:row.privacy==='public',state:'queued'}];
     });
     if(!rows.length)fail('Select at least one post.');
     await session.set({tweetSession:preview.id});

@@ -34,21 +34,13 @@
 <section id="batchPanel" hidden>
   <p id="batchHint" class="hint">Allow Docsrc to read posts in other X and Twitter tabs in this window. Preview checks post URLs with Docsrc.</p>
   <button id="enableBatch">Enable X tab access</button>
-  <div id="batchReview" hidden>
-    <details id="batchOptions">
-      <summary>Review posts and options</summary>
-      <div id="batchRows"></div>
-      <button type="button" id="batchReprocess" aria-pressed="false">Reprocess saved posts</button>
-    </details>
-    <p class="hint">Public posts include available threads. Protected or uncertain posts include visible author continuations or parents and readable quotes. With media enabled, Docsrc downloads protected attachments from X’s CDN.</p>
-    <div class="buttons"><button id="batchRefresh">Retry preview</button><button id="batchSingle">Single post</button></div>
-  </div>
 </section>
 <div id="captureCompatibility" class="capture-compatibility" hidden>
   <p id="compatibilityNotice" class="warning" role="alert" hidden></p>
   <p id="captureVersions" class="hint value"></p>
 </div>
 <section id="capturePanel" aria-label="Capture notes">
+  <div id="batchRows" hidden></div>
   <p id="captureLookup" class="hint" role="status" hidden></p>
   <details id="captureAssessment" hidden>
     <summary>Classifier assessment</summary>
