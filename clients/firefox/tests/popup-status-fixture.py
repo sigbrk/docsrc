@@ -174,18 +174,46 @@ with sync_playwright() as pw:
         browser.runtime.sendMessage=async (m,request)=>{
             if(request)return {version:1,tabIds:[2,3]};
             if(m.type==='batchStatus')return {ok:true,value:{}};
+            if(m.type==='batchStart'){window.submission=m;return {ok:true};}
             const {selected,all}=await scopes(undefined,m.selected!==false);
             if(m.type==='batchCounts')return {ok:true,value:{selected:selected.length,all:all.length}};
-            if(m.type==='batchPreview')return {ok:true,value:{activeTab:1,rows:(m.selected?selected:all)
-                .map(tab=>({tabs:[tab],binding:'fixture',label:'Fixture',attachments:[],supported:true}))}};
+            if(m.type==='batchPreview')return {ok:true,value:{id:'preview',activeTab:1,rows:(m.selected?selected:all)
+                .map(tab=>({tabs:[tab],binding:window.mixed&&tab.id===3?'other':'fixture',
+                    label:window.mixed&&tab.id===3?'Other':'Fixture',attachments:[],supported:true,
+                    saved:tab.id===1,privacy:tab.id===3?'protected':'uncertain'}))}};
         };
-        await setupBatch(true,()=>{});
+        await setupBatch(true,()=>document.querySelector('#tweetMedia').dispatchEvent(new Event('input')));
     }""", [module_url('batch.js'),module_url('batch-popup.js')])
     expect(page.locator('#batchSelected')).to_have_text('Selected posts (2)')
     expect(page.locator('#batchAll')).to_have_text('All X posts in this window (3)')
-    expect(page.locator('#batchRows label')).to_have_text(['Post 2','Post 3'])
+    expect(page.locator('#include0')).to_be_checked()
+    expect(page.locator('#include1')).to_be_checked()
+    expect(page.locator('#submit')).to_have_text('Save 2 posts')
+    expect(page.locator('#public0')).to_be_hidden()
     expect(page.locator('#batchReview')).to_be_visible()
+    page.locator('#submit').click()
+    page.wait_for_function('!!window.submission')
+    assert page.evaluate('submission.choices')==['restricted','restricted']
+    assert page.evaluate('submission.options.handling')=='retain'
     page.locator('#batchAll').click()
-    expect(page.locator('#batchRows label')).to_have_text(['Post 1','Post 2','Post 3'])
+    expect(page.locator('#submit')).to_have_text('Save 2 posts')
+    page.locator('#batchReview summary').click()
+    page.locator('#batchReprocess').check()
+    expect(page.locator('#submit')).to_have_text('Save 3 posts')
+    page.locator('#include1').uncheck()
+    page.locator('#include2').uncheck()
+    expect(page.locator('#stageSubmit')).to_have_text('Stage 1 post')
+    page.locator('#include0').uncheck()
+    expect(page.locator('#submit')).to_be_disabled()
+    page.evaluate('window.mixed=true')
+    page.locator('#batchSelected').click()
+    expect(page.locator('#batchRows h3')).to_have_text(['Fixture','Other'])
+    expect(page.locator('#include0')).to_be_visible()
+    expect(page.locator('#include0')).not_to_be_checked()
+    expect(page.locator('#include1')).not_to_be_checked()
+    expect(page.locator('#submit')).to_be_disabled()
+    page.locator('#include1').check()
+    expect(page.locator('#submit')).to_have_text('Save 1 post')
+    expect(page.locator('#submit')).to_be_enabled()
     browser.close()
 print('Offline popup fixture passed: bookmark placement, progress ladder, preserved draft and receipt refresh (Chromium).')

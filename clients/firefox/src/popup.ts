@@ -1,4 +1,4 @@
-import {setupBatch,reviewing,confirmPosts} from './batch-popup.js';
+import {setupBatch,reviewing,confirmPosts,updateBatchActions} from './batch-popup.js';
 import { videoSteps } from './video-results.js';
 import { CAPTURE_PHASES, type CapturePhase } from './api.js';
 import { type CaptureMatch, type Mode, type Observation, type Sensitivity, type Target, type Handling, HANDLINGS, locator, recognize, retrievalAvailable, sharesUserContext } from './contracts.js';
@@ -513,11 +513,7 @@ function updateConstraints() {
         automaticProfile==='tweet'?'X post and available thread':automaticProfile==='youtube'?'YouTube transcript':
         automaticProfile==='pdf'?'Retrieve PDF':'Visible page text');
     syncCaptureLookup(mode);
-    if(reviewing()){
-        text('submit','Save posts');
-        text('stageSubmit','Stage posts');
-        $<HTMLButtonElement>('stageSubmit').disabled=checkingConnection||!cap?.handling.includes('stage');
-    }
+    updateBatchActions();
 }
 field('url').addEventListener('input',()=>{
     const language=field('tweetCaptionLanguage');

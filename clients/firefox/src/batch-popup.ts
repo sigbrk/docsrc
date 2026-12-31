@@ -8,6 +8,21 @@ let timer:number|undefined;
 let revision=0;
 export const reviewing=()=>!!preview;
 
+export function updateBatchActions(){
+    if(!preview)return;
+    const reprocess=checked('batchReprocess');
+    const count=preview.rows.filter((row,i)=>checked('include'+i)&&(!row.saved||reprocess)).length;
+    const posts=count+(count===1?' post':' posts');
+    text('submit','Save '+posts);
+    text('stageSubmit','Stage '+posts);
+    $('submit').classList.add('primary');
+    $('stageSubmit').title='';
+    if(!count){
+        $<HTMLButtonElement>('submit').disabled=true;
+        $<HTMLButtonElement>('stageSubmit').disabled=true;
+    }
+}
+
 function dismiss(){
     revision++;
     $('captureActions').inert=false;
@@ -31,9 +46,16 @@ async function review(selection:boolean){
     const list=$('batchRows');
     list.replaceChildren();
     document.body.classList.add('reviewing');
-    text('batchHint','Confirm once with Save posts or Stage posts above. Captions and larger limits apply only to public posts.');
     const groups=new Map<string,HTMLElement>();
-    const primary=data.rows.find(row=>row.tabs.some(tab=>tab.id===data.activeTab))?.binding;
+    const bindings=new Set(data.rows.map(row=>row.binding).filter(Boolean));
+    const primary=bindings.size===1?[...bindings][0]:
+        data.rows.find(row=>row.tabs.some(tab=>tab.id===data.activeTab))?.binding;
+    const unavailable=data.rows.filter(row=>row.error||!row.supported).length;
+    const saved=data.rows.filter(row=>row.saved).length;
+    const destination=bindings.size>1?'Multiple destinations. Review which posts to include.':
+        data.rows.find(row=>row.binding===primary)?.label;
+    text('batchHint',[destination,saved&&saved+' already saved',unavailable&&unavailable+' unavailable'].filter(Boolean).join(' · '));
+    $<HTMLDetailsElement>('batchOptions').open=bindings.size>1||!!unavailable||saved===data.rows.length;
     for(const [i,row] of data.rows.entries()){
         const label=row.label||'Destination unavailable';
         if(!groups.has(label)){
@@ -45,7 +67,7 @@ async function review(selection:boolean){
         const check=document.createElement('input'),line=document.createElement('label');
         check.type='checkbox';check.id='include'+i;
         check.disabled=!!row.error||!row.supported;
-        check.checked=!check.disabled&&row.binding===primary;
+        check.checked=!check.disabled&&!!primary&&row.binding===primary;
         line.className='check';
         line.append(check,[row.excerpt||'Post '+row.tabs[0]!.status,row.privacy,
             row.attachments.join(', '),row.history,row.tabs.length>1?row.tabs.length+' tabs':''].filter(Boolean).join(' · '));
@@ -63,7 +85,7 @@ async function review(selection:boolean){
             publicLabel.append(consent,'I confirm this post is public. Retrieve it through public providers.');
             consent.onchange=()=>{
                 if(!row.supported)check.disabled=!consent.checked;
-                check.checked=consent.checked||row.supported;
+                if(consent.checked||!row.supported)check.checked=consent.checked;
             };
             group.append(publicLabel);
         }
@@ -123,6 +145,7 @@ export async function setupBatch(isPost:boolean,update:()=>void){
     void progress().catch(e=>notice(e.message,true));
     if(!isPost)return;
     hide('batchPanel',false);
+    $('batchOptions').addEventListener('change',update);
     action('enableBatch',async()=>{
         if(await browser.permissions.request(siteAccess))await enable();
         else text('batchHint','Access declined. Single-tab capture remains available. Enable access to read other X tabs.');

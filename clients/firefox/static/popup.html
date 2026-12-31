@@ -38,9 +38,13 @@
     <button id="batchSelected"></button><button id="batchAll"></button>
   </div>
   <div id="batchReview" hidden>
-    <div id="batchRows"></div>
-    <p class="hint">Uncertain posts stay restricted unless confirmed public. With media enabled, Docsrc will download protected attachments from X’s CDN. Only the focal post is captured.</p>
-    <label class="check"><input type="checkbox" id="batchReprocess"> Reprocess saved posts (otherwise skipped)</label>
+    <details id="batchOptions">
+      <summary>Review posts and options</summary>
+      <p class="hint">Public retrieval can include threads and captions. Enable it only for posts you know are public.</p>
+      <div id="batchRows"></div>
+      <label class="check"><input type="checkbox" id="batchReprocess"> Reprocess saved posts (otherwise skipped)</label>
+    </details>
+    <p class="hint">By default, Docsrc saves the visible post only. With media enabled, it downloads protected attachments from X’s CDN.</p>
     <div class="buttons"><button id="batchRefresh">Retry preview</button><button id="batchSingle">Single post</button></div>
   </div>
 </section>
