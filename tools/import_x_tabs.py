@@ -83,7 +83,8 @@ def packet(row: dict) -> DocumentPacket:
     if sum(len(p.text.encode()) for item in supplied.posts()
            for p in (item, *item.quotes())) > 1048576:
         raise ValueError("thread exceeds text budget")
-    result = tweet(supplied.permalink(), supplied=supplied, include_thread=False, media_mode="none")
+    result = tweet(supplied.permalink(), supplied=supplied, include_thread=False,
+                   media_mode="none", supplied_quote_links=False)
     data = json.dumps(row, ensure_ascii=False, sort_keys=True).encode()
     original = Artifact("original", f"{focal.status_id}.json", "application/json", data)
     return replace(result, assets=(*result.assets, original))

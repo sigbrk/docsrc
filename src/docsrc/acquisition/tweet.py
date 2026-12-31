@@ -124,7 +124,7 @@ def _archive_media(media: dict[str,Artifact], data: bytes, extension: str) -> st
 
 def tweet(locator: str, *, supplied: SuppliedTweet | None = None, record: Artifact | None = None, include_thread: bool = True, media_mode: str = "all",
           image_max_bytes: int = MAX_ARTIFACT_BYTES, video_max_bytes: int = MAX_ARTIFACT_BYTES,
-          preview: bool = False, caption_language: str | None = None,
+          preview: bool = False, caption_language: str | None = None, supplied_quote_links: bool = True,
           request_transport=None, paced_replay: bool = False,
           media_cache: TweetMediaCache | None = None, article_observations: tuple[Artifact, ...] = (),
           reply_observations: dict[str, bytes] | None = None, large_media_override: bool = False) -> DocumentPacket:
@@ -155,7 +155,7 @@ def tweet(locator: str, *, supplied: SuppliedTweet | None = None, record: Artifa
 
     now = datetime.now(timezone.utc)
     kinds={"none":(),"images":("image",),"videos":("video",),"all":("image","video")}[media_mode]
-    settings = dict(LIVE_TWEET_SETTINGS, includeQuoteLinks=supplied is not None, downloadMediaKinds=() if preview else kinds,
+    settings = dict(LIVE_TWEET_SETTINGS, includeQuoteLinks=supplied is not None and supplied_quote_links, downloadMediaKinds=() if preview else kinds,
                     imageMaxBytes=image_max_bytes,videoMaxBytes=video_max_bytes)
     if preview:
         settings["mediaMode"] = media_mode
