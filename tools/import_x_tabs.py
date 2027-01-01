@@ -117,6 +117,8 @@ def main() -> None:
     parser.add_argument("file", type=Path, nargs="?")
     parser.add_argument("--collection")
     parser.add_argument("--installation", type=Path)
+    parser.add_argument("--overwrite-id", metavar="STATUS_ID",
+                        help="Only revise this existing focal tweet, ignoring all other captures")
     parser.add_argument("--apply", action="store_true")
     parser.add_argument("--self-test", action="store_true")
     args = parser.parse_args()
@@ -127,8 +129,16 @@ def main() -> None:
     rows = json.loads(args.file.read_text(encoding="utf-8-sig"))
     if not isinstance(rows, list) or not rows:
         parser.error("expected a nonempty threadTweets JSON array")
+    target = args.overwrite_id
+    if target is not None and not re.fullmatch(r"[0-9]{1,25}", target):
+        parser.error("--overwrite-id requires one numeric status ID")
     packets = {}
     for i, row in enumerate(rows, 1):
+        if target is not None:
+            url = row.get("url") if isinstance(row, dict) else None
+            match = STATUS.fullmatch(url) if isinstance(url, str) else None
+            if not match or match[2] != target:
+                continue
         try:
             item = packet(row)
         except ValueError as exc:
@@ -137,6 +147,8 @@ def main() -> None:
         if sid in packets and packets[sid].assets[-1].data != item.assets[-1].data:
             parser.error(f"post {i}: conflicting captures for status {sid}")
         packets[sid] = item
+    if target is not None and target not in packets:
+        parser.error("no focal post with that ID in input")
     print(f"{len(rows)} captures, {len(packets)} distinct tweet statuses")
     if not args.apply:
         for item in packets.values():
@@ -153,12 +165,21 @@ def main() -> None:
         actor = local_collection_actor(db, args.collection)
         library = Library(installation, db)
         for key, item in packets.items():
-            if library._document(args.collection, item.identity) is not None:
+            existing = library._document(args.collection, item.identity)
+            if target is None and existing is not None:
                 print("Skipped existing tweet", key)
                 continue
             rid = "xtabs-" + fingerprint([args.collection, key])
+            if target is not None:
+                if (existing is None or existing["namespace"] != "tweet_status"
+                        or existing["external_id"] != target or existing["visibility"] != "active"):
+                    parser.error("overwrite requires an existing active tweet with that exact ID")
+                rid = "xtabs-revise-" + fingerprint([args.collection, key, existing["current_version_id"],
+                                                     item.assets[-1].digest])
             request = IntakeRequest(rid, args.collection, AdmissionPolicy.AUTO_SAVE, item)
-            receipt = library.save(actor, request, delivery_enabled=False)
+            receipt = library.save(actor, request, delivery_enabled=False, replace_status_id=target)
+            if target and library._document(args.collection, item.identity)["current_version_id"] != receipt.version_id:
+                parser.error("this capture is already in version history; current version unchanged")
             print(receipt.status, receipt.markdown_path, flush=True)
 
 

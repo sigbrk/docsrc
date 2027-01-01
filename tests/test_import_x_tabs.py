@@ -99,3 +99,61 @@ class ImportTabsTest(unittest.TestCase):
             self.assertEqual(imported, read("normal"))
             for fragment in ("Earlier post", "Quoted text", "Next post", "Another quote", focal["url"]):
                 self.assertIn(fragment, imported[2])
+
+    def test_overwrite_only_selected_existing_status(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state = root / "state"
+            initialize(state, root / "notes")
+            source = root / "tabs.json"
+            cmd = [sys.executable, str(Path(__file__).resolve().parents[1]/"tools/import_x_tabs.py"),
+                   str(source), "--collection", "reference", "--installation", str(state)]
+
+            def run(*flags, ok=True):
+                result = subprocess.run([*cmd, *flags], capture_output=True, text=True)
+                self.assertEqual(result.returncode == 0, ok, result.stderr)
+                return result.stdout
+
+            def post(i):
+                return dict(url=f"https://x.com/fixture/status/{i}", author="@fixture",
+                            timestamp=f"2025-01-01T12:{i}:00Z", text=f"Post {i}")
+
+            def snapshot():
+                with open_installation(state) as (installation, db):
+                    lib = Library(installation, db)
+                    return {r["external_id"]: (r["id"], r["current_version_id"],
+                            lib.read_markdown(LOCAL_OWNER, r["id"])) for r in db.execute("SELECT * FROM documents")}
+
+            source.write_text(json.dumps([post(42), post(43)]))
+            run("--apply")
+            node = dict(id="44", url=post(44)["url"], text="Post 44", lang="en",
+                        created_at=post(44)["timestamp"], author={"screen_name": "fixture"})
+            with open_installation(state) as (installation, db):
+                with patch("docsrc.acquisition.tweet.live_http",
+                           return_value=json.dumps(dict(code=200,status=node,thread=[node])).encode()):
+                    acquire(Library(installation,db), LOCAL_OWNER, IntakeRequest("normal","reference",
+                            AdmissionPolicy.AUTO_SAVE, AcquisitionRequest(node["url"])))
+            before = snapshot()
+            source.write_text(json.dumps([dict(post(i), quoted=post(35)) for i in (42,43,44,45)]))
+            preview = run("--overwrite-id", "42")
+            self.assertIn("Post 35", preview)
+            self.assertNotIn("Post 43", preview)
+            for missing in ("35", "45"):
+                run("--overwrite-id", missing, "--apply", ok=False)
+            self.assertEqual(before, snapshot())
+            for sid in ("42", "44"):
+                run("--overwrite-id", sid, "--apply")
+                after = snapshot()
+                self.assertEqual(set(after), set(before))
+                for other in before.keys() - {sid}:
+                    self.assertEqual(before[other], after[other])
+                doc, version, original = before[sid]
+                self.assertEqual(after[sid][0], doc)
+                self.assertNotEqual(after[sid][1], version)
+                self.assertIn(b"> Post 35", after[sid][2])
+                with open_installation(state) as (installation, db):
+                    self.assertEqual(Library(installation, db).read_markdown(
+                        LOCAL_OWNER, doc, version_id=version), original)
+                run("--overwrite-id", sid, "--apply")
+                self.assertEqual(after, snapshot())
+                before = after

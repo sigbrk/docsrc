@@ -417,6 +417,7 @@ class Library:
              adoption: AdoptedPaths | None = None, tag_only: bool = False,
              defer_views: bool = False, delivery_enabled: bool = True, capture_at: str | None = None,
              archive_forward: tuple[str,str | None] | None=None,
+             replace_status_id: str | None = None,
              _suspend=False, _fence=None, _rendered=None):
         actor.require(request.collection, save=True)
         if request.resave_of is not None and not actor.can_delete:
@@ -426,6 +427,11 @@ class Library:
         self.recover()
         self.require_promotion_fence(request.collection, actor_id=actor.id, request_id=request.request_id)
         packet = request.input
+        if replace_status_id is not None:
+            if (actor.id != "local-owner" or not actor.can_manage_identity or delivery_enabled
+                    or packet.provenance.producer != "firefox-tweet"
+                    or packet.identity != DocumentIdentity("tweet_status", replace_status_id)):
+                raise CoreError("tweet replacement requires an explicit offline owner import")
         if (tag_only and (packet.provenance.producer != "metadata-reconcile" or adoption is not None
                 or packet.observation_assets) or defer_views and not tag_only):
             raise ValueError("invalid metadata-only revision policy")
@@ -452,6 +458,7 @@ class Library:
                                "observation_assets": [a.manifest() for a in sorted(packet.observation_assets, key=lambda a: (a.role, a.name))],
                                "admission": request.admission.value, "resave_of": request.resave_of,
                                "producer": provenance["producer"], "detail": provenance["detail"],
+                               **({"replace_status_id": replace_status_id} if replace_status_id is not None else {}),
                                **({"adoption":adoption_binding} if adoption_binding is not None else {}),
                                **({"delivery_enabled":False} if not delivery_enabled else {})})
         args = (actor.id, request.collection, request.request_id)
@@ -484,7 +491,12 @@ class Library:
             raise CoreError("unknown collection")
         resave_of=require_identity(self.db,request.collection,packet.identity,resave_of=request.resave_of,capture_at=capture_at)
         source = self._document(request.collection, packet.identity)
+        if replace_status_id is not None and (source is None or source["namespace"] != "tweet_status"
+                                              or source["external_id"] != replace_status_id):
+            raise Conflict("tweet replacement requires an existing canonical status")
         source, tweet_match, match_reason = choose_source(self, request.collection, packet, source)
+        if replace_status_id is not None and tweet_match is None:
+            raise Conflict("tweet replacement requires identity evidence")
         if adoption is not None and source is not None:
             raise Conflict("in-place adoption cannot replace a registered identity")
         if resave_of is not None and source is not None:
@@ -523,7 +535,8 @@ class Library:
                     match_reason = match_reason or "previously verified identity alias"
                 elif match_reason and packet.identity != canonical:
                     alias_to_add = observed_identity
-                packet, tweet_match = combine(self, source, packet, tweet_match)
+                packet, tweet_match = combine(self, source, packet, tweet_match,
+                                              owner_revision=replace_status_id is not None)
                 content_key = packet_fingerprint(packet)
                 if admitted and admitted["fingerprint"]!=content_key:
                     version_id=uuid4().hex
@@ -636,6 +649,7 @@ class Library:
                 if _fence is not None:
                     _fence()
                 return (yield from self._save_steps(actor, request, acquisition_binding=acquisition_binding,
+                    replace_status_id=replace_status_id,
                     adoption=adoption, tag_only=tag_only, defer_views=defer_views, delivery_enabled=delivery_enabled,
                     capture_at=capture_at, archive_forward=archive_forward,
                     _rendered=(document_id, version_id, markdown)))

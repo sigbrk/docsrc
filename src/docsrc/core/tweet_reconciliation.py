@@ -193,7 +193,8 @@ def _match_fields(match: dict) -> dict:
     return {key: match.get(key) for key in ("status_id", "author_key", "timestamp_minute", "timestamp_date", "text")}
 
 
-def combine(library: Library, source, packet: DocumentPacket, incoming: dict) -> tuple[DocumentPacket, dict]:
+def combine(library: Library, source, packet: DocumentPacket, incoming: dict, *,
+            owner_revision: bool = False) -> tuple[DocumentPacket, dict]:
     current, existing = _current(library, source)
     if not existing:
         # The canonical native ID already establishes identity. A verified
@@ -206,8 +207,8 @@ def combine(library: Library, source, packet: DocumentPacket, incoming: dict) ->
     if packet.provenance.producer == "firefox-tweet":
         def owned(value):
             return {a.digest for a in value.assets if a.role == "media"}
-        if (not any(a.role == "provenance" and a.name == "observation.json"
-                    and json.loads(a.data).get("provider") == "firefox" for a in current.assets)
+        if ((not owner_revision and not any(a.role == "provenance" and a.name == "observation.json"
+                    and json.loads(a.data).get("provider") == "firefox" for a in current.assets))
                 or existing.get("author_key") != incoming.get("author_key")
                 or current.metadata.published_at != packet.metadata.published_at
                 or not owned(current).issubset(owned(packet))
