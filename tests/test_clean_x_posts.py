@@ -20,7 +20,7 @@ from docsrc.core.library import Library
 from docsrc.core.models import AdmissionPolicy
 from docsrc.core.representation import read_packet
 
-SCRIPT = Path(__file__).resolve().parents[1] / "tools/clean_x_notices.py"
+SCRIPT = Path(__file__).resolve().parents[1] / "tools/clean_x_posts.py"
 URL = "https://x.com/fixture/status/42"
 NOTICE = b"\n\n> Thread capture: available author thread context; completeness not verified."
 LINK = f"\n\n[View source]({URL})\n".encode()
@@ -71,7 +71,7 @@ class CleanupTest(unittest.TestCase):
             lib=Library(i,db)
             receipt=self.saved["reference"][0]
             old=i.library/receipt.markdown_path
-            unrelated=old.with_name("Keep this paragraph.md")
+            unrelated=old.with_name("@fixture — Keep this paragraph.md")
             unrelated.write_text("external")
             with db:
                 db.execute("INSERT INTO export_checkpoints VALUES (?,?,?,?,?,?)",
@@ -88,16 +88,37 @@ class CleanupTest(unittest.TestCase):
         self.assertIn("Total: 0 matching",self.command("--rename-files","--dry-run"))
         with open_installation(self.state) as (i,db):
             lib=Library(i,db)
-            expected=old.with_name("Keep this paragraph - "+receipt.document_id[:12]+".md")
+            expected=old.with_name("@fixture — Keep this paragraph - "+receipt.document_id[:12]+".md")
             self.assertTrue(expected.is_file())
             state=json.loads(db.execute("SELECT state FROM export_checkpoints").fetchone()[0])
             self.assertEqual(list(state),[expected.relative_to(i.library).as_posix()])
             names=[Path(r[0]).name for r in db.execute("""SELECT a.path FROM artifacts a JOIN documents d
                 ON d.current_version_id=a.version_id WHERE d.collection='biology' AND a.role='markdown'""")]
             self.assertEqual(len(set(names)),2)
-            self.assertIn("Keep this paragraph.md",names)
-            self.assertTrue(all(name.startswith("Keep this paragraph") for name in names))
+            self.assertIn("@fixture — Keep this paragraph.md",names)
+            self.assertTrue(all(name.startswith("@fixture — Keep this paragraph") for name in names))
             self.assertTrue(doctor(lib,local_collection_actor(db,"biology"),"biology",deep=True)["ok"])
+
+    def test_rerun_after_title_only_filenames_preserves_note_bytes(self):
+        from importlib.util import module_from_spec, spec_from_file_location
+        spec = spec_from_file_location("cleanup", SCRIPT)
+        cleanup = module_from_spec(spec)
+        spec.loader.exec_module(cleanup)
+        with patch.object(cleanup, "tweet_note_stem", lambda title, *args: title):
+            cleanup.run(self.state, True, 1, rename_files=True)
+        with open_installation(self.state) as (i,db):
+            paths = [(i.library / receipt.markdown_path).with_name("Keep this paragraph.md")
+                     for receipt,_,_ in self.saved.values()]
+            before = {path:path.read_bytes() for path in paths}
+        preview = self.command("--rename-files", "--dry-run")
+        self.assertIn("Total: 2 matching", preview)
+        self.assertIn("@fixture — Keep this paragraph.md", preview)
+        self.assertTrue(all(path.exists() for path in paths))
+        self.assertIn("Total: 2 matching", self.command("--rename-files", "--apply"))
+        for path, original in before.items():
+            self.assertFalse(path.exists())
+            self.assertEqual(path.with_name("@fixture — Keep this paragraph.md").read_bytes(), original)
+        self.assertIn("Total: 0 matching", self.command("--rename-files", "--dry-run"))
 
     def test_rename_only_can_resume_between_link_and_unlink(self):
         from importlib.util import module_from_spec, spec_from_file_location
@@ -118,7 +139,7 @@ class CleanupTest(unittest.TestCase):
             for receipt,_,accepted in self.saved.values():
                 old=i.library/receipt.markdown_path
                 self.assertFalse(old.exists())
-                self.assertTrue(old.with_name("Keep this paragraph.md").exists())
+                self.assertTrue(old.with_name("@fixture — Keep this paragraph.md").exists())
                 self.assertEqual(db.execute("SELECT accepted_at FROM versions WHERE id=?",(receipt.version_id,)).fetchone()[0],accepted)
 
     def test_missing_default_points_to_server_state_and_explicit_path_wins(self):
@@ -299,7 +320,7 @@ class CleanupTest(unittest.TestCase):
                 self.assertFalse(row["reindex_recommended"])
                 old = i.library/receipt.markdown_path
                 self.assertFalse(old.exists())
-                visible = old.with_name("Keep this paragraph.md").read_bytes()
+                visible = old.with_name("@fixture — Keep this paragraph.md").read_bytes()
                 self.assertIn(b"Kept summary.",visible)
                 self.assertIn(b'title: "Keep this paragraph"',visible)
                 self.assertNotIn(NOTICE,visible)

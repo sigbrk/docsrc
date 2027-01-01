@@ -81,7 +81,7 @@ class NativeProviderTest(unittest.TestCase):
             standalone = self.core.LiveTweetFetcher(root, settings).fetch(url)
             self.assertEqual(self.core.live_save_data(root, standalone, settings), paths[0])
             note = root / paths[0]
-            self.assertEqual(note.name, "First paragraph. Second paragraph.md")
+            self.assertEqual(note.name, "@example — First paragraph. Second paragraph.md")
             self.assertEqual(list((root/"reference/tweets/posts").glob("*.md")), [note])
             meta, body = self.core.parse_frontmatter_rich(note)
             self.assertEqual(meta["tweet_url"], url)

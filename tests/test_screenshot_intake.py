@@ -247,6 +247,7 @@ class ScreenshotIntakeTest(unittest.TestCase):
                 first = acquire(lib, LOCAL_OWNER, self.image_request("first", first_image)).items[0]
                 second = acquire(lib, LOCAL_OWNER, self.image_request("overlap", overlap)).items[0]
             self.assertEqual(first.document_id, second.document_id)
+            self.assertTrue(Path(first.markdown_path).name.startswith("@fixture — "))
             self.assertIn(b"Richer conversation evidence", lib.read_markdown(LOCAL_OWNER, first.document_id))
             with patch("docsrc.acquisition.tweet.live_http", side_effect=self.live_transport):
                 live = acquire(lib, LOCAL_OWNER, self.live_request("live"))

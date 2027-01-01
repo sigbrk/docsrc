@@ -9965,7 +9965,7 @@ def render_live_tweet(name, data, settings, tags, *, fields=None):
         parts.append('> [!warning] Partial capture\n> oEmbed fallback may omit media or truncate text.')
     parts.append('[View source]('+data['url']+')')
     body = '\n\n'.join(parts)+'\n'
-    filename = tweet_note_stem(tweet_title(str(data.get('tweet_text') or ''), author))
+    filename = tweet_note_stem(tweet_title(str(data.get('tweet_text') or ''), author), key)
     draft = frontmatter(list(meta.items()))+'\n'+body
     if len(draft) > 8*1024*1024:
         raise ValueError(f'tweet draft too large; capture retained: {name}')

@@ -2,7 +2,7 @@
 
 Stop Docsrc and back up both state and Library. Preview with --all-collections,
 then add --apply. No new versions, capture timestamps, model calls or deliveries.
-Include --rename-files to match visible Markdown filenames to titles.
+Include --rename-files to use @handle — title.md for visible Markdown files.
 After an interruption repeat --apply with the same options before restarting.
 """
 from __future__ import annotations
@@ -278,7 +278,7 @@ def plan_filename(lib, collection, row, display, title, journal, counts, moves, 
         raise CoreError("published note belongs to another version")
     old = entry["path"]
     source = PurePosixPath(old)
-    names = note_names(tweet_note_stem(title), doc)
+    names = note_names(tweet_note_stem(title, row["author_key"]), doc)
     if source.name in names:
         return False
     if source.name.startswith("."):
@@ -359,7 +359,7 @@ def scan(lib, journal, rename_files=False):
         lib.require_promotion_fence(collection)
         display = names.get(collection, collection)
         counts=Counter()
-        rows=db.execute("""SELECT d.id,d.current_version_id,d.namespace,d.external_id,
+        rows=db.execute("""SELECT d.id,d.current_version_id,d.namespace,d.external_id,t.author_key,
             d.current_version_id IN (SELECT version_id FROM observations
                 WHERE collection=? AND producer='metadata-reconcile') AS corrected,
             EXISTS (SELECT 1 FROM delivery_events e JOIN consumer_deliveries c
@@ -371,6 +371,7 @@ def scan(lib, journal, rename_files=False):
                 WHERE r.collection=d.collection
                 AND r.document_id=d.id AND r.state='pending') AS pending_since
             FROM documents d JOIN versions v ON v.id=d.current_version_id
+            LEFT JOIN tweet_match_index t ON t.document_id=d.id
             WHERE d.collection=? AND d.visibility='active' AND d.namespace IN ('tweet_status','tweet_screenshot')
             AND v.kind='tweet' ORDER BY d.id""",(collection,collection)).fetchall()
         if db.execute("SELECT 1 FROM semantic_jobs WHERE collection=? AND state='running'",(collection,)).fetchone():
@@ -529,7 +530,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--installation", type=Path, help="Server state directory containing registry.sqlite3 (uses doc defaults)")
     parser.add_argument("--all-collections", action="store_true", required=True, help="Scan every collection")
-    parser.add_argument("--rename-files", action="store_true", help="Also rename visible tweet Markdown files to match their titles")
+    parser.add_argument("--rename-files", action="store_true", help="Also rename visible tweet Markdown files to @handle — title.md")
     parser.add_argument("--workers", type=int, choices=range(1,17), default=4, metavar="1-16",
                         help="Concurrent Markdown file writes (default 4)")
     mode = parser.add_mutually_exclusive_group()

@@ -243,7 +243,7 @@ X_CLEANUP_JOURNAL = "x-cleanup.pending"
 
 def _check_cleanup(state: Path) -> None:
     if os.path.lexists(state / X_CLEANUP_JOURNAL):
-        raise Conflict("Interrupted X maintenance. Resume tools/clean_x_notices.py --all-collections --apply before starting Docsrc.")
+        raise Conflict("Interrupted X maintenance. Resume tools/clean_x_posts.py --all-collections --apply before starting Docsrc.")
 
 
 @contextmanager

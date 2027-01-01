@@ -6,6 +6,8 @@ from pathlib import PurePosixPath
 import re
 import unicodedata
 
+from docsrc.acquisition.tweet_identity import normalize_twitter_author_key
+
 from .models import Artifact, DocumentPacket, TEMPORARY_VIDEO_ROLE, artifact_storage_name
 
 _TYPE_DIR = {
@@ -124,7 +126,7 @@ def tweet_title(text: str, author: str, *, limit: int | None = None,
     return value or "X"
 
 
-def note_stem(packet: DocumentPacket, kind: str) -> str:
+def note_stem(packet: DocumentPacket, kind: str, tweet_handle: str | None = None) -> str:
     if kind != "tweet":
         # Legacy local conversions used <input stem>-<digest[:10]>.md;
         # YouTube used the title and stable video ID. Retain those conventions.
@@ -136,11 +138,12 @@ def note_stem(packet: DocumentPacket, kind: str) -> str:
         if kind == "transcript" and packet.identity.namespace == "youtube_video" and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", packet.identity.external_id):
             return _stem(html.unescape(packet.metadata.title)[:72], "untitled", 150) + "-" + packet.identity.external_id
         return _stem(packet.metadata.title, "Untitled document")
-    return tweet_note_stem(packet.metadata.title)
+    return tweet_note_stem(packet.metadata.title, tweet_handle)
 
 
-def tweet_note_stem(title: str) -> str:
-    return _stem(title, "Tweet")
+def tweet_note_stem(title: str, author_key: str | None) -> str:
+    handle = normalize_twitter_author_key(author_key)
+    return _stem(f"@{handle} — {title}" if handle else title, "Tweet")
 
 
 def note_names(stem: str, document_id: str) -> tuple[str, ...]:

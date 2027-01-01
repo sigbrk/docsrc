@@ -342,9 +342,10 @@ class Library:
         verify(self._path(path),asset.digest,len(asset.data))
         return path,True
 
-    def _new_note_path(self, collection: str, kind: str, packet: DocumentPacket, document_id: str) -> str:
+    def _new_note_path(self, collection: str, kind: str, packet: DocumentPacket, document_id: str,
+                       tweet_handle: str | None) -> str:
         directory = note_directory(storage_key(self.db, collection), kind, packet)
-        stem = note_stem(packet, kind)
+        stem = note_stem(packet, kind, tweet_handle)
         for name in note_names(stem, document_id):
             path = directory + "/" + name
             target = self._path(path, create=True)
@@ -581,7 +582,8 @@ class Library:
             document_id = reserved[0] if reserved else (_rendered[0] if _rendered else uuid4().hex)
             canonical = packet.identity
             kind = classify_packet(packet, canonical.namespace)
-            markdown_path = self._new_note_path(request.collection, kind, packet, document_id) if adoption is None else adoption.markdown_path
+            markdown_path = adoption.markdown_path if adoption is not None else self._new_note_path(
+                request.collection, kind, packet, document_id, tweet_match.get("author_key") if tweet_match else None)
             base = str(PurePosixPath(markdown_path).parent)
             if adoption is not None:
                 markdown_path=adoption.markdown_path

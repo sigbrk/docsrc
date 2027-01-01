@@ -131,7 +131,7 @@ class TweetAcquisitionTest(unittest.TestCase):
                 self.assertEqual(len(lib.list(LOCAL_OWNER)), 1)
                 record = lib.list(LOCAL_OWNER)[0]
                 self.assertEqual((record["namespace"], record["external_id"]), ("tweet_status", "42"))
-                self.assertEqual(first.markdown_path, "reference/tweets/posts/Focal text.md")
+                self.assertEqual(first.markdown_path, "reference/tweets/posts/@fixture — Focal text.md")
                 paths = {a["role"]: a["path"] for a in lib._artifacts(first.version_id)}
                 self.assertTrue(paths["provider_response"].startswith("reference/tweets/raw/"))
                 self.assertTrue(paths["media"].startswith("reference/tweets/assets/"))
@@ -141,6 +141,7 @@ class TweetAcquisitionTest(unittest.TestCase):
                 name = sha256(image) + ".jpg"
                 self.assertEqual(lib.read_artifact(LOCAL_OWNER, first.document_id, first.version_id, "media", name), image)
                 note = lib.read_markdown(LOCAL_OWNER, first.document_id).decode()
+                self.assertIn('title: "Focal text"', note.split("\n---\n\n", 1)[0])
                 self.assertEqual(note.split("\n---\n\n",1)[1].count("Focal text"), 1)
                 self.assertIn("Earlier context", note)
                 self.assertIn("Quoted text", note)

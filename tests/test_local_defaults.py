@@ -44,7 +44,7 @@ class LocalDefaultsTest(unittest.TestCase):
         with patch.dict(os.environ,DOCSRC_INSTALLATION=str(second)):
             self.assertEqual(self.cli("collections","list")["items"],["reference"])
             self.assertEqual(self.cli("--installation",self.state,"collections","list")["items"],["reference"])
-        script=Path(__file__).resolve().parents[1]/"tools/clean_x_notices.py"
+        script=Path(__file__).resolve().parents[1]/"tools/clean_x_posts.py"
         result=subprocess.run([sys.executable,str(script),"--all-collections","--dry-run"],
                               capture_output=True,text=True,timeout=15,env=dict(os.environ,DOCSRC_INSTALLATION=str(second)))
         self.assertEqual(result.returncode,0,result.stderr)

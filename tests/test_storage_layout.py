@@ -25,6 +25,13 @@ def packet(key: str, namespace: str = "fixture", producer: str = "fixture") -> D
 
 
 class StorageLayoutTest(unittest.TestCase):
+    def test_tweet_filename_uses_only_a_valid_captured_handle(self):
+        from docsrc.core.storage_layout import tweet_note_stem
+        for key in (None, "", "name/other", "Display Name"):
+            self.assertEqual(tweet_note_stem("A title", key), "A title")
+        self.assertEqual(tweet_note_stem("A title", "@Example_42"), "@example_42 — A title")
+        self.assertLessEqual(len(tweet_note_stem("文" * 100, "example").encode()), 200)
+
     def test_collision_revision_type_and_collection_isolation(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
