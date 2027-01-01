@@ -82,6 +82,7 @@ class CompletionTest(unittest.TestCase):
         with patch.dict(os.environ,XDG_CONFIG_HOME=str(self.root/"config")):
             os.environ.pop("DOCSRC_INSTALLATION",None)
             defaults.use(self.state,"biology")
+            self.assertIn("alice",self.complete("get --author a"))
             self.assertIn("alice",self.complete("get --author a",state=False))
             self.assertEqual(self.complete("get --author b",state=False),set())
 

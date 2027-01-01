@@ -1335,22 +1335,28 @@ def main(argv: list[str] | None = None) -> int:
         from .core import defaults
         preferences = args.command == "config" and args.config_action in {"use","defaults","clear-defaults"}
         if preferences:
-            if args.destination or (args.config_action != "use" and (args.collection or args.installation)):
-                raise CoreError("Only config use takes a local installation or collection.")
+            if args.destination or (args.config_action != "use" and args.collection):
+                raise CoreError("Local defaults accept --collection only with config use.")
+            if args.config_action == "clear-defaults" and args.installation:
+                raise CoreError("Omit --installation to clear the current user's defaults.")
             if args.config_action != "use":
                 if args.config_action == "clear-defaults":
                     defaults.path().unlink(missing_ok=True)
                 emit({"config":str(defaults.path()),"defaults":defaults.read()})
                 return 0
-        args.default_collection = None
-        if args.installation is None and args.command not in {"completion","corpus-audit","model","inspect"}:
-            args.installation, args.default_collection = local_defaults()
-            # A routed command must use the caller's state even when the
-            # service was started with a different environment.
-            argv = ["--installation",str(args.installation),*argv]
-        if preferences:
-            emit({"config":str(defaults.path()),"defaults":defaults.use(args.installation,args.collection)})
+            # An explicit target lets config use repair a stale or invalid binding.
+            target = args.installation or os.environ.get("DOCSRC_INSTALLATION")
+            state = Path(target).expanduser() if target else local_defaults()[0]
+            emit({"config":str(defaults.path()),"defaults":defaults.use(state,args.collection)})
             return 0
+        args.default_collection = None
+        if args.command not in {"completion","corpus-audit","model","inspect"}:
+            explicit = args.installation
+            if explicit is None or args.collection is None:
+                args.installation, args.default_collection = local_defaults(explicit)
+            if explicit is None:
+                # Route with the caller's state even if the service environment differs.
+                argv = ["--installation",str(args.installation),*argv]
         if args.command == "migrate":
             if args.collection is not None or args.destination is not None:
                 raise CoreError("registry migration is installation-wide and local only")

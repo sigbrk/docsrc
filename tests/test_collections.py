@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -23,7 +24,9 @@ class CollectionCliTest(unittest.TestCase):
         command = [sys.executable, "-m", "docsrc", "--installation", str(self.state)]
         if collection is not None:
             command.extend(["--collection", collection])
-        result = subprocess.run([*command, *args], capture_output=True, text=True, timeout=30, cwd=cwd)
+        # Test collection inference without a saved user preference.
+        env = dict(os.environ, XDG_CONFIG_HOME=str(self.root/"config"), DOCSRC_INSTALLATION=str(self.state))
+        result = subprocess.run([*command, *args], env=env, capture_output=True, text=True, timeout=30, cwd=cwd)
         self.assertEqual(result.returncode == 0, ok, result.stderr)
         return result
 

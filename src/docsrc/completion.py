@@ -92,7 +92,7 @@ def _query(args: argparse.Namespace, prefix: str, field: str) -> list[str]:
         except (CoreError, OSError, ValueError, TypeError):
             return []
     try:
-        root, fallback = ((_state(args),None) if getattr(args,"installation",None) else local_defaults(timeout=0.05))
+        root, fallback = local_defaults(getattr(args,"installation",None), timeout=0.05)
         root = root.absolute()
         path = root / "registry.sqlite3"
         if not _private_path(root, directory=True) or not _private_path(path):

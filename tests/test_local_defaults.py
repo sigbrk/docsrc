@@ -71,6 +71,24 @@ class LocalDefaultsTest(unittest.TestCase):
         self.assertFalse(defaults.path().exists())
         self.assertTrue((self.state/"registry.sqlite3").exists())
 
+    def test_repeated_state_selector_keeps_only_its_own_collection(self):
+        initialize(self.state,self.library)
+        selector=("--installation", self.state)
+        self.cli(*selector,"collections","create","finance-id")
+        self.cli(*selector,"--collection","finance-id","collections","rename","Finance")
+        self.cli(*selector,"--collection","finance","config","use")
+        self.assertEqual(self.cli(*selector,"config","defaults")["defaults"]["collection"],"finance-id")
+        self.assertEqual(self.cli(*selector,"status")["collection"],"finance-id")
+        self.assertEqual(self.cli(*selector,"--collection","reference","status")["collection"],"reference")
+        with patch.dict(os.environ,DOCSRC_INSTALLATION=str(self.state)):
+            self.assertEqual(self.cli("status")["collection"],"finance-id")
+        other=self.root/"other"
+        initialize(other,self.root/"other-library")
+        self.cli("--installation",other,"collections","create","finance-id")
+        self.assertIn("select a collection explicitly",self.cli("--installation",other,"status",fail=True))
+        with patch.dict(os.environ,DOCSRC_INSTALLATION=str(other)):
+            self.assertIn("select a collection explicitly",self.cli("status",fail=True))
+
     def test_stale_identity_never_initializes_or_retargets(self):
         initialize(self.state,self.library)
         self.cli("--installation",self.state,"config","use")

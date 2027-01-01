@@ -43,15 +43,15 @@ def default_state() -> Path:
     return local_defaults()[0]
 
 
-def local_defaults(*, timeout: float = 2) -> tuple[Path, str | None]:
+def local_defaults(explicit: Path | None = None, *, timeout: float = 2) -> tuple[Path, str | None]:
     from . import defaults
-    if override := os.environ.get("DOCSRC_INSTALLATION"):
-        return Path(override).expanduser(), None
+    override = explicit or os.environ.get("DOCSRC_INSTALLATION")
+    selected = Path(override).expanduser() if override else None
     saved = defaults.read()
-    if saved:
+    if saved and (selected is None or normalized_root(selected) == Path(saved["state"])):
         defaults.verify(saved, timeout=timeout)
         return Path(saved["state"]), saved.get("collection")
-    return platform_state(), None
+    return selected or platform_state(), None
 
 
 def platform_state() -> Path:
