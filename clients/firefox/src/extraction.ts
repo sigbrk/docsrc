@@ -138,13 +138,23 @@ export function readPage(expectedUrl: string, mode: 'batch' | 'metadata' | 'sele
     // Apply the same evidence to the popup default and batch acquisition.
     const canRepost=!!(focal&&byline&&!xArticle&&!protectedPost&&publicAction(focal,byline));
     const uncertainPost=!!(postLink&&published&&!xArticle&&!canRepost);
-    const privateSignals = protectedPost || uncertainPost || (!!document.querySelector('input[type="password"]') &&
+    const newsletter = substackPost ? substackMetadata() : undefined;
+    const paywall = substackPost && Array.from(document.querySelectorAll(
+        '.paywall, .paywall-content, [data-testid="paywall"]')).some(e =>
+        !e.closest('blockquote, [role="comment"]') && visible(e));
+    const subscriber = substackPost && (paywall || newsletter?.restricted ||
+        !!document.querySelector('meta[itemprop="isAccessibleForFree"][content="false" i], meta[property="article:content_tier"][content="locked" i]') ||
+        Array.from(document.querySelectorAll('.paywall-jump, .post-header .paid-badge, .post-header [data-testid="paid-post"], .post-header [aria-label="Paid" i]'))
+            .some(e => readable(e, e.closest('header') || undefined)));
+    const privateSignals = subscriber || protectedPost || uncertainPost || (!!document.querySelector('input[type="password"]') &&
         !articleBodies.length && !Array.from(document.querySelectorAll('article')).some(visible));
     const meta = { url: location.href, title: articleTitle?.slice(0,512) || title, language, privateSignals,
-        xArticle, observed_at: new Date().toISOString(),
+        xArticle, substackPost, observed_at: new Date().toISOString(),
         ...((postLink || xBody) && byline && byline !== 'i' ? { author: '@'+byline } : {}),
         ...(published && Number.isFinite(Date.parse(published)) ? { published } : {}) };
-    if ((mode === 'page' || mode === 'auto') && privateSignals && !allowPrivate)
+    if ((mode === 'page' || mode === 'auto') && paywall)
+        return { ...meta, error: 'Only a Substack preview is visible. Open the full article or select an excerpt.' };
+    if ((mode === 'page' || mode === 'auto') && privateSignals && !allowPrivate && !subscriber)
         return { ...meta, error: 'Potentially private page. Auto extraction is disabled; choose Restricted under Capture options.' };
     // Keep each text, timestamp and attachment with its nearest post or quote.
     const boundary='article,[role="link"]:not(a),[data-testid="quoteTweet"],[data-testid="card.wrapper"]';
@@ -431,6 +441,9 @@ export function readPage(expectedUrl: string, mode: 'batch' | 'metadata' | 'sele
             if (mains.length === 1)
                 root = mains[0]!;
         }
+        if (substackPost && (!root || subscriber && subscriberBodies.length !== 1 &&
+            (articleBodies.length > 1 || !articleBodies.length && !Array.from(root.querySelectorAll('p')).some(visible))))
+            return { ...meta, error: 'Open the full Substack article and retry when its body is visible.' };
         if (!root && !candidates.length) root = document.body;
         if (!root)
             return { ...meta, error: 'No unique readable article region. Use selection or explicit URL-only.' };
@@ -525,7 +538,8 @@ export function readPage(expectedUrl: string, mode: 'batch' | 'metadata' | 'sele
                     const raw = node.nodeValue || '';
                     const part = raw.slice(0, limit + 1);
                     bodyText ||= !!part.trim();
-                    append(xBody ? part.replaceAll('![Article image](', '\\![Article image](') : part);
+                    if (substackPost) append(part.replace(/\s+/g, ' ').replace(/[\\#]/g, '\\$&'));
+                    else append(xBody ? part.replaceAll('![Article image](', '\\![Article image](') : part);
                     if (raw.length > limit + 1)
                         truncated = true;
                 }
@@ -545,6 +559,8 @@ export function readPage(expectedUrl: string, mode: 'batch' | 'metadata' | 'sele
                 continue;
             if (blocks.has(e.tagName))
                 append('\n');
+            if (substackPost && /^H[1-6]$/.test(e.tagName))
+                append('#'.repeat(Number(e.tagName[1]))+' ');
             stack.push({ node, exit: true });
             let count = 0;
             for (let child = node.lastChild; child; child = child.previousSibling) {
@@ -556,6 +572,8 @@ export function readPage(expectedUrl: string, mode: 'batch' | 'metadata' | 'sele
                 stack.push({ node: child, exit: false });
             }
         }
+        if (substackPost)
+            return parts.join('').split('\n').map(s => s.trim()).filter(Boolean).join('\n\n');
         return parts.join('').replace(/\n{3,}/g, '\n\n').trim();
     }
     // Read only public article metadata. Never use application state, evaluate
@@ -568,9 +586,12 @@ export function readPage(expectedUrl: string, mode: 'batch' | 'metadata' | 'sele
         type Data = Record<string, unknown>;
         const object = (v: unknown): v is Data => !!v && typeof v === 'object' && !Array.isArray(v);
         const matches: Data[] = [];
+        const unlinked: Data[] = [];
+        let remaining = limit;
         for (const script of document.querySelectorAll('script[type="application/ld+json"]')) {
             const raw = script.textContent || '';
-            if (raw.length > limit) continue;
+            if (raw.length > remaining) continue;
+            remaining -= raw.length;
             let data: unknown;
             try { data = JSON.parse(raw); } catch { continue; }
             const nodes = Array.isArray(data) ? data : object(data) && Array.isArray(data['@graph']) ? data['@graph'] : [data];
@@ -578,7 +599,7 @@ export function readPage(expectedUrl: string, mode: 'batch' | 'metadata' | 'sele
                 if (!object(node) || !['Article','NewsArticle','BlogPosting'].includes(clean(node['@type']))) continue;
                 const page = node.mainEntityOfPage;
                 const url = clean(node.url || (object(page) ? page['@id'] : page) || node['@id']);
-                if (!url) continue;
+                if (!url) { unlinked.push(node); continue; }
                 try {
                     const candidate = new URL(url, location.href);
                     if (candidate.origin === location.origin && candidate.pathname.replace(/\/$/, '') === slug) matches.push(node);
@@ -586,6 +607,11 @@ export function readPage(expectedUrl: string, mode: 'batch' | 'metadata' | 'sele
             }
         }
         const post = matches.length === 1 ? matches[0] : undefined;
+        const gated = (node: unknown) => object(node) && (node.isAccessibleForFree === false ||
+            clean(node.isAccessibleForFree).toLowerCase() === 'false');
+        const candidates = matches.length ? matches : unlinked.length === 1 ? unlinked : [];
+        const restricted = candidates.some(node => gated(node) ||
+            (Array.isArray(node.hasPart) ? node.hasPart.some(gated) : gated(node.hasPart)));
         const author = post?.author;
         const people = Array.isArray(author) ? author : [author];
         const person = people[0];
@@ -596,6 +622,7 @@ export function readPage(expectedUrl: string, mode: 'batch' | 'metadata' | 'sele
         const authorName = [name, head('author'), head('article:author'), titleAuthor]
             .find(value => value && !/https?:|[<>]/i.test(value));
         return {
+            restricted,
             headline: headline === title && byline ? byline[1] : headline,
             author: people.length > 1 ? undefined : authorName,
             date: clean(post?.datePublished) || head('article:published_time'),
@@ -606,7 +633,7 @@ export function readPage(expectedUrl: string, mode: 'batch' | 'metadata' | 'sele
     function articleMetadata(body: Element) {
         const container = 'article,[itemtype$="/Article"],[itemtype$="/NewsArticle"]';
         const article = body.closest(container) || body.closest('.post-content');
-        const post = substackPost ? substackMetadata() : undefined;
+        const post = newsletter;
         const headers = post ? Array.from(document.querySelectorAll('.post-header')).filter(e =>
             !e.closest('aside,blockquote,[role="comment"]') && (!e.closest(container) || e.closest(container) === article)
             && readable(e,e.closest('header') || undefined)) : [];
@@ -645,13 +672,15 @@ export function readPage(expectedUrl: string, mode: 'batch' | 'metadata' | 'sele
             ...(date && /^\d{4}-\d{2}-\d{2}(?:T[0-9:.+-]+Z?)?$/.test(date) && Number.isFinite(Date.parse(date)) ? {published:date} : {}) };
     }
     const text=walk(root,false);
-    if (!text || xBody && !bodyText)
+    if (substackPost && truncated)
+        return { ...meta, error: 'Substack article exceeds the page capture limit. Select an excerpt.' };
+    if (!text || (xBody || substackPost) && !bodyText)
         return { ...meta, error: 'No visible text extracted.' };
     if (truncated)
         warnings.push('snapshot_truncated');
     if (location.href !== expectedUrl)
         return { ...meta, error: 'Page changed during extraction.' };
-    return { ...meta, ...(profile === 'generic' ? articleMetadata(root) : {}), text, scope, warnings, truncated, format: xBody ? 'markdown' as const : 'text' as const };
+    return { ...meta, ...(profile === 'generic' ? articleMetadata(root) : {}), text, scope, warnings, truncated, format: xBody || substackPost ? 'markdown' as const : 'text' as const };
 }
 export function locatorObservation(raw: string, title = '', privateSignals = false): Observation { const url = captureLocator(raw), r = recognize(url); return { locator: url, observed_at: new Date().toISOString(), profile_hint: r.profile, metadata: { ...(title.trim() && title.trim() !== raw ? { title: utf8Cut(title.trim(), LIMITS.title) } : {}), ...(r.id ? { source_id: r.id } : {}) }, warnings: [], privateSignals }; }
 export function contentObservation(content: string, raw?: string, title = ''): Observation { const o = raw ? locatorObservation(raw, title) : { observed_at: new Date().toISOString(), profile_hint: 'content' as const, metadata: {}, warnings: [], privateSignals: false }; return validateObservation({ ...o, snapshot: { scope: 'content_only', format: 'text', content, extractor: 'user_supplied', extractor_version: '1', truncated: false, warnings: [] } }, LIMITS); }
@@ -684,13 +713,15 @@ export async function inspectTab(tab: Tab, mode: Mode, frame = 0): Promise<Targe
     const t: Target = { tabId: tab.id, url: o.locator, title: o.metadata.title, mode, observation: o,
         ...(xArticleId(o.locator!) ? { xArticle: 'open_required' } : {}) };
     try {
-        const results = await browser.scripting.executeScript({ target: { tabId: tab.id, frameIds: [0] }, func: readPage, args: [tab.url, 'metadata', o.profile_hint, o.metadata.source_id || '', 0, true], world: 'ISOLATED' });
+        const results = await browser.scripting.executeScript({ target: { tabId: tab.id, frameIds: [0] }, func: readPage, args: [tab.url, 'metadata', o.profile_hint, o.metadata.source_id || '', LIMITS.snapshot, true], world: 'ISOLATED' });
         const r = results[0]?.result;
         if (results.length === 1 && r && 'url' in r && r.url === tab.url && !('error' in r && r.error)) {
             o.privateSignals = r.privateSignals;
             t.privateSignals = r.privateSignals;
             if ('selectionAvailable' in r)
                 t.selectionAvailable = r.selectionAvailable;
+            t.substackPost = r.substackPost;
+            if (r.substackPost && r.privateSignals && mode === 'auto' && !t.selectionAvailable) t.mode = 'page';
             t.xArticle = r.xArticle || t.xArticle;
             if (r.title?.trim()) t.title = o.metadata.title = utf8Cut(r.title.trim(),LIMITS.title);
             else delete o.metadata.title;
@@ -724,7 +755,9 @@ export async function extract(target: Target, mode: Mode, sensitivity: string, l
         r = results[0].result;
     }
     catch {
-        if (mode === 'auto' && !target.xArticle && !directArticle) {
+        const url = new URL(target.url);
+        const newsletter = target.substackPost || url.hostname.endsWith('.substack.com') && url.pathname.startsWith('/p/');
+        if (mode === 'auto' && !target.xArticle && !directArticle && !newsletter) {
             const current = await browser.tabs.get(target.tabId);
             if (current.url === tab.url && !current.incognito)
                 return { ...base, warnings: ['viewer_dom_unavailable'] };
@@ -736,7 +769,7 @@ export async function extract(target: Target, mode: Mode, sensitivity: string, l
     const current = await browser.tabs.get(target.tabId);
     if (current.url !== tab.url || current.incognito)
         throw Error('Selected page changed.');
-    if ('error' in r && r.error && (mode !== 'auto' || r.privateSignals || r.xArticle || target.xArticle || directArticle))
+    if ('error' in r && r.error && (mode !== 'auto' || r.privateSignals || r.substackPost || target.substackPost || r.xArticle || target.xArticle || directArticle))
         throw Error(r.error);
     if (!selected && (directArticle || target.xArticle) && r.xArticle !== 'ready')
         throw Error('The X Article body is unavailable. Open the full article before capturing it.');
@@ -745,9 +778,10 @@ export async function extract(target: Target, mode: Mode, sensitivity: string, l
     const obs: Observation = { ...base, metadata: meta, observed_at: r.observed_at, privateSignals: base.privateSignals || r.privateSignals, warnings: [] };
     if ('text' in r && typeof r.text === 'string') {
         const article = !selected && r.xArticle === 'ready';
-        obs.snapshot = { scope: r.scope as Snapshot['scope'], format: article ? 'markdown' : 'text', content: r.text,
-            extractor: article ? 'x_article_dom' : selected ? 'firefox_selection' : 'bounded_semantic_dom',
-            extractor_version: article ? '1' : '0.1.0', truncated: !!r.truncated, warnings: r.warnings || [] };
+        const newsletter = !selected && r.substackPost;
+        obs.snapshot = { scope: r.scope as Snapshot['scope'], format: article || newsletter ? 'markdown' : 'text', content: r.text,
+            extractor: article ? 'x_article_dom' : newsletter ? 'substack_dom' : selected ? 'firefox_selection' : 'bounded_semantic_dom',
+            extractor_version: article || newsletter ? '1' : '0.1.0', truncated: !!r.truncated, warnings: r.warnings || [] };
         if (profile === 'generic' && !selected)
             obs.profile_hint = 'article';
     }

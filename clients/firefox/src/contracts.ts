@@ -64,6 +64,7 @@ export type Target = {
     mode: Mode;
     error?: string;
     privateSignals?: boolean;
+    substackPost?: boolean;
     observation?: Observation;
     linkTarget?: boolean;
     selectionAvailable?: boolean;

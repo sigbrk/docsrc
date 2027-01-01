@@ -689,6 +689,22 @@ serve(state, 0)
   await page.getByRole("button",{name:"Forward",exact:true}).click();
   await page.getByRole("button",{name:"Forward again",exact:true}).waitFor();
   await page.getByRole("button",{name:"Save & forward again",exact:true}).waitFor();
+  const paidUrl="https://newsletter-fixture.substack.com/p/paid";
+  const paid=await captureAutomatic(paidUrl,'<title>Paid issue</title>'+
+    '<script type="application/ld+json">{"@type":"NewsArticle","url":"/p/paid","isAccessibleForFree":false}</script>'+
+    '<div class="available-content"><div class="body markup"><h2>Analysis</h2><p>First paragraph</p><p>Second paragraph</p></div></div>');
+  assert.equal(biologyCaptures.at(-1).sensitivity,"restricted");
+  assert.equal(paid.capture_intent,"page");
+  assert.equal(paid.acquisition_policy,"none");
+  assert.equal(paid.snapshot.extractor,"substack_dom");
+  const paidItem=home.cli("--collection","biology","library","list").find(item=>item.metadata.source_url===paidUrl);
+  assert.match(fs.readFileSync(path.join(root,"home-library",paidItem.markdown_path),"utf8"),/## Analysis\n\nFirst paragraph\n\nSecond paragraph/);
+  const paidReader=await browser.newPage();
+  await paidReader.goto(home.origin+"/#collection=biology&page=library-page");
+  const rendered=paidReader.locator('#library-results .library-card[data-source-id="'+paidItem.source_id+'"] .rendered-markdown');
+  await rendered.locator("h2").filter({hasText:"Analysis"}).waitFor();
+  assert.deepEqual(await rendered.locator("p").allTextContents(),["First paragraph","Second paragraph"]);
+  await paidReader.close();
   const selection=await captureAutomatic(newsletterUrl,"<article><p>Explicit selection.</p><div>Outside selection.</div></article>",{select:true});
   assert.equal(selection.capture_intent,"selection");
   assert.equal(selection.acquisition_policy,"none");

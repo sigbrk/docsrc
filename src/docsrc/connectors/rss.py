@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from datetime import datetime
 from email.utils import parsedate_to_datetime
-from typing import Literal
+from typing import Callable, Literal
 from urllib.parse import urlsplit
 import xml.etree.ElementTree as ET
 
@@ -185,7 +185,7 @@ def parse_feed(raw: bytes, limit: int, *, max_bytes: int | None) -> tuple[ET.Ele
     return root, nodes
 
 
-def _details(node: ET.Element) -> tuple[DocumentMetadata, str, bool]:
+def _details(node: ET.Element, *, render: Callable[[str], str] = plain_html) -> tuple[DocumentMetadata, str, bool]:
     authors = tuple(dict.fromkeys(_bounded(n.text.strip()) for n in
         node.findall("author") + node.findall(DC + "creator") + node.findall(ATOM + "author/" + ATOM + "name")
         if n.text and n.text.strip()))[:100]
@@ -198,8 +198,8 @@ def _details(node: ET.Element) -> tuple[DocumentMetadata, str, bool]:
     retracted = node.tag == TOMBSTONE
     title = _bounded(_text(node, "title", ATOM + "title"), 2048) or (
         "Feed retraction" if retracted else "Feed item")
-    description = plain_html(_text(node, CONTENT + "encoded", ATOM + "content") or
-                             _text(node, "description", ATOM + "summary"))
+    raw = _text(node, CONTENT + "encoded", ATOM + "content") or _text(node, "description", ATOM + "summary")
+    description = render(raw)
     published = _bounded(_text(node, "pubDate", ATOM + "published", ATOM + "updated"))
     return DocumentMetadata(title, locator, authors, published or None), description, retracted
 
@@ -210,6 +210,10 @@ class RSSConnector:
     config_model = RSSSettings
     contract_version = 1
     start_modes = ("available", "from_now")
+
+    @staticmethod
+    def description_markdown(raw: str) -> str:
+        return markdown_text(plain_html(raw))
 
     def identity_scope(self, config: RSSSettings) -> str:
         return "feed-watch-list-v1"
@@ -257,7 +261,7 @@ class RSSConnector:
             if key_hash in baseline:
                 continue
             identity = feed_item_identity(config.endpoint, key)
-            metadata, description, retracted = _details(node)
+            metadata, description, retracted = _details(node, render=self.description_markdown)
             artifact = Artifact("provider_record", "item.xml", "application/xml", payload)
             admission = config.admission or context.admission_default
             author_key=metadata.authors[0].strip().casefold() if len(metadata.authors)==1 else None
@@ -289,7 +293,7 @@ class RSSConnector:
                     body.extend(["Published: " + markdown_text(metadata.published_at), ""])
                 if metadata.source_url:
                     body.extend(["Source: " + markdown_text(metadata.source_url), ""])
-                body.extend([markdown_text(description) if description else "Feed metadata only.", "",
+                body.extend([description or "Feed metadata only.", "",
                     "Coverage: feed item (not verified full article)."])
                 item = DocumentPacket(identity, metadata, "\n".join(body).encode(), (artifact,),
                     "feed_item_only", Provenance("rss_atom", context.started_at, "XML item serialization from feed response"),

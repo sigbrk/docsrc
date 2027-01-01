@@ -399,8 +399,11 @@ def _packet(item: Item, locator: str | None, scope: str, tags: tuple[str,...],
         title="Browser capture" if locator else "Supplied text"
     metadata=DocumentMetadata(title,locator,(author,) if author else (),item.metadata.get("published_at"),tags)
     original=Artifact("original",name,"text/markdown" if name.endswith(".md") else "text/plain",text.encode())
+    structured = bool(snapshot and snapshot.extractor=="substack_dom" and snapshot.format=="markdown"
+                      and scope=="article_extract" and item.profile_hint=="article")
     return replace(snapshot_packet(metadata,scope,original,
-                   Provenance("browser-supplied",observed,"unverified supplied representation")),observation_assets=(provenance,))
+                   Provenance("browser-supplied",observed,"unverified supplied representation"),
+                   structured_article=structured),observation_assets=(provenance,))
 
 
 def _prepare(capture: Capture,actor: Actor, *, received_at: str) -> tuple[IntakeRequest | None,dict]:

@@ -635,7 +635,8 @@ async function captureShortcut(command: string, tab?: Tab) {
         if(target.error||!target.url) fail(target.error||'Open an article tab first.');
         const profile=monitorProfile(target.url);
         if(profile) fail(profile.kind==='youtube'?'Open Docsrc to monitor this channel, or open a video to capture it.':'Author profiles are monitoring-only. Open an article or an individual post.');
-        if(target.privateSignals) fail('This page may be private. Open the popup to review the capture.');
+        const subscriber=target.substackPost && target.privateSignals && handling==='retain';
+        if(target.privateSignals && !subscriber) fail('This page may be private. Open the popup to review the capture.');
         if(tab.cookieStoreId&&current.cookieStoreId!==tab.cookieStoreId)
             fail('Tab container changed. Retry the shortcut.');
         const route=await routeFor(current);
@@ -644,9 +645,10 @@ async function captureShortcut(command: string, tab?: Tab) {
         if(!collection?.handling.includes(handling)) fail(operation+' is unavailable in the selected collection.');
         destination=' · '+server.label+' / '+collection.label;
         shortcutFeedback(tabId,'…',operation+destination);
-        const mode=target.selectionAvailable?'selection':'auto';
-        const observation=await extract(target,mode,'public',a.capabilities.limits);
-        const draft=captureDraft({destination:opts.destination, mode, sensitivity:'public', handling,
+        const mode=target.selectionAvailable?'selection':subscriber?'page':'auto';
+        const sensitivity=subscriber?'restricted':'public';
+        const observation=await extract(target,mode,sensitivity,a.capabilities.limits);
+        const draft=captureDraft({destination:opts.destination, mode, sensitivity, handling,
             observation, note:'', tags:[]},a.capabilities,'auto');
         if (draft.observation.profile_hint==='tweet'&&draft.acquisition==='server_if_allowed'&&
             (draft.mode==='auto'||draft.mode==='url')) {

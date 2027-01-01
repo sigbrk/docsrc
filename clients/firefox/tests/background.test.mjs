@@ -138,6 +138,35 @@ test('Container defaults isolate shortcuts, temporary overrides and unavailable 
  assert.equal(office.requests.length,1);
 });
 
+test('Substack Save rechecks access and never downgrades an unavailable page to URL retrieval',async t=>{
+ await clean();
+ const m=await fixture(t,{trusted:true,collections:['biology']});
+ await select(await connect(m,'Home'),'biology');
+ activeTab={id:9,url:'https://study.substack.com/p/outlook'};
+ let unavailable=false,late=false;
+ browser.scripting={executeScript:async ({args:[url,mode]})=>{
+  if(unavailable)throw Error('injection unavailable');
+  return [{frameId:0,result:{url,substackPost:true,privateSignals:mode!=='metadata'||!late,
+   observed_at:'2026-12-06T06:30:00Z',...(mode==='metadata'?{}:{text:'## Analysis',scope:'article_extract'})}}];
+ }};
+ await commandListener('forward-article',activeTab);
+ assert.match(titles.get(9),/may be private/i);
+ await commandListener('save-article',activeTab);
+ late=true;
+ await commandListener('save-article',activeTab);
+ unavailable=true;
+ await commandListener('save-article',activeTab);
+ assert.match(titles.get(9),/injection unavailable/i);
+ assert.equal(m.requests.length,2);
+ for(const request of m.requests){
+  const {sensitivity,items:[item]}=JSON.parse(request.body);
+  assert.equal(sensitivity,'restricted');
+  assert.equal(item.capture_intent,'page');
+  assert.equal(item.acquisition_policy,'none');
+  assert.equal(item.snapshot.content,'## Analysis');
+ }
+});
+
 test('Shortcut rejects a changed tab, changed collection, incompatible server and private page',async t=>{
  await clean();
  const m=await fixture(t,{trusted:true,collections:['biology','finance']});

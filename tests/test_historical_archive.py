@@ -393,7 +393,8 @@ class ArchiveTest(unittest.TestCase):
             self.assertEqual(job["status"], "paused", job)
             failure = job["last_error"]
             self.assertEqual((failure["code"], failure["phase"]), ("substack_cookie_lookup_failed", "credentials"))
-            self.assertIn("State directory under Settings", failure["detail"])
+            self.assertIn("cookies/ inside the State directory shown in Settings", failure["detail"])
+            self.assertIn("DOCSRC_SUBSTACK_COOKIES_DIR", failure["detail"])
             self.assertNotIn(str(self.state), failure["detail"])
             self.assertNotIn("response_id", failure)
             diagnostics = operations(library, LOCAL_OWNER)["operations"]

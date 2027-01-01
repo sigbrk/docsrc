@@ -335,7 +335,7 @@ class SubscriberTest(unittest.TestCase):
             def subscriber(url,*_):
                 calls.append(url)
                 self.assertEqual(url,API)
-                return response()
+                return response(body_html=f"<h2>Discussion</h2><p>{PREVIEW}</p><p>{BODY[len(PREVIEW):]}</p>",wordcount=len(BODY.split())+1)
             with open_installation(state) as (i,db):
                 lib=Library(i,db)
                 scheduler=Scheduler(lib,clock=lambda:NOW,get=provider,subscriber_get=subscriber)
@@ -355,6 +355,8 @@ class SubscriberTest(unittest.TestCase):
                 self.assertIsNone(upgraded["error_code"],upgraded)
                 after=Catalog(lib).search(LOCAL_OWNER)
                 self.assertEqual(after["total"],1)
+                saved=(notes / after["items"][0]["markdown_path"]).read_text()
+                self.assertIn("## Discussion\n\nThe beginning of the article\\.\n\nThe remaining discussion",saved)
                 self.assertEqual(after["items"][0]["metadata"]["tags"],["substack/paid","substack/subscriber-acquired"])
                 self.assertEqual(Catalog(lib).tags(LOCAL_OWNER,tag_origin="automated")["items"],
                                  [{"tag":"substack/paid","sources":1},{"tag":"substack/subscriber-acquired","sources":1}])

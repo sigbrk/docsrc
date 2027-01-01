@@ -16,7 +16,7 @@ from pydantic import Field, field_validator
 
 from docsrc.acquisition.html_text import PageText
 from docsrc.acquisition.network import clean_url, MAX_EXACT_JSON_INTEGER
-from docsrc.acquisition.render import plain_html, markdown_text
+from docsrc.acquisition.render import article_html, plain_html, markdown_text
 from docsrc.acquisition.substack import (default_post_bytes, GATED_AUDIENCES, PAID_AUDIENCES, SubstackAccessError,
     check_session_cookie, publication_host, post_endpoint, parse_post, verify_body)
 from docsrc.core.models import Artifact, DocumentMetadata, DocumentPacket, Provenance, fingerprint
@@ -183,6 +183,7 @@ def _terminal_preview(html: str, source_url: str) -> bool:
 
 class SubstackConnector(RSSConnector):
     kind = "substack"
+    description_markdown = staticmethod(article_html)
     label = "Substack"
     config_model = SubstackSettings
 
@@ -251,7 +252,7 @@ def article_packet(identity, metadata, post, observed_at, assets=(), observation
     if post.audience in PAID_AUDIENCES:
         tags = ("substack/paid", *tags)
     markdown = ("# " + markdown_text(metadata.title) + "\n\n" +
-                markdown_text(post.text) + "\n").encode()
+                article_html(post.html) + "\n").encode()
     # Keep exact author HTML; word counts are corroboration, not proof of
     # completeness. Never retain personalized response JSON.
     body = Artifact("original", "substack-post.html", "text/html", post.html.encode())

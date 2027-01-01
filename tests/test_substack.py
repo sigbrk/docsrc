@@ -6,6 +6,8 @@ import unittest
 from unittest.mock import patch
 import xml.etree.ElementTree as ET
 
+from docsrc.acquisition.web import website
+from docsrc.core.models import AcquisitionRequest
 from docsrc.connectors.base import ScheduleDefinition
 from docsrc.connectors.registry import validate
 from docsrc.connectors.rss import RSSConnector, RSSSettings, CONTENT
@@ -216,6 +218,21 @@ class SubstackTest(unittest.TestCase):
             self.assertEqual(SubstackSettings(endpoint=HOME,max_feed_bytes=1234).feeds[0].max_feed_bytes,1234)
         budget=ScheduleDefinition(kind="substack",settings={"endpoint":HOME},budget={"bytes":24*1024*1024})
         self.assertEqual(budget.budget.bytes,24*1024*1024)
+
+    def test_direct_post_keeps_headings_and_escapes_literal_markdown(self):
+        html = (b'<head><title>Issue #1</title></head><article><h3>Section</h3>'
+                b'<p>First\nparagraph</p><p>[Link](url)</p></article><aside>Hidden</aside>')
+        with patch("docsrc.acquisition.web.retrieve", return_value=(POST, "text/html", html)):
+            packet = website(AcquisitionRequest(POST))
+        self.assertEqual(packet.metadata.title, "Issue #1")
+        self.assertEqual(packet.markdown, b"### Section\n\nFirst paragraph\n\n\\[Link\\]\\(url\\)\n")
+
+    def test_substack_feed_preserves_visible_blocks(self):
+        raw = preview_feed('<h2>First <em>section</em></h2><p>One</p><p>Two</p>'
+                           '<script>secret</script><h6>Details</h6><p># literal</p>')
+        packet = SubstackConnector().poll(SubstackSettings(endpoint=HOME), context(lambda *_:raw)).items[0].input
+        self.assertIn(b"## First section\n\nOne\n\nTwo\n\n###### Details\n\n\\# literal", packet.markdown)
+        self.assertNotIn(b"secret", packet.markdown)
 
     def test_shared_feed_identity_and_coverage(self):
         raw = FEED.replace(b"https://example.org/1", (HOME+"/p/example").encode())

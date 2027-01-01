@@ -8,7 +8,8 @@ from urllib.parse import urljoin, urlsplit, urlunsplit
 from docsrc.core.commands import CoreError
 from docsrc.core.models import AcquisitionRequest, Artifact, DocumentMetadata, DocumentPacket, Provenance, DocumentIdentity
 from .network import Redirect, clean_url, fetch
-from .render import markdown_text
+from .render import ArticleText, markdown_text
+from .substack import native_host
 from .attribution import deterministic_web_author
 from .documents import document, readable_text
 
@@ -67,11 +68,14 @@ def website(request: AcquisitionRequest, *, allow_url=None) -> DocumentPacket:
         return replace(packet, identity=DocumentIdentity("web", url),
                        metadata=replace(packet.metadata, source_url=url),
                        provenance=Provenance("web-pdf-text-layer", datetime.now(timezone.utc)))
+    structured = None
     if media == "text/plain":
         body = readable_text(data).strip()
     else:
         decoded = readable_text(data)
-        parser = PageText(prefer_article=url is not None)
+        parsed = urlsplit(url) if url else None
+        post = parsed and parsed.path.startswith("/p/") and native_host(parsed.hostname or "")
+        parser = ArticleText(prefer_article=True) if post else PageText(prefer_article=url is not None)
         parser.feed(decoded)
         parser.close()
         if not parser.has_markup:
@@ -79,6 +83,8 @@ def website(request: AcquisitionRequest, *, allow_url=None) -> DocumentPacket:
         # Supplied HTML retains the original extractor's visible-text
         # semantics. New direct-URL capture keeps its article-focused mode.
         body = (_visible(parser.main) or _visible(parser.text)) if url else _visible(parser.text)
+        if isinstance(parser, ArticleText):
+            structured = parser.markdown()
         title = (parser.metadata.get("og:title") or " ".join("".join(parser.title).split())
                  or title)
         author = parser.metadata.get("author") or parser.metadata.get("article:author")
@@ -92,6 +98,6 @@ def website(request: AcquisitionRequest, *, allow_url=None) -> DocumentPacket:
     title = (title or asset.name).encode()[:4096].decode("utf-8", errors="ignore")
     return DocumentPacket(
         identity, DocumentMetadata(title, source_url=url, authors=authors, published_at=published),
-        (markdown_text(body) + "\n").encode(), (asset,), "partial",
+        ((structured or markdown_text(body)) + "\n").encode(), (asset,), "partial",
         Provenance("visible-web-text", datetime.now(timezone.utc)),
     )

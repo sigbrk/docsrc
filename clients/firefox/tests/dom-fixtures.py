@@ -63,6 +63,22 @@ with sync_playwright() as pw:
     result=run('page')
     assert result.get('author')=='Casey Writer' and result['published']=='2026-12-24' and result['title']=='Market Outlook' and result['text']=='Subscriber text.',result
     count+=1
+    paid='<script type="application/ld+json">{"@type":"NewsArticle","url":"/p/outlook","isAccessibleForFree":false}</script>'
+    page.set_content(paid+body.replace('<p>', '<h2>First <em>section</em></h2><p>One</p><p>'))
+    assert run('metadata')['privateSignals']
+    assert run('page')['text']=='## First section\n\nOne\n\nSubscriber text.'
+    page.set_content(paid+body+'<div class="paywall">Subscribe</div>')
+    assert 'error' in run('page')
+    page.set_content(paid.replace('/outlook','/other')+body)
+    assert not run('metadata')['privateSignals']
+    page.set_content('<meta property="article:content_tier" content="locked">'+body)
+    assert run('metadata')['privateSignals']
+    assert 'error' in run('page',limit=6)
+    page.set_content(paid+'<main><h1>Only title</h1></main>')
+    assert 'error' in run('page')
+    page.set_content(paid.replace('false','true')+body)
+    assert not run('metadata')['privateSignals']
+    count+=8
     page.set_content('<meta name="author" content="Taylor Writer"><meta property="og:title" content="Analysis">'+body)
     result=run('page')
     assert result.get('author')=='Taylor Writer' and result['title']=='Analysis',result

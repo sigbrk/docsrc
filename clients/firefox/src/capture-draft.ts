@@ -5,6 +5,10 @@ type CaptureInput = Omit<Draft, 'acquisition' | 'confidence' | 'rationale' | 'co
 
 export function captureDraft(input: CaptureInput, caps: Capabilities, requestedMode: Mode): Draft {
     let {mode, observation} = input;
+    // The access marker can appear between opening the popup and pressing Save.
+    if (mode === 'auto' && observation.privateSignals && observation.snapshot?.extractor === 'substack_dom' &&
+        (input.handling === 'retain' || input.handling === 'stage'))
+        input = {...input, sensitivity:'restricted'};
     const article = observation.snapshot?.extractor === 'x_article_dom';
     const tweetSnapshot = mode === 'auto' && observation.profile_hint === 'tweet' && observation.snapshot?.scope === 'visible_post';
     const tweetSnapshotFallback = tweetSnapshot && caps.tweetSnapshotFallback;

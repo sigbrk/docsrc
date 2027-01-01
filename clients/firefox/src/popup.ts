@@ -648,7 +648,7 @@ async function submitCapture(handling:Handling) {
             if (mode === 'auto' && sensitivity !== 'public') mode = 'page';
             obs = target.mode === mode && target.observation?.snapshot ? target.observation
                 : await call<Observation>('extract', { target: { tabId: target.tabId, url: target.url, title: target.title,
-                    xArticle: target.xArticle, privateSignals: target.privateSignals }, mode, sensitivity });
+                    xArticle: target.xArticle, substackPost: target.substackPost, privateSignals: target.privateSignals }, mode, sensitivity });
         }
         const draft = captureDraft({
             destination, mode, sensitivity:suppliedTweet?'restricted':sensitivity,
