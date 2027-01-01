@@ -330,7 +330,7 @@ class CleanupTest(unittest.TestCase):
             self.assertTrue(row["reindex_recommended"])
             self.assertIsNone(row["semantic_summary"])
 
-    def test_pending_reindex_blocks_all_cleanup_before_first_write(self):
+    def test_pending_reindex_defers_only_affected_post_until_review(self):
         from docsrc.core.semantic_registry import SemanticRegistry
         with open_installation(self.state) as (i,db):
             collection="reference"
@@ -342,11 +342,34 @@ class CleanupTest(unittest.TestCase):
             job=reg.claim(actor,collection,revision,(receipt.version_id,),"mock",refresh=True)
             reg.complete(actor,collection,job.id,{"documents":[{"version_id":receipt.version_id,
                 "topic_ids":[],"summary":"Awaiting review."}]})
+            from docsrc.core.collections import rename_collection
+            rename_collection(db, actor, collection, "Finance")
+            old = i.library / receipt.markdown_path
+            original = old.read_bytes()
+            started = db.execute("SELECT created_at FROM semantic_jobs WHERE id=?", (job.id,)).fetchone()[0]
+            proposal = tuple(db.execute("SELECT * FROM semantic_reindex_results").fetchone())
         for mode in ("--dry-run","--apply"):
-            self.assertIn("pending reindex proposal",self.command(mode,success=False))
-        with open_installation(self.state) as (_,db):
+            output = self.command(mode, "--rename-files")
+            self.assertIn("Total: 1 matching", output)
+            self.assertIn("pending reindex proposal", output)
+            self.assertIn(started, output)
+            self.assertIn("Finance", output)
+            self.assertIn(receipt.document_id, output)
+            self.assertIn("Keep this paragraph", output)
+            self.assertEqual(old.read_bytes(), original)
+        with open_installation(self.state) as (i,db):
             self.assertEqual(db.execute("SELECT count(*) FROM versions").fetchone()[0],2)
-            self.assertEqual(db.execute("SELECT state FROM semantic_reindex_results").fetchone()[0],"pending")
+            self.assertEqual(tuple(db.execute("SELECT * FROM semantic_reindex_results").fetchone()), proposal)
+            self.assertFalse((i.library / self.saved["biology"][0].markdown_path).exists())
+            from docsrc.core import semantic_review
+            lib = Library(i,db)
+            data = semantic_review.documents(lib, actor, collection, reindex_only=True)
+            edit = {key:data["items"][0][key] for key in ("document_id","version_id","job_id")}
+            semantic_review.save_documents(lib,actor,collection,data["revision"],[
+                {**edit, "tags":[], "action":"discard"}])
+        self.assertIn("Total: 1 matching", self.command("--apply", "--rename-files"))
+        self.assertFalse(old.exists())
+        self.assertIn("Total: 0 matching", self.command("--dry-run", "--rename-files"))
 
     def test_preflight_blocks_all_changes_on_modified_note(self):
         with open_installation(self.state) as (i, db):

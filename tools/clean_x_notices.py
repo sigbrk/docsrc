@@ -111,7 +111,23 @@ def _stage(journal, collection, version, entry, data, projected=False):
     return digest,len(data)
 
 
-def correct(lib, collection, row, limit, journal, counts, changes, notes):
+def deferred(row, display: str, title: str, counts: Counter) -> bool:
+    """Check only when a change is needed, before staging any part of it."""
+    if row["pending_since"] is not None:
+        reason = "pending reindex proposal"
+    elif row["leased"]:
+        reason = "consumer lease outstanding"
+    else:
+        return False
+    counts[reason] += 1
+    if counts[reason] <= 5:
+        preview = " ".join(title.split())[:120]
+        when = f" (job started {row['pending_since']})" if row["pending_since"] else ""
+        print(f"  Skipped {display} / {preview!r} ({row['id']}): {reason}{when}")
+    return True
+
+
+def correct(lib, collection, row, display, limit, journal, counts, changes, notes):
     db = lib.db
     doc,version = row["id"],row["current_version_id"]
     prior, assets, identity, meta, body = read_representation(lib,doc,version)
@@ -159,12 +175,8 @@ def correct(lib, collection, row, limit, journal, counts, changes, notes):
             counts["unverified footer left intact"] += 1
     if title == meta.title and cleaned is None:
         return title
-    if row["leased"]:
-        counts["leased, retry after acknowledgement"] += 1
-        print(f"  Skipped {collection}/{doc}: consumer lease outstanding")
+    if deferred(row, display, title, counts):
         return
-    if row["pending"]:
-        raise CoreError("approve or discard the pending reindex proposal before cleanup")
     manifest = [{**{k:a[k] for k in ("role","name","media_type","sha256")},"bytes":a["size"]}
                 for a in assets if a["role"]!="markdown"]
     def key(metadata,text):
@@ -179,7 +191,7 @@ def correct(lib, collection, row, limit, journal, counts, changes, notes):
             WHERE collection=? AND identity_digest=? AND fingerprint=? AND version_id<>?""",
             (doc,fingerprint,version,collection,identity_digest(identity),fingerprint,version)).fetchone():
         counts["existing matching revision skipped"] += 1
-        print(f"  Skipped {collection}/{doc}: corrected fingerprint already exists")
+        print(f"  Skipped {display} / {title[:120]!r} ({doc}): corrected fingerprint already exists")
         return
     if not db.execute("""SELECT 1 FROM library_catalog c JOIN library_keywords k ON k.rowid=c.rowid
             WHERE c.document_id=? AND c.version_id=?""",(doc,version)).fetchone():
@@ -252,7 +264,7 @@ def correct(lib, collection, row, limit, journal, counts, changes, notes):
     return title
 
 
-def plan_filename(lib, collection, row, title, journal, counts, moves, reserved):
+def plan_filename(lib, collection, row, display, title, journal, counts, moves, reserved):
     """Change only the visible note, in its existing folder. Hidden evidence stays put."""
     db = lib.db
     doc, version = row["id"], row["current_version_id"]
@@ -271,11 +283,8 @@ def plan_filename(lib, collection, row, title, journal, counts, moves, reserved)
         return False
     if source.name.startswith("."):
         raise CoreError("hidden accepted note has no visible projection")
-    if row["leased"]:
-        counts["leased, retry after acknowledgement"] += 1
+    if deferred(row, display, title, counts):
         return False
-    if row["pending"]:
-        raise CoreError("approve or discard the pending reindex proposal before cleanup")
     for name in names:
         target = str(source.with_name(name))
         key = unicodedata.normalize("NFC",target).casefold()
@@ -348,6 +357,7 @@ def scan(lib, journal, rename_files=False):
     for collection in collections:
         local_collection_actor(db,collection).require(collection,save=True)
         lib.require_promotion_fence(collection)
+        display = names.get(collection, collection)
         counts=Counter()
         rows=db.execute("""SELECT d.id,d.current_version_id,d.namespace,d.external_id,
             d.current_version_id IN (SELECT version_id FROM observations
@@ -356,8 +366,10 @@ def scan(lib, journal, rename_files=False):
                 ON c.collection=e.collection AND c.event_id=e.id
                 WHERE e.collection=d.collection AND e.version_id=d.current_version_id
                 AND e.kind='accepted' AND c.state='leased') AS leased,
-            EXISTS (SELECT 1 FROM semantic_reindex_results r WHERE r.collection=d.collection
-                AND r.document_id=d.id AND r.state='pending') AS pending
+            (SELECT j.created_at FROM semantic_reindex_results r
+                JOIN semantic_jobs j ON j.collection=r.collection AND j.id=r.job_id
+                WHERE r.collection=d.collection
+                AND r.document_id=d.id AND r.state='pending') AS pending_since
             FROM documents d JOIN versions v ON v.id=d.current_version_id
             WHERE d.collection=? AND d.visibility='active' AND d.namespace IN ('tweet_status','tweet_screenshot')
             AND v.kind='tweet' ORDER BY d.id""",(collection,collection)).fetchall()
@@ -366,19 +378,24 @@ def scan(lib, journal, rename_files=False):
         for n,row in enumerate(rows,1):
             try:
                 before = counts["matching"]
-                title = correct(lib,collection,row,limit,journal,counts,changes,notes)
+                title = correct(lib,collection,row,display,limit,journal,counts,changes,notes)
                 if rename_files and title is not None:
-                    moved = plan_filename(lib,collection,row,title,journal,counts,moves,reserved)
+                    moved = plan_filename(lib,collection,row,display,title,journal,counts,moves,reserved)
                     if moved and counts["matching"] == before:
                         counts["matching"] += 1
             except (CoreError,OSError,ValueError,KeyError,TypeError,sqlite3.Error) as exc:
-                raise CoreError(f"Checking {collection}/{row['id']} failed: {exc}") from exc
+                raise CoreError(f"Checking {display} ({collection})/{row['id']} failed: {exc}") from exc
             if n%1000==0:
                 print(f"  Checked {n}/{len(rows)}",flush=True)
         if counts["matching"]:
             author_views.check_inventory(lib,collection)
         total+=counts["matching"]
-        print(f"{names.get(collection,collection)}: {len(rows)} checked, {dict(counts)}",flush=True)
+        print(f"{display}: {len(rows)} checked, {dict(counts)}",flush=True)
+        if counts["pending reindex proposal"]:
+            print("  Skipped posts keep their current tags, summaries and pending proposals. "
+                  "Approve or discard in Semantic review → Reindex proposals, then rerun cleanup.")
+        if counts["consumer lease outstanding"]:
+            print("  Retry leased posts after consumer acknowledgement.")
     if journal is not None and total:
         _refresh_dossiers(db,notes,changes)
         for row in db.execute("SELECT actor,collection,name,state FROM export_checkpoints").fetchall():
