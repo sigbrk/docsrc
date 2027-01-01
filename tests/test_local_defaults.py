@@ -42,11 +42,11 @@ class LocalDefaultsTest(unittest.TestCase):
         self.cli("--installation",second,"--collection","different","init","--library",self.root/"second-library")
         self.assertEqual(self.cli("collections","list")["items"],["reference"])
         with patch.dict(os.environ,DOCSRC_INSTALLATION=str(second)):
-            self.assertEqual(self.cli("collections","list")["items"],["different"])
+            self.assertEqual(self.cli("collections","list")["items"],["reference"])
             self.assertEqual(self.cli("--installation",self.state,"collections","list")["items"],["reference"])
         script=Path(__file__).resolve().parents[1]/"tools/clean_x_notices.py"
         result=subprocess.run([sys.executable,str(script),"--all-collections","--dry-run"],
-                              capture_output=True,text=True,timeout=15)
+                              capture_output=True,text=True,timeout=15,env=dict(os.environ,DOCSRC_INSTALLATION=str(second)))
         self.assertEqual(result.returncode,0,result.stderr)
         self.assertIn(str(self.state),result.stdout)
         self.assertIn("Total: 0 matching",result.stdout)
@@ -87,7 +87,7 @@ class LocalDefaultsTest(unittest.TestCase):
         self.cli("--installation",other,"collections","create","finance-id")
         self.assertIn("select a collection explicitly",self.cli("--installation",other,"status",fail=True))
         with patch.dict(os.environ,DOCSRC_INSTALLATION=str(other)):
-            self.assertIn("select a collection explicitly",self.cli("status",fail=True))
+            self.assertEqual(self.cli("status")["collection"],"finance-id")
 
     def test_stale_identity_never_initializes_or_retargets(self):
         initialize(self.state,self.library)

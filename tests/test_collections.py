@@ -18,6 +18,7 @@ class CollectionCliTest(unittest.TestCase):
         self.state = self.root / "state"
         self.library = self.root / "library"
         self.cli("init", "--library", str(self.library))
+        (self.root/"config/docsrc/config.json").unlink(missing_ok=True)
 
     def cli(self, *args: str, collection: str | None = None,
             ok: bool = True, cwd: Path | None = None) -> subprocess.CompletedProcess:
@@ -25,7 +26,7 @@ class CollectionCliTest(unittest.TestCase):
         if collection is not None:
             command.extend(["--collection", collection])
         # Test collection inference without a saved user preference.
-        env = dict(os.environ, XDG_CONFIG_HOME=str(self.root/"config"), DOCSRC_INSTALLATION=str(self.state))
+        env = dict(os.environ, XDG_CONFIG_HOME=str(self.root/"config"))
         result = subprocess.run([*command, *args], env=env, capture_output=True, text=True, timeout=30, cwd=cwd)
         self.assertEqual(result.returncode == 0, ok, result.stderr)
         return result

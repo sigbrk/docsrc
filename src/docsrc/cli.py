@@ -55,7 +55,7 @@ def parser(parser_type=argparse.ArgumentParser) -> argparse.ArgumentParser:
     from .version import PrintVersion
     p.add_argument("-V", "--version", action=PrintVersion, default=argparse.SUPPRESS,
                    help="show installed package version and exact Git revision when available")
-    p.add_argument("--installation", type=Path, help="private state directory, overriding environment and saved defaults").completer = completion.directories
+    p.add_argument("--installation", type=Path, help="private state directory, overriding saved defaults").completer = completion.directories
     p.add_argument("--destination", help="named remote capture or research destination; never falls back to the local registry").completer = completion.destinations
     p.add_argument("--collection", help="domain collection; otherwise use the Library working directory, saved default or sole collection").completer = completion.collections
     commands = p.add_subparsers(dest="command", required=True)
@@ -1345,8 +1345,7 @@ def main(argv: list[str] | None = None) -> int:
                 emit({"config":str(defaults.path()),"defaults":defaults.read()})
                 return 0
             # An explicit target lets config use repair a stale or invalid binding.
-            target = args.installation or os.environ.get("DOCSRC_INSTALLATION")
-            state = Path(target).expanduser() if target else local_defaults()[0]
+            state = args.installation or local_defaults()[0]
             emit({"config":str(defaults.path()),"defaults":defaults.use(state,args.collection)})
             return 0
         args.default_collection = None
@@ -1543,7 +1542,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.command == "init":
             installation = initialize(args.installation, args.library, collection=args.collection)
-            if not os.environ.get("DOCSRC_INSTALLATION") and not defaults.path().exists() and (
+            if not defaults.path().exists() and (
                     installation.state == platform_state().resolve() or not (platform_state()/"registry.sqlite3").exists()):
                 try:
                     defaults.use(installation.state, args.collection, first=True)

@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import html
-import json
 from pathlib import PurePosixPath
 import re
 import unicodedata
@@ -137,26 +136,16 @@ def note_stem(packet: DocumentPacket, kind: str) -> str:
         if kind == "transcript" and packet.identity.namespace == "youtube_video" and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", packet.identity.external_id):
             return _stem(html.unescape(packet.metadata.title)[:72], "untitled", 150) + "-" + packet.identity.external_id
         return _stem(packet.metadata.title, "Untitled document")
-    # Keep the filename independent of the configured display title length.
-    # Use the focal post even when the thread starts with earlier replies.
-    text = ""
-    for asset in packet.assets:
-        if asset.role not in {"tweet_identity", "screenshot_projection", "legacy_tweet_identity"}:
-            continue
-        try:
-            value = json.loads(asset.data)
-            if isinstance(value, dict) and isinstance(value.get("text"), str):
-                text = value["text"]
-                if text.strip():
-                    break
-        except (ValueError, UnicodeError):
-            continue
-    if not text.strip():
-        text = packet.markdown.decode("utf-8").strip()
-    author = packet.metadata.authors[0] if packet.metadata.authors else "Unknown author"
-    # Keep the existing author prefix and shorter filename budget.
-    author = re.sub(r" \(@[A-Za-z0-9_]+\)$", "", author)
-    return _stem(author + " - " + tweet_title(text, author, limit=50, prefer_boundary=False), "Tweet")
+    return tweet_note_stem(packet.metadata.title)
+
+
+def tweet_note_stem(title: str) -> str:
+    return _stem(title, "Tweet")
+
+
+def note_names(stem: str, document_id: str) -> tuple[str, ...]:
+    return (stem + ".md", stem + " - " + document_id[:12] + ".md",
+            stem + " - " + document_id + ".md")
 
 
 def asset_directory(collection: str, kind: str, asset: Artifact) -> str:

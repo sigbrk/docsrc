@@ -28,7 +28,7 @@ from .models import (AdmissionPolicy, Artifact, DocumentPacket, DocumentIdentity
                      artifact_storage_name, fingerprint, sha256)
 from .tweet_reconciliation import choose_source, combine
 from .catalog import classify_packet, make_projection, write_projection
-from .storage_layout import asset_directory, asset_name, native_asset_path, note_directory, note_stem
+from .storage_layout import asset_directory, asset_name, native_asset_path, note_directory, note_names, note_stem
 from .retention import require_active, require_identity, require_request, require_no_deletion, identity_digest
 
 MARKDOWN_ROLE = "markdown"
@@ -345,8 +345,7 @@ class Library:
     def _new_note_path(self, collection: str, kind: str, packet: DocumentPacket, document_id: str) -> str:
         directory = note_directory(storage_key(self.db, collection), kind, packet)
         stem = note_stem(packet, kind)
-        for name in (stem + ".md", stem + " - " + document_id[:12] + ".md",
-                     stem + " - " + document_id + ".md"):
+        for name in note_names(stem, document_id):
             path = directory + "/" + name
             target = self._path(path, create=True)
             if not os.path.lexists(target) and not self.db.execute(

@@ -28,8 +28,9 @@ WARNING = b"\n\n> Media archive incomplete. Available attachments are retained."
 
 
 class CleanupTest(unittest.TestCase):
-    def capture(self, text):
-        node = {"id":"42", "url":URL, "text":text, "lang":"en",
+    def capture(self, text, status="42"):
+        url = f"https://x.com/fixture/status/{status}"
+        node = {"id":status, "url":url, "text":text, "lang":"en",
                 "author":{"screen_name":"fixture","name":"Fixture Writer"},
                 "media":{"photos":[{"url":"https://pbs.twimg.com/media/photo.jpg"}]}}
         def transport(url, *, media=False, **kwargs):
@@ -37,7 +38,7 @@ class CleanupTest(unittest.TestCase):
                 return b"\xff\xd8\xffsynthetic JPEG"
             return json.dumps({"code":200,"status":node,"thread":[node]}).encode()
         with patch("docsrc.acquisition.tweet.live_http", side_effect=transport):
-            return tweet(URL)
+            return tweet(url)
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -64,9 +65,66 @@ class CleanupTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0 if success else 1, result.stderr)
         return result.stdout if success else result.stderr
 
+    def test_combined_rename_collision_and_checkpoint(self):
+        from docsrc.core import author_views
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            receipt=self.saved["reference"][0]
+            old=i.library/receipt.markdown_path
+            unrelated=old.with_name("Keep this paragraph.md")
+            unrelated.write_text("external")
+            with db:
+                db.execute("INSERT INTO export_checkpoints VALUES (?,?,?,?,?,?)",
+                           ("local-owner","reference","fixture","{}",json.dumps({receipt.markdown_path:receipt.markdown_sha256}),"now"))
+            packet=self.capture("Keep this paragraph","43")
+            packet=replace(packet,metadata=replace(packet.metadata,title=self.original.metadata.title))
+            lib.save(local_collection_actor(db,"biology"),IntakeRequest("next","biology",AdmissionPolicy.AUTO_SAVE,packet))
+            author_views.refresh(lib,"biology",enable=True)
+        self.assertIn("Total: 3 matching",self.command("--rename-files","--dry-run"))
+        self.assertTrue(old.is_file())
+        self.assertIn("Total: 3 matching",self.command("--rename-files","--apply"))
+        self.assertFalse(old.exists())
+        self.assertEqual(unrelated.read_text(),"external")
+        self.assertIn("Total: 0 matching",self.command("--rename-files","--dry-run"))
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            expected=old.with_name("Keep this paragraph - "+receipt.document_id[:12]+".md")
+            self.assertTrue(expected.is_file())
+            state=json.loads(db.execute("SELECT state FROM export_checkpoints").fetchone()[0])
+            self.assertEqual(list(state),[expected.relative_to(i.library).as_posix()])
+            names=[Path(r[0]).name for r in db.execute("""SELECT a.path FROM artifacts a JOIN documents d
+                ON d.current_version_id=a.version_id WHERE d.collection='biology' AND a.role='markdown'""")]
+            self.assertEqual(len(set(names)),2)
+            self.assertIn("Keep this paragraph.md",names)
+            self.assertTrue(all(name.startswith("Keep this paragraph") for name in names))
+            self.assertTrue(doctor(lib,local_collection_actor(db,"biology"),"biology",deep=True)["ok"])
+
+    def test_rename_only_can_resume_between_link_and_unlink(self):
+        from importlib.util import module_from_spec, spec_from_file_location
+        from docsrc.core.commands import CoreError
+        self.command("--apply")
+        spec=spec_from_file_location("cleanup", SCRIPT)
+        cleanup=module_from_spec(spec)
+        spec.loader.exec_module(cleanup)
+        link=os.link
+        def interrupt(*args,**kwargs):
+            link(*args,**kwargs)
+            raise OSError("interrupted after link")
+        with patch.object(os,"link",interrupt), self.assertRaisesRegex(CoreError,"repeat --apply"):
+            cleanup.run(self.state,True,1,rename_files=True)
+        self.assertIn("Verified note files",self.command("--rename-files","--apply"))
+        self.assertIn("Total: 0 matching",self.command("--rename-files","--dry-run"))
+        with open_installation(self.state) as (i,db):
+            for receipt,_,accepted in self.saved.values():
+                old=i.library/receipt.markdown_path
+                self.assertFalse(old.exists())
+                self.assertTrue(old.with_name("Keep this paragraph.md").exists())
+                self.assertEqual(db.execute("SELECT accepted_at FROM versions WHERE id=?",(receipt.version_id,)).fetchone()[0],accepted)
+
     def test_missing_default_points_to_server_state_and_explicit_path_wins(self):
-        wrong=self.state.parent/"empty directory"
-        with patch.dict(os.environ,{"DOCSRC_INSTALLATION":str(wrong)}):
+        root=self.state.parent
+        wrong=root/"Library/Application Support/Docsrc" if sys.platform=="darwin" else root/"docsrc"
+        with patch.dict(os.environ,HOME=str(root),XDG_CONFIG_HOME=str(root/"config"),XDG_STATE_HOME=str(root)):
             for mode in ("--dry-run","--apply"):
                 result=subprocess.run([sys.executable,str(SCRIPT),"--all-collections",mode],
                                       capture_output=True,text=True)
@@ -76,7 +134,7 @@ class CleanupTest(unittest.TestCase):
                 self.assertNotIn("doc init",result.stderr)
                 if mode=="--dry-run":
                     self.assertFalse(wrong.exists())
-                    wrong.mkdir(mode=0o700)
+                    wrong.mkdir(mode=0o700,parents=True)
             self.assertFalse(list(wrong.iterdir()))
             self.assertIn("Total: 2 matching",self.command("--dry-run"))
 
@@ -228,9 +286,9 @@ class CleanupTest(unittest.TestCase):
                 reg.complete(actor,collection,job.id,{"documents":[{"version_id":receipt.version_id,
                     "topic_ids":[topic.id],"summary":"Kept summary."}]})
                 publish(lib,actor,collection,receipt.document_id,receipt.version_id)
-        self.assertIn("Total: 2 matching",self.command("--dry-run"))
-        self.assertIn("[4/4] Verified",self.command("--apply"))
-        self.assertIn("Total: 0 matching",self.command("--apply"))
+        self.assertIn("Total: 2 matching",self.command("--rename-files","--dry-run"))
+        self.assertIn("[4/4] Verified",self.command("--rename-files","--apply"))
+        self.assertIn("Total: 0 matching",self.command("--rename-files","--apply"))
         with open_installation(self.state) as (i,db):
             lib=Library(i,db)
             for collection,(receipt,sub,lease) in self.saved.items():
@@ -239,7 +297,9 @@ class CleanupTest(unittest.TestCase):
                 self.assertEqual(row["version_id"],receipt.version_id)
                 self.assertEqual(row["semantic_summary"],"Kept summary.")
                 self.assertFalse(row["reindex_recommended"])
-                visible = (i.library/receipt.markdown_path).read_bytes()
+                old = i.library/receipt.markdown_path
+                self.assertFalse(old.exists())
+                visible = old.with_name("Keep this paragraph.md").read_bytes()
                 self.assertIn(b"Kept summary.",visible)
                 self.assertIn(b'title: "Keep this paragraph"',visible)
                 self.assertNotIn(NOTICE,visible)

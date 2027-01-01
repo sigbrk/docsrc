@@ -27,6 +27,7 @@ import xml.etree.ElementTree as ET
 from pathlib import Path, PurePosixPath
 from urllib.parse import urlparse, unquote
 
+from docsrc.core.storage_layout import tweet_note_stem, tweet_title
 from docsrc.core.metadata import (
     normalize_user_tag, tags_from_meta_value, parse_cli_tags, normalize_path_tag_component,
     build_path_tag_trie, tags_from_relpath as shared_tags_from_relpath,
@@ -9964,9 +9965,7 @@ def render_live_tweet(name, data, settings, tags, *, fields=None):
         parts.append('> [!warning] Partial capture\n> oEmbed fallback may omit media or truncate text.')
     parts.append('[View source]('+data['url']+')')
     body = '\n\n'.join(parts)+'\n'
-    filename = re.sub(r'[\\/:*?"<>|#^\[\]\x00-\x1f\x7f]', '', author+' - '+str(data.get('tweet_text') or '')[:50]).strip(' .')
-    # Bound bytes, not Unicode characters, for APFS filename limits.
-    filename = filename.encode('utf-8')[:200].decode('utf-8','ignore').strip(' .') or 'Tweet '+sid
+    filename = tweet_note_stem(tweet_title(str(data.get('tweet_text') or ''), author))
     draft = frontmatter(list(meta.items()))+'\n'+body
     if len(draft) > 8*1024*1024:
         raise ValueError(f'tweet draft too large; capture retained: {name}')

@@ -1,8 +1,9 @@
-"""Offline one-off migration of active tweet titles and generated X footers.
+"""Offline cleanup of active tweet titles, generated X footers and optional filenames.
 
 Stop Docsrc and back up both state and Library. Preview with --all-collections,
 then add --apply. No new versions, capture timestamps, model calls or deliveries.
-After an interruption repeat --apply with the same checkout before restarting.
+Include --rename-files to match visible Markdown filenames to titles.
+After an interruption repeat --apply with the same options before restarting.
 """
 from __future__ import annotations
 
@@ -33,7 +34,7 @@ from docsrc.core.representation import read_representation
 from docsrc.core.retention import identity_digest
 from docsrc.core.semantic_pipeline import indexing_body
 from docsrc.core.split_storage import _refresh_dossiers
-from docsrc.core.storage_layout import tweet_title
+from docsrc.core.storage_layout import note_names, tweet_note_stem, tweet_title
 
 
 THREAD = b"\n\n> Thread capture: available author thread context; completeness not verified."
@@ -105,7 +106,7 @@ def _sections(db, collection, doc, version, old, new):
 def _stage(journal, collection, version, entry, data, projected=False):
     digest = sha256(data)
     if journal is not None and digest != entry["sha256"]:
-        journal.execute("INSERT INTO files VALUES (?,?,?,?,?,?,?)",
+        journal.execute("INSERT INTO files VALUES (?,?,?,?,?,?,?,NULL)",
             (collection,version,int(projected),entry["path"],entry["sha256"],digest,data))
     return digest,len(data)
 
@@ -157,7 +158,7 @@ def correct(lib, collection, row, limit, journal, counts, changes, notes):
         if cleaned is None:
             counts["unverified footer left intact"] += 1
     if title == meta.title and cleaned is None:
-        return
+        return title
     if row["leased"]:
         counts["leased, retry after acknowledgement"] += 1
         print(f"  Skipped {collection}/{doc}: consumer lease outstanding")
@@ -227,7 +228,7 @@ def correct(lib, collection, row, limit, journal, counts, changes, notes):
     if title!=meta.title and counts["both"]+counts["title only"]<=5:
         print(f"  {doc}  {meta.title!r} -> {title!r}")
     if journal is None:
-        return
+        return title
     db.execute("UPDATE versions SET metadata=json_set(metadata,'$.title',?),fingerprint=? WHERE id=?",
                (title,fingerprint,version))
     db.execute("UPDATE artifacts SET sha256=?,size=? WHERE version_id=? AND role='markdown'",(digest,size,version))
@@ -248,9 +249,93 @@ def correct(lib, collection, row, limit, journal, counts, changes, notes):
     if projection:
         changes[projection["path"]] = changes[note["path"]]
     notes.append(note)
+    return title
 
 
-def scan(lib, journal):
+def plan_filename(lib, collection, row, title, journal, counts, moves, reserved):
+    """Change only the visible note, in its existing folder. Hidden evidence stays put."""
+    db = lib.db
+    doc, version = row["id"], row["current_version_id"]
+    entry = db.execute("""SELECT path,sha256,size,version_id FROM semantic_note_projections
+        WHERE collection=? AND document_id=?""", (collection, doc)).fetchone()
+    projected = entry is not None
+    if not projected:
+        entry = db.execute("""SELECT path,sha256,size,version_id FROM artifacts
+            WHERE version_id=? AND role='markdown'""", (version,)).fetchone()
+    if entry["version_id"] != version:
+        raise CoreError("published note belongs to another version")
+    old = entry["path"]
+    source = PurePosixPath(old)
+    names = note_names(tweet_note_stem(title), doc)
+    if source.name in names:
+        return False
+    if source.name.startswith("."):
+        raise CoreError("hidden accepted note has no visible projection")
+    if row["leased"]:
+        counts["leased, retry after acknowledgement"] += 1
+        return False
+    if row["pending"]:
+        raise CoreError("approve or discard the pending reindex proposal before cleanup")
+    for name in names:
+        target = str(source.with_name(name))
+        key = unicodedata.normalize("NFC",target).casefold()
+        if key in reserved or os.path.lexists(lib._path(target)):
+            continue
+        if not db.execute("""SELECT 1 FROM artifacts WHERE path=?
+                UNION ALL SELECT 1 FROM observation_artifacts WHERE path=?
+                UNION ALL SELECT 1 FROM semantic_note_projections WHERE path=?""",
+                (target,target,target)).fetchone():
+            break
+    else:
+        raise CoreError(f"No free filename for {old}. Check conflicting files before retrying.")
+    reserved.add(key)
+    moves[old] = target
+    counts["renamed"] += 1
+    if counts["renamed"] <= 5:
+        print(f"  File {source.name!r} -> {name!r}")
+    # Changed notes were verified and staged by correct(). Unchanged ones
+    # only need a path and digest in the journal, never a second body copy.
+    if journal is None or not journal.execute(
+            "UPDATE files SET target=? WHERE path=?", (target,old)).rowcount:
+        _bytes(lib,entry)
+        if journal is not None:
+            journal.execute("INSERT INTO files VALUES (?,?,?,?,?,?,NULL,?)",
+                (collection,version,int(projected),old,entry["sha256"],entry["sha256"],target))
+    if journal is not None:
+        query = ("""UPDATE semantic_note_projections SET path=? WHERE version_id=? AND path=?"""
+                 if projected else """UPDATE artifacts SET path=? WHERE version_id=? AND path=? AND role='markdown'""")
+        if db.execute(query,(target,version,old)).rowcount != 1:
+            raise CoreError("visible note changed while planning")
+    return True
+
+
+def publish_note(source, target, original, digest, data):
+    if source == target:
+        return publish(source,original,digest,data)
+    if source.parent != target.parent:
+        raise CoreError("cleanup cannot move a note between directories")
+    if os.path.lexists(source):
+        if data is not None:
+            publish(source,original,digest,data)
+        elif sha256(read_regular(source)) != digest:
+            raise CoreError(f"External edit detected at {source}")
+        # Atomic create without overwrite. A crash can leave both names
+        # pointing to the same inode. On replay only that case is safe.
+        try:
+            os.link(source,target,follow_symlinks=False)
+        except FileExistsError:
+            if target.is_symlink() or not source.samefile(target):
+                raise CoreError(f"Filename occupied during cleanup: {target}. Move the conflicting file aside.")
+        fsync_dir(target.parent)
+        if sha256(read_regular(target)) != digest or not source.samefile(target):
+            raise CoreError(f"Cannot verify renamed note at {target}")
+        source.unlink()
+    elif sha256(read_regular(target)) != digest:
+        raise CoreError(f"Renamed note differs from its registered content at {target}")
+    fsync_dir(target.parent)
+
+
+def scan(lib, journal, rename_files=False):
     db=lib.db
     limit=configured().tweet_title_chars
     collections=list_collections(db)
@@ -258,6 +343,8 @@ def scan(lib, journal):
     total=0
     notes=[]
     changes={}
+    moves={}
+    reserved=set()
     for collection in collections:
         local_collection_actor(db,collection).require(collection,save=True)
         lib.require_promotion_fence(collection)
@@ -278,7 +365,12 @@ def scan(lib, journal):
             raise CoreError(f"Finish running indexing jobs in {collection} before cleanup")
         for n,row in enumerate(rows,1):
             try:
-                correct(lib,collection,row,limit,journal,counts,changes,notes)
+                before = counts["matching"]
+                title = correct(lib,collection,row,limit,journal,counts,changes,notes)
+                if rename_files and title is not None:
+                    moved = plan_filename(lib,collection,row,title,journal,counts,moves,reserved)
+                    if moved and counts["matching"] == before:
+                        counts["matching"] += 1
             except (CoreError,OSError,ValueError,KeyError,TypeError,sqlite3.Error) as exc:
                 raise CoreError(f"Checking {collection}/{row['id']} failed: {exc}") from exc
             if n%1000==0:
@@ -294,6 +386,10 @@ def scan(lib, journal):
             for path,digest in state.items():
                 if path in changes and digest==changes[path][0]:
                     state[path]=changes[path][1]
+            for old in moves.keys() & state.keys():
+                if moves[old] in state:
+                    raise CoreError("export checkpoint already contains rename target")
+                state[moves[old]] = state.pop(old)
             db.execute("UPDATE export_checkpoints SET state=? WHERE actor=? AND collection=? AND name=?",
                        (json.dumps(state),row["actor"],row["collection"],row["name"]))
     print(f"Total: {total} matching posts",flush=True)
@@ -326,12 +422,17 @@ def finish(lib, path, concurrency):
     with closing(sqlite3.connect(path.as_uri()+"?mode=ro",uri=True)) as journal:
         if journal.execute("SELECT id FROM owner").fetchone()!=(lib.installation.id,):
             raise CoreError("Cleanup journal belongs to a different installation")
-        version,old,new=journal.execute("SELECT version,original,digest FROM files WHERE projected=0 LIMIT 1").fetchone()
-        registered=lib.db.execute("SELECT sha256 FROM artifacts WHERE version_id=? AND role='markdown'",(version,)).fetchone()
-        if registered and registered[0]==old:
+        # Older interrupted cleanups only have in-place writes.
+        target = "coalesce(target,path)" if any(r[1]=="target" for r in journal.execute("PRAGMA table_info(files)")) else "path"
+        rows = journal.execute(f"SELECT collection,version,projected,path,original,digest,data,{target} FROM files")
+        collection,version,projected,source,old,new,_,destination = rows.fetchone()
+        query = ("""SELECT path,sha256 FROM semantic_note_projections WHERE collection=? AND version_id=?"""
+                 if projected else """SELECT path,sha256 FROM artifacts WHERE version_id=? AND role='markdown'""")
+        registered=lib.db.execute(query,(collection,version) if projected else (version,)).fetchone()
+        if registered and tuple(registered)==(source,old):
             print("Prior transaction rolled back. No notes changed.")
         else:
-            if not registered or registered[0]!=new:
+            if not registered or tuple(registered)!=(destination,new):
                 raise CoreError("Registry does not match cleanup journal")
             collections=set()
             total=journal.execute("SELECT count(*) FROM files").fetchone()[0]
@@ -339,8 +440,8 @@ def finish(lib, path, concurrency):
             # independent fsyncs, bounding the number of Markdown files in flight.
             with ThreadPoolExecutor(max_workers=concurrency) as workers:
                 pending = deque()
-                for n,(collection,version,projected,relative,original,digest,data) in enumerate(
-                        journal.execute("SELECT * FROM files"),1):
+                for n,(collection,version,projected,source,original,digest,data,relative) in enumerate(
+                        journal.execute(f"SELECT collection,version,projected,path,original,digest,data,{target} FROM files"),1):
                     query = ("""SELECT sha256 FROM semantic_note_projections
                                 WHERE collection=? AND version_id=? AND path=?""" if projected else
                              """SELECT a.sha256 FROM artifacts a JOIN versions v ON v.id=a.version_id
@@ -349,7 +450,7 @@ def finish(lib, path, concurrency):
                     record=lib.db.execute(query,(collection,version,relative)).fetchone()
                     if not record or record[0]!=digest:
                         raise CoreError(f"Journal path or digest differs for {collection}/{version}")
-                    pending.append(workers.submit(publish,lib._path(relative),original,digest,data))
+                    pending.append(workers.submit(publish_note,lib._path(source),lib._path(relative),original,digest,data))
                     collections.add(collection)
                     if len(pending)>=concurrency:
                         pending.popleft().result()
@@ -363,7 +464,7 @@ def finish(lib, path, concurrency):
     fsync_dir(path.parent)
 
 
-def run(state: Path, apply: bool, concurrency: int = 4) -> None:
+def run(state: Path, apply: bool, concurrency: int = 4, rename_files: bool = False) -> None:
     state = normalized_root(state)
     # Avoid creating instance.lock in an unrelated directory during discovery.
     if not (state / "registry.sqlite3").exists():
@@ -376,7 +477,7 @@ def run(state: Path, apply: bool, concurrency: int = 4) -> None:
             finish(lib,path,concurrency)
         if not apply:
             db.execute("PRAGMA query_only=ON")
-            scan(lib,None)
+            scan(lib,None,rename_files)
             return
         lib.recover()
         # First build a private disk-backed redo journal and validate every collection.
@@ -387,10 +488,10 @@ def run(state: Path, apply: bool, concurrency: int = 4) -> None:
         try:
             with closing(sqlite3.connect(name)) as journal:
                 journal.execute("CREATE TABLE owner(id TEXT)")
-                journal.execute("CREATE TABLE files(collection TEXT,version TEXT,projected INTEGER,path TEXT UNIQUE,original TEXT,digest TEXT,data BLOB)")
+                journal.execute("CREATE TABLE files(collection TEXT,version TEXT,projected INTEGER,path TEXT UNIQUE,original TEXT,digest TEXT,data BLOB,target TEXT UNIQUE)")
                 journal.execute("INSERT INTO owner VALUES (?)",(installation.id,))
                 db.execute("BEGIN IMMEDIATE")
-                if not scan(lib,journal):
+                if not scan(lib,journal,rename_files):
                     db.rollback()
                     return
                 journal.commit()
@@ -411,6 +512,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--installation", type=Path, help="Server state directory containing registry.sqlite3 (uses doc defaults)")
     parser.add_argument("--all-collections", action="store_true", required=True, help="Scan every collection")
+    parser.add_argument("--rename-files", action="store_true", help="Also rename visible tweet Markdown files to match their titles")
     parser.add_argument("--workers", type=int, choices=range(1,17), default=4, metavar="1-16",
                         help="Concurrent Markdown file writes (default 4)")
     mode = parser.add_mutually_exclusive_group()
@@ -420,7 +522,7 @@ if __name__ == "__main__":
     try:
         if args.installation is None:
             args.installation = default_state()
-        run(args.installation, args.apply, args.workers)
+        run(args.installation, args.apply, args.workers, args.rename_files)
     except InstallationNotInitialized:
         parser.exit(1, f"Docsrc: No initialized installation at {args.installation.expanduser().absolute()}. "
                     "In Settings → Credentials → Installation → Paths and installation ID, copy State directory. "
