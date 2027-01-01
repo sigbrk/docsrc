@@ -111,7 +111,9 @@ def _read_session_cookie(host: str, installation_state: Path | None) -> tuple[st
     except CookieMissingError as exc:
         help_location = ("Check the override in the Docsrc service environment."
                          if configured is not None else
-                         "Check the running service's State directory under Settings → Installation.")
+                         "Put cookies/ inside the State directory shown in Settings → Installation. "
+                         "For a separate folder, set DOCSRC_SUBSTACK_COOKIES_DIR to the absolute path "
+                         "of its substack.com directory in the service environment and restart.")
         raise SubstackCookieError(f"{exc} The running service looked for {expected} under {location}. "
                                   f"{help_location} No request was sent to Substack.") from None
     except CookieAccessError as exc:
@@ -125,7 +127,9 @@ def _read_session_cookie(host: str, installation_state: Path | None) -> tuple[st
 def parse_session_cookie(raw: bytes, filename: str, location: str) -> str:
     values = {}
     try:
-        for pair in raw.decode("ascii").strip(" \t\r\n").split(";"):
+        # Browser exports sometimes end the final pair with a delimiter.
+        header = raw.decode("ascii").strip(" \t\r\n").removesuffix(";")
+        for pair in header.split(";"):
             name, sep, value = pair.strip(" \t").partition("=")
             # RFC 6265 cookie-octet (no separators, quotes or controls).
             if (not sep or name not in SESSION_NAMES or name in values

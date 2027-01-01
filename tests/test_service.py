@@ -2068,6 +2068,39 @@ runtime.serve(root,0,authentication="required")""")
         self.assertEqual(recovered["steps"][-1]["host"],"example.org")
         self.assertNotIn("ended_at",recovered["steps"][-1])
 
+    def test_substack_external_cookie_location_is_explicit_and_checked_by_service(self):
+        from docsrc.acquisition.substack import COOKIES_ENV
+        folder=self.state.parent/"cookies"/"substack.com"
+        folder.mkdir(parents=True,mode=0o700)
+        shared=folder/"substack.com.cookie"
+        shared.write_bytes(b"substack.sid=synthetic-subscriber;\n")
+        shared.chmod(0o600)
+        from docsrc.connectors.base import ScheduleDefinition
+        from docsrc.connectors.scheduler import Scheduler
+        endpoint="https://fixture.substack.com/feed"
+        with open_installation(self.state) as (installation,db):
+            Scheduler(Library(installation,db)).configure(LOCAL_OWNER,ScheduleDefinition(kind="substack",
+                settings={"feeds":[{"endpoint":endpoint,"acquisition":"subscriber","enabled":False}]}))
+        url="/api/v2/collections/reference/connectors/substack/session-check?"+urlencode({"source":endpoint})
+        with patch.dict(os.environ,{}):
+            os.environ.pop(COOKIES_ENV,None)
+            self.start()
+            self.login()
+            missing=self.owner_call("GET",url)
+            self.assertEqual(missing["status"],"unreadable")
+            self.assertIn(COOKIES_ENV,missing["detail"])
+            self.stop()
+            os.environ[COOKIES_ENV]=str(folder)
+            self.start()
+            self.login()
+            check=self.owner_call("GET",url)
+            self.assertEqual(check["status"],"readable")
+            inventory=self.owner_call("GET","/api/v2/settings/credentials")["items"]
+            shared_status=next(row for row in inventory if row["provider"]=="substack" and row["host"]=="substack.com")
+            self.assertEqual(shared_status["status"],"readable")
+            for private in ("synthetic-subscriber",str(folder)):
+                self.assertNotIn(private,json.dumps([inventory,missing,check]))
+
     def test_fixed_substack_cookie_removes_recorded_lookup_failure_from_status(self):
         from docsrc.acquisition.substack import COOKIES_ENV
         from docsrc.connectors.base import ScheduleDefinition

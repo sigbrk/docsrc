@@ -9437,7 +9437,7 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
         const steps=append(credentialHelp,"ol","");
         append(steps,"li","Open a subscriber-only article while signed in. In browser developer tools (Storage/Application → Cookies), find substack.sid or connect.sid. Copy the actual name and value; do not share them.");
         append(steps,"li","Open Settings → Credentials → Site cookies. Choose the shared Substack session only for a .substack.com cookie. For a publication or custom domain, choose Add publication cookie and enter its exact hostname.");
-        append(steps,"li","Paste substack.sid=VALUE or connect.sid=VALUE. Separate both with a semicolon if needed. Existing substack.com.cookie and publication-specific files remain in cookies/substack.com/.");
+        append(steps,"li","Paste substack.sid=VALUE or connect.sid=VALUE. Separate both with a semicolon if needed. By default, files go in cookies/substack.com/ inside the State directory shown in Settings → Installation. A cookies folder beside State is outside this location.");
         append(steps,"li","Save and poll again. No restart is needed.");
         quietText(credentialHelp,"Optional: DOCSRC_SUBSTACK_COOKIES_DIR overrides the directory with an absolute path. Restart Docsrc only when changing that environment variable. An empty override disables cookie lookup.");
         const updateHelp=()=>{

@@ -106,6 +106,29 @@ class SubscriberTest(unittest.TestCase):
                 with self.assertRaises(SubstackAccessError):
                     session_cookie(HOST,installation_state=state)
 
+    def test_sibling_cookie_requires_explicit_directory_and_allows_final_separator(self):
+        from docsrc.acquisition.substack import check_session_cookie
+        with TemporaryDirectory() as tmp, patch.dict(os.environ,{}):
+            os.environ.pop(COOKIES_ENV,None)
+            state=Path(tmp)/"state"
+            state.mkdir(mode=0o700)
+            sibling=state.parent/"cookies"/"substack.com"
+            sibling.mkdir(mode=0o700,parents=True)
+            cookie=sibling/"substack.com.cookie"
+            cookie.write_text("substack.sid=example; \n")
+            cookie.chmod(0o600)
+            result=check_session_cookie(HOST,installation_state=state)
+            self.assertEqual(result["status"],"unreadable")
+            self.assertIn("inside",result["detail"])
+            self.assertIn(COOKIES_ENV,result["detail"])
+            self.assertNotIn(tmp,result["detail"])
+            with patch.dict(os.environ,{COOKIES_ENV:str(sibling)}):
+                self.assertEqual(session_cookie(HOST,installation_state=state),"substack.sid=example")
+                self.assertEqual(check_session_cookie(HOST,installation_state=state)["status"],"readable")
+                cookie.write_text("substack.sid=example;;")
+                with self.assertRaises(SubstackCookieError):
+                    session_cookie(HOST,installation_state=state)
+
     def test_credential_diagnostics_are_specific_safe_and_actionable(self):
         with TemporaryDirectory() as tmp, patch.dict(os.environ,{}):
             os.environ.pop(COOKIES_ENV,None)
