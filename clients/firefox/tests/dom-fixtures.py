@@ -41,6 +41,16 @@ with sync_playwright() as pw:
     result = run('auto', allow_private=False)
     assert result['text'] == 'Newsletter first paragraph.\n\nSecond paragraph.' and not result['privateSignals'], result
     count += 1
+    page.set_content("""<title>Inbox</title><article><header><h1>Subscriber <em>outlook</em><span hidden>Hidden</span></h1>
+        <div class="byline-names"><a rel="author">Casey Writer<span aria-hidden="true">Hidden</span></a></div><time datetime="2026-11-20">20 Nov</time></header>
+        <div class="available-content"><div class="body markup"><p>Full article.</p></div></div></article>
+        <article><h1>Recommendation</h1><a rel="author">Other Author</a></article>""")
+    result=run('auto')
+    assert result['title']=='Subscriber outlook' and result.get('author')=='Casey Writer',result
+    assert result['text']=='Full article.' and result['published']=='2026-11-20'
+    page.evaluate("""() => document.querySelector('header').insertAdjacentHTML('beforeend','<a rel="author">Second Writer</a>')""")
+    assert not run('page').get('author')
+    count+=1
     page.goto('https://x.com/example/status/42');r=run('page','tweet','42');assert r['scope']=='visible_post' and r['text']=='Correct focal post 42.';assert 'quoted_posts_replies_thread_media_omitted' in r['warnings'];count+=1
     result=run('auto','tweet','42');assert result['scope']=='visible_post' and result['text']=='Correct focal post 42.';count+=1
     # X can wrap a quoted status in a clickable div without a quoteTweet test ID.

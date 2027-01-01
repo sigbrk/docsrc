@@ -611,7 +611,12 @@ class Catalog:
             # Source identity/scope and current-version joins are checked
             # before the union, and again in the final scoped selection.
             prefix="""WITH lexical AS MATERIALIZED (
-                SELECT c.document_id,bm25(library_keywords,4,2,2,1) AS rank
+                SELECT c.document_id,bm25(library_keywords,4,2,2,1) AS rank,
+                    CASE WHEN library_keywords.title=? THEN 3
+                         WHEN library_keywords.rowid IN
+                            (SELECT rowid FROM library_keywords WHERE library_keywords MATCH ?)
+                         THEN CASE WHEN instr(library_keywords.title,?)=1 THEN 2 ELSE 1 END
+                         ELSE 0 END AS title_rank
                 FROM library_keywords JOIN library_catalog c ON c.rowid=library_keywords.rowid
                 JOIN documents s ON s.id=c.document_id AND s.current_version_id=c.version_id
                 WHERE library_keywords MATCH ? AND s.collection=? AND s.visibility='active'
@@ -630,7 +635,11 @@ class Catalog:
                 JOIN documents s ON (s.collection,s.id)=(sc.collection,sc.document_id)
                 WHERE a.collection=? AND s.visibility='active' AND a.topic_id IN (SELECT value FROM json_each(?))
             ) """
-            leading=[match,collection,match,collection,collection,json.dumps(ids)]
+            # FTS normalizes scores by the whole document length. A long
+            # article can otherwise rank below every short mention of its title.
+            normalized_title=unicodedata.normalize("NFKC",query).casefold()
+            leading=[normalized_title,"title : ("+match+")",normalized_title,
+                     match,collection,match,collection,collection,json.dumps(ids)]
             joins=""" LEFT JOIN lexical l ON l.document_id=s.id
                 LEFT JOIN summaries m ON m.document_id=s.id LEFT JOIN topics t ON t.document_id=s.id"""
             signals="""coalesce(l.rank,0)+coalesce(m.rank,0) AS score,
@@ -650,9 +659,9 @@ class Catalog:
                         hits.append("s.id=?")
                         args.append(document["id"])
             conditions.append("("+" OR ".join(hits)+")")
-            # Multiple independent signals outrank isolated hits. Preserve
-            # ordinary FTS BM25 ordering when no semantic metadata matches.
-            order="(2*topic_match+summary_match+lexical_match) DESC,score,s.id"
+            # Rank exact, leading and other title hits first, then
+            # combine independent evidence and BM25 within each group.
+            order="coalesce(l.title_rank,0) DESC,(2*topic_match+summary_match+lexical_match) DESC,score,s.id"
         if noted:
             if not (actor.can_manage_identity and actor.can_review):
                 raise CoreError("library notes require owner access")

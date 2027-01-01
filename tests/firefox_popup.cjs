@@ -646,10 +646,36 @@ serve(state, 0)
    return item;
   }
   const newsletterUrl="https://newsletter-fixture.substack.com/p/browser-first";
-  const newsletter=await captureAutomatic(newsletterUrl,"<article><p>Full newsletter visible to Firefox.</p></article>");
+  const newsletter=await captureAutomatic(newsletterUrl,`<title>Inbox</title><article>
+    <header><h1>Subscriber outlook</h1><a rel="author">Casey Writer</a></header>
+    <div class="available-content"><div class="body markup"><p>Full newsletter visible to Firefox.</p></div></div>
+   </article>`);
   assert.equal(newsletter.capture_intent,"page");
   assert.equal(newsletter.acquisition_policy,"none");
   assert.equal(newsletter.snapshot.content,"Full newsletter visible to Firefox.");
+  assert.equal(newsletter.metadata.title,"Subscriber outlook");
+  assert.equal(newsletter.metadata.author,"Casey Writer");
+  const issue=home.cli("--collection","biology","library","list").find(item=>item.metadata.source_url===newsletterUrl);
+  assert.equal(issue.metadata.title,"Subscriber outlook");
+  assert.deepEqual(issue.metadata.authors,["Casey Writer"]);
+  const reader=await browser.newPage();
+  await reader.goto(home.origin+"/#collection=biology&page=capture-page");
+  const receipt=reader.locator(".capture-receipt").filter({hasText:"Subscriber outlook"}).first();
+  await receipt.getByRole("button",{name:"Open in Library",exact:true}).click();
+  await reader.locator('#library-results .library-card[data-source-id="'+issue.source_id+'"]').filter({hasText:"Full newsletter visible to Firefox."}).waitFor();
+  for(const query of ["Subscriber outlook",'from:"Casey Writer"',"site:substack"]){
+   const found=await reader.evaluate(q=>call("/api/v2/library/search",{query:q,dashboard_previews:true}),query);
+   assert.ok(found.items.some(item=>item.source_id===issue.source_id),query);
+  }
+  // Opening an exact receipt outside the current results replaces the result set.
+  await reader.evaluate(async id=>{
+   librarySearch.query="noresultsfortest";
+   await library();
+   await openCapturedDocument(id);
+  },issue.source_id);
+  assert.equal(await reader.locator("#library-results .library-card").count(),1);
+  assert.equal(await reader.locator("#library-match-count").getAttribute("data-total"),"1");
+  await reader.close();
   await page.getByRole("button",{name:"Save again",exact:true}).waitFor();
   assert.equal(await page.getByRole("button",{name:"Send to staging",exact:true}).isDisabled(),true);
   await page.getByRole("button",{name:"Forward",exact:true}).click();

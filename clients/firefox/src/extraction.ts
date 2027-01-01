@@ -7,9 +7,10 @@ export function readPage(expectedUrl: string, mode: 'batch' | 'metadata' | 'sele
         return { error: 'The selected page navigated or is not a top-level frame.' };
     const title = document.title.trim().slice(0, 512);
     const language = document.documentElement.lang.slice(0, 32);
-    const skip = 'script,style,noscript,template,iframe,frame,object,embed,canvas,svg,video,audio,source,track,form,input,textarea,select,button,[contenteditable]:not([contenteditable="false"]),[hidden],[inert],[aria-hidden="true"],nav,aside,footer,header,[role="navigation"],[role="banner"],[role="dialog"],[role="complementary"],[role="menu"],[role="toolbar"],dialog';
-    function visible(el: Element): boolean { for (let node: Element | null = el; node; node = node.parentElement) {
-        if (node.matches(skip) || mode === 'selection' && node.matches('img,picture'))
+    const skip = 'script,style,noscript,template,iframe,frame,object,embed,canvas,svg,video,audio,source,track,form,input,textarea,select,button,[contenteditable]:not([contenteditable="false"]),[hidden],[inert],[aria-hidden="true"],nav,aside,footer,[role="navigation"],[role="banner"],[role="dialog"],[role="complementary"],[role="menu"],[role="toolbar"],dialog';
+    function visible(el: Element): boolean { return readable(el); }
+    function readable(el: Element, articleHeader?: Element): boolean { for (let node: Element | null = el; node; node = node.parentElement) {
+        if (node.matches(skip) || node.tagName === 'HEADER' && node !== articleHeader || mode === 'selection' && node.matches('img,picture'))
             return false;
         const s = getComputedStyle(node);
         if (s.display === 'none' || s.visibility === 'hidden' || s.visibility === 'collapse' || s.opacity === '0' || s.contentVisibility === 'hidden')
@@ -552,6 +553,42 @@ export function readPage(expectedUrl: string, mode: 'batch' | 'metadata' | 'sele
         }
         return parts.join('').replace(/\n{3,}/g, '\n\n').trim();
     }
+    // A newsletter can render its heading and byline beside the body. Keep
+    // them in the saved metadata, never in the extracted article text.
+    function articleMetadata(body: Element) {
+        const container = 'article,[itemtype$="/Article"],[itemtype$="/NewsArticle"]';
+        const article = body.closest(container) || body.closest('.post-content');
+        if (!article || !visible(article)) return {};
+        const unique = (selector: string, timestamp = false) => {
+            const names = new Set<string>();
+            for (const element of article.querySelectorAll<HTMLElement>(selector)) {
+                if ((element.closest(container) || element.closest('.post-content')) !== article ||
+                    element.closest('blockquote, [itemprop="comment"], [role="comment"]') ||
+                    body !== article && body.contains(element)) continue;
+                const header = element.closest('header');
+                const allowedHeader = header && article.contains(header) ? header : undefined;
+                if (!readable(element, allowedHeader)) continue;
+                const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
+                const parts: string[] = [];
+                while (walker.nextNode()) {
+                    const node = walker.currentNode;
+                    if (node.parentElement && readable(node.parentElement, allowedHeader)) parts.push(node.nodeValue || '');
+                }
+                const label = parts.join('').replace(/\s+/g,' ').trim();
+                if (!label) continue;
+                const value = timestamp ? element.getAttribute('datetime') : label;
+                if (value) names.add(value);
+                if (names.size > 1) return;
+            }
+            return names.values().next().value;
+        };
+        const headline = unique('h1, [itemprop="headline"], .post-title');
+        const author = unique('a[rel~="author"], [itemprop="author"] [itemprop="name"], .byline-names a, .post-header .byline a[href*="/@"]');
+        const date = unique('time[itemprop="datePublished"], header time[datetime], .post-header time[datetime]', true);
+        return { ...(headline ? {title:headline.slice(0,512)} : {}),
+            ...(author && enc.encode(author).length <= 128 ? {author} : {}),
+            ...(date && /^\d{4}-\d{2}-\d{2}(?:T[0-9:.+-]+Z?)?$/.test(date) && Number.isFinite(Date.parse(date)) ? {published:date} : {}) };
+    }
     const text=walk(root,false);
     if (!text || xBody && !bodyText)
         return { ...meta, error: 'No visible text extracted.' };
@@ -559,7 +596,7 @@ export function readPage(expectedUrl: string, mode: 'batch' | 'metadata' | 'sele
         warnings.push('snapshot_truncated');
     if (location.href !== expectedUrl)
         return { ...meta, error: 'Page changed during extraction.' };
-    return { ...meta, text, scope, warnings, truncated, format: xBody ? 'markdown' as const : 'text' as const };
+    return { ...meta, ...(profile === 'generic' ? articleMetadata(root) : {}), text, scope, warnings, truncated, format: xBody ? 'markdown' as const : 'text' as const };
 }
 export function locatorObservation(raw: string, title = '', privateSignals = false): Observation { const url = captureLocator(raw), r = recognize(url); return { locator: url, observed_at: new Date().toISOString(), profile_hint: r.profile, metadata: { ...(title.trim() && title.trim() !== raw ? { title: utf8Cut(title.trim(), LIMITS.title) } : {}), ...(r.id ? { source_id: r.id } : {}) }, warnings: [], privateSignals }; }
 export function contentObservation(content: string, raw?: string, title = ''): Observation { const o = raw ? locatorObservation(raw, title) : { observed_at: new Date().toISOString(), profile_hint: 'content' as const, metadata: {}, warnings: [], privateSignals: false }; return validateObservation({ ...o, snapshot: { scope: 'content_only', format: 'text', content, extractor: 'user_supplied', extractor_version: '1', truncated: false, warnings: [] } }, LIMITS); }

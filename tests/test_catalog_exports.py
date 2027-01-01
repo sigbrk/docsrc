@@ -44,6 +44,28 @@ class CatalogExportTest(unittest.TestCase):
         return subprocess.run([sys.executable,"-m","docsrc","--installation",str(self.state),*args],
                               capture_output=True,check=False)
 
+    def test_long_article_title_outranks_short_mentions_before_pagination(self):
+        from docsrc.acquisition.supplied import snapshot_packet
+        title="Stellar self-regulation - by Casey Writer"
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            article=snapshot_packet(DocumentMetadata(title,"https://letter.substack.com/p/stellar"),
+                "article_extract",Artifact("original","browser.txt","text/plain",b"Many paragraphs. "*3000),
+                Provenance("browser-supplied",datetime.now(timezone.utc)))
+            saved=self.save(lib,"article",article)
+            for n in range(26):
+                self.save(lib,str(n),packet(str(n),f"Comment {n} about Stellar self-regulation",title,published="2025-04-01"))
+        with open_installation(self.state) as (i,db):
+            catalog=Catalog(Library(i,db))
+            for query in ("stellar","Stellar self-regulation",title,'"Stellar self-regulation"'):
+                page=catalog.search(LOCAL_OWNER,query=query,limit=25)
+                self.assertEqual(page["total"],27)
+                self.assertEqual(page["items"][0]["document_id"],saved.document_id,query)
+                ids=[r["document_id"] for r in page["items"]+catalog.search(LOCAL_OWNER,query=query,offset=25)["items"]]
+                self.assertEqual(len(set(ids)),27)
+            dated=catalog.search(LOCAL_OWNER,query="stellar",sort="newest",limit=1)
+            self.assertNotEqual(dated["items"][0]["document_id"],saved.document_id)
+
     def test_bookmark_count_is_independent_of_preview_and_bookmark_search(self):
         with open_installation(self.state) as (i,db):
             lib=Library(i,db)

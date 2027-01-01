@@ -10234,6 +10234,7 @@ async function openCapturedDocument(source,version){
       preview:value?{nodes:value.nodes,truncated:value.body_truncated??value.truncated,images:value.images}:null};
     clearLibrarySelection();results.replaceChildren();
     libraryRows=chosen.is_current?[record]:[];resetLibraryPagination();
+    matchCount("library-match-count",1);
     card=renderLibraryCard(record,"all",!chosen.is_current);
     results.append(card);syncLibrarySelection();
   }
