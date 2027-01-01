@@ -18,6 +18,9 @@ export function readPage(expectedUrl: string, mode: 'batch' | 'metadata' | 'sele
     } return true; }
     // A subscription dialog and a comment editor can coexist with a readable article.
     const articleBodies = Array.from(document.querySelectorAll('[itemprop="articleBody"], .available-content .body.markup, article .body.markup')).filter(visible);
+    const substackPost = profile === 'generic' && /^\/p\/[\w-]+\/?$/.test(location.pathname) &&
+        (location.hostname.endsWith('.substack.com') || !!document.head.querySelector('meta[name="generator" i][content="Substack" i]') ||
+         !!document.querySelector('.post-header') && !!document.querySelector('.available-content .body.markup'));
     const tweet = 'article[data-testid="tweet"]';
     const embedded = '[role="link"], [data-testid="quoteTweet"]';
     const xHosts = ['x.com', 'www.x.com', 'twitter.com', 'www.twitter.com', 'mobile.twitter.com'];
@@ -418,7 +421,9 @@ export function readPage(expectedUrl: string, mode: 'batch' | 'metadata' | 'sele
         const candidates = Array.from(nodes).filter(visible);
         // Multiple separate articles are ambiguous (e.g. timeline); don't scrape them.
         const articles = candidates.filter(e => e.tagName === 'ARTICLE' && !e.parentElement?.closest('article'));
-        if (articleBodies.length === 1) root = articleBodies[0]!;
+        const subscriberBodies = substackPost ? articleBodies.filter(e => e.matches('.available-content .body.markup')) : [];
+        if (subscriberBodies.length === 1) root = subscriberBodies[0]!;
+        else if (articleBodies.length === 1) root = articleBodies[0]!;
         else if (articles.length === 1)
             root = articles[0]!;
         else if (articles.length === 0) {
@@ -553,20 +558,69 @@ export function readPage(expectedUrl: string, mode: 'batch' | 'metadata' | 'sele
         }
         return parts.join('').replace(/\n{3,}/g, '\n\n').trim();
     }
+    // Read only public article metadata. Never use application state, evaluate
+    // scripts, or take subscriber text from a structured-data articleBody.
+    function substackMetadata() {
+        const clean = (value: unknown) => typeof value === 'string' ? value.replace(/\s+/g, ' ').trim() : '';
+        const head = (key: string) => clean(document.head.querySelector<HTMLMetaElement>(
+            `meta[name="${key}" i],meta[property="${key}" i]`)?.content);
+        const slug = location.pathname.replace(/\/$/, '');
+        type Data = Record<string, unknown>;
+        const object = (v: unknown): v is Data => !!v && typeof v === 'object' && !Array.isArray(v);
+        const matches: Data[] = [];
+        for (const script of document.querySelectorAll('script[type="application/ld+json"]')) {
+            const raw = script.textContent || '';
+            if (raw.length > limit) continue;
+            let data: unknown;
+            try { data = JSON.parse(raw); } catch { continue; }
+            const nodes = Array.isArray(data) ? data : object(data) && Array.isArray(data['@graph']) ? data['@graph'] : [data];
+            for (const node of nodes) {
+                if (!object(node) || !['Article','NewsArticle','BlogPosting'].includes(clean(node['@type']))) continue;
+                const page = node.mainEntityOfPage;
+                const url = clean(node.url || (object(page) ? page['@id'] : page) || node['@id']);
+                if (!url) continue;
+                try {
+                    const candidate = new URL(url, location.href);
+                    if (candidate.origin === location.origin && candidate.pathname.replace(/\/$/, '') === slug) matches.push(node);
+                } catch { continue; }
+            }
+        }
+        const post = matches.length === 1 ? matches[0] : undefined;
+        const author = post?.author;
+        const people = Array.isArray(author) ? author : [author];
+        const person = people[0];
+        const name = object(person) ? (!person['@type'] || person['@type'] === 'Person' ? clean(person.name) : '') : clean(person);
+        const byline = title.match(/^(.+?)\s+[-–—]\s+by\s+(.+?)(?:\s+[-–—|]\s+.+)?$/i);
+        const headline = clean(post?.headline) || head('og:title') || byline?.[1];
+        const titleAuthor = byline && (headline === byline[1] || headline === title) ? byline[2] : undefined;
+        const authorName = [name, head('author'), head('article:author'), titleAuthor]
+            .find(value => value && !/https?:|[<>]/i.test(value));
+        return {
+            headline: headline === title && byline ? byline[1] : headline,
+            author: people.length > 1 ? undefined : authorName,
+            date: clean(post?.datePublished) || head('article:published_time'),
+        };
+    }
     // A newsletter can render its heading and byline beside the body. Keep
     // them in the saved metadata, never in the extracted article text.
     function articleMetadata(body: Element) {
         const container = 'article,[itemtype$="/Article"],[itemtype$="/NewsArticle"]';
         const article = body.closest(container) || body.closest('.post-content');
-        if (!article || !visible(article)) return {};
+        const post = substackPost ? substackMetadata() : undefined;
+        const headers = post ? Array.from(document.querySelectorAll('.post-header')).filter(e =>
+            !e.closest('aside,blockquote,[role="comment"]') && (!e.closest(container) || e.closest(container) === article)
+            && readable(e,e.closest('header') || undefined)) : [];
+        const region = headers.length === 1 ? headers[0] : article;
+        if (!post && (!region || !visible(region))) return {};
         const unique = (selector: string, timestamp = false) => {
             const names = new Set<string>();
-            for (const element of article.querySelectorAll<HTMLElement>(selector)) {
-                if ((element.closest(container) || element.closest('.post-content')) !== article ||
+            if (!region) return;
+            for (const element of region.querySelectorAll<HTMLElement>(selector)) {
+                if ((region === article && (element.closest(container) || element.closest('.post-content')) !== article) ||
                     element.closest('blockquote, [itemprop="comment"], [role="comment"]') ||
-                    body !== article && body.contains(element)) continue;
+                    (body !== article && body.contains(element))) continue;
                 const header = element.closest('header');
-                const allowedHeader = header && article.contains(header) ? header : undefined;
+                const allowedHeader = header && (region.contains(header) || header.contains(region)) ? header : undefined;
                 if (!readable(element, allowedHeader)) continue;
                 const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
                 const parts: string[] = [];
@@ -578,13 +632,14 @@ export function readPage(expectedUrl: string, mode: 'batch' | 'metadata' | 'sele
                 if (!label) continue;
                 const value = timestamp ? element.getAttribute('datetime') : label;
                 if (value) names.add(value);
-                if (names.size > 1) return;
+                if (names.size > 1) return null;
             }
             return names.values().next().value;
         };
-        const headline = unique('h1, [itemprop="headline"], .post-title');
-        const author = unique('a[rel~="author"], [itemprop="author"] [itemprop="name"], .byline-names a, .post-header .byline a[href*="/@"]');
-        const date = unique('time[itemprop="datePublished"], header time[datetime], .post-header time[datetime]', true);
+        const headline = unique('h1, [itemprop="headline"], .post-title') ?? post?.headline;
+        const visibleAuthor = unique('a[rel~="author"], [itemprop="author"] [itemprop="name"], .byline-names a, .post-header .byline a[href*="/@"]');
+        const author = visibleAuthor === undefined ? post?.author : visibleAuthor;
+        const date = unique('time[itemprop="datePublished"], header time[datetime], .post-header time[datetime]', true) ?? post?.date;
         return { ...(headline ? {title:headline.slice(0,512)} : {}),
             ...(author && enc.encode(author).length <= 128 ? {author} : {}),
             ...(date && /^\d{4}-\d{2}-\d{2}(?:T[0-9:.+-]+Z?)?$/.test(date) && Number.isFinite(Date.parse(date)) ? {published:date} : {}) };

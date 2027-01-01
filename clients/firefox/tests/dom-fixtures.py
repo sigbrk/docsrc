@@ -12,6 +12,7 @@ with sync_playwright() as pw:
     page=browser.new_page()
     mapping={
         'https://example.org/article':'article.html',
+        'https://letter.substack.com/p/outlook':'article.html',
         'https://x.com/example/status/42':'tweet.html',
         'https://x.com/alex/status/42':'x-article-reader.html',
         'https://x.com/alex/article/42':'x-article-reader.html',
@@ -49,6 +50,32 @@ with sync_playwright() as pw:
     assert result['title']=='Subscriber outlook' and result.get('author')=='Casey Writer',result
     assert result['text']=='Full article.' and result['published']=='2026-11-20'
     page.evaluate("""() => document.querySelector('header').insertAdjacentHTML('beforeend','<a rel="author">Second Writer</a>')""")
+    assert not run('page').get('author')
+    count+=1
+    page.goto('https://letter.substack.com/p/outlook')
+    body='<div class="available-content"><div class="body markup"><p>Subscriber text.</p></div></div>'
+    page.set_content('<title>Market Outlook - by Casey Writer</title><div class="post-header"><h1 class="post-title">Market Outlook</h1></div>'+body+'<article><a rel="author">Recommended Writer</a></article>')
+    for mode in ('page','auto'):
+        result=run(mode)
+        assert result.get('author')=='Casey Writer' and result['title']=='Market Outlook' and result['text']=='Subscriber text.',result
+        count+=1
+    page.set_content('<title>Inbox</title><script type="application/ld+json">{"@graph":[{"@type":"Article","url":"https://letter.substack.com/p/other","author":{"name":"Other"}},{"@type":"NewsArticle","url":"https://letter.substack.com/p/outlook","headline":"Market Outlook","author":[{"@type":"Person","name":"Casey Writer"}],"datePublished":"2026-12-24","articleBody":"NOT VISIBLE"}]}</script>'+body)
+    result=run('page')
+    assert result.get('author')=='Casey Writer' and result['published']=='2026-12-24' and result['title']=='Market Outlook' and result['text']=='Subscriber text.',result
+    count+=1
+    page.set_content('<meta name="author" content="Taylor Writer"><meta property="og:title" content="Analysis">'+body)
+    result=run('page')
+    assert result.get('author')=='Taylor Writer' and result['title']=='Analysis',result
+    count+=1
+    page.set_content('<div class="post-header"><div class="byline-names"><a href="/@writer">Pat Writer</a></div></div>'+body)
+    assert run('page').get('author')=='Pat Writer'
+    count+=1
+    page.set_content('<meta property="article:author" content="https://substack.com/@casey"><title>Outlook - by Casey Writer</title><article itemprop="articleBody">'+body+'<p>Recommendations</p></article>')
+    result=run('page')
+    assert result.get('author')=='Casey Writer' and result['text']=='Subscriber text.',result
+    count+=1
+    page.goto('https://example.org/article')
+    page.set_content('<title>Generic - by Unknown</title>'+body)
     assert not run('page').get('author')
     count+=1
     page.goto('https://x.com/example/status/42');r=run('page','tweet','42');assert r['scope']=='visible_post' and r['text']=='Correct focal post 42.';assert 'quoted_posts_replies_thread_media_omitted' in r['warnings'];count+=1

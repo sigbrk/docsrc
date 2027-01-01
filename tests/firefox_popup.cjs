@@ -622,12 +622,13 @@ serve(state, 0)
   assert.match(copied,/Last visible article paragraph/);
   assert.doesNotMatch(copied,/!\[|\/media\/|raw\//);
   await libraryPage.close();
-  async function captureAutomatic(url,html,{select=false,overrideMedia=false,stage=false,notice=stage?"Staged.":"Saved."}={}){
+  async function captureAutomatic(url,html,{pageText=false,select=false,overrideMedia=false,stage=false,notice=stage?"Staged.":"Saved."}={}){
    tabUrl=url;
    fixture=html;
    await article.goto(url);
    if(select)await article.locator("p").evaluate(element=>getSelection().selectAllChildren(element));
    await page.reload();
+   if(pageText)await pick(mode,"page");
    const override=page.getByLabel("Allow larger media for this capture",{exact:true});
    if(overrideMedia){
     await pick(mode,"url");
@@ -646,16 +647,23 @@ serve(state, 0)
    return item;
   }
   const newsletterUrl="https://newsletter-fixture.substack.com/p/browser-first";
-  const newsletter=await captureAutomatic(newsletterUrl,`<title>Inbox</title><article>
-    <header><h1>Subscriber outlook</h1><a rel="author">Casey Writer</a></header>
-    <div class="available-content"><div class="body markup"><p>Full newsletter visible to Firefox.</p></div></div>
-   </article>`);
+  const bodyMarkup='<div class="available-content"><div class="body markup"><p>Full newsletter visible to Firefox.</p></div></div>';
+  await captureAutomatic(newsletterUrl,'<title>Inbox</title>'+bodyMarkup);
+  const issues=()=>home.cli("--collection","biology","library","list").filter(item=>item.metadata.source_url===newsletterUrl);
+  const [originalIssue]=issues();
+  assert.deepEqual(originalIssue.metadata.authors,[]);
+  const newsletter=await captureAutomatic(newsletterUrl,
+    '<title>Subscriber outlook - by Casey Writer</title>'+bodyMarkup,{pageText:true});
   assert.equal(newsletter.capture_intent,"page");
   assert.equal(newsletter.acquisition_policy,"none");
   assert.equal(newsletter.snapshot.content,"Full newsletter visible to Firefox.");
   assert.equal(newsletter.metadata.title,"Subscriber outlook");
   assert.equal(newsletter.metadata.author,"Casey Writer");
-  const issue=home.cli("--collection","biology","library","list").find(item=>item.metadata.source_url===newsletterUrl);
+  const savedIssues=issues();
+  assert.equal(savedIssues.length,1);
+  const [issue]=savedIssues;
+  assert.equal(issue.source_id,originalIssue.source_id);
+  assert.notEqual(issue.version_id,originalIssue.version_id);
   assert.equal(issue.metadata.title,"Subscriber outlook");
   assert.deepEqual(issue.metadata.authors,["Casey Writer"]);
   const reader=await browser.newPage();
