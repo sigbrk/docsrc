@@ -68,7 +68,40 @@ def _stem(value: str, fallback: str, limit: int = 200) -> str:
     return value
 
 
-def tweet_title(text: str, author: str, *, limit: int | None = None) -> str:
+# Match before filename sanitization so colons and question marks still count.
+# Keep decimals, dotted initials, times, numeric ranges and hyphenated words intact.
+_TITLE_BREAK = re.compile(
+    r"(?P<sentence>(?<!\b[A-Za-z])\.(?= |$)|[!?](?= |$)|[。！？])"
+    r"|[,;:](?= |$)|(?<!\S)-(?= )|—|(?<!\d)–|–(?!\d)|[，；：]"
+)
+
+
+def _safe_title(value: str) -> str:
+    return " ".join(_BAD_NAME.sub("", value).split()).strip(" .")
+
+
+def _title_boundary(text: str, limit: int) -> str:
+    # Normalize each span once, retaining the space between adjacent spans.
+    # Stop scanning as soon as the next break is outside the title budget.
+    sentence = clause = prefix = ""
+    start = 0
+    for match in _TITLE_BREAK.finditer(text):
+        end = match.end() if match.lastgroup == "sentence" else match.start()
+        span = _BAD_NAME.sub("", text[start:end])
+        prefix = re.sub(" +", " ", prefix + span).lstrip(" .")
+        start = end
+        candidate = prefix.rstrip(" .")
+        if len(candidate) > limit:
+            break
+        if match.lastgroup == "sentence":
+            sentence = candidate
+        elif candidate:
+            clause = candidate
+    return sentence or clause
+
+
+def tweet_title(text: str, author: str, *, limit: int | None = None,
+                prefer_boundary: bool = True) -> str:
     """Name a post from its focal plain text, before thread or media rendering."""
     if limit is None:
         from .manual_media import configured
@@ -78,8 +111,10 @@ def tweet_title(text: str, author: str, *, limit: int | None = None) -> str:
     value = re.sub(r"!?\[([^\]\n]*)\]\([^()\n]*\)", r"\1", value)
     value = re.sub(r"(?<!\w)_{1,2}([^_\n]+)_{1,2}(?!\w)", r"\1", value)
     value = value.replace("`", "").replace("~~", "")
-    value = unicodedata.normalize("NFC", " ".join(value.split()))
-    value = " ".join(_BAD_NAME.sub("", value).split()).strip(" .")
+    plain = unicodedata.normalize("NFC", " ".join(value.split()))
+    value = _safe_title(plain)
+    if prefer_boundary and len(value) >= limit:
+        value = _title_boundary(plain, limit) or value
     if not value:
         value = _stem("Tweet by " + author, "Tweet", 4096)
     if len(value) > limit:
@@ -121,7 +156,7 @@ def note_stem(packet: DocumentPacket, kind: str) -> str:
     author = packet.metadata.authors[0] if packet.metadata.authors else "Unknown author"
     # Keep the existing author prefix and shorter filename budget.
     author = re.sub(r" \(@[A-Za-z0-9_]+\)$", "", author)
-    return _stem(author + " - " + tweet_title(text, author, limit=50), "Tweet")
+    return _stem(author + " - " + tweet_title(text, author, limit=50, prefer_boundary=False), "Tweet")
 
 
 def asset_directory(collection: str, kind: str, asset: Artifact) -> str:

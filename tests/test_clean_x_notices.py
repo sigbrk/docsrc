@@ -28,12 +28,8 @@ WARNING = b"\n\n> Media archive incomplete. Available attachments are retained."
 
 
 class CleanupTest(unittest.TestCase):
-    def setUp(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        self.state = Path(tmp.name) / "state"
-        initialize(self.state, Path(tmp.name) / "notes")
-        node = {"id":"42", "url":URL, "text":"Keep this paragraph", "lang":"en",
+    def capture(self, text):
+        node = {"id":"42", "url":URL, "text":text, "lang":"en",
                 "author":{"screen_name":"fixture","name":"Fixture Writer"},
                 "media":{"photos":[{"url":"https://pbs.twimg.com/media/photo.jpg"}]}}
         def transport(url, *, media=False, **kwargs):
@@ -41,7 +37,14 @@ class CleanupTest(unittest.TestCase):
                 return b"\xff\xd8\xffsynthetic JPEG"
             return json.dumps({"code":200,"status":node,"thread":[node]}).encode()
         with patch("docsrc.acquisition.tweet.live_http", side_effect=transport):
-            packet = tweet(URL)
+            return tweet(URL)
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.state = Path(tmp.name) / "state"
+        initialize(self.state, Path(tmp.name) / "notes")
+        packet = self.capture("Keep this paragraph")
         self.assertTrue(packet.markdown.endswith(LINK))
         self.assertEqual(packet.metadata.title,"Keep this paragraph")
         self.original = replace(packet, metadata=replace(packet.metadata,title="Tweet by "+packet.metadata.authors[0]), markdown=packet.markdown.replace(LINK, NOTICE + WARNING + LINK))
@@ -94,6 +97,48 @@ class CleanupTest(unittest.TestCase):
                 self.fail("opened an incomplete installation")
         self.assertIn("Verified note files",self.command("--apply"))
         self.assertIn("Total: 0 matching",self.command("--dry-run"))
+
+    def test_old_word_title_and_generic_title_converge_on_new_capture(self):
+        sentence = "Petrol chemical refineries spread by product into the human biome via dilution is the solution"
+        packet = self.capture(sentence+". Dish detergent is one example.")
+        self.assertEqual(packet.metadata.title,sentence)
+        versions = {}
+        with open_installation(self.state) as (i,db):
+            lib = Library(i,db)
+            for collection,old in (("biology",sentence+". Dish"),("reference",self.original.metadata.title)):
+                previous = replace(packet,metadata=replace(packet.metadata,title=old))
+                actor = local_collection_actor(db,collection)
+                receipt = lib.save(actor,IntakeRequest("older",collection,AdmissionPolicy.AUTO_SAVE,previous))
+                versions[collection] = receipt.version_id
+        self.assertIn("Total: 2 matching",self.command("--dry-run"))
+        self.assertIn("Total: 2 matching",self.command("--apply"))
+        self.assertIn("Total: 0 matching",self.command("--dry-run"))
+        with open_installation(self.state) as (i,db):
+            lib = Library(i,db)
+            for collection,version in versions.items():
+                actor = local_collection_actor(db,collection)
+                item, = Catalog(lib).search(actor,collection=collection)["items"]
+                self.assertEqual(item["metadata"]["title"],sentence)
+                self.assertEqual(item["version_id"],version)
+                self.assertEqual(read_packet(lib,item["document_id"],version).markdown,packet.markdown)
+
+    def test_explicit_title_that_matches_old_generator_is_protected(self):
+        from docsrc.core.metadata_edit import MetadataEdit, correct_metadata
+        sentence = "The project has reached its next milestone."
+        packet = self.capture(sentence + " The team is now working on the remaining issues for the next release.")
+        from docsrc.core.storage_layout import tweet_title
+        focal = next(json.loads(a.data)["text"] for a in packet.assets if a.role=="tweet_identity")
+        chosen = tweet_title(focal,packet.metadata.authors[0],limit=100,prefer_boundary=False)
+        self.assertNotEqual(chosen,packet.metadata.title)
+        with open_installation(self.state) as (i,db):
+            lib = Library(i,db)
+            actor = local_collection_actor(db,"reference")
+            receipt = lib.save(actor,IntakeRequest("post","reference",AdmissionPolicy.AUTO_SAVE,packet))
+            correct_metadata(lib,actor,MetadataEdit(receipt.document_id,receipt.version_id,"manual",title=chosen))
+        self.assertIn("Total: 1 matching",self.command("--apply"))
+        with open_installation(self.state) as (i,db):
+            item, = Catalog(Library(i,db)).search(actor,collection="reference")["items"]
+            self.assertEqual(item["metadata"]["title"],chosen)
 
     def test_title_only_and_custom_title(self):
         with open_installation(self.state) as (i,db):

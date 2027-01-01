@@ -20,9 +20,25 @@ from docsrc.core.models import AcquisitionRequest, AdmissionPolicy, sha256
 
 
 class TitleTest(unittest.TestCase):
+    def test_sentence_then_clause_then_word(self):
+        from docsrc.core.storage_layout import tweet_title
+        sentence = "Petrol chemical refineries spread by product into the human biome via dilution is the solution"
+        for tail in (". Dish", ". Dish detergent is one example."):
+            self.assertEqual(tweet_title(sentence+tail,"x",limit=100),sentence)
+        for separator in (", ", ": ", "; ", " - ", " — ", "–"):
+            self.assertEqual(tweet_title("Growth accelerated"+separator+"despite the new headwinds","x",limit=30),
+                             "Growth accelerated")
+        self.assertEqual(tweet_title("First point. Next point. More, still more to come","x",limit=35),
+                         "First point. Next point")
+        self.assertEqual(tweet_title("A short sentence. Second one","x",limit=100),"A short sentence. Second one")
+        self.assertEqual(tweet_title("The U.S. rate is 3.5% year-on-year today and rising","x",limit=38),
+                         "The U.S. rate is 3.5% year-on-year")
+        self.assertEqual(tweet_title("Look at example.org at 10:30 for more information","x",limit=31),
+                         "Look at example.org at 1030 for")
+
     def test_plain_text_word_boundary_and_safe_names(self):
         from docsrc.core.storage_layout import tweet_title
-        self.assertEqual(tweet_title("**Hello**\n_world_:\t[More](https://example.org) next","x",limit=17),"Hello world More")
+        self.assertEqual(tweet_title("**Hello**\n_world_\t[More](https://example.org) next","x",limit=17),"Hello world More")
         self.assertEqual(tweet_title('A / B \\ C * ? < > : " | # D',"x",limit=100),"A B C D")
         self.assertEqual(tweet_title("CON first","x",limit=3),"_CO")
         self.assertEqual(tweet_title("日本語テスト","x",limit=3),"日本語")

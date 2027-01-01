@@ -128,17 +128,21 @@ def correct(lib, collection, row, limit, journal, counts, changes, notes):
     by_key = {(a["role"],a["name"]):a for a in assets}
     status = identity.namespace=="tweet_status"
     title = meta.title
-    if meta.authors and title == "Tweet by "+meta.authors[0]:
+    generic = bool(meta.authors) and title == "Tweet by "+meta.authors[0]
+    if meta.authors and (generic or not row["corrected"]):
         primary = by_key.get(("tweet_identity","identity.json") if status else ("screenshot_projection","primary.json"))
         if primary:
             focal = json.loads(_bytes(lib,primary))
             if status and focal.get("status_id") != identity.external_id:
                 raise CoreError("focal text belongs to a different X status")
-            if (focal.get("text") or "").strip():
-                title = tweet_title(focal["text"],meta.authors[0],limit=limit)
-            else:
+            text = focal.get("text") or ""
+            if text.strip():
+                # Only replace generic titles or exact output of the old rule.
+                if generic or title == tweet_title(text,meta.authors[0],limit=limit,prefer_boundary=False):
+                    title = tweet_title(text,meta.authors[0],limit=limit)
+            elif generic:
                 counts["textless"] += 1
-        else:
+        elif generic:
             counts["missing focal evidence"] += 1
     cleaned = None
     if status and any(marker in body for marker in (THREAD,TIMELINE,REPLY)):
@@ -259,6 +263,8 @@ def scan(lib, journal):
         lib.require_promotion_fence(collection)
         counts=Counter()
         rows=db.execute("""SELECT d.id,d.current_version_id,d.namespace,d.external_id,
+            d.current_version_id IN (SELECT version_id FROM observations
+                WHERE collection=? AND producer='metadata-reconcile') AS corrected,
             EXISTS (SELECT 1 FROM delivery_events e JOIN consumer_deliveries c
                 ON c.collection=e.collection AND c.event_id=e.id
                 WHERE e.collection=d.collection AND e.version_id=d.current_version_id
@@ -267,7 +273,7 @@ def scan(lib, journal):
                 AND r.document_id=d.id AND r.state='pending') AS pending
             FROM documents d JOIN versions v ON v.id=d.current_version_id
             WHERE d.collection=? AND d.visibility='active' AND d.namespace IN ('tweet_status','tweet_screenshot')
-            AND v.kind='tweet' ORDER BY d.id""",(collection,)).fetchall()
+            AND v.kind='tweet' ORDER BY d.id""",(collection,collection)).fetchall()
         if db.execute("SELECT 1 FROM semantic_jobs WHERE collection=? AND state='running'",(collection,)).fetchone():
             raise CoreError(f"Finish running indexing jobs in {collection} before cleanup")
         for n,row in enumerate(rows,1):
