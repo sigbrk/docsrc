@@ -1494,7 +1494,7 @@ time:is([data-relative="compact"],[data-relative="slot"]){white-space:nowrap;fon
 .inspection-sheet .sheet-fold>summary:hover{color:var(--accent)}
 .inspection-sheet .sheet-fold>summary small{text-align:end;font-weight:400}
 .inspection-sheet .watched-author>.sheet-fold{padding-inline:var(--inset)}
-.inspection-sheet .sheet-fold>.panel-stat-section,.inspection-sheet .sheet-fold>.connector-window-summary{border:0;padding-top:0;margin-top:4px}
+.inspection-sheet .sheet-fold>.panel-stat-section,.inspection-sheet :is(.sheet-fold,.sheet-block)>.connector-window-summary{border:0;padding-top:0;margin-top:4px}
 .inspection-sheet .sheet-fold>.archive-estimate{margin:0;border:0}
 .author-positions .xt-lanes{margin-top:12px}
 .author-positions small{display:block;color:var(--muted);font-size:12px}
